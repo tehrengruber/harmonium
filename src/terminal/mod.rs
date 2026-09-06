@@ -232,6 +232,9 @@ pub struct Terminal {
     /// Cleared when the tab is removed for good, so dropping the entity
     /// doesn't leave an orphaned history file behind.
     save_history_on_drop: bool,
+    /// Output has arrived since the scrollback was last written out, so the
+    /// file on disk is behind the grid. Drives [`Terminal::autosave_history`].
+    unsaved_output: bool,
 }
 
 impl EventEmitter<TerminalEvent> for Terminal {}
@@ -313,6 +316,7 @@ impl Terminal {
                 autoscroll_task: None,
                 persist_history,
                 save_history_on_drop: true,
+                unsaved_output: false,
             }
         }))
     }
@@ -320,6 +324,7 @@ impl Terminal {
     fn process_event(&mut self, event: AlacEvent, cx: &mut Context<Self>) {
         match event {
             AlacEvent::Wakeup => {
+                self.unsaved_output = true;
                 cx.emit(TerminalEvent::Output);
                 cx.notify();
             }
@@ -377,14 +382,13 @@ impl Terminal {
 
     /// Capture and write this terminal's scrollback history to disk.
     /// No-op for terminals that don't persist (agent sessions).
-    pub fn save_history(&self) {
+    pub fn save_history(&mut self) {
         if !self.persist_history {
             return;
         }
-        if let Err(error) = std::fs::create_dir_all(state::history_dir()) {
-            eprintln!("[harmonium] failed to create history dir: {error}");
-            return;
-        }
+        // Cleared up front: a write that fails has still had its shot at this
+        // output, and retrying it every interval would only repeat the error.
+        self.unsaved_output = false;
         let path = state::terminal_history_path(&self.id);
         let history = self.capture_history();
         if history.is_empty() {
@@ -396,8 +400,24 @@ impl Terminal {
         // would otherwise erase the last history line sharing it.
         let mut text = history.join("\n");
         text.push('\n');
-        if let Err(error) = std::fs::write(&path, text) {
-            eprintln!("[harmonium] failed to write history {}: {error}", path.display());
+        // Atomically, because this now runs while the session is live: a tab
+        // interrupted mid-write would otherwise keep a torn file, and a torn
+        // capture replays a half-finished escape sequence into the next shell.
+        if let Err(error) = state::write_atomic(&path, &text) {
+            crate::log::error(format!(
+                "could not write scrollback {}: {error:#}",
+                path.display()
+            ));
+        }
+    }
+
+    /// Write the scrollback out, but only if anything has been printed since
+    /// the last write. Called on a timer, so a session that ends without ever
+    /// getting to shut down — a power cut, an OOM kill, a crash — loses one
+    /// interval of scrollback instead of everything since launch.
+    pub fn autosave_history(&mut self) {
+        if self.unsaved_output {
+            self.save_history();
         }
     }
 

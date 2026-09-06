@@ -35,6 +35,11 @@ use crate::terminal::{Terminal, TerminalEvent};
 use crate::theme;
 use crate::ui;
 
+/// How often live scrollback is written out. Long enough that a chatty build
+/// log isn't rewriting its file continuously, short enough that a session
+/// killed without warning loses seconds of scrollback rather than all of it.
+const HISTORY_AUTOSAVE: std::time::Duration = std::time::Duration::from_secs(15);
+
 const MIN_SIDEBAR_WIDTH: f32 = 180.;
 const MAX_SIDEBAR_WIDTH: f32 = 600.;
 
@@ -185,6 +190,8 @@ pub struct Workspace {
     /// the panel is open.
     log_version: usize,
     log_task: Option<Task<()>>,
+    /// Timer writing live terminal scrollback out; see [`HISTORY_AUTOSAVE`].
+    history_task: Option<Task<()>>,
     focus_handle: FocusHandle,
 }
 
@@ -218,11 +225,13 @@ impl Workspace {
             log_scroll: ScrollHandle::new(),
             log_version: log::version(),
             log_task: None,
+            history_task: None,
             focus_handle: cx.focus_handle(),
         };
         if workspace.state.settings.log_panel_open {
             workspace.start_log_polling(cx);
         }
+        workspace.start_history_autosave(cx);
         cx.on_app_quit(|this, cx| {
             this.persist(cx);
             std::future::ready(())
@@ -235,10 +244,38 @@ impl Workspace {
     /// Called from the window's should-close hook, which is the only signal
     /// delivered on a window-manager close (i3 `kill`) before teardown.
     pub fn save_session(&mut self, cx: &mut Context<Self>) {
-        for view in self.terminals.values() {
-            view.read(cx).terminal.read(cx).save_history();
+        for terminal in self.live_terminals(cx) {
+            terminal.update(cx, |terminal, _| terminal.save_history());
         }
         self.persist(cx);
+    }
+
+    /// The terminal entities behind the live tabs, collected so the caller can
+    /// take `cx` mutably to update each one.
+    fn live_terminals(&self, cx: &App) -> Vec<Entity<Terminal>> {
+        self.terminals
+            .values()
+            .map(|view| view.read(cx).terminal.clone())
+            .collect()
+    }
+
+    /// Keep the saved scrollback close behind the live grid. Shutdown is the
+    /// only other time it gets written, and shutdown is exactly what a power
+    /// cut skips.
+    fn start_history_autosave(&mut self, cx: &mut Context<Self>) {
+        self.history_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(HISTORY_AUTOSAVE).await;
+                let updated = this.update(cx, |this, cx| {
+                    for terminal in this.live_terminals(cx) {
+                        terminal.update(cx, |terminal, _| terminal.autosave_history());
+                    }
+                });
+                if updated.is_err() {
+                    return;
+                }
+            }
+        }));
     }
 
     /// The environment for a saved agent's processes: the `HARMONIUM_TASK_*`
@@ -314,7 +351,7 @@ impl Workspace {
     ) {
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
         let history_path = state::terminal_history_path(id);
-        let (program, args) = if history_path.exists() {
+        let (program, args) = if replayable_history(&history_path) {
             let quote = |s: &str| {
                 shlex::try_quote(s)
                     .map(|q| q.into_owned())
@@ -3085,6 +3122,34 @@ impl Workspace {
     }
 }
 
+/// Whether a saved scrollback file is worth replaying into a new shell.
+///
+/// The file is written whole or not at all, but that only binds the writer:
+/// a power cut can still hand back a file the filesystem never finished
+/// storing, which on ext4 and friends means a run of NUL bytes. Replaying
+/// that dumps binary at the shell, and its half-finished escape sequences
+/// swallow the first thing the prompt prints. A NUL is a reliable tell,
+/// because a capture never contains one — `capture_history` writes the empty
+/// cell out as a space. Rubble is deleted rather than kept: the tab comes
+/// back empty, which beats coming back broken every start from now on.
+fn replayable_history(path: &Path) -> bool {
+    let Ok(contents) = std::fs::read(path) else {
+        return false;
+    };
+    if contents.is_empty() {
+        return false;
+    }
+    if contents.contains(&0) {
+        log::error(format!(
+            "discarded unreadable scrollback {} — the tab starts empty",
+            path.display()
+        ));
+        let _ = std::fs::remove_file(path);
+        return false;
+    }
+    true
+}
+
 /// Split a shell-style `KEY=value` word, as accepted at the front of a
 /// configured agent command. Only names that look like environment variables
 /// qualify, so a program path containing `=` isn't mistaken for one.
@@ -3398,6 +3463,38 @@ mod tests {
             Path::new("/data/worktrees/fix-login"),
             Some("fix-login"),
         )
+    }
+
+    /// A scrollback file the filesystem never finished storing must not be
+    /// replayed: it goes to the shell verbatim, so a NUL-padded tail would
+    /// dump binary into every future session of that tab. Losing the
+    /// scrollback once beats a tab that opens broken from now on.
+    #[test]
+    fn a_scrollback_file_lost_to_a_power_cut_is_discarded() {
+        let dir = std::env::temp_dir().join(format!("harmonium-scrollback-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let missing = dir.join("never-written.txt");
+        assert!(!replayable_history(&missing));
+
+        let empty = dir.join("empty.txt");
+        std::fs::write(&empty, "").unwrap();
+        assert!(!replayable_history(&empty));
+
+        // What a clean save leaves: styled text, no NUL anywhere, because
+        // `capture_history` writes the empty cell out as a space.
+        let good = dir.join("good.txt");
+        std::fs::write(&good, "\x1b[1mcargo build\x1b[0m\nFinished\n").unwrap();
+        assert!(replayable_history(&good));
+        assert!(good.exists(), "a good file is left alone");
+
+        // What the power cut leaves: the tail the disk never got, as zeroes.
+        let torn = dir.join("torn.txt");
+        std::fs::write(&torn, b"cargo build\n\0\0\0\0").unwrap();
+        assert!(!replayable_history(&torn));
+        assert!(!torn.exists(), "rubble is cleared, not replayed next time too");
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

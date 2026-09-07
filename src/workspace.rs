@@ -115,17 +115,22 @@ struct Spawn {
     env: Vec<(String, String)>,
 }
 
-/// What an inline edit in the sidebar is renaming.
-#[derive(Clone, PartialEq)]
+/// What an inline edit is renaming.
+#[derive(Clone, PartialEq, Debug)]
 enum EditTarget {
     Agent(AgentId),
     /// A group header. Groups have no id of their own, so this is positional;
     /// the edit is transient enough that nothing gets to reorder underneath
     /// it, and the paths that could — removing a project or a group — end it.
     Group { project: usize, group: usize },
+    /// A terminal tab, named by the agent that owns it and the tab's own id.
+    /// Both are stable, so — unlike a group — dragging tabs around under an
+    /// open rename still renames the tab the user opened.
+    Tab { agent: AgentId, tab: String },
 }
 
-/// Inline editing of an agent's or a group's name in the sidebar.
+/// Inline editing of a name in place: an agent or group in the sidebar,
+/// or a terminal tab in the tab bar.
 struct InlineEdit {
     target: EditTarget,
     input: Entity<InputState>,
@@ -1504,6 +1509,8 @@ impl Workspace {
             terminal.update(cx, |terminal, _| terminal.discard_history());
         }
         self.terminal_subscriptions.remove(&tab_id);
+        // The rename would outlive the tab it was opened on otherwise.
+        self.inline_edit = None;
         if let Some(record) = self.state.agent_mut(&agent_id) {
             record.terminals.retain(|t| t.id != tab_id);
         }
@@ -1857,6 +1864,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.active_tabs.insert(agent_id.clone(), tab_id);
+        self.inline_edit = None;
         if let Some(view) = self.active_terminal(&agent_id) {
             let handle = view.focus_handle(cx);
             window.focus(&handle);
@@ -1897,6 +1905,27 @@ impl Workspace {
             window,
             cx,
         );
+    }
+
+    /// Rename a terminal tab in place. The agent's own tab is not renameable:
+    /// it is the session rather than a shell somebody opened, and its label
+    /// says so.
+    fn start_tab_edit(
+        &mut self,
+        agent: AgentId,
+        tab: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(name) = self
+            .state
+            .agent(&agent)
+            .and_then(|record| record.terminals.iter().find(|t| t.id == tab))
+            .map(|record| record.name.clone())
+        else {
+            return;
+        };
+        self.begin_inline_edit(EditTarget::Tab { agent, tab }, "Tab name", name, window, cx);
     }
 
     fn begin_inline_edit(
@@ -1954,6 +1983,20 @@ impl Workspace {
                     }
                     Some(_) => project.rename_group(*group, text),
                     None => return,
+                }
+            }
+            EditTarget::Tab { agent, tab } => {
+                let Some(record) = self
+                    .state
+                    .agent_mut(agent)
+                    .and_then(|record| record.terminals.iter_mut().find(|t| &t.id == tab))
+                else {
+                    return;
+                };
+                // A tab cleared to nothing keeps the name it had: an unnamed
+                // tab is an unclickable sliver.
+                if !text.is_empty() {
+                    record.name = text.to_string();
                 }
             }
         }
@@ -2934,16 +2977,41 @@ impl Workspace {
         };
         for tab_index in tab_order {
             let tab_record = &agent.terminals[tab_index];
+            let target = EditTarget::Tab {
+                agent: agent.id.clone(),
+                tab: tab_record.id.clone(),
+            };
+            // Being renamed: the field stands in for the tab, the way it
+            // stands in for a sidebar row.
+            if let Some(edit) = self
+                .inline_edit
+                .as_ref()
+                .filter(|edit| edit.target == target)
+            {
+                row = row.child(Self::render_tab_edit(edit, cx));
+                continue;
+            }
             let tab_id = tab_record.id.clone();
             let owner_id = agent.id.clone();
+            let rename_agent = agent.id.clone();
+            let rename_tab = tab_record.id.clone();
             row = row.child(tab(
                 &tab_record.id,
                 tab_record.name.clone(),
                 active_id == tab_record.id,
                 true,
                 agent.id.clone(),
-                Box::new(move |this, _: &ClickEvent, window, cx| {
-                    this.select_tab(owner_id.clone(), tab_id.clone(), window, cx);
+                Box::new(move |this, event: &ClickEvent, window, cx| {
+                    if event.click_count() >= 2 {
+                        this.start_tab_edit(
+                            rename_agent.clone(),
+                            rename_tab.clone(),
+                            window,
+                            cx,
+                        );
+                    } else {
+                        this.select_tab(owner_id.clone(), tab_id.clone(), window, cx);
+                    }
                 }),
                 cx,
             ));
@@ -2966,6 +3034,36 @@ impl Workspace {
         );
 
         row.into_any_element()
+    }
+
+    /// A tab with its name opened for editing. It keeps the tab's own box —
+    /// the same horizontal padding and the same divider — so the row it sits
+    /// in doesn't jog when a rename opens; the field supplies the height,
+    /// which is the control metric every other one-line input is drawn on.
+    fn render_tab_edit(edit: &InlineEdit, cx: &Context<Self>) -> gpui::AnyElement {
+        div()
+            .flex()
+            .items_center()
+            .px_1()
+            .border_r_1()
+            .border_color(theme::border())
+            // Escape abandons the rename. A dialog gets this from its
+            // overlay; an inline edit has no overlay, so the tab owns the key.
+            .on_key_down(cx.listener(
+                |this, event: &gpui::KeyDownEvent, _window, cx| {
+                    if event.keystroke.key == "escape" {
+                        this.cancel_inline_edit(cx);
+                        cx.stop_propagation();
+                    }
+                },
+            ))
+            // As wide as a tab label is ever allowed to get, rather than as
+            // wide as this one happens to be: a field that shrink-wrapped a
+            // short name would leave nowhere to type a longer one. The tabs
+            // behind it move over for the difference and back again on
+            // commit, which is the rename showing where it is.
+            .child(div().w(px(140.)).child(ui::field(&edit.input)))
+            .into_any_element()
     }
 
     fn render_main_pane(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -3641,6 +3739,93 @@ mod tests {
         });
         let workspace = holder.borrow().clone().expect("workspace built");
         (workspace, cx)
+    }
+
+    /// A tab rename has to land on the tab it was opened on. Tabs can be
+    /// dragged into a new order, so a rename that remembered a position
+    /// would rename whichever tab had been dragged into that slot.
+    #[gpui::test]
+    fn a_tab_rename_follows_the_tab_not_its_position(cx: &mut gpui::TestAppContext) {
+        let (workspace, cx) = test_window(cx);
+
+        let agent = |terminals: Vec<TerminalTabRecord>| AgentRecord {
+            id: "a1".to_string(),
+            name: "an agent".to_string(),
+            description: String::new(),
+            workdir: PathBuf::from("/repo"),
+            branch: None,
+            command: None,
+            resume_command: None,
+            env: None,
+            terminals,
+            group: None,
+        };
+        workspace.update(cx, |this, _| {
+            let mut project = ProjectRecord::new(PathBuf::from("/repo"));
+            project.agents.push(agent(vec![
+                TerminalTabRecord {
+                    id: "t1".to_string(),
+                    name: "shell".to_string(),
+                },
+                TerminalTabRecord {
+                    id: "t2".to_string(),
+                    name: "logs".to_string(),
+                },
+            ]));
+            this.state.projects.push(project);
+        });
+
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.start_tab_edit("a1".to_string(), "t2".to_string(), window, cx);
+            })
+        });
+        let target = workspace
+            .read_with(cx, |this, _| this.inline_edit.as_ref().map(|e| e.target.clone()))
+            .expect("the rename is open");
+        assert_eq!(
+            target,
+            EditTarget::Tab {
+                agent: "a1".to_string(),
+                tab: "t2".to_string(),
+            }
+        );
+
+        let names = |cx: &mut gpui::VisualTestContext| {
+            workspace.read_with(cx, |this, _| {
+                this.state.agent("a1").unwrap().terminals
+                    .iter()
+                    .map(|tab| (tab.id.clone(), tab.name.clone()))
+                    .collect::<Vec<_>>()
+            })
+        };
+
+        workspace.update(cx, |this, cx| {
+            // A drag reorders the tabs while the rename sits open on one.
+            this.state
+                .agent_mut("a1")
+                .unwrap()
+                .terminals
+                .swap(0, 1);
+            this.commit_inline_edit(&target, "build watch", cx);
+        });
+        assert_eq!(
+            names(cx),
+            vec![
+                ("t2".to_string(), "build watch".to_string()),
+                ("t1".to_string(), "shell".to_string()),
+            ],
+            "the rename followed the tab, not the slot it used to be in"
+        );
+        assert!(
+            workspace.read_with(cx, |this, _| this.inline_edit.is_none()),
+            "committing leaves the rename open"
+        );
+
+        // Nothing is ever named nothing: an unnamed tab is an unclickable
+        // sliver, so a cleared name keeps the one it had.
+        workspace.update(cx, |this, cx| this.commit_inline_edit(&target, "", cx));
+        assert_eq!(names(cx)[0].1, "build watch");
     }
 
     /// Opening a dialog has to reach the dialog layer — the layer is the

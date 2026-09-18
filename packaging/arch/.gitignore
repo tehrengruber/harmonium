@@ -1,0 +1,5 @@
+# makepkg builds in place now, so its scratch and output land here.
+/src/
+/pkg/
+/*.pkg.tar.*
+/*.log

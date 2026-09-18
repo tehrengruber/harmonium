@@ -271,15 +271,18 @@ is hand-wrapped at ~80 columns, which rustfmt's defaults disagree with.
   `libvulkan1` and `git` are declared explicitly because GPUI dlopens the
   first two and the planner shells out to the third.
 
-- **Arch Linux** — `packaging/arch/PKGBUILD`, which builds from a `git
-  archive` tarball and runs `cargo test` in its `check()`:
+- **Arch Linux** — `packaging/arch/PKGBUILD`, which builds this checkout
+  directly and runs `cargo test` in its `check()`:
 
   ```bash
-  version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-  git archive --format=tar.gz --prefix="harmonium-$version/" \
-    -o "packaging/arch/harmonium-$version.tar.gz" HEAD
   (cd packaging/arch && makepkg -sf)
   ```
+
+  Nothing has to be committed or packed up first: the working tree is what
+  gets built. Cargo's output and registry cache stay inside makepkg's
+  `$srcdir`, so every run compiles the dependencies afresh — export
+  `CARGO_TARGET_DIR` (and `CARGO_HOME`) beforehand to reuse the ones you
+  already have.
 
 Both install `/usr/bin/harmonium` plus `packaging/harmonium.desktop`. Tagging
 `vX.Y.Z` builds both and uploads them to the matching GitHub release.

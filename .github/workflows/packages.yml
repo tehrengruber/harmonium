@@ -89,16 +89,15 @@ jobs:
 
       - uses: actions/checkout@v4
 
-      - name: Create the source tarball makepkg builds from
+      - name: Match the package version to Cargo.toml
+        # The PKGBUILD builds this checkout directly, so there is nothing to
+        # pack up first — only the version to keep in lockstep.
         run: |
           set -eux
           git config --global --add safe.directory "$PWD"
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           echo "PKGVER=$version" >>"$GITHUB_ENV"
-          # Keep the PKGBUILD's pkgver in lockstep with Cargo.toml.
           sed -i "s/^pkgver=.*/pkgver=$version/" packaging/arch/PKGBUILD
-          git archive --format=tar.gz --prefix="harmonium-$version/" \
-            -o "packaging/arch/harmonium-$version.tar.gz" HEAD
 
       - name: Build the package
         # makepkg refuses to run as root, so build as an unprivileged user

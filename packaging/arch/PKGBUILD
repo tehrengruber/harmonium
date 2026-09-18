@@ -1,13 +1,15 @@
 # Maintainer: Till Ehrengruber <tehrengruber@users.noreply.github.com>
 #
-# Builds from a source tarball produced by `git archive` — see
-# .github/workflows/packages.yml, which also keeps `pkgver` in sync with
-# Cargo.toml. To build by hand from a checkout:
+# Builds the checkout this PKGBUILD lives in. There is no tarball to make
+# first and nothing has to be committed: what is in the working tree is what
+# gets packaged.
 #
-#   version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-#   git archive --format=tar.gz --prefix="harmonium-$version/" \
-#     -o "packaging/arch/harmonium-$version.tar.gz" HEAD
-#   (cd packaging/arch && makepkg -sf)
+#   cd packaging/arch && makepkg -sf
+#
+# Nothing is written back into the checkout: cargo builds into makepkg's own
+# $srcdir, which makepkg clears between runs, so every package build compiles
+# the dependencies from scratch. An existing CARGO_HOME is reused to save the
+# download — see _cargo_env for why the compiled output is not.
 
 pkgname=harmonium
 pkgver=0.1.0
@@ -27,34 +29,64 @@ optdepends=('vulkan-swrast: software Vulkan renderer for machines without a GPU 
             'claude-code: default agent and planner backend'
             'github-cli: feeds open pull requests to the task planner'
             'ttf-dejavu: default UI and terminal fonts')
-source=("$pkgname-$pkgver.tar.gz")
-sha256sums=('SKIP')
+# makepkg turns LTO on by default, which puts GCC's LTO bitcode into the
+# static libraries our C dependencies build — tree-sitter's, by way of gpui.
+# rustc links with lld, which does not load GCC's LTO plugin, so every symbol
+# in those archives comes back undefined. Rust's own LTO is unaffected and
+# stays configured in Cargo.toml.
+options=('!lto')
+# Empty: the sources are already on disk, and naming them here would only
+# copy the tree into $srcdir to build the same files twice over.
+source=()
+
+# The checkout to build. makepkg sets $startdir to the directory it was
+# invoked from — packaging/arch for the command above, or the repo root when
+# the PKGBUILD is passed with `-p`. The tree is whichever of the two holds
+# Cargo.toml.
+for _repo in "$startdir" "$startdir/../.."; do
+  [[ -f $_repo/Cargo.toml ]] && break
+done
+_repo=$(cd "$_repo" 2>/dev/null && pwd)
+
+# Shared by every stage below, because makepkg runs each in its own shell and
+# an export in one is not an export in the next.
+_cargo_env() {
+  if [[ ! -f $_repo/Cargo.toml ]]; then
+    echo "PKGBUILD: no Cargo.toml above $startdir — run makepkg from the checkout" >&2
+    return 1
+  fi
+  # A warm registry is worth reusing: it holds downloaded crate sources, and
+  # those are the same bytes whoever is building.
+  export CARGO_HOME="${CARGO_HOME:-$srcdir/cargo-home}"
+  # Compiled output is not, and this deliberately ignores the environment:
+  # makepkg builds with its own CFLAGS and LDFLAGS, so its artifacts are not
+  # interchangeable with a dev build's, and a developer here has
+  # CARGO_TARGET_DIR pointing at the tree they work in. A package build gets
+  # a target directory of its own rather than writing through theirs.
+  export CARGO_TARGET_DIR="$srcdir/target"
+}
 
 prepare() {
-  cd "$pkgname-$pkgver"
-  export CARGO_HOME="$srcdir/cargo-home"
-  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+  _cargo_env
+  cargo fetch --locked --manifest-path "$_repo/Cargo.toml" \
+    --target "$(rustc -vV | sed -n 's/host: //p')"
 }
 
 build() {
-  cd "$pkgname-$pkgver"
-  export CARGO_HOME="$srcdir/cargo-home"
-  export CARGO_TARGET_DIR=target
-  cargo build --frozen --release
+  _cargo_env
+  cargo build --frozen --release --manifest-path "$_repo/Cargo.toml"
 }
 
 check() {
-  cd "$pkgname-$pkgver"
-  export CARGO_HOME="$srcdir/cargo-home"
-  export CARGO_TARGET_DIR=target
+  _cargo_env
   # Planner JSON parsing + the git worktree lifecycle. No network, no display.
-  cargo test --frozen --release
+  cargo test --frozen --release --manifest-path "$_repo/Cargo.toml"
 }
 
 package() {
-  cd "$pkgname-$pkgver"
-  install -Dm755 "target/release/$pkgname" "$pkgdir/usr/bin/$pkgname"
-  install -Dm644 packaging/harmonium.desktop \
+  _cargo_env
+  install -Dm755 "$CARGO_TARGET_DIR/release/$pkgname" "$pkgdir/usr/bin/$pkgname"
+  install -Dm644 "$_repo/packaging/harmonium.desktop" \
     "$pkgdir/usr/share/applications/$pkgname.desktop"
-  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm644 "$_repo/README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
 }

@@ -299,7 +299,12 @@ impl Workspace {
         let Some(record) = project.agents.iter().find(|a| &a.id == id) else {
             return Vec::new();
         };
-        let mut env = task_env(&project.path, &record.workdir, record.branch.as_deref());
+        let mut env = task_env(
+            Some(id),
+            &project.path,
+            &record.workdir,
+            record.branch.as_deref(),
+        );
         // Appended, so a preset variable overrides a task variable of the same
         // name — the same precedence a `KEY=value` command prefix has.
         let preset_env = parse_env(record.env.as_deref().unwrap_or_default(), &env);
@@ -3321,7 +3326,12 @@ fn is_var_name(name: &str) -> bool {
 /// learns what to mount: a worktree's `.git` is a *file* pointing into the
 /// main repository's `.git/worktrees/`, so a container that sees only the
 /// workdir has no working git.
-fn task_env(project_path: &Path, workdir: &Path, branch: Option<&str>) -> Vec<(String, String)> {
+fn task_env(
+    agent: Option<&AgentId>,
+    project_path: &Path,
+    workdir: &Path,
+    branch: Option<&str>,
+) -> Vec<(String, String)> {
     let mut env = vec![
         (
             "HARMONIUM_TASK_GIT_ROOT".to_string(),
@@ -3332,6 +3342,13 @@ fn task_env(project_path: &Path, workdir: &Path, branch: Option<&str>) -> Vec<(S
             workdir.to_string_lossy().into_owned(),
         ),
     ];
+    // Absent while planning, for the same reason the branch is: there is no
+    // agent yet, and an empty value would read as one with a blank id.
+    // Stable for the life of the agent — it is what the session is saved
+    // under — so it is the thing to name a per-agent resource after.
+    if let Some(agent) = agent {
+        env.push(("HARMONIUM_TASK_AGENT_ID".to_string(), agent.clone()));
+    }
     // Deliberately absent rather than empty when the agent works on whatever
     // the base checkout has out: `${HARMONIUM_TASK_BRANCH}` then stays
     // literal, which is visible, instead of silently vanishing.
@@ -3345,7 +3362,7 @@ fn task_env(project_path: &Path, workdir: &Path, branch: Option<&str>) -> Vec<(S
 /// known, a worktree is not. `WORKDIR` is the repository itself, which is
 /// where the planner runs, so a preset that mounts either still resolves.
 fn planner_task_env(repo: &Path) -> Vec<(String, String)> {
-    task_env(repo, repo, None)
+    task_env(None, repo, repo, None)
 }
 
 /// A planner preset's command, split and `$VAR`-expanded the same way an agent
@@ -3583,6 +3600,7 @@ mod tests {
 
     fn vars() -> Vec<(String, String)> {
         task_env(
+            Some(&"agent-1".to_string()),
             Path::new("/repos/harmonium"),
             Path::new("/data/worktrees/fix-login"),
             Some("fix-login"),
@@ -3634,13 +3652,19 @@ mod tests {
                     "HARMONIUM_TASK_WORKDIR".to_string(),
                     "/data/worktrees/fix-login".to_string()
                 ),
+                ("HARMONIUM_TASK_AGENT_ID".to_string(), "agent-1".to_string()),
                 ("HARMONIUM_TASK_BRANCH".to_string(), "fix-login".to_string()),
             ]
         );
-        // No branch: the variable is absent, not empty.
+        // No branch and no agent: the variables are absent, not empty. The
+        // planner runs before either exists, and `${HARMONIUM_TASK_AGENT_ID}`
+        // staying literal there is visible, where an empty expansion would
+        // quietly name a per-agent resource after nothing.
         let root = Path::new("/repos/harmonium");
-        let base = task_env(root, root, None);
+        let base = task_env(None, root, root, None);
         assert!(base.iter().all(|(k, _)| k != "HARMONIUM_TASK_BRANCH"));
+        assert!(base.iter().all(|(k, _)| k != "HARMONIUM_TASK_AGENT_ID"));
+        assert_eq!(base, planner_task_env(root));
     }
 
     #[test]

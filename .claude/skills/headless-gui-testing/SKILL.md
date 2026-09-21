@@ -147,6 +147,9 @@ mkfifo /tmp/claude-1000/ptr.fifo
 (tools/wlpoint/target/release/wlpoint serve < /tmp/claude-1000/ptr.fifo &)
 exec 3>/tmp/claude-1000/ptr.fifo    # keep FIFO writer open
 echo "click 236 16" >&3   # move|click|press|release <x> <y> [button] ; scroll <x> <y> <dy>
+# `dy` is pixels, not notches: 15 is one wheel click, and **positive scrolls
+# down**. A small or wrongly-signed dy looks exactly like "scrolling is
+# broken" — hover still works, the view just does not move. Use ~60 per step.
 # scroll sends axis_source(wheel) + axis_discrete — plain axis events without
 # a source are silently dropped by the compositor (looks like "scroll broken")
 # drags (e.g. text selection): press x0 y0 → move x1 y1 … → release x1 y1

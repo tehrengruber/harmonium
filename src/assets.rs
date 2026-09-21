@@ -11,6 +11,10 @@ const ICONS: &[(&str, &[u8])] = &[
     // gpui-component asks the *app* for its icons — the crate ships none —
     // so a checkbox without this draws its box and no tick.
     ("icons/check.svg", include_bytes!("../assets/icons/check.svg")),
+    (
+        "icons/chevron-down.svg",
+        include_bytes!("../assets/icons/chevron-down.svg"),
+    ),
 ];
 
 pub struct Assets;

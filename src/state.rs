@@ -327,6 +327,9 @@ impl PresetRecord {
             resume_command: None,
             env: env.join(" "),
             parent: None,
+            // Flattened to be run: whatever the chain was made of, the result
+            // is not a fragment waiting to be extended.
+            template: false,
         }
     }
 
@@ -534,6 +537,16 @@ pub struct PresetRecord {
     /// state file written without inheritance looks exactly as it did before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
+    /// Only here to be extended, never to be run. A template is kept out of
+    /// the pickers that choose what to spawn or plan with, which is what lets
+    /// a base preset hold a fragment — the wrapper without its separator —
+    /// that would do the wrong thing on its own.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub template: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 /// What a preset's command calls the command of the preset it extends. It is
@@ -578,6 +591,17 @@ fn program_available(program: &str) -> bool {
 /// it. This is a one-time seeding decision — installing `claude-isol` later
 /// doesn't retro-add them, since persisted presets are the user's own list.
 pub fn default_presets() -> Vec<PresetRecord> {
+    seeded_presets(program_available(ISOLATION_WRAPPER))
+}
+
+/// The seeded list, with whether the sandbox wrapper is installed passed in
+/// rather than looked up.
+///
+/// Split out so the sandbox presets can be tested on a machine that doesn't
+/// have `claude-isol`: asking `program_available` inside meant every
+/// assertion about them quietly became `0 == 0` on a machine without it, and
+/// a test that cannot fail is not covering anything.
+fn seeded_presets(isolation_available: bool) -> Vec<PresetRecord> {
     // The isolated presets mount the main repository at its own path (see
     // `MOUNT_GIT_ROOT`) and end in `--`: everything harmonium appends (the
     // task, --continue, the planner's flags) is meant for claude, not for
@@ -588,8 +612,9 @@ pub fn default_presets() -> Vec<PresetRecord> {
         resume_command: None,
         env: String::new(),
         parent: None,
+        template: false,
     }];
-    if program_available("claude-isol") {
+    if isolation_available {
         // The wrapper and the mount, which both sandboxes want and neither
         // should have to repeat. It stops short of the `--` so that each
         // child can put its own flags in front of the separator, where
@@ -597,10 +622,11 @@ pub fn default_presets() -> Vec<PresetRecord> {
         // meant to be spawned by itself.
         presets.push(PresetRecord {
             name: ISOLATION_BASE_PRESET.into(),
-            command: format!("claude-isol {MOUNT_GIT_ROOT}"),
+            command: format!("{ISOLATION_WRAPPER} {MOUNT_GIT_ROOT}"),
             resume_command: None,
             env: String::new(),
             parent: None,
+            template: true,
         });
         // What is left of each sandbox once the shared part is inherited:
         // one flag and the separator.
@@ -610,6 +636,7 @@ pub fn default_presets() -> Vec<PresetRecord> {
             resume_command: None,
             env: String::new(),
             parent: Some(ISOLATION_BASE_PRESET.into()),
+            template: false,
         });
         presets.push(PresetRecord {
             name: "claude-code isolated container".into(),
@@ -617,6 +644,7 @@ pub fn default_presets() -> Vec<PresetRecord> {
             resume_command: None,
             env: String::new(),
             parent: Some(ISOLATION_BASE_PRESET.into()),
+            template: false,
         });
     }
     presets
@@ -1224,6 +1252,7 @@ mod tests {
             resume_command: resume.map(str::to_string),
             env: String::new(),
             parent: None,
+            template: false,
         }
     }
 
@@ -1311,6 +1340,7 @@ mod tests {
             resume_command: None,
             env: env.to_string(),
             parent: parent.map(str::to_string),
+            template: false,
         }
     }
 
@@ -1408,6 +1438,41 @@ mod tests {
         assert_eq!(splice_parent_command("$HARMONIUM_TASK_WORKDIR", "P"), "$HARMONIUM_TASK_WORKDIR");
         // Used twice, and with nothing around it.
         assert_eq!(splice_parent_command("$HARMONIUM_PARENT_PRESET_CMD $HARMONIUM_PARENT_PRESET_CMD", "P"), "P P");
+    }
+
+    /// A base preset is a fragment: `claude-isol` and a mount, with no `--`,
+    /// so spawning it would hand the task text to the wrapper instead of to
+    /// claude. It is marked a template for exactly that reason, while the
+    /// presets built on it are not.
+    #[test]
+    fn the_shipped_isolation_base_is_a_template_and_its_children_are_not() {
+        let presets = seeded_presets(true);
+        let base = presets
+            .iter()
+            .find(|p| p.name == ISOLATION_BASE_PRESET)
+            .expect("the base is seeded when the wrapper is installed");
+        assert!(base.template, "the base is only there to be extended");
+        assert!(!base.command.contains(" --"), "a template holding the separator would not need to be one");
+        for child in presets
+            .iter()
+            .filter(|p| p.parent.as_deref() == Some(ISOLATION_BASE_PRESET))
+        {
+            assert!(!child.template, "`{}` is meant to be spawned", child.name);
+        }
+        assert!(!presets[0].template, "the plain preset is always spawnable");
+    }
+
+    /// Resolving is what turns a chain into something runnable, so whatever
+    /// it was built from, the result is never itself a template.
+    #[test]
+    fn resolving_a_chain_off_a_template_produces_something_runnable() {
+        let mut base = extending("base", "wrapper -v /repo", "", None);
+        base.template = true;
+        let child = extending("child", &format!("${PARENT_COMMAND_VAR} --"), "", Some("base"));
+        let presets = vec![base, child];
+        let resolved = presets[1].resolved(&presets);
+        assert_eq!(resolved.command, "wrapper -v /repo --");
+        assert!(!resolved.template);
     }
 
     /// A preset that extends nothing comes out exactly as written — the
@@ -1635,13 +1700,27 @@ mod tests {
 
     #[test]
     fn isolated_presets_only_created_when_installed() {
-        let isolated = default_presets()
-            .iter()
-            .filter(|preset| preset.command.starts_with("claude-isol"))
-            .count();
-        let expected = if program_available("claude-isol") { 2 } else { 0 };
-        assert_eq!(isolated, expected);
-        // The plain preset is always there.
-        assert!(default_presets().iter().any(|preset| preset.command == "claude"));
+        // Counted on the *resolved* commands: only the base still spells the
+        // wrapper out, and the two built on it reach it through their parent.
+        let running_the_wrapper = |presets: &[PresetRecord]| {
+            presets
+                .iter()
+                .filter(|preset| {
+                    preset
+                        .resolved(presets)
+                        .command
+                        .starts_with(ISOLATION_WRAPPER)
+                })
+                .count()
+        };
+        assert_eq!(running_the_wrapper(&seeded_presets(true)), 3);
+        assert_eq!(running_the_wrapper(&seeded_presets(false)), 0);
+        // The plain preset is there either way.
+        for presets in [seeded_presets(true), seeded_presets(false)] {
+            assert!(presets.iter().any(|preset| preset.command == "claude"));
+        }
+        // And the real list is one of the two, whichever this machine is.
+        let shipped = default_presets().len();
+        assert!(shipped == seeded_presets(true).len() || shipped == seeded_presets(false).len());
     }
 }

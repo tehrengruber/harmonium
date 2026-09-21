@@ -115,6 +115,7 @@ pub fn sync_component_theme(cx: &mut App) {
     // anything up. Until they are settable, this override stands.
     let radius = corner_radius(cx);
     let ring = accent();
+    let on_accent = panel_bg();
     let theme = gpui_component::Theme::global_mut(cx);
     theme.radius = radius;
     theme.radius_lg = radius;
@@ -125,6 +126,11 @@ pub fn sync_component_theme(cx: &mut App) {
     // heavy the bottom looked a different weight from the top — which is what
     // an input looked like when it took focus.
     theme.colors.ring = ring;
+    // A ticked checkbox is filled the way a selected chip is — accent, with
+    // the panel colour on top — instead of the library's near-black
+    // `primary`, which read as a hole punched in the row.
+    theme.colors.primary = ring;
+    theme.colors.primary_foreground = on_accent;
     theme.shadow = false;
 }
 

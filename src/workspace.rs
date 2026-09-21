@@ -1099,11 +1099,8 @@ impl Workspace {
         // record below snapshots a command and an environment, and nothing
         // downstream knows which preset — let alone which chain of them — it
         // came from.
-        let preset = self
-            .state
-            .settings
-            .presets
-            .get(preset_index)
+        let preset = preset_index
+            .and_then(|index| self.state.settings.presets.get(index))
             .map(|preset| preset.resolved(&self.state.settings.presets))
             .unwrap_or_else(|| PresetRecord {
                 name: "claude".into(),
@@ -1111,8 +1108,11 @@ impl Workspace {
                 resume_command: None,
                 env: String::new(),
                 parent: None,
+                template: false,
             });
-        self.state.settings.last_preset = preset_index;
+        if let Some(index) = preset_index {
+            self.state.settings.last_preset = index;
+        }
         self.persist(cx);
         cx.notify();
 
@@ -3918,6 +3918,7 @@ mod tests {
                     resume_command: None,
                     env: String::new(),
                     parent: None,
+                    template: false,
                 })
                 .collect();
             cx.notify();

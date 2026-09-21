@@ -28,8 +28,8 @@ name is LLM-derived in every mode** — the planner runs regardless, only its
 workspace decision is overridden. The dialog opens on *Auto* every time: a
 forced workspace applies to the task you are spawning, not to the next one.
 The preset, in contrast, is remembered. A
-preset is a named command plus an environment; the defaults cover
-plain `claude` plus the sandboxed
+preset is a named command plus an environment, optionally built on another
+preset; the defaults cover plain `claude` plus the sandboxed
 [claude-isol](https://github.com/tehrengruber/claude-container-isolation)
 variants. If planning fails, the error is shown in the dialog and no agent or
 branch is created.
@@ -110,7 +110,7 @@ for that run**, which is handy for one-off experiments.
 | --- | --- | --- | --- |
 | `HARMONIUM_PLANNER_CMD` | Planner ▸ Command | `claude -p --model haiku` | Planner command line; the planning prompt is appended as the last argument. Haiku is the default because planning is a tiny classification task — a `claude -p` call boots a full Claude Code session (~15–19K tokens of scaffolding), which costs ~$0.14 on a premium model but ~$0.003 on haiku with a warm prompt cache. |
 | `HARMONIUM_PLANNER_MODEL` | Planner ▸ Model | `haiku` | Sets just the planner's `--model`, keeping the default `claude -p` command. A planner command takes precedence: setting both env vars is an error, and in the dialog the model is marked unused while a command is set. |
-| – | Planner ▸ Preset | `Default (claude)` | Runs the planner through one of the agent presets, so planning uses the same binary, wrapper and environment as the work — pick the sandboxed preset and planning happens inside the sandbox. The preset's command gets `-p --model <model>` and the prompt appended, runs in the project directory, and has its `$VAR`s expanded: there is no task yet, so `HARMONIUM_TASK_GIT_ROOT` and `HARMONIUM_TASK_WORKDIR` are both the project and `HARMONIUM_TASK_BRANCH` is unset. Settings-only; a planner command overrides it. |
+| – | Planner ▸ Preset | `Default (claude)` | Runs the planner through one of the agent presets, so planning uses the same binary, wrapper and environment as the work — pick the sandboxed preset and planning happens inside the sandbox. Templates are not offered. The preset's command (with anything it extends folded in) gets `-p --model <model>` and the prompt appended, runs in the project directory, and has its `$VAR`s expanded: there is no task yet, so `HARMONIUM_TASK_GIT_ROOT` and `HARMONIUM_TASK_WORKDIR` are both the project and `HARMONIUM_TASK_BRANCH` is unset. Settings-only; a planner command overrides it. |
 | `HARMONIUM_TERMINAL_FONT` | Fonts ▸ Terminal | `DejaVu Sans Mono` | Terminal font family. Applies immediately on save. |
 | `HARMONIUM_UI_FONT` | Fonts ▸ UI | `DejaVu Sans` | UI font family. Applies immediately on save. |
 | `HARMONIUM_DATA_DIR` | – | `~/.local/share/harmonium` | State + worktrees. Env-only: it decides where `state.json` itself lives. |
@@ -118,13 +118,15 @@ for that run**, which is handy for one-off experiments.
 
 ### Presets
 
-A preset is one **Command** and one **Env**. Everything else is appended to the
-command as further arguments: the task text when spawning, `--continue` when
+A preset is one **Command** and one **Env**, plus two fields about how it
+relates to the others — **Extends** and **Template**, both below. Everything
+else is appended to the command as further arguments: the task text when spawning, `--continue` when
 resuming, and `-p --model <model>` plus the prompt when the preset is used for
 planning. There is deliberately no second command line to keep in sync.
 
 A wrapper that needs a separator before the agent's own flags carries it in the
-command — which is why the shipped `claude-isol` presets end in `--`:
+command — which is why the shipped `claude-isol` presets end in `--` (their
+shared base does not; see [Preset inheritance](#preset-inheritance)):
 
 ```
 claude-isol -v $HARMONIUM_TASK_GIT_ROOT:$HARMONIUM_TASK_GIT_ROOT --
@@ -148,8 +150,13 @@ claude-code isolated base         claude-isol -v $HARMONIUM_TASK_GIT_ROOT:$HARMO
 
 so the wrapper and the mount are written once and each sandbox says only what
 is its own. The base deliberately stops short of the `--`, which is what lets a
-child put flags in front of the separator where `claude-isol` still reads them
-— and is why the base is not meant to be spawned by itself.
+child put flags in front of the separator where `claude-isol` still reads them.
+
+That also makes the base no use on its own — spawning it would hand the task
+text to `claude-isol` instead of to claude — so it is marked **Template**.
+A template is offered as something to *extend* and nowhere else: it is left out
+of the preset picker when spawning and out of the planner's. The flag says
+nothing about parents, so a preset can equally extend an ordinary runnable one.
 
 Details worth knowing:
 

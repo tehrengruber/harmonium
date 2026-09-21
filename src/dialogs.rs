@@ -579,6 +579,9 @@ struct PresetInputs {
     name: Entity<InputState>,
     command: Entity<InputState>,
     env: Entity<InputState>,
+    /// Row of the preset this one extends, held as an index rather than a
+    /// name so renaming the parent in this same visit still points at it.
+    parent_row: Option<usize>,
 }
 
 /// Everything the settings dialog edits, read out of its fields on save.
@@ -614,11 +617,19 @@ impl EventEmitter<SettingsEvent> for SettingsDialog {}
 impl SettingsDialog {
     pub fn new(settings: &SettingsRecord, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut subscriptions = Vec::new();
-        let preset_inputs: Vec<PresetInputs> = settings
+        let mut preset_inputs: Vec<PresetInputs> = settings
             .presets
             .iter()
             .map(|p| Self::make_preset_inputs(p, &mut subscriptions, window, cx))
             .collect();
+        for (row, preset) in settings.presets.iter().enumerate() {
+            preset_inputs[row].parent_row = preset.parent.as_deref().and_then(|name| {
+                settings
+                    .presets
+                    .iter()
+                    .position(|candidate| candidate.name == name)
+            });
+        }
         let planner_command = Self::make_input(
             "Full command; leave empty to use the model below",
             &settings.planner_command,
@@ -706,6 +717,9 @@ impl SettingsDialog {
                 cx,
             ),
             env: Self::make_input("KEY=value KEY2=value2", &preset.env, subscriptions, window, cx),
+            // Resolved by the caller, which is the only place the other rows
+            // are known.
+            parent_row: None,
         }
     }
 
@@ -721,26 +735,41 @@ impl SettingsDialog {
     /// What the fields hold, ready for the workspace to apply and persist.
     pub fn values(&self, cx: &App) -> SettingsValues {
         let text = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
+        // What each row will be saved as, or `None` for a row about to be
+        // dropped. Both the planner and a preset's parent point at rows, and
+        // a row that survives can name one that does not, so the mapping has
+        // to exist before any of them is resolved.
+        let saved_name: Vec<Option<String>> = self
+            .preset_inputs
+            .iter()
+            .map(|inputs| {
+                let (name, command) = (text(&inputs.name), text(&inputs.command));
+                match (name.is_empty(), command.is_empty()) {
+                    (true, true) => None,
+                    (true, false) => Some(command),
+                    _ => Some(name),
+                }
+            })
+            .collect();
         let mut presets: Vec<PresetRecord> = Vec::new();
-        // Follow the planner's row through: empty rows are dropped here, so
-        // the saved name has to be looked up while the mapping is still known.
         let mut planner_preset = None;
         for (row, inputs) in self.preset_inputs.iter().enumerate() {
-            let name = text(&inputs.name);
-            let command = text(&inputs.command);
-            let env = text(&inputs.env);
-            if name.is_empty() && command.is_empty() {
+            let Some(name) = saved_name[row].clone() else {
                 continue;
-            }
-            let name = if name.is_empty() { command.clone() } else { name };
+            };
             if self.planner_preset_row == Some(row) {
                 planner_preset = Some(name.clone());
             }
             presets.push(PresetRecord {
                 name,
-                command,
+                command: text(&inputs.command),
                 resume_command: None,
-                env,
+                env: text(&inputs.env),
+                // A parent whose row was left empty is dropped rather than
+                // kept dangling: there is no preset by that name to extend.
+                parent: inputs
+                    .parent_row
+                    .and_then(|parent| saved_name.get(parent).cloned().flatten()),
             });
         }
         SettingsValues {
@@ -830,6 +859,51 @@ impl SettingsDialog {
             .child(setting_label("Theme"))
             .child(theme_chip("Light", theme::ThemeMode::Light, cx))
             .child(theme_chip("Dark", theme::ThemeMode::Dark, cx))
+    }
+
+    /// Picks which preset row `row` extends. Every other non-empty row is
+    /// offered; a chain that loops back on itself is caught when the preset
+    /// is resolved, which is the only place the whole chain is known.
+    fn render_preset_parent_row(&self, row: usize, cx: &Context<Self>) -> gpui::AnyElement {
+        let selected = self.preset_inputs[row].parent_row;
+        let parent_chip = |label: SharedString, parent: Option<usize>, cx: &Context<Self>| {
+            chip(
+                ("preset-parent", row * 1000 + parent.map(|p| p + 1).unwrap_or(0)),
+                parent == selected,
+            )
+            .max_w_full()
+            .truncate()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.preset_inputs[row].parent_row = parent;
+                cx.notify();
+            }))
+            .child(label)
+        };
+        let mut chips = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(setting_label("Extends"))
+            .child(parent_chip("Nothing".into(), None, cx));
+        for (candidate, inputs) in self.preset_inputs.iter().enumerate() {
+            // Not itself, and not a row that is about to be dropped.
+            if candidate == row {
+                continue;
+            }
+            let name = inputs.name.read(cx).value().trim().to_string();
+            let command = inputs.command.read(cx).value().trim().to_string();
+            if name.is_empty() && command.is_empty() {
+                continue;
+            }
+            let label = if name.is_empty() { command } else { name };
+            chips = chips.child(parent_chip(
+                ellipsize(&label, CHIP_LABEL_CHARS).into(),
+                Some(candidate),
+                cx,
+            ));
+        }
+        chips.into_any_element()
     }
 
     /// Picks which agent preset the planner runs through. Reads the preset
@@ -939,7 +1013,8 @@ impl Render for SettingsDialog {
                             .gap_2()
                             .child(label("Env"))
                             .child(div().flex_1().min_w_0().child(ui::field(&inputs.env))),
-                    ),
+                    )
+                    .child(self.render_preset_parent_row(index, cx)),
             );
         }
 

@@ -290,6 +290,79 @@ impl PresetRecord {
         self.command = command;
     }
 
+    /// This preset with everything it inherits folded into it: the ancestors'
+    /// environment in front of its own, and [`PARENT_COMMAND_VAR`] in its
+    /// command replaced by the command of the preset it extends.
+    ///
+    /// Flattened here, when an agent is spawned or the planner runs, rather
+    /// than each time a command is needed: an agent snapshots the command and
+    /// environment it started with, and by the time it resumes there is no
+    /// preset left to consult — the preset may have been renamed, re-parented
+    /// or deleted. This also keeps editing a parent from silently changing
+    /// what a running agent resumes into.
+    ///
+    /// Environment is concatenated rather than merged, ancestors first. That
+    /// is exactly the inheritance asked for, because the field is evaluated
+    /// left to right: a later entry may refer to an earlier one, and a child's
+    /// assignment overrides its parent's of the same name.
+    pub fn resolved(&self, presets: &[PresetRecord]) -> PresetRecord {
+        let mut chain = self.ancestry(presets).into_iter();
+        let Some(root) = chain.next() else {
+            return self.clone();
+        };
+        let mut command = root.command.clone();
+        let mut env: Vec<&str> = Vec::new();
+        if !root.env.trim().is_empty() {
+            env.push(root.env.trim());
+        }
+        for preset in chain {
+            command = splice_parent_command(&preset.command, &command);
+            if !preset.env.trim().is_empty() {
+                env.push(preset.env.trim());
+            }
+        }
+        PresetRecord {
+            name: self.name.clone(),
+            command,
+            resume_command: None,
+            env: env.join(" "),
+            parent: None,
+        }
+    }
+
+    /// The presets this one is built out of, the oldest ancestor first and
+    /// this preset last.
+    ///
+    /// A chain that names a preset twice, or one that has since been deleted,
+    /// stops where it breaks and says so: the alternative is a preset that
+    /// either loops forever or silently runs the wrong command.
+    fn ancestry<'a>(&'a self, presets: &'a [PresetRecord]) -> Vec<&'a PresetRecord> {
+        let mut chain = vec![self];
+        let mut seen = vec![self.name.as_str()];
+        let mut current = self;
+        while let Some(parent) = current.parent.as_deref() {
+            if seen.contains(&parent) {
+                crate::log::error(format!(
+                    "preset `{}`: `{parent}` extends itself through this chain —                      everything above it is ignored",
+                    self.name
+                ));
+                break;
+            }
+            let Some(found) = presets.iter().find(|preset| preset.name == parent) else {
+                crate::log::error(format!(
+                    "preset `{}`: extends `{parent}`, which no preset is named —                      running it as though it extended nothing",
+                    self.name
+                ));
+                break;
+            };
+            seen.push(parent);
+            chain.push(found);
+            current = found;
+        }
+        chain.reverse();
+        chain
+    }
+
     /// Fold a pre-`RESUME_FLAG` state file's second command line into this
     /// one. The old `resume_command` was the command repeated with a resume
     /// flag on the end; anything *between* the two was a separator the wrapper
@@ -348,6 +421,47 @@ fn with_git_root_mount(command: &str) -> Option<String> {
     let at = words.iter().position(|word| *word == "--").unwrap_or(words.len());
     words.splice(at..at, MOUNT_GIT_ROOT.split(' '));
     Some(words.join(" "))
+}
+
+/// `command` with every [`PARENT_COMMAND_VAR`] reference replaced by `parent`.
+///
+/// Only that one name is touched. The task variables are left exactly as
+/// written, because they are expanded per spawn against the values that run
+/// has — expanding them here would bake one agent's worktree into the preset.
+/// `$$` is passed through untouched for the same reason: it is the escape the
+/// later expansion understands, not one this step should consume.
+fn splice_parent_command(command: &str, parent: &str) -> String {
+    let braced = format!("${{{PARENT_COMMAND_VAR}}}");
+    let bare = format!("${PARENT_COMMAND_VAR}");
+    let mut out = String::with_capacity(command.len());
+    let mut rest = command;
+    while let Some(at) = rest.find('$') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        if let Some(tail) = rest.strip_prefix("$$") {
+            out.push_str("$$");
+            rest = tail;
+            continue;
+        }
+        let matched = rest.strip_prefix(&braced).or_else(|| {
+            rest.strip_prefix(&bare).filter(|tail| {
+                // `$HARMONIUM_PARENT_PRESET_CMD_2` names something else.
+                !tail.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            })
+        });
+        match matched {
+            Some(tail) => {
+                out.push_str(parent);
+                rest = tail;
+            }
+            None => {
+                out.push('$');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Appended to a preset's command to resume its session instead of starting a
@@ -414,7 +528,21 @@ pub struct PresetRecord {
     /// `command`, which only reaches the process that command starts.
     #[serde(default)]
     pub env: String,
+    /// Name of the preset this one extends, if any. The parent's environment
+    /// comes before this preset's own, and the parent's command is available
+    /// to this one's as [`PARENT_COMMAND_VAR`]. Skipped when absent so a
+    /// state file written without inheritance looks exactly as it did before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
 }
+
+/// What a preset's command calls the command of the preset it extends. It is
+/// spliced in as text before the command is word-split, so the parent
+/// contributes words rather than one argument with spaces in it, and the task
+/// variables inside it are expanded later against the child's environment —
+/// which is the point: the parent describes *how* to run something, the child
+/// says what it runs it on.
+pub const PARENT_COMMAND_VAR: &str = "HARMONIUM_PARENT_PRESET_CMD";
 
 /// Whether `program` could actually be exec'd. Agent commands are exec'd
 /// directly, without a shell, so this mirrors what the spawn will do: a name
@@ -459,23 +587,43 @@ pub fn default_presets() -> Vec<PresetRecord> {
         command: "claude".into(),
         resume_command: None,
         env: String::new(),
+        parent: None,
     }];
     if program_available("claude-isol") {
+        // The wrapper and the mount, which both sandboxes want and neither
+        // should have to repeat. It stops short of the `--` so that each
+        // child can put its own flags in front of the separator, where
+        // claude-isol still reads them — which also means the base is not
+        // meant to be spawned by itself.
         presets.push(PresetRecord {
-            name: "claude-code isolated bubblewrap".into(),
-            command: format!("claude-isol --local {MOUNT_GIT_ROOT} --"),
+            name: ISOLATION_BASE_PRESET.into(),
+            command: format!("claude-isol {MOUNT_GIT_ROOT}"),
             resume_command: None,
             env: String::new(),
+            parent: None,
+        });
+        // What is left of each sandbox once the shared part is inherited:
+        // one flag and the separator.
+        presets.push(PresetRecord {
+            name: "claude-code isolated bubblewrap".into(),
+            command: format!("${PARENT_COMMAND_VAR} --local --"),
+            resume_command: None,
+            env: String::new(),
+            parent: Some(ISOLATION_BASE_PRESET.into()),
         });
         presets.push(PresetRecord {
             name: "claude-code isolated container".into(),
-            command: format!("claude-isol {MOUNT_GIT_ROOT} --"),
+            command: format!("${PARENT_COMMAND_VAR} --"),
             resume_command: None,
             env: String::new(),
+            parent: Some(ISOLATION_BASE_PRESET.into()),
         });
     }
     presets
 }
+
+/// The shipped preset the two sandboxes are built on.
+const ISOLATION_BASE_PRESET: &str = "claude-code isolated base";
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
@@ -1075,6 +1223,7 @@ mod tests {
             command: command.into(),
             resume_command: resume.map(str::to_string),
             env: String::new(),
+            parent: None,
         }
     }
 
@@ -1153,6 +1302,122 @@ mod tests {
         assert_eq!(with_git_root_mount("claude"), None);
         assert_eq!(with_git_root_mount("docker run claude-isol"), None);
         assert_eq!(with_git_root_mount(""), None);
+    }
+
+    fn extending(name: &str, command: &str, env: &str, parent: Option<&str>) -> PresetRecord {
+        PresetRecord {
+            name: name.to_string(),
+            command: command.to_string(),
+            resume_command: None,
+            env: env.to_string(),
+            parent: parent.map(str::to_string),
+        }
+    }
+
+    /// The shape the shipped sandbox presets use: one base holding the
+    /// wrapper and the mount, each child adding only what is its own. The
+    /// parent's words have to arrive as words — spliced as text, before the
+    /// command is split — or the whole parent command would reach the program
+    /// as a single argument with spaces in it.
+    #[test]
+    fn a_child_preset_is_its_parents_command_plus_its_own_flags() {
+        let presets = vec![
+            extending("base", "claude-isol -v $HARMONIUM_TASK_GIT_ROOT:/repo", "", None),
+            extending(
+                "bubblewrap",
+                &format!("${PARENT_COMMAND_VAR} --local --"),
+                "",
+                Some("base"),
+            ),
+        ];
+        let resolved = presets[1].resolved(&presets);
+        assert_eq!(
+            resolved.command,
+            "claude-isol -v $HARMONIUM_TASK_GIT_ROOT:/repo --local --"
+        );
+        // The task variable is still unexpanded: that happens per spawn, so
+        // state.json keeps a command that means the same thing next time.
+        assert!(resolved.command.contains("$HARMONIUM_TASK_GIT_ROOT"));
+        // Flattened, so nothing downstream has to resolve it a second time.
+        assert_eq!(resolved.parent, None);
+    }
+
+    /// Environment is inherited, and the child has the last word — including
+    /// over a name its parent set, and while being able to build on one.
+    #[test]
+    fn a_child_preset_inherits_and_overrides_its_parents_environment() {
+        let presets = vec![
+            extending("base", "run", "HOST=localhost MODE=sandbox", None),
+            extending(
+                "remote",
+                &format!("${PARENT_COMMAND_VAR} --"),
+                "HOST=builder MODE=$MODE-remote",
+                Some("base"),
+            ),
+        ];
+        let resolved = presets[1].resolved(&presets);
+        // Concatenated, parent first. What that ordering *means* — the child
+        // winning, and being able to build on what the parent set — is the
+        // evaluation's, and is asserted where that code lives:
+        // `workspace::tests::an_inherited_environment_lets_the_child_win`.
+        assert_eq!(
+            resolved.env,
+            "HOST=localhost MODE=sandbox HOST=builder MODE=$MODE-remote"
+        );
+    }
+
+    /// A grandchild reaches the whole chain, and each `$HARMONIUM_PARENT_PRESET_CMD`
+    /// means the preset directly above it rather than the root.
+    #[test]
+    fn inheritance_runs_the_whole_chain() {
+        let presets = vec![
+            extending("root", "wrapper", "A=1", None),
+            extending("middle", &format!("${PARENT_COMMAND_VAR} --middle"), "B=2", Some("root")),
+            extending("leaf", &format!("${PARENT_COMMAND_VAR} --leaf"), "C=3", Some("middle")),
+        ];
+        let resolved = presets[2].resolved(&presets);
+        assert_eq!(resolved.command, "wrapper --middle --leaf");
+        assert_eq!(resolved.env, "A=1 B=2 C=3");
+    }
+
+    /// A chain that loops, or names a preset that was deleted, must not hang
+    /// or vanish — it stops where it breaks and keeps what it had.
+    #[test]
+    fn a_broken_inheritance_chain_stops_instead_of_looping() {
+        let loop_presets = vec![
+            extending("a", &format!("${PARENT_COMMAND_VAR} a"), "", Some("b")),
+            extending("b", &format!("${PARENT_COMMAND_VAR} b"), "", Some("a")),
+        ];
+        // Whatever it resolves to, it resolves — the point is that it returns.
+        let resolved = loop_presets[0].resolved(&loop_presets);
+        assert!(resolved.command.ends_with(" a"), "got {:?}", resolved.command);
+
+        let orphan = vec![extending("only", "run --flag", "X=1", Some("gone"))];
+        let resolved = orphan[0].resolved(&orphan);
+        assert_eq!(resolved.command, "run --flag");
+        assert_eq!(resolved.env, "X=1");
+    }
+
+    /// The variable is only itself: a longer name that merely starts the same
+    /// way, and the escaped `$$`, are left for the expansion that runs later.
+    #[test]
+    fn splicing_only_replaces_the_parent_command_variable() {
+        assert_eq!(splice_parent_command("a ${HARMONIUM_PARENT_PRESET_CMD} b", "P"), "a P b");
+        assert_eq!(splice_parent_command("$HARMONIUM_PARENT_PRESET_CMD_2", "P"), "$HARMONIUM_PARENT_PRESET_CMD_2");
+        assert_eq!(splice_parent_command("$$HARMONIUM_PARENT_PRESET_CMD", "P"), "$$HARMONIUM_PARENT_PRESET_CMD");
+        assert_eq!(splice_parent_command("$HARMONIUM_TASK_WORKDIR", "P"), "$HARMONIUM_TASK_WORKDIR");
+        // Used twice, and with nothing around it.
+        assert_eq!(splice_parent_command("$HARMONIUM_PARENT_PRESET_CMD $HARMONIUM_PARENT_PRESET_CMD", "P"), "P P");
+    }
+
+    /// A preset that extends nothing comes out exactly as written — the
+    /// common case, and the one every saved state file is made of.
+    #[test]
+    fn a_preset_without_a_parent_is_left_alone() {
+        let presets = vec![extending("plain", "claude", "K=v", None)];
+        let resolved = presets[0].resolved(&presets);
+        assert_eq!(resolved.command, "claude");
+        assert_eq!(resolved.env, "K=v");
     }
 
     #[test]

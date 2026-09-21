@@ -17,6 +17,8 @@ use gpui::{
     Focusable as _, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render,
     SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
 };
+use gpui_component::checkbox::Checkbox;
+use gpui_component::Sizable as _;
 use gpui_component::input::{InputEvent, InputState};
 
 use crate::planner;
@@ -221,12 +223,16 @@ pub struct NewAgentDialog {
     pub group: Option<String>,
     pub input: Entity<InputState>,
     pub planning: bool,
-    pub preset: usize,
+    /// Index into the settings' preset list, not into the chips: templates
+    /// are left out of the row, so the two do not line up. `None` when there
+    /// is nothing to pick, which spawns the built-in `claude`.
+    pub preset: Option<usize>,
     pub workspace_mode: WorkspaceMode,
     pub error: Option<String>,
-    /// Chip labels, snapshotted at open: presets can only change through the
+    /// The presets that can actually be spawned, each with its index in the
+    /// settings list. Snapshotted at open: presets only change through the
     /// settings dialog, which can't be open at the same time as this one.
-    preset_names: Vec<String>,
+    selectable_presets: Vec<(usize, String)>,
     _subscription: Subscription,
 }
 
@@ -259,15 +265,29 @@ impl NewAgentDialog {
             group,
             input,
             planning: false,
-            preset: settings
-                .last_preset
-                .min(settings.presets.len().saturating_sub(1)),
+            // The last preset used, unless it has since become a template or
+            // gone away — then the first one that can still be spawned.
+            preset: [settings.last_preset]
+                .into_iter()
+                .chain(0..settings.presets.len())
+                .find(|index| {
+                    settings
+                        .presets
+                        .get(*index)
+                        .is_some_and(|preset| !preset.template)
+                }),
             // Always Auto, never the last choice: forcing a workspace is a
             // decision about *one* task, and inheriting it silently would put
             // the next task somewhere it wasn't meant to go.
             workspace_mode: WorkspaceMode::Auto,
             error: None,
-            preset_names: settings.presets.iter().map(|p| p.name.clone()).collect(),
+            selectable_presets: settings
+                .presets
+                .iter()
+                .enumerate()
+                .filter(|(_, preset)| !preset.template)
+                .map(|(index, preset)| (index, preset.name.clone()))
+                .collect(),
             _subscription: subscription,
         }
     }
@@ -295,14 +315,14 @@ impl Render for NewAgentDialog {
                 .text_sm()
                 .child("Preset:"),
         );
-        for (index, name) in self.preset_names.iter().enumerate() {
+        for (index, name) in self.selectable_presets.iter().map(|(i, n)| (*i, n)) {
             chips = chips.child(
-                chip(("preset-chip", index), index == self.preset)
+                chip(("preset-chip", index), Some(index) == self.preset)
                     // Long preset names must not widen the dialog.
                     .max_w_full()
                     .truncate()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.preset = index;
+                        this.preset = Some(index);
                         cx.notify();
                     }))
                     .child(SharedString::from(ellipsize(name, CHIP_LABEL_CHARS))),
@@ -582,6 +602,8 @@ struct PresetInputs {
     /// Row of the preset this one extends, held as an index rather than a
     /// name so renaming the parent in this same visit still points at it.
     parent_row: Option<usize>,
+    /// Extended but never run; see [`PresetRecord::template`].
+    template: bool,
 }
 
 /// Everything the settings dialog edits, read out of its fields on save.
@@ -720,6 +742,7 @@ impl SettingsDialog {
             // Resolved by the caller, which is the only place the other rows
             // are known.
             parent_row: None,
+            template: preset.template,
         }
     }
 
@@ -757,7 +780,7 @@ impl SettingsDialog {
             let Some(name) = saved_name[row].clone() else {
                 continue;
             };
-            if self.planner_preset_row == Some(row) {
+            if self.planner_preset_row == Some(row) && !inputs.template {
                 planner_preset = Some(name.clone());
             }
             presets.push(PresetRecord {
@@ -765,6 +788,7 @@ impl SettingsDialog {
                 command: text(&inputs.command),
                 resume_command: None,
                 env: text(&inputs.env),
+                template: inputs.template,
                 // A parent whose row was left empty is dropped rather than
                 // kept dangling: there is no preset by that name to extend.
                 parent: inputs
@@ -903,7 +927,21 @@ impl SettingsDialog {
                 cx,
             ));
         }
-        chips.into_any_element()
+        chips
+            // Sits on the same line: both say how this preset relates to the
+            // others rather than what it runs.
+            .child(
+                Checkbox::new(("preset-template", row))
+                    .small()
+                    .ml_2()
+                    .checked(self.preset_inputs[row].template)
+                    .label("Template")
+                    .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                        this.preset_inputs[row].template = *checked;
+                        cx.notify();
+                    })),
+            )
+            .into_any_element()
     }
 
     /// Picks which agent preset the planner runs through. Reads the preset
@@ -934,6 +972,10 @@ impl SettingsDialog {
             .child(setting_label("Preset"))
             .child(preset_chip("Default (claude)".into(), None, cx));
         for (index, inputs) in self.preset_inputs.iter().enumerate() {
+            // A template is a fragment to extend, not a command to plan with.
+            if inputs.template {
+                continue;
+            }
             let name = inputs.name.read(cx).value().trim().to_string();
             let command = inputs.command.read(cx).value().trim().to_string();
             if name.is_empty() && command.is_empty() {

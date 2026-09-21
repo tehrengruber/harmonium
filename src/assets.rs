@@ -6,10 +6,12 @@ use std::borrow::Cow;
 use anyhow::Result;
 use gpui::{AssetSource, SharedString};
 
-const ICONS: &[(&str, &[u8])] = &[(
-    "icons/pencil.svg",
-    include_bytes!("../assets/icons/pencil.svg"),
-)];
+const ICONS: &[(&str, &[u8])] = &[
+    ("icons/pencil.svg", include_bytes!("../assets/icons/pencil.svg")),
+    // gpui-component asks the *app* for its icons — the crate ships none —
+    // so a checkbox without this draws its box and no tick.
+    ("icons/check.svg", include_bytes!("../assets/icons/check.svg")),
+];
 
 pub struct Assets;
 

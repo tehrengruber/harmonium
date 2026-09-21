@@ -18,6 +18,7 @@ use gpui::{
     SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
 };
 use gpui_component::checkbox::Checkbox;
+use gpui_component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 use gpui_component::Sizable as _;
 use gpui_component::input::{InputEvent, InputState};
 
@@ -595,13 +596,40 @@ pub enum SettingsEvent {
     SetTheme(theme::ThemeMode),
 }
 
+/// One entry in a preset's **Extends** dropdown. The value is the row it
+/// points at rather than a name, so the choice survives the parent being
+/// renamed in the same visit — and `None`, the "Nothing" entry, is a value
+/// like any other instead of a special case at the front of a list.
+#[derive(Clone)]
+struct ParentOption {
+    label: SharedString,
+    row: Option<usize>,
+}
+
+impl SelectItem for ParentOption {
+    type Value = Option<usize>;
+
+    fn title(&self) -> SharedString {
+        self.label.clone()
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.row
+    }
+}
+
+type ParentSelect = SelectState<SearchableVec<ParentOption>>;
+
 struct PresetInputs {
     name: Entity<InputState>,
     command: Entity<InputState>,
     env: Entity<InputState>,
     /// Row of the preset this one extends, held as an index rather than a
     /// name so renaming the parent in this same visit still points at it.
+    /// The dropdown below shows it; this stays the source of truth, because
+    /// its options are rebuilt whenever another row's name changes.
     parent_row: Option<usize>,
+    parent: Entity<ParentSelect>,
     /// Extended but never run; see [`PresetRecord::template`].
     template: bool,
 }
@@ -686,7 +714,7 @@ impl SettingsDialog {
                 .iter()
                 .position(|preset| preset.name == name)
         });
-        Self {
+        let mut this = Self {
             focus_handle: cx.focus_handle(),
             planner_command,
             planner_model,
@@ -695,7 +723,9 @@ impl SettingsDialog {
             preset_inputs,
             planner_preset_row,
             subscriptions,
-        }
+        };
+        this.refresh_parent_options(window, cx);
+        this
     }
 
     /// One text field, wired to the same save-on-enter handling as the
@@ -729,20 +759,107 @@ impl SettingsDialog {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> PresetInputs {
-        PresetInputs {
-            name: Self::make_input("Preset name", &preset.name, subscriptions, window, cx),
-            command: Self::make_input(
-                "Command (task, --continue or planner flags appended)",
-                &preset.command,
-                subscriptions,
+        let name = Self::make_input("Preset name", &preset.name, subscriptions, window, cx);
+        let command = Self::make_input(
+            "Command (task, --continue or planner flags appended)",
+            &preset.command,
+            subscriptions,
+            window,
+            cx,
+        );
+        // A row is labelled by its name, or by its command when unnamed, so
+        // every other row's dropdown has to be rebuilt when either changes.
+        for input in [&name, &command] {
+            subscriptions.push(cx.subscribe_in(
+                input,
                 window,
-                cx,
-            ),
+                |this, _, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.refresh_parent_options(window, cx);
+                    }
+                },
+            ));
+        }
+        // Options are filled in by `refresh_parent_options`, which is the
+        // only place the other rows are known.
+        let parent = cx.new(|cx| {
+            ParentSelect::new(SearchableVec::from(Vec::<ParentOption>::new()), None, window, cx)
+        });
+        subscriptions.push(cx.subscribe_in(
+            &parent,
+            window,
+            |this, state, event: &SelectEvent<SearchableVec<ParentOption>>, _, cx| {
+                let SelectEvent::Confirm(value) = event;
+                // Found by identity rather than by a captured index: rows are
+                // removed, and a stale index would re-parent its neighbour.
+                let Some(row) = this
+                    .preset_inputs
+                    .iter()
+                    .position(|inputs| inputs.parent.entity_id() == state.entity_id())
+                else {
+                    return;
+                };
+                this.preset_inputs[row].parent_row = value.flatten();
+                cx.notify();
+            },
+        ));
+        PresetInputs {
+            name,
+            command,
             env: Self::make_input("KEY=value KEY2=value2", &preset.env, subscriptions, window, cx),
-            // Resolved by the caller, which is the only place the other rows
-            // are known.
             parent_row: None,
+            parent,
             template: preset.template,
+        }
+    }
+
+    /// Refill every row's **Extends** dropdown from the names as they stand
+    /// now, and re-select what each row already points at.
+    ///
+    /// The options are other rows, and a row's label is whatever is typed in
+    /// it, so the lists go stale on every keystroke in a name or command
+    /// field — hence rebuilding them from one place rather than holding them
+    /// anywhere. A parent that has since been emptied out drops back to
+    /// "Nothing": there is nothing left to extend.
+    fn refresh_parent_options(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let labels: Vec<Option<SharedString>> = self
+            .preset_inputs
+            .iter()
+            .map(|inputs| {
+                let name = inputs.name.read(cx).value().trim().to_string();
+                let command = inputs.command.read(cx).value().trim().to_string();
+                let label = match (name.is_empty(), command.is_empty()) {
+                    (true, true) => return None,
+                    (true, false) => command,
+                    _ => name,
+                };
+                Some(ellipsize(&label, CHIP_LABEL_CHARS).into())
+            })
+            .collect();
+
+        for row in 0..self.preset_inputs.len() {
+            let mut options = vec![ParentOption {
+                label: "Nothing".into(),
+                row: None,
+            }];
+            options.extend(labels.iter().enumerate().filter_map(|(candidate, label)| {
+                // Not itself, and not a row that is about to be dropped.
+                (candidate != row).then(|| {
+                    label.as_ref().map(|label| ParentOption {
+                        label: label.clone(),
+                        row: Some(candidate),
+                    })
+                })?
+            }));
+            let selected = self.preset_inputs[row]
+                .parent_row
+                .filter(|parent| options.iter().any(|option| option.row == Some(*parent)));
+            self.preset_inputs[row].parent_row = selected;
+            let state = self.preset_inputs[row].parent.clone();
+            state.update(cx, |state, cx| {
+                state.set_items(SearchableVec::from(options), window, cx);
+                state.set_selected_value(&selected, window, cx);
+            });
         }
     }
 
@@ -814,13 +931,29 @@ impl SettingsDialog {
         window.focus(&inputs.name.focus_handle(cx));
         self.preset_inputs.push(inputs);
         self.subscriptions.extend(subscriptions);
+        self.refresh_parent_options(window, cx);
         cx.notify();
     }
 
-    fn remove_preset_row(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn remove_preset_row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index < self.preset_inputs.len() {
             self.preset_inputs.remove(index);
         }
+        // Every row above the removed one has shifted down, and anything
+        // pointing at those rows has to follow.
+        for inputs in &mut self.preset_inputs {
+            inputs.parent_row = match inputs.parent_row {
+                Some(row) if row == index => None,
+                Some(row) if row > index => Some(row - 1),
+                other => other,
+            };
+        }
+        if self.planner_preset_row == Some(index) {
+            self.planner_preset_row = None;
+        } else if let Some(row) = self.planner_preset_row.filter(|row| *row > index) {
+            self.planner_preset_row = Some(row - 1);
+        }
+        self.refresh_parent_options(window, cx);
         cx.notify();
     }
 
@@ -885,49 +1018,23 @@ impl SettingsDialog {
             .child(theme_chip("Dark", theme::ThemeMode::Dark, cx))
     }
 
-    /// Picks which preset row `row` extends. Every other non-empty row is
-    /// offered; a chain that loops back on itself is caught when the preset
-    /// is resolved, which is the only place the whole chain is known.
+    /// Picks which preset row `row` extends, and whether it is a template.
+    /// A chain that loops back on itself is caught when the preset is
+    /// resolved, which is the only place the whole chain is known.
     fn render_preset_parent_row(&self, row: usize, cx: &Context<Self>) -> gpui::AnyElement {
-        let selected = self.preset_inputs[row].parent_row;
-        let parent_chip = |label: SharedString, parent: Option<usize>, cx: &Context<Self>| {
-            chip(
-                ("preset-parent", row * 1000 + parent.map(|p| p + 1).unwrap_or(0)),
-                parent == selected,
-            )
-            .max_w_full()
-            .truncate()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.preset_inputs[row].parent_row = parent;
-                cx.notify();
-            }))
-            .child(label)
-        };
-        let mut chips = div()
+        div()
             .flex()
-            .flex_wrap()
             .items_center()
             .gap_2()
             .child(setting_label("Extends"))
-            .child(parent_chip("Nothing".into(), None, cx));
-        for (candidate, inputs) in self.preset_inputs.iter().enumerate() {
-            // Not itself, and not a row that is about to be dropped.
-            if candidate == row {
-                continue;
-            }
-            let name = inputs.name.read(cx).value().trim().to_string();
-            let command = inputs.command.read(cx).value().trim().to_string();
-            if name.is_empty() && command.is_empty() {
-                continue;
-            }
-            let label = if name.is_empty() { command } else { name };
-            chips = chips.child(parent_chip(
-                ellipsize(&label, CHIP_LABEL_CHARS).into(),
-                Some(candidate),
-                cx,
-            ));
-        }
-        chips
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    // No clear button: "Nothing" is already in the list, and
+                    // a second way to say it would be one too many.
+                    .child(Select::new(&self.preset_inputs[row].parent).small().cleanable(false)),
+            )
             // Sits on the same line: both say how this preset relates to the
             // others rather than what it runs.
             .child(
@@ -1034,8 +1141,8 @@ impl Render for SettingsDialog {
                                     .hover(|s| {
                                         s.bg(theme::selected_bg()).text_color(theme::error())
                                     })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.remove_preset_row(index, cx);
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.remove_preset_row(index, window, cx);
                                     }))
                                     .child("×"),
                             ),

@@ -1095,17 +1095,22 @@ impl Workspace {
             dialog.error = None;
             cx.notify();
         });
+        // Flattened here, at the one point a preset turns into an agent: the
+        // record below snapshots a command and an environment, and nothing
+        // downstream knows which preset — let alone which chain of them — it
+        // came from.
         let preset = self
             .state
             .settings
             .presets
             .get(preset_index)
-            .cloned()
+            .map(|preset| preset.resolved(&self.state.settings.presets))
             .unwrap_or_else(|| PresetRecord {
                 name: "claude".into(),
                 command: "claude".into(),
                 resume_command: None,
                 env: String::new(),
+                parent: None,
             });
         self.state.settings.last_preset = preset_index;
         self.persist(cx);
@@ -1198,13 +1203,15 @@ impl Workspace {
     /// The preset the planner runs through, if one is selected and still
     /// exists. Matched by name rather than index so reordering or editing the
     /// list around it doesn't silently repoint the planner at another agent.
-    fn planner_preset(&self) -> Option<&PresetRecord> {
+    fn planner_preset(&self) -> Option<PresetRecord> {
         let name = self.state.settings.planner_preset.as_deref()?;
-        self.state
-            .settings
-            .presets
+        let presets = &self.state.settings.presets;
+        presets
             .iter()
             .find(|preset| preset.name == name)
+            // Flattened like a spawn's, so planning runs through the same
+            // wrapper and environment the work will.
+            .map(|preset| preset.resolved(presets))
     }
 
     fn planner_settings(&self, repo: &Path) -> planner::PlannerSettings {
@@ -1213,11 +1220,13 @@ impl Workspace {
         planner::PlannerSettings {
             command: self.state.settings.planner_command.clone(),
             preset_argv: preset
+                .as_ref()
                 .map(|preset| planner_argv(preset, &model, repo))
                 .unwrap_or_default(),
             // The planner is a one-shot run of the same agent, so it gets the
             // preset's environment too, expanded against the same variables.
             env: preset
+                .as_ref()
                 .map(|preset| parse_env(&preset.env, &planner_task_env(repo)))
                 .unwrap_or_default(),
             model,
@@ -3695,6 +3704,24 @@ mod tests {
         assert_eq!(parse_env("", &vars), Vec::new());
     }
 
+    /// The other half of preset inheritance: `PresetRecord::resolved` puts the
+    /// parent's environment in front of the child's, and this is what that
+    /// ordering buys — the child overrides a name its parent set, and can
+    /// build a new value out of one.
+    #[test]
+    fn an_inherited_environment_lets_the_child_win() {
+        let inherited = "HOST=localhost MODE=sandbox HOST=builder MODE=$MODE-remote";
+        let env = parse_env(inherited, &[]);
+        let value = |name: &str| {
+            env.iter()
+                .rev()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+        };
+        assert_eq!(value("HOST"), Some("builder"));
+        assert_eq!(value("MODE"), Some("sandbox-remote"));
+    }
+
     #[test]
     fn assignments_are_env_names_only() {
         assert_eq!(
@@ -3890,6 +3917,7 @@ mod tests {
                     command: "claude".into(),
                     resume_command: None,
                     env: String::new(),
+                    parent: None,
                 })
                 .collect();
             cx.notify();

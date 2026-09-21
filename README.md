@@ -134,6 +134,43 @@ so spawning runs `claude-isol … -- <task>` and resuming `claude-isol … --
 --continue`. The resume flag is fixed at `--continue`; an agent CLI that spells
 it differently can't be expressed as a preset today.
 
+### Preset inheritance
+
+A preset can **extend** another one, picked per preset in Settings. It inherits
+the parent's environment, and reaches the parent's command as
+`$HARMONIUM_PARENT_PRESET_CMD`:
+
+```
+claude-code isolated base         claude-isol -v $HARMONIUM_TASK_GIT_ROOT:$HARMONIUM_TASK_GIT_ROOT
+  ↳ … container                   $HARMONIUM_PARENT_PRESET_CMD --
+  ↳ … bubblewrap                  $HARMONIUM_PARENT_PRESET_CMD --local --
+```
+
+so the wrapper and the mount are written once and each sandbox says only what
+is its own. The base deliberately stops short of the `--`, which is what lets a
+child put flags in front of the separator where `claude-isol` still reads them
+— and is why the base is not meant to be spawned by itself.
+
+Details worth knowing:
+
+- The parent's command is spliced in **as text, before the command is split**,
+  so it contributes words rather than one argument with spaces in it.
+- `$VAR` inside it is expanded afterwards, against the **child's**
+  environment. The parent says how to run something; the child can say what it
+  runs it on.
+- Environment is concatenated, parent first, and evaluated left to right — so
+  a child overrides a name its parent set, and can build on one:
+  `MODE=$MODE-remote`.
+- A chain is flattened when an agent is spawned, not when it runs. The agent
+  keeps the command and environment it started with, so editing (or deleting)
+  a parent never changes what a running agent resumes into.
+- A chain that loops, or names a preset that no longer exists, stops where it
+  breaks and says so in the log rather than looping or silently running
+  something else.
+- Existing installs are untouched: inheritance only shapes the presets seeded
+  into a *fresh* `state.json`. Saved flat presets keep working exactly as they
+  are.
+
 ### Preset environment
 
 A preset has an **Env** field: shell-style `KEY=value` words, quoted like a
@@ -195,8 +232,9 @@ claude-isol -v $HARMONIUM_TASK_GIT_ROOT:$HARMONIUM_TASK_GIT_ROOT -- --continue
 ```
 
 Both shipped `claude-isol` presets (container and `--local` bubblewrap) do
-this out of the box; `-v` is repeatable and must come before the `--`, since
-everything after it goes to claude. They are only created when `claude-isol`
+this out of the box, inheriting the mount from a shared base (see [Preset
+inheritance](#preset-inheritance)); `-v` is repeatable and must come before
+the `--`, since everything after it goes to claude. They are only created when `claude-isol`
 is on `PATH`, and only for a fresh `state.json` — an existing install keeps
 its saved presets, so add the mount (or the presets themselves, if you
 installed `claude-isol` afterwards) by hand in Settings ▸ Presets.

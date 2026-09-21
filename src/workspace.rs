@@ -189,6 +189,9 @@ pub struct Workspace {
     /// and group styles are applied during paint, after layout has already
     /// run, so a width set there is silently ignored.
     hovered_row: Option<HoveredRow>,
+    /// Scroll position of the project/agent list, kept across renders so the
+    /// list does not jump back to the top every time a row redraws.
+    sidebar_scroll: ScrollHandle,
     /// Scroll position of the log panel, so new output can pin to the bottom.
     log_scroll: ScrollHandle,
     /// Log version last rendered, and the task polling for more output while
@@ -227,6 +230,7 @@ impl Workspace {
             status: None,
             drag_target: None,
             hovered_row: None,
+            sidebar_scroll: ScrollHandle::new(),
             log_scroll: ScrollHandle::new(),
             log_version: log::version(),
             log_task: None,
@@ -2513,7 +2517,20 @@ impl Workspace {
             .bg(theme::panel_bg())
             .border_r_1()
             .border_color(theme::border())
-            .child(div().flex_1().overflow_hidden().child(list))
+            .child(
+                div()
+                    .id("sidebar-list")
+                    .flex_1()
+                    // Without this the list keeps its full content height and
+                    // pushes the footer off the window instead of scrolling.
+                    .min_h_0()
+                    // Rows already truncate their labels; only the vertical
+                    // axis should ever scroll.
+                    .overflow_x_hidden()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.sidebar_scroll)
+                    .child(list),
+            )
             .child(
                 div()
                     .flex()

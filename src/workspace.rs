@@ -3440,6 +3440,14 @@ fn replayable_history(path: &Path) -> bool {
 /// its screen rather than an empty one. Left alone when there is nothing
 /// saved, which is every start but a restart.
 ///
+/// What survives on screen is mostly whatever ran *around* the agent — a
+/// wrapper's setup output, a mount that failed, the command line itself.
+/// The agent may well clear the screen or take the alternate one the moment
+/// it starts, and then the replay is only visible until it does. That is
+/// not a reason to skip it: the wrapper's output is the part that is gone
+/// for good otherwise, since the session itself comes back with
+/// `--continue`.
+///
 /// The file is a hand-off between one session and the next, not a record
 /// kept on disk, so it is removed as it is read — unlike a shell tab's,
 /// which is its scrollback across app restarts too.

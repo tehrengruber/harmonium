@@ -1008,7 +1008,7 @@ impl Workspace {
         let focus = dialog.read(cx).first_focus(cx);
         self.present_dialog(
             dialog.clone(),
-            dialogs::shell_width(dialogs::SETTINGS_WIDTH, window, cx),
+            dialogs::full_width(window),
             window,
             cx,
         );
@@ -3225,9 +3225,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let view = view.into();
-        let max_width = px(
-            f32::from(window.viewport_size().width) * crate::dialogs::DIALOG_WINDOW_FRACTION,
-        );
+        let max_width = crate::dialogs::full_width(window);
         window.open_dialog(cx, move |dialog, window, _cx| {
             dialog
                 .w(width)

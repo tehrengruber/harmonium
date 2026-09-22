@@ -4084,6 +4084,46 @@ mod tests {
         );
     }
 
+    /// An inheritance chain resolves to one command line run as one process,
+    /// so there is one environment and the whole command sees it — including
+    /// the part the grandparent contributed, which expands `$A` to whatever
+    /// the leaf last set it to rather than to its own value. That is the
+    /// point of the feature: the ancestor's command evaluated in the
+    /// descendant's environment.
+    ///
+    /// `$HARMONIUM_PARENT_PRESET_CMD` is the one name that does not work this
+    /// way, and it is not really an environment variable: it is spliced out
+    /// at resolve time, means the link directly above rather than the last
+    /// value of a name, and never reaches the process at all.
+    #[test]
+    fn an_ancestors_command_runs_in_the_descendants_environment() {
+        let preset = |name: &str, command: &str, env: &str, parent: Option<&str>| PresetRecord {
+            name: name.to_string(),
+            command: command.to_string(),
+            resume_command: None,
+            env: env.to_string(),
+            parent: parent.map(str::to_string),
+            template: false,
+        };
+        let extends = format!("${}", state::PARENT_COMMAND_VAR);
+        let presets = vec![
+            preset("root", "wrapper --mode=$A", "A=grandparent", None),
+            preset("middle", &format!("{extends} --middle"), "A=parent", Some("root")),
+            preset("leaf", &format!("{extends} --leaf"), "A=leaf", Some("middle")),
+        ];
+
+        let resolved = presets[2].resolved(&presets);
+        // Still unexpanded here: the command keeps its `$A` until it is spawned.
+        assert_eq!(resolved.command, "wrapper --mode=$A --middle --leaf");
+
+        let vars = parse_env(&resolved.env, &[]);
+        let argv: Vec<String> = planner::split_command(&resolved.command)
+            .iter()
+            .map(|word| expand_vars(word, &vars))
+            .collect();
+        assert_eq!(argv, ["wrapper", "--mode=leaf", "--middle", "--leaf"]);
+    }
+
     #[test]
     fn assignments_are_env_names_only() {
         assert_eq!(

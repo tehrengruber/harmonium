@@ -235,6 +235,9 @@ pub struct Terminal {
     /// Output has arrived since the scrollback was last written out, so the
     /// file on disk is behind the grid. Drives [`Terminal::autosave_history`].
     unsaved_output: bool,
+    /// The PTY child — the shell itself, since it is `exec`ed over the `sh`
+    /// we spawn. Kept to read its working directory; see [`Terminal::cwd`].
+    pid: u32,
 }
 
 impl EventEmitter<TerminalEvent> for Terminal {}
@@ -281,6 +284,9 @@ impl Terminal {
         };
         let pty = tty::new(&options, size.into(), 0)
             .with_context(|| format!("spawning `{program}` in {}", workdir.display()))?;
+        // Taken before the event loop swallows the PTY, which owns the child
+        // from here on and hands out nothing.
+        let pid = pty.child().id();
 
         let event_loop = EventLoop::new(term.clone(), proxy, pty, false, false)
             .context("starting terminal event loop")?;
@@ -317,6 +323,7 @@ impl Terminal {
                 persist_history,
                 save_history_on_drop: true,
                 unsaved_output: false,
+                pid,
             }
         }))
     }
@@ -419,6 +426,22 @@ impl Terminal {
         if self.unsaved_output {
             self.save_history();
         }
+    }
+
+    /// Where the shell in this terminal currently is, read from `/proc`.
+    ///
+    /// The shell cannot be asked — a `pwd` would have to be typed into its
+    /// input and read back out of its output — but the kernel tracks the same
+    /// thing, and `cd` is the shell changing its own working directory, so the
+    /// symlink is exactly what the prompt would print. A child in the
+    /// foreground doesn't move it; the shell itself never chdirs for one.
+    ///
+    /// `None` once the process is gone, and for a directory that has been
+    /// deleted underneath it — the kernel marks that path `(deleted)` and it
+    /// is no longer somewhere a new shell could start.
+    pub fn cwd(&self) -> Option<PathBuf> {
+        let cwd = std::fs::read_link(format!("/proc/{}/cwd", self.pid)).ok()?;
+        cwd.is_dir().then_some(cwd)
     }
 
     /// Skip the history write on drop, leaving any file on disk untouched.
@@ -1293,6 +1316,55 @@ pub fn rgb_to_hsla(rgb: AnsiRgb) -> gpui::Hsla {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tab-restore bug: a restored shell replays a prompt printed in one
+    /// directory while standing in another. Fixing it needs the shell's own
+    /// working directory, followed live — the one the spawn started in is the
+    /// one thing that is already known and never the answer.
+    #[gpui::test]
+    fn cwd_follows_the_shell(cx: &mut gpui::TestAppContext) {
+        let root = std::env::temp_dir().join(format!("harmonium-cwd-{}", std::process::id()));
+        let start = root.join("start");
+        let moved = root.join("moved");
+        std::fs::create_dir_all(&start).expect("temp dirs");
+        std::fs::create_dir_all(&moved).expect("temp dirs");
+
+        // `exec`, as the shell tabs themselves do, so this also pins down that
+        // the pid survives one shell replacing another.
+        let script = format!("cd {} && exec sleep 30", moved.display());
+        let terminal = cx
+            .update(|cx| {
+                Terminal::create(
+                    "cwd-test".into(),
+                    "/bin/sh".into(),
+                    vec!["-c".into(), script],
+                    Vec::new(),
+                    start.clone(),
+                    false,
+                    cx,
+                )
+            })
+            .expect("spawning a shell");
+
+        // A real process on a real clock, so this waits on the wall rather
+        // than on the test executor.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let seen = loop {
+            let seen = cx.update(|cx| terminal.read(cx).cwd());
+            if seen.as_deref() == Some(moved.as_path()) || std::time::Instant::now() > deadline {
+                break seen;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        cx.update(|cx| terminal.read(cx).shutdown());
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(
+            seen.as_deref(),
+            Some(moved.as_path()),
+            "cwd reported {seen:?}, not where the shell went"
+        );
+    }
 
     #[test]
     fn search_queries_are_literal() {

@@ -271,7 +271,8 @@ impl Workspace {
 
     /// Keep the saved scrollback close behind the live grid. Shutdown is the
     /// only other time it gets written, and shutdown is exactly what a power
-    /// cut skips.
+    /// cut skips. Tab working directories ride along for the same reason —
+    /// they change with no other event to hang a save off.
     fn start_history_autosave(&mut self, cx: &mut Context<Self>) {
         self.history_task = Some(cx.spawn(async move |this, cx| {
             loop {
@@ -279,6 +280,9 @@ impl Workspace {
                 let updated = this.update(cx, |this, cx| {
                     for terminal in this.live_terminals(cx) {
                         terminal.update(cx, |terminal, _| terminal.autosave_history());
+                    }
+                    if this.capture_cwds(cx) {
+                        this.persist(cx);
                     }
                 });
                 if updated.is_err() {
@@ -341,7 +345,16 @@ impl Workspace {
         for tab in &record.terminals {
             // Guard against restoring a tab that was just spawned by hand.
             if !self.terminals.contains_key(&tab.id) {
-                self.start_shell_tab(&tab.id, &record.workdir, task_env.clone(), cx);
+                // Back where the shell was left, as long as that is still a
+                // directory — a worktree removed since, or a path inside one,
+                // falls back to the agent's own workdir rather than failing
+                // to spawn.
+                let workdir = tab
+                    .cwd
+                    .as_deref()
+                    .filter(|cwd| cwd.is_dir())
+                    .unwrap_or(&record.workdir);
+                self.start_shell_tab(&tab.id, workdir, task_env.clone(), cx);
             }
         }
         self.active_tabs
@@ -422,7 +435,43 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Note where each live shell tab's shell is sitting, so restoring the
+    /// tab puts it back there instead of at the agent's workdir — a shell that
+    /// came back two directories up from where it was left still showed the
+    /// old prompt, replayed out of its scrollback, which made the mismatch
+    /// worse than obvious. Returns whether any of them moved.
+    ///
+    /// Read from the terminals rather than tracked as it happens: a `cd` is
+    /// invisible from out here, and polling one symlink per tab at save time
+    /// costs nothing.
+    fn capture_cwds(&mut self, cx: &App) -> bool {
+        let live: HashMap<&String, PathBuf> = self
+            .terminals
+            .iter()
+            .filter_map(|(id, view)| Some((id, view.read(cx).terminal.read(cx).cwd()?)))
+            .collect();
+        let mut moved = false;
+        for project in &mut self.state.projects {
+            for agent in &mut project.agents {
+                for tab in &mut agent.terminals {
+                    // A dead tab keeps its last known directory: nothing can
+                    // be read from a process that has exited, and where it was
+                    // is still the best place to restart it.
+                    let Some(cwd) = live.get(&tab.id) else {
+                        continue;
+                    };
+                    if tab.cwd.as_ref() != Some(cwd) {
+                        tab.cwd = Some(cwd.clone());
+                        moved = true;
+                    }
+                }
+            }
+        }
+        moved
+    }
+
     fn persist(&mut self, cx: &mut Context<Self>) {
+        self.capture_cwds(cx);
         match self.state_file.save(&self.state) {
             Ok(()) => {}
             // Somebody else wrote the state file. Nothing was lost — this
@@ -1504,6 +1553,7 @@ impl Workspace {
             record.terminals.push(TerminalTabRecord {
                 id: tab_id.clone(),
                 name: name.clone(),
+                cwd: None,
             });
         }
         self.active_tabs.insert(agent_id.clone(), tab_id.clone());
@@ -3919,10 +3969,12 @@ mod tests {
                 TerminalTabRecord {
                     id: "t1".to_string(),
                     name: "shell".to_string(),
+                    cwd: None,
                 },
                 TerminalTabRecord {
                     id: "t2".to_string(),
                     name: "logs".to_string(),
+                    cwd: None,
                 },
             ]));
             this.state.projects.push(project);

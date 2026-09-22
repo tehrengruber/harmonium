@@ -428,14 +428,6 @@ impl Terminal {
         self.save_history_on_drop = false;
     }
 
-    /// Write the scrollback to disk right now and never again on drop, so a
-    /// replacement terminal spawned immediately after reads the current
-    /// contents rather than a stale file.
-    pub fn save_history_now(&mut self) {
-        self.save_history();
-        self.forget_history();
-    }
-
     /// Skip the history write on drop and delete any saved file — used when
     /// the tab is removed for good rather than the app shutting down.
     pub fn discard_history(&mut self) {

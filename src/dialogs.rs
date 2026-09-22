@@ -403,6 +403,122 @@ impl Render for NewAgentDialog {
 
 // ---- Terminal search ----
 
+pub enum AgentEvent {
+    Save,
+    Cancel,
+}
+
+/// Editing one agent: what it is called, and the command line it was spawned
+/// with.
+///
+/// The command is a *snapshot*, taken from the preset when the agent was
+/// created, so editing a preset never reaches an agent already running from
+/// it. That is the point — but it also means a command that turns out to be
+/// wrong has, until now, been unreachable without hand-editing state.json.
+pub struct AgentDialog {
+    name: Entity<InputState>,
+    command: Entity<InputState>,
+    focus_handle: FocusHandle,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<AgentEvent> for AgentDialog {}
+
+impl AgentDialog {
+    /// Empty; the caller fills it with [`Self::set_values`].
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut subscriptions = Vec::new();
+        let field = |placeholder: &'static str, subs: &mut Vec<Subscription>,
+                     window: &mut Window, cx: &mut Context<Self>| {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+            subs.push(cx.subscribe(&input, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    cx.emit(AgentEvent::Save);
+                }
+            }));
+            input
+        };
+        Self {
+            name: field("Agent name", &mut subscriptions, window, cx),
+            command: field(
+                "Command (task, --continue or planner flags appended)",
+                &mut subscriptions,
+                window,
+                cx,
+            ),
+            focus_handle: cx.focus_handle(),
+            _subscriptions: subscriptions,
+        }
+    }
+
+    pub fn first_focus(&self, cx: &App) -> FocusHandle {
+        self.name.focus_handle(cx)
+    }
+
+    /// Put values into the fields — the counterpart of [`Self::values`].
+    pub fn set_values(
+        &mut self,
+        name: &str,
+        command: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for (input, value) in [(&self.name, name), (&self.command, command)] {
+            input.update(cx, |state, cx| {
+                state.set_value(value.to_string(), window, cx)
+            });
+        }
+    }
+
+    /// What the fields hold. An empty name keeps the one the agent had: a row
+    /// with no label is unclickable, and the agent still has to be findable.
+    pub fn values(&self, cx: &App) -> (String, String) {
+        (
+            self.name.read(cx).value().trim().to_string(),
+            self.command.read(cx).value().trim().to_string(),
+        )
+    }
+}
+
+impl Render for AgentDialog {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let row = |label: &'static str, input: &Entity<InputState>| {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(setting_label(label))
+                .child(div().flex_1().min_w_0().child(ui::field(input)))
+        };
+        dialog_frame(window)
+            .track_focus(&self.focus_handle)
+            .child(div().text_color(theme::fg()).child("Edit agent"))
+            .child(
+                dialog_body("agent-body")
+                    .child(row("Name", &self.name))
+                    .child(row("Command", &self.command))
+                    .child(
+                        div()
+                            .pl_24()
+                            .text_color(theme::fg_dim())
+                            .text_xs()
+                            .child(
+                                "The command takes effect the next time this \
+                                 agent's session starts.",
+                            ),
+                    ),
+            )
+            .child(dialog_buttons(
+                "Save",
+                cx,
+                |_, _, cx| cx.emit(AgentEvent::Cancel),
+                |_, _, cx| cx.emit(AgentEvent::Save),
+            ))
+    }
+}
+
+pub const AGENT_WIDTH: f32 = 35.;
+
 pub enum ConfirmEvent {
     Confirm,
     Cancel,

@@ -810,11 +810,11 @@ impl Workspace {
     /// so both grow together with the font-size setting and keep sharing the
     /// row's baseline — an icon needs no nudging to sit level, and a nudge is
     /// only ever right at the one size it was measured at.
-    fn row_icon(path: &'static str) -> gpui::Svg {
-        svg()
-            .path(path)
-            .size_3()
-            .text_color(theme::fg_dim())
+    /// The colour is the svg's own: gpui paints one from its computed text
+    /// colour and inherits nothing from the element around it, so an icon
+    /// tinted by its container comes out invisible.
+    fn row_icon(path: &'static str, color: Hsla) -> gpui::Svg {
+        svg().path(path).size_3().text_color(color)
     }
 
     /// The name a sidebar row carries: one line, taking whatever width the
@@ -2309,16 +2309,20 @@ impl Workspace {
                     let id = agent.id.clone();
                     let dbl_id = agent.id.clone();
                     let is_selected = self.selected.as_ref() == Some(&agent.id);
+                    // An agent with no terminal has not been restored yet,
+                    // which is not the same as one whose session died: the
+                    // first is normal and silent, the second is the case worth
+                    // offering a way out of.
+                    let exited = self
+                        .terminals
+                        .get(&agent.id)
+                        .is_some_and(|view| view.read(cx).terminal.read(cx).exited);
                     let dot_color = match self.terminals.get(&agent.id) {
-                        Some(view) => {
-                            if view.read(cx).terminal.read(cx).exited {
-                                theme::error()
-                            } else {
-                                theme::ok()
-                            }
-                        }
+                        Some(_) if exited => theme::error(),
+                        Some(_) => theme::ok(),
                         None => theme::fg_dim(),
                     };
+                    let resume_id = agent.id.clone();
                     let remove_id = agent.id.clone();
                     let remove_name = agent.name.clone();
                     let edit_id = agent.id.clone();
@@ -2446,12 +2450,28 @@ impl Workspace {
                             // second line, which doubled the row height for
                             // information the agent name already implies.
                             .child(Self::row_label(agent.name.clone(), theme::fg()))
+                            // Not behind a hover, unlike the actions below it:
+                            // a session that died is the one thing about a row
+                            // you would want to act on without going looking,
+                            // and the red dot beside it is easy to miss.
+                            .when(exited, |row| {
+                                row.child(Self::row_action(
+                                    ("resume-agent-row", project_index * 1000 + agent_index),
+                                    theme::accent(),
+                                    theme::accent(),
+                                    Self::row_icon("icons/rotate.svg", theme::accent()),
+                                    move |this, _window, cx| {
+                                        this.resume_agent(resume_id.clone(), cx)
+                                    },
+                                    cx,
+                                ))
+                            })
                             .when(is_hovered, |row| {
                                 row.child(Self::row_action(
                                     ("edit-agent", project_index * 1000 + agent_index),
                                     theme::fg_dim(),
                                     theme::accent(),
-                                    Self::row_icon("icons/pencil.svg"),
+                                    Self::row_icon("icons/pencil.svg", theme::fg_dim()),
                                     move |this, window, cx| {
                                         this.start_inline_edit(edit_id.clone(), window, cx)
                                     },
@@ -3092,6 +3112,19 @@ impl Workspace {
             .into_any_element()
     }
 
+    fn resume_button(id: AgentId, cx: &Context<Self>) -> Stateful<Div> {
+        ui::control("resume-agent")
+            .px_3()
+            .bg(theme::selected_bg())
+            .border_color(theme::border())
+            .text_color(theme::accent())
+            .hover(|s| s.bg(theme::hover_bg()))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.resume_agent(id.clone(), cx);
+            }))
+            .child("Resume session")
+    }
+
     fn render_main_pane(&self, cx: &Context<Self>) -> impl IntoElement {
         let selected = self
             .selected
@@ -3166,18 +3199,7 @@ impl Workspace {
                                     .text_color(theme::fg_dim())
                                     .child("No live session for this agent."),
                             )
-                            .child(
-                                ui::control("resume-agent")
-                                    .px_3()
-                                    .bg(theme::selected_bg())
-                                    .border_color(theme::border())
-                                    .text_color(theme::accent())
-                                    .hover(|s| s.bg(theme::hover_bg()))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.resume_agent(resume_id.clone(), cx);
-                                    }))
-                                    .child("Resume session (claude --continue)"),
-                            ),
+                            .child(Self::resume_button(resume_id.clone(), cx)),
                     );
                 }
             }

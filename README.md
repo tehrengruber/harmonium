@@ -180,12 +180,19 @@ Details worth knowing:
 
 ### Preset environment
 
-A preset has an **Env** field: shell-style `KEY=value` words, quoted like a
-command line so a value may contain spaces.
+A preset has an **Env** list, edited one variable to a line: a name, and a
+value that wraps rather than scrolling sideways. `+` adds a variable below the
+one you pressed it on, `×` removes one after asking.
 
 ```
-CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1 CLAUDE_CONFIG_DIR="$HARMONIUM_TASK_WORKDIR/.claude"
+CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN   1
+CLAUDE_CONFIG_DIR                      $HARMONIUM_TASK_WORKDIR/.claude
 ```
+
+In `state.json` it is still one string of shell-style `KEY=value` words, so a
+hand-edited file keeps working; a value is quoted there only when it would
+otherwise come back as several words. Whitespace around a value is dropped —
+the stored form could never carry it unquoted anyway.
 
 Those variables reach **every** process harmonium starts for an agent spawned
 from that preset — the agent session, each resume, and the agent's shell tabs.

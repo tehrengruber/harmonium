@@ -400,8 +400,15 @@ pub fn split_command(input: &str) -> Vec<String> {
                 had_quotes = true;
             }
             '\\' if !in_single => {
-                if let Some(next) = chars.next() {
-                    current.push(next);
+                match chars.next() {
+                    // A backslash at the end of a line continues it, as in a
+                    // shell: both characters disappear and the command carries
+                    // on. Only reachable now that a command can be written
+                    // over several lines — before this it produced an argument
+                    // consisting of a newline.
+                    Some('\n') => {}
+                    Some(next) => current.push(next),
+                    None => {}
                 }
             }
             c if c.is_whitespace() && !in_single && !in_double => {
@@ -559,6 +566,30 @@ pub fn resolve_workspace(repo: &Path, plan: &TaskPlan, task: &str) -> Result<Wor
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A command is edited in a field that grows to several lines, so it
+    /// arrives here with newlines in it — both as plain separators and as
+    /// shell-style continuations.
+    #[test]
+    fn a_command_written_over_several_lines_splits_the_same() {
+        let one_line = split_command("claude-isol -v /r:/r -- --continue");
+
+        // Newlines are whitespace, like any other separator.
+        assert_eq!(split_command("claude-isol -v /r:/r\n  -- --continue"), one_line);
+
+        // And a trailing backslash continues the line rather than becoming an
+        // argument of its own.
+        assert_eq!(
+            split_command("claude-isol -v /r:/r \\\n  -- --continue"),
+            one_line
+        );
+
+        // A backslash still escapes anything else, including a space.
+        assert_eq!(
+            split_command("cmd a\\ b"),
+            vec!["cmd".to_string(), "a b".to_string()]
+        );
+    }
 
     #[test]
     fn parses_plain_json() {

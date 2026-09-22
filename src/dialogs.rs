@@ -31,6 +31,11 @@ use crate::ui;
 /// long description pushes the Spawn button off the bottom of the window.
 const MAX_TASK_ROWS: usize = 12;
 
+/// How tall an agent's command field grows before it scrolls. A wrapper, its
+/// mounts and the agent behind it is already several lines written out; fewer
+/// rows than this and the thing being edited is never all on screen at once.
+const MAX_COMMAND_ROWS: usize = 8;
+
 /// How much of a preset name a chip shows before eliding the rest.
 const CHIP_LABEL_CHARS: usize = 40;
 
@@ -428,20 +433,34 @@ impl AgentDialog {
     /// Empty; the caller fills it with [`Self::set_values`].
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut subscriptions = Vec::new();
-        let field = |placeholder: &'static str, subs: &mut Vec<Subscription>,
+        let field = |placeholder: &'static str, rows: Option<usize>,
+                     subs: &mut Vec<Subscription>,
                      window: &mut Window, cx: &mut Context<Self>| {
-            let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
-            subs.push(cx.subscribe(&input, |_, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    cx.emit(AgentEvent::Save);
+            let input = cx.new(|cx| {
+                let state = InputState::new(window, cx).placeholder(placeholder);
+                match rows {
+                    Some(rows) => state.multi_line(true).auto_grow(1, rows),
+                    None => state,
+                }
+            });
+            // A one-line field submits on enter. A multi-line one cannot:
+            // enter is how you add a line, so only the secondary chord
+            // (ctrl-enter) saves — the same split the spawn dialog makes.
+            let multiline = rows.is_some();
+            subs.push(cx.subscribe(&input, move |_, _, event: &InputEvent, cx| {
+                if let InputEvent::PressEnter { secondary } = event {
+                    if *secondary || !multiline {
+                        cx.emit(AgentEvent::Save);
+                    }
                 }
             }));
             input
         };
         Self {
-            name: field("Agent name", &mut subscriptions, window, cx),
+            name: field("Agent name", None, &mut subscriptions, window, cx),
             command: field(
-                "Command (task, --continue or planner flags appended)",
+                "Command — the task, --continue or the planner's flags are appended",
+                Some(MAX_COMMAND_ROWS),
                 &mut subscriptions,
                 window,
                 cx,
@@ -482,12 +501,15 @@ impl AgentDialog {
 
 impl Render for AgentDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let row = |label: &'static str, input: &Entity<InputState>| {
+        let row = |label: &'static str, input: &Entity<InputState>, top: bool| {
             div()
                 .flex()
-                .items_center()
+                // A label beside a field that is one line tall centres; beside
+                // one that grows to eight it has to sit at the top, or it
+                // drifts down the side of the box as the command gets longer.
+                .items_start()
                 .gap_2()
-                .child(setting_label(label))
+                .child(setting_label(label).when(!top, |label| label.pt_0p5()))
                 .child(div().flex_1().min_w_0().child(ui::field(input)))
         };
         dialog_frame(window)
@@ -495,16 +517,16 @@ impl Render for AgentDialog {
             .child(div().text_color(theme::fg()).child("Edit agent"))
             .child(
                 dialog_body("agent-body")
-                    .child(row("Name", &self.name))
-                    .child(row("Command", &self.command))
+                    .child(row("Name", &self.name, false))
+                    .child(row("Command", &self.command, true))
                     .child(
                         div()
                             .pl_24()
                             .text_color(theme::fg_dim())
                             .text_xs()
                             .child(
-                                "The command takes effect the next time this \
-                                 agent's session starts.",
+                                "Ctrl-enter saves. The command takes effect the \
+                                 next time this agent's session starts.",
                             ),
                     ),
             )

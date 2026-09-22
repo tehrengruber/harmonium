@@ -107,6 +107,61 @@ fn default_true() -> bool {
     true
 }
 
+/// A `KEY=value` word split into its two halves, as written in a preset's
+/// Env field and at the front of a command. Only names that look like
+/// environment variables qualify, so a program path containing `=` is not
+/// mistaken for one.
+pub fn split_assignment(word: &str) -> Option<(String, String)> {
+    let (name, value) = word.split_once('=')?;
+    is_var_name(name).then(|| (name.to_string(), value.to_string()))
+}
+
+pub fn is_var_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// A preset's Env field split into the assignments it is made of, for
+/// editing them one at a time. The stored form is shell words, so a value
+/// with spaces is quoted there and comes back bare here.
+///
+/// A word that is not an assignment is dropped. Nothing is lost that was not
+/// already being lost: such a word is skipped when the preset is spawned too
+/// (with a line in the log), so it has never been part of the environment.
+pub fn split_env(text: &str) -> Vec<(String, String)> {
+    crate::planner::split_command(text)
+        .iter()
+        .filter_map(|word| split_assignment(word))
+        .collect()
+}
+
+/// The inverse of [`split_env`]: the assignments written back as the one
+/// string the record holds. Nameless entries are dropped — a value with
+/// nothing to call it is not an assignment.
+///
+/// A value is quoted only when it would otherwise come back as several
+/// words, so the common case reads in `state.json` exactly as it was typed
+/// and an unrelated edit does not churn the file.
+pub fn join_env(vars: &[(String, String)]) -> String {
+    vars.iter()
+        .filter(|(name, _)| !name.trim().is_empty())
+        .map(|(name, value)| {
+            let word = format!("{}={value}", name.trim());
+            if value.chars().any(char::is_whitespace) || value.contains(['\'', '"']) {
+                shlex::try_quote(&word)
+                    .map(|quoted| quoted.into_owned())
+                    .unwrap_or(word)
+            } else {
+                word
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// What a project at `path` is called before anyone renames it: the
 /// directory it lives in. Also the fallback wherever a project's name is
 /// wanted but only its path is in hand.
@@ -1574,6 +1629,49 @@ mod tests {
         let resolved = presets[1].resolved(&presets);
         assert_eq!(resolved.command, "wrapper -v /repo --");
         assert!(!resolved.template);
+    }
+
+    /// The env field is edited as pairs and stored as one string, so the two
+    /// conversions have to be each other's inverse — a value that survives
+    /// being split must survive being written back and split again, or
+    /// opening settings and pressing Save would quietly rewrite it.
+    #[test]
+    fn splitting_an_env_field_and_joining_it_back_is_a_round_trip() {
+        let vars = vec![
+            ("MODE".to_string(), "sandbox".to_string()),
+            // The ones that need quoting on the way out, and the ones that
+            // must *not* be expanded or unescaped on the way through.
+            ("GREETING".to_string(), "hello there".to_string()),
+            ("WORKDIR".to_string(), "$HARMONIUM_TASK_WORKDIR".to_string()),
+            ("EMPTY".to_string(), String::new()),
+            ("CMD".to_string(), "sh -c 'echo hi'".to_string()),
+        ];
+        assert_eq!(split_env(&join_env(&vars)), vars);
+
+        // Spelled out, because the stored form is what a hand-edited
+        // state.json and every diff of one shows: a value that does not need
+        // quoting does not get any.
+        assert_eq!(
+            join_env(&vars),
+            "MODE=sandbox 'GREETING=hello there' WORKDIR=$HARMONIUM_TASK_WORKDIR EMPTY= \
+             \"CMD=sh -c 'echo hi'\""
+        );
+    }
+
+    #[test]
+    fn an_env_field_drops_what_was_never_an_assignment() {
+        // A nameless value and a bare word are not assignments and are
+        // skipped when the preset spawns too, so neither survives a visit to
+        // the settings panel. A name that merely looks odd is kept.
+        assert_eq!(
+            split_env("A=1 stray =2 2B=x _C.D=y B_2=ok"),
+            vec![
+                ("A".to_string(), "1".to_string()),
+                ("B_2".to_string(), "ok".to_string()),
+            ]
+        );
+        // Nor is a pair with nothing to call it written out.
+        assert_eq!(join_env(&[(String::new(), "orphan".to_string())]), "");
     }
 
     /// A preset that extends nothing comes out exactly as written — the

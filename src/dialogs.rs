@@ -13,7 +13,8 @@ use std::path::PathBuf;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, px, App, AppContext as _, Context, Div, ElementId, Entity, EventEmitter, FocusHandle,
+    div, px, relative, App, AppContext as _, Context, Div, ElementId, Entity, EventEmitter,
+    FocusHandle,
     Focusable as _, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render,
     SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
 };
@@ -24,6 +25,7 @@ use gpui_component::input::{InputEvent, InputState};
 use gpui_component::WindowExt as _;
 
 use crate::planner;
+use crate::state;
 use crate::state::{PresetRecord, SettingsRecord, WorkspaceMode};
 use crate::theme;
 use crate::ui;
@@ -41,6 +43,15 @@ const MIN_GROWTH_ROWS: usize = 2;
 /// preset row is one of many stacked in a scrolling list: a field free to
 /// take the whole window would push every other preset out of view.
 const MAX_PRESET_COMMAND_ROWS: usize = 6;
+
+/// Rows a preset's environment *value* grows to. Shorter than a command's:
+/// values are mostly a path or a word, and the few that are longer are worth
+/// seeing wrapped rather than worth pushing the variables under them down.
+const MAX_ENV_VALUE_ROWS: usize = 3;
+
+/// How much of an environment row the name takes, leaving the rest to the
+/// value. A share rather than a width, so it holds at every font size.
+const ENV_NAME_SHARE: f32 = 0.3;
 
 /// Everything the agent dialog draws that is not the command field: the
 /// title, the name row, the hint under the command, the buttons and the gaps
@@ -76,6 +87,27 @@ fn setting_label(text: impl Into<SharedString>) -> Div {
         .text_color(theme::fg_dim())
         .text_xs()
         .child(text.into())
+}
+
+/// A small square control at the end of a row: the ones that add and remove
+/// a line. `danger` colours the hover for a control that destroys something,
+/// which is the difference between removing a variable and adding one.
+fn row_button(id: impl Into<ElementId>, glyph: &'static str, danger: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px_1()
+        .flex_none()
+        .rounded(theme::CORNER_RADIUS)
+        .text_color(theme::fg_dim())
+        .cursor_pointer()
+        .hover(move |s| {
+            s.bg(theme::selected_bg()).text_color(if danger {
+                theme::error()
+            } else {
+                theme::fg()
+            })
+        })
+        .child(glyph)
 }
 
 /// One selector chip, styled the same in every dialog. Drawn on the shared
@@ -867,10 +899,19 @@ impl SelectItem for ParentOption {
 
 type ParentSelect = SelectState<SearchableVec<ParentOption>>;
 
+/// One environment variable of a preset, edited as the two halves it is
+/// rather than as the `NAME=value` word it is stored as.
+struct EnvInputs {
+    name: Entity<InputState>,
+    value: Entity<InputState>,
+}
+
 struct PresetInputs {
     name: Entity<InputState>,
     command: Entity<InputState>,
-    env: Entity<InputState>,
+    /// In the order they are written out, which is the order they are
+    /// evaluated in: a later one may refer to an earlier one.
+    env: Vec<EnvInputs>,
     /// Row of the preset this one extends, held as an index rather than a
     /// name so renaming the parent in this same visit still points at it.
     /// The dropdown below shows it; this stays the source of truth, because
@@ -1021,6 +1062,29 @@ impl SettingsDialog {
         input
     }
 
+    /// The pair of fields for one environment variable. The value is a box
+    /// that wraps, for the ones that are a long path or a whole nested
+    /// command; the name is a word and stays a single line.
+    fn make_env_inputs(
+        name: &str,
+        value: &str,
+        subscriptions: &mut Vec<Subscription>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> EnvInputs {
+        EnvInputs {
+            name: Self::make_input("NAME", name, None, subscriptions, window, cx),
+            value: Self::make_input(
+                "value",
+                value,
+                Some(MAX_ENV_VALUE_ROWS),
+                subscriptions,
+                window,
+                cx,
+            ),
+        }
+    }
+
     fn make_preset_inputs(
         preset: &PresetRecord,
         subscriptions: &mut Vec<Subscription>,
@@ -1075,14 +1139,12 @@ impl SettingsDialog {
         PresetInputs {
             name,
             command,
-            env: Self::make_input(
-                "KEY=value KEY2=value2",
-                &preset.env,
-                None,
-                subscriptions,
-                window,
-                cx,
-            ),
+            env: state::split_env(&preset.env)
+                .iter()
+                .map(|(name, value)| {
+                    Self::make_env_inputs(name, value, subscriptions, window, cx)
+                })
+                .collect(),
             parent_row: None,
             parent,
             template: preset.template,
@@ -1180,7 +1242,17 @@ impl SettingsDialog {
                 name,
                 command: text(&inputs.command),
                 resume_command: None,
-                env: text(&inputs.env),
+                // Trimmed and joined back into the one string the record
+                // holds. Whitespace around a value is dropped: the stored
+                // form is shell words, which could never carry it unquoted,
+                // and in a settings field it is a typo rather than a value.
+                env: state::join_env(
+                    &inputs
+                        .env
+                        .iter()
+                        .map(|env| (text(&env.name), text(&env.value)))
+                        .collect::<Vec<_>>(),
+                ),
                 template: inputs.template,
                 // A parent whose row was left empty is dropped rather than
                 // kept dangling: there is no preset by that name to extend.
@@ -1292,6 +1364,130 @@ impl SettingsDialog {
             .child(setting_label("Theme"))
             .child(theme_chip("Light", theme::ThemeMode::Light, cx))
             .child(theme_chip("Dark", theme::ThemeMode::Dark, cx))
+    }
+
+    /// The preset's environment, one variable to a line: its name, its value
+    /// in a box that wraps, and the two controls that grow and shrink the
+    /// list. Stored as one `NAME=value ...` string still; split into fields
+    /// here because that is what is being edited — a name and a value — and
+    /// getting the quoting of a value with spaces right by hand is not.
+    fn render_env_rows(&self, row: usize, cx: &Context<Self>) -> gpui::AnyElement {
+        let env = &self.preset_inputs[row].env;
+        let add = |slot: usize, cx: &Context<Self>| {
+            row_button(("env-add", row * 1000 + slot), "+", false)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.add_env_row(row, slot, window, cx)
+                }))
+        };
+        let mut list = div().flex().flex_col().gap_1();
+        if env.is_empty() {
+            // Nothing to label yet, but there has to be a way to start.
+            return list
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(setting_label("Env"))
+                        .child(add(0, cx)),
+                )
+                .into_any_element();
+        }
+        for (slot, var) in env.iter().enumerate() {
+            list = list.child(
+                div()
+                    .flex()
+                    // The value grows downwards, so everything beside it sits
+                    // at the top rather than drifting down as it gets longer.
+                    .items_start()
+                    .gap_2()
+                    // Only the first line is labelled. A column of "Env"
+                    // would read as several fields rather than one list.
+                    .child(setting_label(if slot == 0 { "Env" } else { "" }).pt_0p5())
+                    .child(
+                        div()
+                            .w(relative(ENV_NAME_SHARE))
+                            .flex_none()
+                            .child(ui::field(&var.name)),
+                    )
+                    .child(div().flex_1().min_w_0().child(ui::field(&var.value)))
+                    // Adds below this one, so a list is built top to bottom.
+                    .child(add(slot + 1, cx))
+                    .child(
+                        row_button(("env-remove", row * 1000 + slot), "×", true)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.remove_env_row(row, slot, window, cx)
+                            })),
+                    ),
+            );
+        }
+        list.into_any_element()
+    }
+
+    /// Add an empty variable at `slot`, and put the cursor in it — the point
+    /// of pressing this is to type a name.
+    fn add_env_row(&mut self, row: usize, slot: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(inputs) = self.preset_inputs.get(row) else {
+            return;
+        };
+        let slot = slot.min(inputs.env.len());
+        let mut subscriptions = Vec::new();
+        let var = Self::make_env_inputs("", "", &mut subscriptions, window, cx);
+        window.focus(&var.name.focus_handle(cx));
+        self.preset_inputs[row].env.insert(slot, var);
+        self.subscriptions.extend(subscriptions);
+        cx.notify();
+    }
+
+    /// Ask, then drop the variable. Asked because there is no undo in this
+    /// panel and the value may be the only copy of a long path; stacked on
+    /// top of the settings dialog, which stays open underneath with
+    /// everything else that has been typed into it.
+    fn remove_env_row(
+        &mut self,
+        row: usize,
+        slot: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(var) = self
+            .preset_inputs
+            .get(row)
+            .and_then(|inputs| inputs.env.get(slot))
+        else {
+            return;
+        };
+        let name = var.name.read(cx).value().trim().to_string();
+        let question = if name.is_empty() {
+            "Remove this variable?".to_string()
+        } else {
+            format!("Remove “{name}”?")
+        };
+        confirm(
+            question,
+            Some("It is gone from the preset once settings are saved.".into()),
+            "Remove",
+            move |this: &mut Self, confirmed, _window, cx| {
+                if confirmed {
+                    this.drop_env_row(row, slot, cx);
+                }
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Drop the variable, once it has been agreed to. Bounds-checked rather
+    /// than trusted: the row this was asked about is the only thing that has
+    /// been on screen since, but an index outliving what it points at is how
+    /// lists go wrong.
+    fn drop_env_row(&mut self, row: usize, slot: usize, cx: &mut Context<Self>) {
+        if let Some(inputs) = self.preset_inputs.get_mut(row) {
+            if slot < inputs.env.len() {
+                inputs.env.remove(slot);
+            }
+        }
+        cx.notify();
     }
 
     /// Picks which preset row `row` extends, and whether it is a template.
@@ -1408,19 +1604,11 @@ impl Render for SettingsDialog {
                             .child(label("Name"))
                             .child(div().flex_1().min_w_0().child(ui::field(&inputs.name)))
                             .child(
-                                div()
-                                    .id(("preset-remove", index))
-                                    .px_1()
-                                    .rounded(theme::CORNER_RADIUS)
-                                    .text_color(theme::fg_dim())
-                                    .cursor_pointer()
-                                    .hover(|s| {
-                                        s.bg(theme::selected_bg()).text_color(theme::error())
-                                    })
-                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                row_button(("preset-remove", index), "×", true).on_click(
+                                    cx.listener(move |this, _, window, cx| {
                                         this.remove_preset_row(index, window, cx);
-                                    }))
-                                    .child("×"),
+                                    }),
+                                ),
                             ),
                     )
                     .child(
@@ -1439,14 +1627,7 @@ impl Render for SettingsDialog {
                             .child(label("Command").pt_0p5())
                             .child(div().flex_1().min_w_0().child(ui::field(&inputs.command))),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(label("Env"))
-                            .child(div().flex_1().min_w_0().child(ui::field(&inputs.env))),
-                    )
+                    .child(self.render_env_rows(index, cx))
                     .child(self.render_preset_parent_row(index, cx)),
             );
         }
@@ -1525,6 +1706,103 @@ impl Render for SettingsDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::SettingsRecord;
+
+    /// A settings dialog over one preset with `env`, in a window shaped like
+    /// the real one: gpui-component's `Root` owns "a dialog is open", so the
+    /// confirmation raised from inside this one has somewhere to go.
+    fn settings_over<'a>(
+        cx: &'a mut gpui::TestAppContext,
+        env: &'static str,
+    ) -> (Entity<SettingsDialog>, &'a mut gpui::VisualTestContext) {
+        cx.update(gpui_component::init);
+        let settings = SettingsRecord {
+            presets: vec![PresetRecord {
+                name: "preset".into(),
+                command: "claude".into(),
+                resume_command: None,
+                env: env.into(),
+                parent: None,
+                template: false,
+            }],
+            ..SettingsRecord::default()
+        };
+        let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let keep = holder.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let dialog = cx.new(|cx| SettingsDialog::new(&settings, window, cx));
+            *keep.borrow_mut() = Some(dialog.clone());
+            gpui_component::Root::new(gpui::AnyView::from(dialog), window, cx)
+        });
+        let dialog = holder.borrow().clone().expect("the dialog was built");
+        (dialog, cx)
+    }
+
+    /// What is on screen is the variables, not the string they are stored
+    /// as: two rows, and the quoting of a value with spaces undone.
+    #[gpui::test]
+    fn a_presets_environment_opens_as_one_row_per_variable(cx: &mut gpui::TestAppContext) {
+        let (dialog, cx) = settings_over(cx, "MODE=sandbox 'GREETING=hello there'");
+        dialog.update(cx, |dialog, cx| {
+            let env = &dialog.preset_inputs[0].env;
+            assert_eq!(env.len(), 2, "one row per variable");
+            assert_eq!(env[1].name.read(cx).value(), "GREETING");
+            assert_eq!(
+                env[1].value.read(cx).value(),
+                "hello there",
+                "the quotes belong to the stored form, not to the value"
+            );
+        });
+    }
+
+    /// Added below the one whose button was pressed, so a list is built top
+    /// to bottom — and an empty row is not yet a variable, so saving before
+    /// it is filled in writes out what was there before.
+    #[gpui::test]
+    fn adding_a_variable_puts_it_below_and_saves_nothing_until_named(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (dialog, cx) = settings_over(cx, "A=1 B=2");
+        cx.update(|window, cx| {
+            dialog.update(cx, |dialog, cx| dialog.add_env_row(0, 1, window, cx))
+        });
+        dialog.update(cx, |dialog, cx| {
+            let env = &dialog.preset_inputs[0].env;
+            assert_eq!(env.len(), 3);
+            assert_eq!(env[0].name.read(cx).value(), "A");
+            assert_eq!(env[1].name.read(cx).value(), "", "the new row is in the middle");
+            assert_eq!(env[2].name.read(cx).value(), "B");
+        });
+        let values = dialog.read_with(cx, |dialog, cx| dialog.values(cx));
+        assert_eq!(values.presets[0].env, "A=1 B=2");
+    }
+
+    /// Nothing is dropped on the press alone: the question goes up and the
+    /// list is untouched until it is answered.
+    #[gpui::test]
+    fn removing_a_variable_asks_before_it_drops_anything(cx: &mut gpui::TestAppContext) {
+        let (dialog, cx) = settings_over(cx, "A=1 B=2");
+        cx.update(|window, cx| {
+            dialog.update(cx, |dialog, cx| dialog.remove_env_row(0, 0, window, cx))
+        });
+        cx.run_until_parked();
+
+        assert!(
+            cx.update(|window, cx| window.has_active_dialog(cx)),
+            "the variable was dropped without asking"
+        );
+        dialog.update(cx, |dialog, _| {
+            assert_eq!(dialog.preset_inputs[0].env.len(), 2, "nothing goes until it is agreed to");
+        });
+
+        // And the answer is what actually drops it.
+        dialog.update(cx, |dialog, cx| {
+            dialog.drop_env_row(0, 0, cx);
+            let env = &dialog.preset_inputs[0].env;
+            assert_eq!(env.len(), 1);
+            assert_eq!(env[0].name.read(cx).value(), "B");
+        });
+    }
 
     #[test]
     fn chip_labels_are_shortened_not_wide() {

@@ -27,7 +27,7 @@ use crate::log;
 use crate::planner;
 use crate::state::{
     AgentGroup, AgentId, AgentRecord, AppState, PendingAgentMove, PresetRecord, ProjectRecord,
-    SaveError, StateFile, TerminalTabRecord,
+    SaveError, StateFile, TerminalTabRecord, is_var_name, split_assignment,
 };
 use crate::state;
 use crate::terminal::view::TerminalView;
@@ -3520,22 +3520,6 @@ fn parse_env(text: &str, vars: &[(String, String)]) -> Vec<(String, String)> {
         }
     }
     parsed
-}
-
-/// Split a shell-style `KEY=value` word, as accepted at the front of a
-/// configured agent command. Only names that look like environment variables
-/// qualify, so a program path containing `=` isn't mistaken for one.
-fn split_assignment(word: &str) -> Option<(String, String)> {
-    let (name, value) = word.split_once('=')?;
-    is_var_name(name).then(|| (name.to_string(), value.to_string()))
-}
-
-fn is_var_name(name: &str) -> bool {
-    !name.is_empty()
-        && !name.starts_with(|c: char| c.is_ascii_digit())
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// Environment harmonium provides for one agent's processes: the agent

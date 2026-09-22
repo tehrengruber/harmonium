@@ -19,7 +19,6 @@ use gpui_component::WindowExt as _;
 
 use crate::dialogs::{
     AgentDialog, AgentEvent,
-    ConfirmDialog, ConfirmEvent,
     NewAgentDialog, NewAgentEvent, SearchDialog, SearchEvent, SettingsDialog, SettingsEvent,
     SettingsValues,
 };
@@ -1072,6 +1071,14 @@ impl Workspace {
     /// restores the focus it took when it opened.
     fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.close_dialog(cx);
+        self.focus_active_terminal(window, cx);
+    }
+
+    /// Put the keyboard back in the selected agent's terminal, where it was
+    /// before a dialog took it. Separate from closing one, because a dialog
+    /// answered on top of another must leave the keyboard to the panel it
+    /// uncovers instead.
+    fn focus_active_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.selected.clone() {
             if let Some(view) = self.active_terminal(&id) {
                 let handle = view.focus_handle(cx);
@@ -1431,25 +1438,22 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let dialog = cx.new(|cx| ConfirmDialog::new(question, detail, confirm_label, cx));
-        cx.subscribe_in(&dialog, window, move |this, _, event, window, cx| match event {
-            ConfirmEvent::Confirm => {
-                // Closed first: the action may open a dialog of its own, and
-                // may report a failure into the status line behind this one.
-                this.close_dialog(window, cx);
-                action(this, window, cx);
-            }
-            ConfirmEvent::Cancel => this.close_dialog(window, cx),
-        })
-        .detach();
-        let focus = dialog.read(cx).first_focus(cx);
-        self.present_dialog(
-            dialog,
-            dialogs::shell_width(dialogs::CONFIRM_WIDTH, window, cx),
+        dialogs::confirm(
+            question,
+            detail,
+            confirm_label,
+            move |this: &mut Self, confirmed, window, cx| {
+                // Nothing of ours is open underneath — the workspace asks
+                // these from the agent list, not from another panel — so the
+                // keyboard goes back to the terminal either way.
+                this.focus_active_terminal(window, cx);
+                if confirmed {
+                    action(this, window, cx);
+                }
+            },
             window,
             cx,
         );
-        window.focus(&focus);
     }
 
     fn open_search_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3383,28 +3387,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let view = view.into();
-        let max_width = crate::dialogs::full_width(window);
-        window.open_dialog(cx, move |dialog, window, _cx| {
-            dialog
-                .w(width)
-                // Never wider than the window; a long preset name used to
-                // push the buttons off the edge. `width` is already held to
-                // this, so it only catches a caller that asked for more.
-                .max_w(max_width)
-                // Nor taller than it: gpui-component's shell has no maximum
-                // height of its own, so without this the panel grows with its
-                // content until the buttons are off the bottom of the screen.
-                // Every dialog's frame already keeps itself under this cap
-                // (see `dialogs::dialog_frame`), which leaves this as the
-                // backstop — reached, the shell scrolls its own contents.
-                .max_h(crate::dialogs::max_shell_height(window))
-                .close_button(false)
-                .child(view.clone())
-        });
-        // The layer is drawn by our own render (see `Workspace::render`), so
-        // the workspace has to wake up for the dialog to appear.
-        cx.notify();
+        dialogs::present(view, width, window, cx);
     }
 }
 
@@ -3514,14 +3497,6 @@ fn replaying_scrollback(id: &str, spawn: Spawn) -> Spawn {
     }
 }
 
-/// Split a shell-style `KEY=value` word, as accepted at the front of a
-/// configured agent command. Only names that look like environment variables
-/// qualify, so a program path containing `=` isn't mistaken for one.
-fn split_assignment(word: &str) -> Option<(String, String)> {
-    let (name, value) = word.split_once('=')?;
-    is_var_name(name).then(|| (name.to_string(), value.to_string()))
-}
-
 /// Parse a preset's environment field — shell-style `KEY=value` words, quoted
 /// like a command line so a value may contain spaces. Values are expanded
 /// against `vars` and against everything assigned earlier in the same field,
@@ -3545,6 +3520,14 @@ fn parse_env(text: &str, vars: &[(String, String)]) -> Vec<(String, String)> {
         }
     }
     parsed
+}
+
+/// Split a shell-style `KEY=value` word, as accepted at the front of a
+/// configured agent command. Only names that look like environment variables
+/// qualify, so a program path containing `=` isn't mistaken for one.
+fn split_assignment(word: &str) -> Option<(String, String)> {
+    let (name, value) = word.split_once('=')?;
+    is_var_name(name).then(|| (name.to_string(), value.to_string()))
 }
 
 fn is_var_name(name: &str) -> bool {

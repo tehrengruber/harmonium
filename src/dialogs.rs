@@ -21,6 +21,7 @@ use gpui_component::checkbox::Checkbox;
 use gpui_component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 use gpui_component::Sizable as _;
 use gpui_component::input::{InputEvent, InputState};
+use gpui_component::WindowExt as _;
 
 use crate::planner;
 use crate::state::{PresetRecord, SettingsRecord, WorkspaceMode};
@@ -247,6 +248,70 @@ fn dialog_buttons<V: 'static>(
                 .on_click(cx.listener(move |this, _, window, cx| submit(this, window, cx)))
                 .child(submit_label),
         )
+}
+
+/// Hand a dialog to gpui-component's layer, which is the only owner of "a
+/// dialog is open". Dialogs stack: this one is pushed on top of whatever was
+/// already there, and closing it uncovers that again.
+pub fn present<V: 'static>(
+    view: impl Into<gpui::AnyView>,
+    width: Pixels,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) {
+    let view = view.into();
+    let max_width = full_width(window);
+    let max_height = max_shell_height(window);
+    window.open_dialog(cx, move |dialog, _window, _cx| {
+        dialog
+            .w(width)
+            // Never wider than the window; a long preset name used to push
+            // the buttons off the edge. `width` is already held to this, so
+            // it only catches a caller that asked for more.
+            .max_w(max_width)
+            // Nor taller than it: gpui-component's shell has no maximum
+            // height of its own, so without this the panel grows with its
+            // content until the buttons are off the bottom of the screen.
+            // Every dialog's frame already keeps itself under this cap (see
+            // `dialog_frame`), which leaves this as the backstop — reached,
+            // the shell scrolls its own contents.
+            .max_h(max_height)
+            .close_button(false)
+            .child(view.clone())
+    });
+    // The layer is drawn above the workspace (see `WindowRoot`), so whoever
+    // opened this has to wake up for it to appear.
+    cx.notify();
+}
+
+/// Put a yes/no in front of something that cannot be undone, and call
+/// `answered` with what was said once the question is off the screen.
+///
+/// Stacked, so the panel that asked is still open underneath and gets the
+/// keyboard back — which is what lets the settings dialog ask one of these
+/// without losing everything typed into it. Escape dismisses it through the
+/// layer without an answer, which is the same as saying no.
+pub fn confirm<V: 'static>(
+    question: impl Into<SharedString>,
+    detail: Option<SharedString>,
+    confirm_label: &'static str,
+    answered: impl Fn(&mut V, bool, &mut Window, &mut Context<V>) + 'static,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) {
+    let dialog = cx.new(|cx| ConfirmDialog::new(question, detail, confirm_label, cx));
+    cx.subscribe_in(&dialog, window, move |this, _, event, window, cx| {
+        // Popped before the answer is acted on: the action may open a dialog
+        // of its own, and may report a failure into the status line behind
+        // this one.
+        window.close_dialog(cx);
+        answered(this, matches!(event, ConfirmEvent::Confirm), window, cx);
+    })
+    .detach();
+    let focus = dialog.read(cx).first_focus(cx);
+    let width = shell_width(CONFIRM_WIDTH, window, cx);
+    present(dialog, width, window, cx);
+    window.focus(&focus);
 }
 
 // ---- New agent ----

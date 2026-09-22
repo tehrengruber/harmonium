@@ -396,16 +396,22 @@ impl Terminal {
         // Cleared up front: a write that fails has still had its shot at this
         // output, and retrying it every interval would only repeat the error.
         self.unsaved_output = false;
-        self.write_history_to(state::terminal_history_path(&self.id));
+        self.write_history_to(state::terminal_history_path(&self.id), "");
     }
 
     /// Write the scrollback out wherever asked, whatever this terminal's own
     /// persistence setting — an agent session being restarted hands its
     /// output to the one replacing it this way, and an agent terminal never
     /// saves on its own.
-    pub fn write_history_to(&self, path: PathBuf) {
+    ///
+    /// `trailer` is written after it, for whatever the next session should
+    /// find already on its screen: the restart rule, in the one case that
+    /// passes anything. Its presence alone is enough to write the file —
+    /// a restart is worth marking even if the screen it happened on was
+    /// empty.
+    pub fn write_history_to(&self, path: PathBuf, trailer: &str) {
         let history = self.capture_history();
-        if history.is_empty() {
+        if history.is_empty() && trailer.is_empty() {
             let _ = std::fs::remove_file(path);
             return;
         }
@@ -413,7 +419,10 @@ impl Terminal {
         // line: the shell redraws its prompt line on the first resize, which
         // would otherwise erase the last history line sharing it.
         let mut text = history.join("\n");
-        text.push('\n');
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(trailer);
         // Atomically, because this now runs while the session is live: a tab
         // interrupted mid-write would otherwise keep a torn file, and a torn
         // capture replays a half-finished escape sequence into the next shell.

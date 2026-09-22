@@ -77,8 +77,9 @@ pub fn clear() {
 
 /// Wall clock as `HH:MM:SS`. UTC, because turning epoch seconds into local
 /// time needs a timezone database and no dependency here is worth that for a
-/// debug panel.
-fn timestamp() -> String {
+/// debug panel. Shared with the restart rule drawn in a terminal, which says
+/// UTC on it for that reason.
+pub fn timestamp() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|since| since.as_secs())

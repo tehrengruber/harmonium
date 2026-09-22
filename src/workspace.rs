@@ -1759,7 +1759,8 @@ impl Workspace {
                 // but not what was on the screen, and everything that isn't
                 // conversation — the command that was run, a build it kicked
                 // off, whatever it printed on the way out — is only here.
-                terminal.write_history_to(state::terminal_history_path(&id));
+                let rule = restart_rule(terminal.size.cols());
+                terminal.write_history_to(state::terminal_history_path(&id), &rule);
                 terminal.forget_history();
                 terminal.shutdown();
             });
@@ -3435,6 +3436,36 @@ fn replayable_history(path: &Path) -> bool {
     true
 }
 
+/// A rule across the terminal marking where one session ended and the one
+/// replacing it begins, written into the hand-off after the scrollback.
+/// Without it the replayed output runs straight into the new session's and
+/// reads as one continuous run — which is exactly what it is not.
+///
+/// Drawn at the width of the terminal being replaced. The new one inherits
+/// that width, being the same tab in the same window, and a rule is the one
+/// thing that looks wrong at any other.
+///
+/// UTC, like the log panel and for the same reason: local time needs a
+/// timezone database. It says so, rather than leaving the reader to guess
+/// which clock a bare `14:03:22` is on.
+fn restart_rule(columns: usize) -> String {
+    let label = format!(" restarted {} UTC ", log::timestamp());
+    let width = columns.max(1);
+    let labelled = label.chars().count() + 4 <= width;
+    let rule = if labelled {
+        let fill = width - label.chars().count();
+        // Split left and right rather than centred by padding: a rule with
+        // its label pushed off-centre by a rounding is a rule that looks
+        // like a mistake.
+        format!("{}{label}{}", "─".repeat(fill / 2), "─".repeat(fill - fill / 2))
+    } else {
+        // Too narrow to say anything. The break is still worth drawing.
+        "─".repeat(width)
+    };
+    // Dim, and a blank line above: it is a seam in the output, not a heading.
+    format!("\n\x1b[2m{rule}\x1b[0m\n")
+}
+
 /// Print the scrollback saved for `id` into the new PTY before `spawn`'s
 /// program takes it over, so a restarted agent comes back with what was on
 /// its screen rather than an empty one. Left alone when there is nothing
@@ -4369,6 +4400,96 @@ mod tests {
             "the hand-off file was left behind at {} — the next start would \
              replay it again",
             path.display()
+        );
+    }
+
+    #[test]
+    fn the_restart_rule_fills_the_width_exactly() {
+        for columns in [1, 10, 24, 25, 40, 80, 200] {
+            let rule = restart_rule(columns);
+            let line = rule
+                .lines()
+                .find(|line| line.contains('─'))
+                .expect("the rule is one of the lines");
+            let drawn = line
+                .replace("\u{1b}[2m", "")
+                .replace("\u{1b}[0m", "")
+                .chars()
+                .count();
+            assert_eq!(
+                drawn, columns,
+                "a {columns}-column rule was drawn {drawn} wide — short of the \
+                 edge it reads as output, past it as a wrapped line"
+            );
+        }
+        // Wide enough to say what it is; too narrow and it is a plain break
+        // rather than a truncated word.
+        assert!(restart_rule(80).contains("restarted"));
+        assert!(!restart_rule(10).contains("restart"));
+    }
+
+    /// The rule marks the seam, so it has to be written *after* what the old
+    /// session printed — a marker above the output it follows would say the
+    /// restart happened before it did.
+    #[gpui::test]
+    fn the_hand_off_ends_with_the_restart_rule(cx: &mut gpui::TestAppContext) {
+        let id = "rule-agent";
+        let path = state::terminal_history_path(id);
+        std::fs::create_dir_all(path.parent().expect("a parent directory"))
+            .expect("the history directory");
+        let _ = std::fs::remove_file(&path);
+
+        let terminal = cx
+            .update(|cx| {
+                Terminal::create(
+                    id.to_string(),
+                    "/bin/sh".to_string(),
+                    vec![
+                        "-c".to_string(),
+                        "printf 'the old session\n'; sleep 30".to_string(),
+                    ],
+                    Vec::new(),
+                    std::env::temp_dir(),
+                    false,
+                    cx,
+                )
+            })
+            .expect("spawning a session to restart");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !cx
+            .update(|cx| terminal.read(cx).capture_history().join("\n"))
+            .contains("the old session")
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the session never printed anything to hand over"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let columns = cx.update(|cx| {
+            let terminal = terminal.read(cx);
+            terminal.write_history_to(path.clone(), &restart_rule(terminal.size.cols()));
+            terminal.shutdown();
+            terminal.size.cols()
+        });
+
+        let handed_over = std::fs::read_to_string(&path).expect("the hand-off file");
+        let _ = std::fs::remove_file(&path);
+        let output = handed_over
+            .find("the old session")
+            .expect("the old output is in the hand-off");
+        let rule = handed_over
+            .find('─')
+            .expect("the rule is in the hand-off");
+        assert!(
+            output < rule,
+            "the rule was written above the output it marks the end of: \
+             {handed_over:?}"
+        );
+        assert!(
+            handed_over.contains(&"─".repeat(3)),
+            "a {columns}-column terminal got no rule: {handed_over:?}"
         );
     }
 

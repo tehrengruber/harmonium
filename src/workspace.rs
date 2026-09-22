@@ -4393,6 +4393,70 @@ mod tests {
         );
     }
 
+    /// A preset's command is a one-line slot no longer: a long one wraps into
+    /// a box that grows with it, rather than scrolling sideways where half of
+    /// it is never visible at once. Measured as the dialog getting taller,
+    /// which is the only thing a wrap can be seen as from out here.
+    #[gpui::test]
+    fn a_long_preset_command_wraps_into_a_taller_row(cx: &mut gpui::TestAppContext) {
+        fn row_height(cx: &mut gpui::TestAppContext, command: &str) -> f32 {
+            let (workspace, cx) = test_window(cx);
+            // Snapshotted when the dialog opens, so it has to be in place first.
+            workspace.update(cx, |this, cx| {
+                this.state.settings.presets = vec![PresetRecord {
+                    name: "preset".into(),
+                    command: command.into(),
+                    resume_command: None,
+                    env: String::new(),
+                    parent: None,
+                    template: false,
+                }];
+                cx.notify();
+            });
+            cx.update(|window, cx| {
+                workspace.update(cx, |this, cx| {
+                    this.open_settings_dialog(window, cx);
+                })
+            });
+            cx.run_until_parked();
+            // A second frame: a field only learns the width it wraps at once
+            // it has been laid out, and the value is in place before any of
+            // that, so the first frame draws it unwrapped. In the app the
+            // next frame follows immediately; here it has to be asked for.
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            let row = cx
+                .debug_bounds("preset-command")
+                .expect("the preset's command row was never drawn");
+            f32::from(row.size.height)
+        }
+
+        let short = row_height(cx, "claude");
+        let long_command = "claude-isol -v /a/long/mounted/path:/a/long/mounted/path ".repeat(8);
+        let long = row_height(cx, &long_command);
+
+        assert!(
+            long > short,
+            "a command {} characters long left the row the same height as \
+             `claude` ({long} vs {short}) — it is still scrolling sideways",
+            long_command.len()
+        );
+        // Capped rather than unbounded: a row free to grow with its content
+        // would push every other preset out of the list. Both of these are
+        // far past the cap, so they have to come out the same height.
+        let capped = row_height(cx, &long_command.repeat(10));
+        let capped_further = row_height(cx, &long_command.repeat(20));
+        assert!(
+            capped > long,
+            "the row stopped growing before the cap ({capped} vs {long})"
+        );
+        assert_eq!(
+            capped_further, capped,
+            "twice as long again grew the row further ({capped_further} vs \
+             {capped}) — the cap is not holding"
+        );
+    }
+
     /// The command field grows with what is typed into it, so a long enough
     /// command is a dialog taller than the window — the growth is capped
     /// against the window for that reason, and the body scrolls whatever the

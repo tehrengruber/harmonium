@@ -18,6 +18,7 @@ use gpui_component::input::{InputEvent, InputState, SelectAll};
 use gpui_component::WindowExt as _;
 
 use crate::dialogs::{
+    AgentDialog, AgentEvent,
     ConfirmDialog, ConfirmEvent,
     NewAgentDialog, NewAgentEvent, SearchDialog, SearchEvent, SettingsDialog, SettingsEvent,
     SettingsValues,
@@ -1643,6 +1644,37 @@ impl Workspace {
         }
     }
 
+    /// The row's restart action. A session that has exited restarts without
+    /// asking — there is nothing to lose. A live one is interrupted, so it
+    /// asks first.
+    fn restart_agent(&mut self, id: AgentId, window: &mut Window, cx: &mut Context<Self>) {
+        let running = self
+            .terminals
+            .get(&id)
+            .is_some_and(|view| !view.read(cx).terminal.read(cx).exited);
+        if !running {
+            self.resume_agent(id, cx);
+            return;
+        }
+        let name = self
+            .state
+            .agent(&id)
+            .map(|record| record.name.clone())
+            .unwrap_or_default();
+        self.confirm(
+            format!("Restart the session for “{name}”?"),
+            Some(
+                "The running session is stopped and started again with \
+                 --continue. Shell tabs are left alone."
+                    .into(),
+            ),
+            "Restart",
+            move |this, _, cx| this.resume_agent(id.clone(), cx),
+            window,
+            cx,
+        );
+    }
+
     fn resume_agent(&mut self, id: AgentId, cx: &mut Context<Self>) {
         let Some(record) = self.state.agent(&id).cloned() else {
             return;
@@ -1662,21 +1694,10 @@ impl Workspace {
             });
             self.outgoing_terminals.insert(id.clone(), view);
         }
-        // Shell tabs are *not* snapshotted: live and outgoing would share one
-        // history file, so the respawned tab would replay stale content and
-        // the outgoing terminal's drop would later clobber the fresh file.
-        // Instead, save each tab's scrollback now, shut it down and drop it;
-        // `start_shell_tab` below replays what was just written.
-        for tab in &record.terminals {
-            if let Some(view) = self.terminals.remove(&tab.id) {
-                self.terminal_subscriptions.remove(&tab.id);
-                let terminal = view.read(cx).terminal.clone();
-                terminal.update(cx, |terminal, _| {
-                    terminal.save_history_now();
-                    terminal.shutdown();
-                });
-            }
-        }
+        // Shell tabs are left running. Restarting the session is about the
+        // agent; a shell next to it holds its own state — a directory it was
+        // cd'd into, a job in the background, a half-typed command — and
+        // replaying scrollback into a fresh one is not the same shell.
 
         let workdir = record.workdir.clone();
         let resume = record.resume_command();
@@ -1687,10 +1708,6 @@ impl Workspace {
             // The respawn failed; without the snapshot dropped, the "No live
             // session / Resume" UI would be unreachable for a retry.
             self.outgoing_terminals.remove(&id);
-        }
-        // Restart persisted extra tabs, replaying the history just written.
-        for tab in &record.terminals {
-            self.start_shell_tab(&tab.id, &workdir, task_env.clone(), cx);
         }
         self.restored.insert(id.clone());
         self.active_tabs.insert(id.clone(), id.clone());
@@ -1883,6 +1900,57 @@ impl Workspace {
             window.focus(&handle);
         }
         cx.notify();
+    }
+
+    /// Edit an agent's name and the command it runs.
+    ///
+    /// A modal rather than the inline rename the row still has on a
+    /// double-click: the command is a whole line of shell, and the row is a
+    /// sidebar's width. The inline path stays for what it is good at — a quick
+    /// rename without leaving the list.
+    fn open_agent_dialog(
+        &mut self,
+        id: AgentId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<AgentDialog>> {
+        let record = self.state.agent(&id)?;
+        let (name, command) = (
+            record.name.clone(),
+            record.command.clone().unwrap_or_default(),
+        );
+        let dialog = cx.new(|cx| AgentDialog::new(window, cx));
+        dialog.update(cx, |dialog, cx| dialog.set_values(&name, &command, window, cx));
+        cx.subscribe_in(&dialog, window, move |this, dialog, event, window, cx| {
+            match event {
+                AgentEvent::Cancel => this.close_dialog(window, cx),
+                AgentEvent::Save => {
+                    let (name, command) = dialog.read(cx).values(cx);
+                    if let Some(record) = this.state.agent_mut(&id) {
+                        if !name.is_empty() {
+                            record.name = name;
+                        }
+                        // An emptied command is a removed one, not a blank:
+                        // the agent falls back to the built-in on its next
+                        // start rather than trying to run nothing.
+                        record.command = (!command.is_empty()).then_some(command);
+                    }
+                    this.close_dialog(window, cx);
+                    this.persist(cx);
+                    cx.notify();
+                }
+            }
+        })
+        .detach();
+        let focus = dialog.read(cx).first_focus(cx);
+        self.present_dialog(
+            dialog.clone(),
+            dialogs::shell_width(dialogs::AGENT_WIDTH, window, cx),
+            window,
+            cx,
+        );
+        window.focus(&focus);
+        Some(dialog)
     }
 
     fn start_inline_edit(&mut self, id: AgentId, window: &mut Window, cx: &mut Context<Self>) {
@@ -2450,22 +2518,6 @@ impl Workspace {
                             // second line, which doubled the row height for
                             // information the agent name already implies.
                             .child(Self::row_label(agent.name.clone(), theme::fg()))
-                            // Not behind a hover, unlike the actions below it:
-                            // a session that died is the one thing about a row
-                            // you would want to act on without going looking,
-                            // and the red dot beside it is easy to miss.
-                            .when(exited, |row| {
-                                row.child(Self::row_action(
-                                    ("resume-agent-row", project_index * 1000 + agent_index),
-                                    theme::accent(),
-                                    theme::accent(),
-                                    Self::row_icon("icons/rotate.svg", theme::accent()),
-                                    move |this, _window, cx| {
-                                        this.resume_agent(resume_id.clone(), cx)
-                                    },
-                                    cx,
-                                ))
-                            })
                             .when(is_hovered, |row| {
                                 row.child(Self::row_action(
                                     ("edit-agent", project_index * 1000 + agent_index),
@@ -2473,7 +2525,7 @@ impl Workspace {
                                     theme::accent(),
                                     Self::row_icon("icons/pencil.svg", theme::fg_dim()),
                                     move |this, window, cx| {
-                                        this.start_inline_edit(edit_id.clone(), window, cx)
+                                        this.open_agent_dialog(edit_id.clone(), window, cx);
                                     },
                                     cx,
                                 ))
@@ -2497,6 +2549,24 @@ impl Workspace {
                                             window,
                                             cx,
                                         )
+                                    },
+                                    cx,
+                                ))
+                            })
+                            // Last, so it keeps the same slot whether or not
+                            // the row is hovered: the two above it appear to
+                            // its left rather than pushing it along. A session
+                            // that died shows it without a hover — that is the
+                            // one thing about a row worth acting on without
+                            // going looking, and the red dot is easy to miss.
+                            .when(exited || is_hovered, |row| {
+                                row.child(Self::row_action(
+                                    ("restart-agent-row", project_index * 1000 + agent_index),
+                                    theme::accent(),
+                                    theme::accent(),
+                                    Self::row_icon("icons/rotate.svg", theme::accent()),
+                                    move |this, window, cx| {
+                                        this.restart_agent(resume_id.clone(), window, cx)
                                     },
                                     cx,
                                 ))
@@ -3909,6 +3979,53 @@ mod tests {
         // sliver, so a cleared name keeps the one it had.
         workspace.update(cx, |this, cx| this.commit_inline_edit(&target, "", cx));
         assert_eq!(names(cx)[0].1, "build watch");
+    }
+
+    /// The pencil opens a modal, not the inline rename: an agent's command is
+    /// a line of shell and the row is a sidebar's width. Asserted through the
+    /// state rather than the pixels — that the dialog is drawn at all is the
+    /// neighbouring test's job.
+    #[gpui::test]
+    fn editing_an_agent_saves_its_name_and_command(cx: &mut gpui::TestAppContext) {
+        let (workspace, cx) = test_window(cx);
+        workspace.update(cx, |this, _| {
+            let mut project = ProjectRecord::new(PathBuf::from("/repo"));
+            project.agents.push(AgentRecord {
+                id: "a1".to_string(),
+                name: "before".to_string(),
+                description: String::new(),
+                workdir: PathBuf::from("/repo"),
+                branch: None,
+                command: Some("claude".to_string()),
+                resume_command: None,
+                env: None,
+                terminals: Vec::new(),
+                group: None,
+            });
+            this.state.projects.push(project);
+        });
+
+        let dialog = cx
+            .update(|window, cx| {
+                workspace.update(cx, |this, cx| {
+                    this.open_agent_dialog("a1".to_string(), window, cx)
+                })
+            })
+            .expect("the agent exists, so the dialog opens");
+
+        cx.update(|window, cx| {
+            dialog.update(cx, |dialog, cx| {
+                dialog.set_values("after", "claude --x", window, cx)
+            })
+        });
+        cx.update(|_, cx| dialog.update(cx, |_, cx| cx.emit(crate::dialogs::AgentEvent::Save)));
+        cx.run_until_parked();
+
+        let agent = workspace.read_with(cx, |this, _| this.state.agent("a1").cloned().unwrap());
+        assert_eq!(agent.name, "after");
+        assert_eq!(agent.command.as_deref(), Some("claude --x"));
+        // And the resume line follows the command it was just given.
+        assert_eq!(agent.resume_command(), "claude --x --continue");
     }
 
     /// Opening a dialog has to reach the dialog layer — the layer is the

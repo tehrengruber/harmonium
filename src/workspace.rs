@@ -1631,11 +1631,14 @@ impl Workspace {
         }
         let program = parts.remove(0);
         parts.extend(extra_args);
-        let spawn = Spawn {
-            program,
-            args: parts,
-            env,
-        };
+        let spawn = replaying_scrollback(
+            id,
+            Spawn {
+                program,
+                args: parts,
+                env,
+            },
+        );
         self.start_terminal(id, spawn, workdir, false, cx);
     }
 
@@ -1739,6 +1742,12 @@ impl Workspace {
             self.terminal_subscriptions.remove(&id);
             let terminal = view.read(cx).terminal.clone();
             terminal.update(cx, |terminal, _| {
+                // Handed to the session taking its place, which replays it
+                // before starting: `--continue` brings the conversation back
+                // but not what was on the screen, and everything that isn't
+                // conversation — the command that was run, a build it kicked
+                // off, whatever it printed on the way out — is only here.
+                terminal.write_history_to(state::terminal_history_path(&id));
                 terminal.forget_history();
                 terminal.shutdown();
             });
@@ -3414,6 +3423,46 @@ fn replayable_history(path: &Path) -> bool {
     true
 }
 
+/// Print the scrollback saved for `id` into the new PTY before `spawn`'s
+/// program takes it over, so a restarted agent comes back with what was on
+/// its screen rather than an empty one. Left alone when there is nothing
+/// saved, which is every start but a restart.
+///
+/// The file is a hand-off between one session and the next, not a record
+/// kept on disk, so it is removed as it is read — unlike a shell tab's,
+/// which is its scrollback across app restarts too.
+///
+/// `exec`, so the agent is still the PTY's own child rather than something
+/// under a shell: its pid is what the tab's working directory is read from,
+/// and a `sh` left in the middle would report its own.
+fn replaying_scrollback(id: &str, spawn: Spawn) -> Spawn {
+    let path = state::terminal_history_path(id);
+    if !replayable_history(&path) {
+        return spawn;
+    }
+    let quote = |s: &str| {
+        shlex::try_quote(s)
+            .map(|q| q.into_owned())
+            .unwrap_or_else(|_| s.to_string())
+    };
+    let path = quote(&path.to_string_lossy());
+    let command = std::iter::once(&spawn.program)
+        .chain(spawn.args.iter())
+        .map(|word| quote(word))
+        .collect::<Vec<_>>()
+        .join(" ");
+    Spawn {
+        program: "/bin/sh".to_string(),
+        // `;` rather than `&&`, as in a shell tab: a `cat` that fails must
+        // not take the session down with it.
+        args: vec![
+            "-c".to_string(),
+            format!("cat {path} 2>/dev/null; rm -f {path}; exec {command}"),
+        ],
+        env: spawn.env,
+    }
+}
+
 /// Split a shell-style `KEY=value` word, as accepted at the front of a
 /// configured agent command. Only names that look like environment variables
 /// qualify, so a program path containing `=` isn't mistaken for one.
@@ -4217,6 +4266,89 @@ mod tests {
             buttons.bottom(),
             window_height
         );
+    }
+
+    /// Restarting an agent used to leave it with an empty screen: the saved
+    /// session comes back with `--continue`, but what was printed around it
+    /// does not, and the snapshot of the old terminal is retired the moment
+    /// the new one draws.
+    #[gpui::test]
+    fn a_restarted_agent_replays_what_was_on_its_screen(cx: &mut gpui::TestAppContext) {
+        let id = "replay-agent";
+        let path = state::terminal_history_path(id);
+        std::fs::create_dir_all(path.parent().expect("a parent directory"))
+            .expect("the history directory");
+        std::fs::write(&path, "an earlier session\n").expect("a saved scrollback");
+
+        let spawn = replaying_scrollback(
+            id,
+            Spawn {
+                program: "/bin/sh".to_string(),
+                // Prints, then stays up: a process that exits takes the grid
+                // with it before there is anything to read.
+                args: vec!["-c".to_string(), "printf 'the new session\n'; sleep 30".to_string()],
+                env: Vec::new(),
+            },
+        );
+        let terminal = cx
+            .update(|cx| {
+                Terminal::create(
+                    id.to_string(),
+                    spawn.program,
+                    spawn.args,
+                    spawn.env,
+                    std::env::temp_dir(),
+                    false,
+                    cx,
+                )
+            })
+            .expect("spawning the replay wrapper");
+
+        // Real processes on a real clock, so this waits on the wall rather
+        // than on the test executor.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let screen = loop {
+            let screen = cx.update(|cx| terminal.read(cx).capture_history().join("\n"));
+            let done = screen.contains("an earlier session") && screen.contains("the new session");
+            if done || std::time::Instant::now() > deadline {
+                break screen;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        cx.update(|cx| terminal.read(cx).shutdown());
+
+        assert!(
+            screen.contains("an earlier session"),
+            "the restarted session came back without the old output: {screen:?}"
+        );
+        assert!(
+            screen.contains("the new session"),
+            "the agent itself never ran: {screen:?}"
+        );
+        assert!(
+            !path.exists(),
+            "the hand-off file was left behind at {} — the next start would \
+             replay it again",
+            path.display()
+        );
+    }
+
+    /// Nothing saved is every start but a restart, and those must not be
+    /// wrapped in a shell: the agent has to stay the PTY's own child.
+    #[gpui::test]
+    fn a_first_start_is_spawned_unwrapped(_cx: &mut gpui::TestAppContext) {
+        let id = "no-replay-agent";
+        let _ = std::fs::remove_file(state::terminal_history_path(id));
+        let spawn = replaying_scrollback(
+            id,
+            Spawn {
+                program: "claude".to_string(),
+                args: vec!["--continue".to_string()],
+                env: Vec::new(),
+            },
+        );
+        assert_eq!(spawn.program, "claude");
+        assert_eq!(spawn.args, vec!["--continue".to_string()]);
     }
 
     fn agent(name: &str, group: Option<&str>) -> AgentRecord {

@@ -396,7 +396,14 @@ impl Terminal {
         // Cleared up front: a write that fails has still had its shot at this
         // output, and retrying it every interval would only repeat the error.
         self.unsaved_output = false;
-        let path = state::terminal_history_path(&self.id);
+        self.write_history_to(state::terminal_history_path(&self.id));
+    }
+
+    /// Write the scrollback out wherever asked, whatever this terminal's own
+    /// persistence setting — an agent session being restarted hands its
+    /// output to the one replacing it this way, and an agent terminal never
+    /// saves on its own.
+    pub fn write_history_to(&self, path: PathBuf) {
         let history = self.capture_history();
         if history.is_empty() {
             let _ = std::fs::remove_file(path);

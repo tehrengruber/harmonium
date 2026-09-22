@@ -261,7 +261,9 @@ Details worth knowing:
   values, so `state.json` keeps the unexpanded command and stays portable.
 - A `KEY=value` prefix wins over a preset Env entry, which wins over a task
   variable of the same name, e.g. `HARMONIUM_TASK_GIT_ROOT=/elsewhere
-  claude-isol …`.
+  claude-isol …`. The winner is also what a `$VAR` elsewhere expands to: the
+  last assignment of a name is the value, whether it is read by the program or
+  by the next Env entry along.
 
 ## Building
 

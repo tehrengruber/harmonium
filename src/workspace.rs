@@ -3637,7 +3637,14 @@ fn expand_vars(word: &str, vars: &[(String, String)]) -> String {
         if !is_var_name(name) {
             return None;
         }
+        // From the end: the list is ordered oldest first and a name may be
+        // assigned more than once — a preset overriding a task variable, or
+        // each link of an inheritance chain having its say. The last entry is
+        // the one the process is given, so it has to be the one a reference
+        // sees too, or a value could be overridden for the agent and not for
+        // the assignment on the next line.
         vars.iter()
+            .rev()
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.clone())
             .or_else(|| std::env::var(name).ok())
@@ -4015,6 +4022,66 @@ mod tests {
         };
         assert_eq!(value("HOST"), Some("builder"));
         assert_eq!(value("MODE"), Some("sandbox-remote"));
+    }
+
+    /// The same thing three levels deep, and resolved rather than written
+    /// out by hand: a grandchild is evaluated after both its ancestors, so it
+    /// builds on what the parent made of a grandparent's value and still
+    /// wins over it — and it reaches the grandparent directly through a
+    /// parent that never mentions the variable at all.
+    #[test]
+    fn an_inherited_environment_reaches_past_the_parent() {
+        let preset = |name: &str, env: &str, parent: Option<&str>| PresetRecord {
+            name: name.to_string(),
+            command: format!("${} --{name}", state::PARENT_COMMAND_VAR),
+            resume_command: None,
+            env: env.to_string(),
+            parent: parent.map(str::to_string),
+            template: false,
+        };
+        let mut root = preset("root", "ROOT=grandparent MODE=sandbox", None);
+        root.command = "wrapper".to_string();
+        let presets = vec![
+            root,
+            preset("middle", "MODE=$MODE-mid", Some("root")),
+            preset("leaf", "MODE=$MODE-leaf SEEN=$ROOT", Some("middle")),
+        ];
+
+        let resolved = presets[2].resolved(&presets);
+        let env = parse_env(&resolved.env, &[]);
+        let value = |name: &str| {
+            env.iter()
+                .rev()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+        };
+        // Each link applied in turn, oldest first — not the parent's alone,
+        // and not the grandparent's overwritten by it.
+        assert_eq!(value("MODE"), Some("sandbox-mid-leaf"));
+        // Straight past the parent, which says nothing about ROOT.
+        assert_eq!(value("SEEN"), Some("grandparent"));
+        assert_eq!(resolved.command, "wrapper --middle --leaf");
+    }
+
+    /// The other half of the same ordering: a preset's Env entry overrides a
+    /// task variable of the same name, and that has to hold for what reads it
+    /// as well as for what the process is given. Overriding a value for the
+    /// agent but not for the command line that mounts it is the worst of both.
+    #[test]
+    fn an_override_is_what_later_references_see() {
+        let mut vars = task_env(
+            Some(&"agent-1".to_string()),
+            "harmonium",
+            Path::new("/repos/harmonium"),
+            Path::new("/data/worktrees/fix-login"),
+            None,
+        );
+        let preset = parse_env("HARMONIUM_TASK_WORKDIR=/elsewhere", &vars);
+        vars.extend(preset);
+        assert_eq!(
+            expand_vars("-v $HARMONIUM_TASK_WORKDIR:/w", &vars),
+            "-v /elsewhere:/w"
+        );
     }
 
     #[test]

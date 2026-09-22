@@ -544,9 +544,9 @@ pub enum AgentEvent {
 pub struct AgentValues {
     pub name: String,
     pub command: String,
-    /// The environment to replace the agent's with — `Some` only when a
-    /// preset was applied in this visit. `None` leaves it as it was.
-    pub env: Option<String>,
+    /// The agent's environment as the dialog leaves it. Empty means the
+    /// agent has none, which is what a record with no environment says.
+    pub env: String,
 }
 
 /// Editing one agent: what it is called, and the command line it was spawned
@@ -591,10 +591,11 @@ pub struct AgentDialog {
     /// something to put in an agent. Indexed by a `PresetOption`'s row.
     presets: Vec<PresetRecord>,
     picked: Option<usize>,
-    /// The environment of the preset last applied, if one was. `None` leaves
-    /// the agent's own alone, which is every visit that does not touch the
-    /// dropdown.
-    applied_env: Option<String>,
+    /// The agent's own environment — its copy of the one the preset it was
+    /// spawned from had. Shown because it is half of what a command means:
+    /// the remote presets put the host in here and reference it from the
+    /// command line.
+    env: Entity<EnvEditor>,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -649,6 +650,10 @@ impl AgentDialog {
             })
             .collect();
         let preset = cx.new(|cx| PresetSelect::new(SearchableVec::from(options), None, window, cx));
+        let env = cx.new(|cx| EnvEditor::new("Env", "", window, cx));
+        subscriptions.push(cx.subscribe(&env, |_, _, _: &EnvSubmit, cx| {
+            cx.emit(AgentEvent::Save);
+        }));
         subscriptions.push(cx.subscribe(
             &preset,
             |this: &mut Self, _, event: &SelectEvent<SearchableVec<PresetOption>>, cx| {
@@ -674,7 +679,7 @@ impl AgentDialog {
             preset,
             presets: offered,
             picked: None,
-            applied_env: None,
+            env,
             focus_handle: cx.focus_handle(),
             _subscriptions: subscriptions,
         }
@@ -694,7 +699,8 @@ impl AgentDialog {
         let (command, env) = (preset.command.clone(), preset.env.clone());
         self.command
             .update(cx, |state, cx| state.set_value(command, window, cx));
-        self.applied_env = Some(env);
+        self.env
+            .update(cx, |editor, cx| editor.set_value(&env, window, cx));
         cx.notify();
     }
 
@@ -707,6 +713,7 @@ impl AgentDialog {
         &mut self,
         name: &str,
         command: &str,
+        env: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -715,6 +722,8 @@ impl AgentDialog {
                 state.set_value(value.to_string(), window, cx)
             });
         }
+        self.env
+            .update(cx, |editor, cx| editor.set_value(env, window, cx));
     }
 
     /// What the fields hold. An empty name keeps the one the agent had: a row
@@ -723,7 +732,7 @@ impl AgentDialog {
         AgentValues {
             name: self.name.read(cx).value().trim().to_string(),
             command: self.command.read(cx).value().trim().to_string(),
-            env: self.applied_env.clone(),
+            env: self.env.read(cx).value(cx),
         }
     }
 }
@@ -779,22 +788,19 @@ impl Render for AgentDialog {
                                     .child("Use"),
                             ),
                     )
+                    .child(self.env.clone())
                     .child(
                         div()
                             .pl_24()
                             .text_color(theme::fg_dim())
                             .text_xs()
-                            .child(if self.applied_env.is_some() {
-                                "The preset's environment is saved with its \
-                                 command, replacing this agent's. Takes effect \
-                                 the next time this agent's session starts."
-                            } else {
+                            .child(
                                 "Long commands wrap; enter adds a line and \
-                                 ctrl-enter saves. Using a preset replaces the \
-                                 command and the agent's environment with it. \
-                                 The command takes effect the next time this \
-                                 agent's session starts."
-                            }),
+                                 ctrl-enter saves. Using a preset replaces both \
+                                 the command and the environment below it. \
+                                 Changes take effect the next time this agent's \
+                                 session starts.",
+                            ),
                     ),
             )
             .child(dialog_buttons(
@@ -1037,19 +1043,217 @@ impl SelectItem for ParentOption {
 
 type ParentSelect = SelectState<SearchableVec<ParentOption>>;
 
-/// One environment variable of a preset, edited as the two halves it is
-/// rather than as the `NAME=value` word it is stored as.
+/// One environment variable, edited as the two halves it is rather than as
+/// the `NAME=value` word it is stored as.
 struct EnvInputs {
     name: Entity<InputState>,
     value: Entity<InputState>,
 }
 
+/// Raised when enter is pressed in one of the editor's single-line fields.
+/// The editor has no idea what submitting means — the dialog holding it does.
+pub struct EnvSubmit;
+
+/// An environment, edited one variable to a line: a name, a value that wraps,
+/// a `+` under the last one, and a `×` that asks before it drops anything.
+///
+/// A view of its own rather than a block inside one dialog, because two of
+/// them hold an environment — a preset's, and the copy an agent keeps of the
+/// one it was spawned with — and an environment edited two different ways in
+/// two places is two sets of quoting bugs.
+pub struct EnvEditor {
+    vars: Vec<EnvInputs>,
+    /// Distinguishes this editor's element ids from every other editor's in
+    /// the same window: settings draws one per preset row.
+    instance: usize,
+    /// Drawn in the label column beside the first row. The settings rows are
+    /// a list of fields that each need naming; an agent dialog says it once.
+    label: &'static str,
+    subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<EnvSubmit> for EnvEditor {}
+
+impl EnvEditor {
+    pub fn new(label: &'static str, env: &str, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let mut editor = Self {
+            vars: Vec::new(),
+            instance: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            label,
+            subscriptions: Vec::new(),
+        };
+        editor.set_value(env, window, cx);
+        editor
+    }
+
+    /// Replace everything in it with the variables `env` holds — the stored
+    /// `NAME=value ...` form, as a preset or an agent record keeps it.
+    pub fn set_value(&mut self, env: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.vars.clear();
+        self.subscriptions.clear();
+        for (name, value) in state::split_env(env) {
+            let var = self.make_var(&name, &value, window, cx);
+            self.vars.push(var);
+        }
+        cx.notify();
+    }
+
+    /// What is in it, back in the one string a record holds.
+    pub fn value(&self, cx: &App) -> String {
+        let text = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
+        state::join_env(
+            &self
+                .vars
+                .iter()
+                .map(|var| (text(&var.name), text(&var.value)))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// The pair of fields for one variable. The value is a box that wraps,
+    /// for the ones that are a long path or a whole nested command; the name
+    /// is a word and stays a single line.
+    fn make_var(
+        &mut self,
+        name: &str,
+        value: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> EnvInputs {
+        let mut field = |placeholder: &'static str, value: &str, rows: Option<usize>| {
+            let value = value.to_string();
+            let input = cx.new(|cx| {
+                let mut state = InputState::new(window, cx).placeholder(placeholder);
+                if let Some(rows) = rows {
+                    // soft_wrap is a multi-line input's default; set here so
+                    // that staying on is a decision and not an accident.
+                    state = state.multi_line(true).auto_grow(1, rows).soft_wrap(true);
+                }
+                if !value.is_empty() {
+                    state.set_value(value, window, cx);
+                }
+                state
+            });
+            // A one-line field submits on enter. A multi-line one cannot:
+            // enter is how you add a line there, so only ctrl-enter does.
+            let multiline = rows.is_some();
+            self.subscriptions
+                .push(cx.subscribe(&input, move |_, _, event: &InputEvent, cx| {
+                    if let InputEvent::PressEnter { secondary } = event {
+                        if *secondary || !multiline {
+                            cx.emit(EnvSubmit);
+                        }
+                    }
+                }));
+            input
+        };
+        EnvInputs {
+            name: field("NAME", name, None),
+            value: field("value", value, Some(MAX_ENV_VALUE_ROWS)),
+        }
+    }
+
+    /// Add an empty variable at the end, and put the cursor in it — the
+    /// point of pressing this is to type a name.
+    fn add_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let var = self.make_var("", "", window, cx);
+        window.focus(&var.name.focus_handle(cx));
+        self.vars.push(var);
+        cx.notify();
+    }
+
+    /// Ask, then drop the variable. Asked because there is no undo here and
+    /// the value may be the only copy of a long path; stacked on top of the
+    /// dialog holding this, which stays open underneath with everything else
+    /// that has been typed into it.
+    fn remove_row(&mut self, slot: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(var) = self.vars.get(slot) else {
+            return;
+        };
+        let name = var.name.read(cx).value().trim().to_string();
+        let question = if name.is_empty() {
+            "Remove this variable?".to_string()
+        } else {
+            format!("Remove “{name}”?")
+        };
+        confirm(
+            question,
+            Some("It is gone once this dialog is saved.".into()),
+            "Remove",
+            move |this: &mut Self, confirmed, _window, cx| {
+                if confirmed {
+                    this.drop_row(slot, cx);
+                }
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Drop the variable, once it has been agreed to. Bounds-checked rather
+    /// than trusted: the row this was asked about is the only thing that has
+    /// been on screen since, but an index outliving what it points at is how
+    /// lists go wrong.
+    fn drop_row(&mut self, slot: usize, cx: &mut Context<Self>) {
+        if slot < self.vars.len() {
+            self.vars.remove(slot);
+        }
+        cx.notify();
+    }
+}
+
+impl Render for EnvEditor {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let id = |name: &'static str, slot: usize| (name, self.instance * MAX_ENV_ROWS + slot);
+        let mut list = div().flex().flex_col().gap_1();
+        for (slot, var) in self.vars.iter().enumerate() {
+            list = list.child(
+                div()
+                    .flex()
+                    // The value grows downwards, so everything beside it sits
+                    // at the top rather than drifting down as it gets longer.
+                    .items_start()
+                    .gap_2()
+                    // Only the first line is labelled. A column of the same
+                    // word would read as several fields rather than one list.
+                    .child(setting_label(if slot == 0 { self.label } else { "" }).pt_0p5())
+                    .child(
+                        div()
+                            .w(relative(ENV_NAME_SHARE))
+                            .flex_none()
+                            .child(ui::field(&var.name)),
+                    )
+                    .child(div().flex_1().min_w_0().child(ui::field(&var.value)))
+                    .child(
+                        row_button(id("env-remove", slot), "×", true).on_click(cx.listener(
+                            move |this, _, window, cx| this.remove_row(slot, window, cx),
+                        )),
+                    ),
+            );
+        }
+        // One `+`, under the last variable rather than on every one of them:
+        // a list is written top to bottom, so the end is where the next line
+        // goes. It carries the label when there is nothing above it to.
+        list.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(setting_label(if self.vars.is_empty() { self.label } else { "" }))
+                .child(
+                    row_button(id("env-add", 0), "+", false).on_click(
+                        cx.listener(move |this, _, window, cx| this.add_row(window, cx)),
+                    ),
+                ),
+        )
+    }
+}
+
 struct PresetInputs {
     name: Entity<InputState>,
     command: Entity<InputState>,
-    /// In the order they are written out, which is the order they are
-    /// evaluated in: a later one may refer to an earlier one.
-    env: Vec<EnvInputs>,
+    env: Entity<EnvEditor>,
     /// Row of the preset this one extends, held as an index rather than a
     /// name so renaming the parent in this same visit still points at it.
     /// The dropdown below shows it; this stays the source of truth, because
@@ -1200,27 +1404,19 @@ impl SettingsDialog {
         input
     }
 
-    /// The pair of fields for one environment variable. The value is a box
-    /// that wraps, for the ones that are a long path or a whole nested
-    /// command; the name is a word and stays a single line.
-    fn make_env_inputs(
-        name: &str,
-        value: &str,
+    /// An environment editor whose enter key saves this dialog, like every
+    /// other single-line field in it.
+    fn make_env_editor(
+        env: &str,
         subscriptions: &mut Vec<Subscription>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> EnvInputs {
-        EnvInputs {
-            name: Self::make_input("NAME", name, None, subscriptions, window, cx),
-            value: Self::make_input(
-                "value",
-                value,
-                Some(MAX_ENV_VALUE_ROWS),
-                subscriptions,
-                window,
-                cx,
-            ),
-        }
+    ) -> Entity<EnvEditor> {
+        let editor = cx.new(|cx| EnvEditor::new("Env", env, window, cx));
+        subscriptions.push(cx.subscribe(&editor, |_, _, _: &EnvSubmit, cx| {
+            cx.emit(SettingsEvent::Save);
+        }));
+        editor
     }
 
     fn make_preset_inputs(
@@ -1277,12 +1473,7 @@ impl SettingsDialog {
         PresetInputs {
             name,
             command,
-            env: state::split_env(&preset.env)
-                .iter()
-                .map(|(name, value)| {
-                    Self::make_env_inputs(name, value, subscriptions, window, cx)
-                })
-                .collect(),
+            env: Self::make_env_editor(&preset.env, subscriptions, window, cx),
             parent_row: None,
             parent,
             template: preset.template,
@@ -1380,17 +1571,7 @@ impl SettingsDialog {
                 name,
                 command: text(&inputs.command),
                 resume_command: None,
-                // Trimmed and joined back into the one string the record
-                // holds. Whitespace around a value is dropped: the stored
-                // form is shell words, which could never carry it unquoted,
-                // and in a settings field it is a typo rather than a value.
-                env: state::join_env(
-                    &inputs
-                        .env
-                        .iter()
-                        .map(|env| (text(&env.name), text(&env.value)))
-                        .collect::<Vec<_>>(),
-                ),
+                env: inputs.env.read(cx).value(cx),
                 template: inputs.template,
                 // A parent whose row was left empty is dropped rather than
                 // kept dangling: there is no preset by that name to extend.
@@ -1502,126 +1683,6 @@ impl SettingsDialog {
             .child(setting_label("Theme"))
             .child(theme_chip("Light", theme::ThemeMode::Light, cx))
             .child(theme_chip("Dark", theme::ThemeMode::Dark, cx))
-    }
-
-    /// The preset's environment, one variable to a line: its name, its value
-    /// in a box that wraps, and the two controls that grow and shrink the
-    /// list. Stored as one `NAME=value ...` string still; split into fields
-    /// here because that is what is being edited — a name and a value — and
-    /// getting the quoting of a value with spaces right by hand is not.
-    fn render_env_rows(&self, row: usize, cx: &Context<Self>) -> gpui::AnyElement {
-        let env = &self.preset_inputs[row].env;
-        let mut list = div().flex().flex_col().gap_1();
-        for (slot, var) in env.iter().enumerate() {
-            list = list.child(
-                div()
-                    .flex()
-                    // The value grows downwards, so everything beside it sits
-                    // at the top rather than drifting down as it gets longer.
-                    .items_start()
-                    .gap_2()
-                    // Only the first line is labelled. A column of "Env"
-                    // would read as several fields rather than one list.
-                    .child(setting_label(if slot == 0 { "Env" } else { "" }).pt_0p5())
-                    .child(
-                        div()
-                            .w(relative(ENV_NAME_SHARE))
-                            .flex_none()
-                            .child(ui::field(&var.name)),
-                    )
-                    .child(div().flex_1().min_w_0().child(ui::field(&var.value)))
-                    .child(
-                        // Packed into one id because an element id is a name
-                        // and a single number, and both the preset and the
-                        // variable within it have to be in it.
-                        row_button(("env-remove", row * MAX_ENV_ROWS + slot), "×", true)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.remove_env_row(row, slot, window, cx)
-                            })),
-                    ),
-            );
-        }
-        // One `+`, under the last variable rather than on every one of them:
-        // a list is written top to bottom, so the end is where the next line
-        // goes. It carries the label when there is nothing above it to.
-        list.child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(setting_label(if env.is_empty() { "Env" } else { "" }))
-                .child(
-                    row_button(("env-add", row), "+", false).on_click(cx.listener(
-                        move |this, _, window, cx| this.add_env_row(row, window, cx),
-                    )),
-                ),
-        )
-        .into_any_element()
-    }
-
-    /// Add an empty variable at the end, and put the cursor in it — the
-    /// point of pressing this is to type a name.
-    fn add_env_row(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if row >= self.preset_inputs.len() {
-            return;
-        }
-        let mut subscriptions = Vec::new();
-        let var = Self::make_env_inputs("", "", &mut subscriptions, window, cx);
-        window.focus(&var.name.focus_handle(cx));
-        self.preset_inputs[row].env.push(var);
-        self.subscriptions.extend(subscriptions);
-        cx.notify();
-    }
-
-    /// Ask, then drop the variable. Asked because there is no undo in this
-    /// panel and the value may be the only copy of a long path; stacked on
-    /// top of the settings dialog, which stays open underneath with
-    /// everything else that has been typed into it.
-    fn remove_env_row(
-        &mut self,
-        row: usize,
-        slot: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(var) = self
-            .preset_inputs
-            .get(row)
-            .and_then(|inputs| inputs.env.get(slot))
-        else {
-            return;
-        };
-        let name = var.name.read(cx).value().trim().to_string();
-        let question = if name.is_empty() {
-            "Remove this variable?".to_string()
-        } else {
-            format!("Remove “{name}”?")
-        };
-        confirm(
-            question,
-            Some("It is gone from the preset once settings are saved.".into()),
-            "Remove",
-            move |this: &mut Self, confirmed, _window, cx| {
-                if confirmed {
-                    this.drop_env_row(row, slot, cx);
-                }
-            },
-            window,
-            cx,
-        );
-    }
-
-    /// Drop the variable, once it has been agreed to. Bounds-checked rather
-    /// than trusted: the row this was asked about is the only thing that has
-    /// been on screen since, but an index outliving what it points at is how
-    /// lists go wrong.
-    fn drop_env_row(&mut self, row: usize, slot: usize, cx: &mut Context<Self>) {
-        if let Some(inputs) = self.preset_inputs.get_mut(row) {
-            if slot < inputs.env.len() {
-                inputs.env.remove(slot);
-            }
-        }
-        cx.notify();
     }
 
     /// Picks which preset row `row` extends, and whether it is a template.
@@ -1761,7 +1822,7 @@ impl Render for SettingsDialog {
                             .child(label("Command").pt_0p5())
                             .child(div().flex_1().min_w_0().child(ui::field(&inputs.command))),
                     )
-                    .child(self.render_env_rows(index, cx))
+                    .child(inputs.env.clone())
                     .child(self.render_preset_parent_row(index, cx)),
             );
         }
@@ -1918,7 +1979,7 @@ mod tests {
         let (dialog, cx) = agent_over(cx, presets);
         cx.update(|window, cx| {
             dialog.update(cx, |dialog, cx| {
-                dialog.set_values("agent", "claude", window, cx)
+                dialog.set_values("agent", "claude", "KEEP=me", window, cx)
             })
         });
 
@@ -1940,7 +2001,7 @@ mod tests {
         });
         let untouched = dialog.read_with(cx, |dialog, cx| dialog.values(cx));
         assert_eq!(untouched.command, "claude");
-        assert_eq!(untouched.env, None, "the agent's own environment is left alone");
+        assert_eq!(untouched.env, "KEEP=me", "the agent's own environment is left alone");
 
         cx.update(|window, cx| dialog.update(cx, |dialog, cx| dialog.apply_preset(window, cx)));
         let applied = dialog.read_with(cx, |dialog, cx| dialog.values(cx));
@@ -1949,9 +2010,8 @@ mod tests {
             "the ancestor's command is spliced in, not left as a variable"
         );
         assert_eq!(
-            applied.env.as_deref(),
-            Some("SALLOC_ACCOUNT=csstaff CSCS_HOST=beverin"),
-            "the whole chain's environment comes with it, oldest first"
+            applied.env, "SALLOC_ACCOUNT=csstaff CSCS_HOST=beverin",
+            "the whole chain's environment replaces the agent's, oldest first"
         );
     }
 
@@ -1960,61 +2020,85 @@ mod tests {
     #[gpui::test]
     fn a_presets_environment_opens_as_one_row_per_variable(cx: &mut gpui::TestAppContext) {
         let (dialog, cx) = settings_over(cx, "MODE=sandbox 'GREETING=hello there'");
-        dialog.update(cx, |dialog, cx| {
-            let env = &dialog.preset_inputs[0].env;
-            assert_eq!(env.len(), 2, "one row per variable");
-            assert_eq!(env[1].name.read(cx).value(), "GREETING");
+        let editor = dialog.read_with(cx, |dialog, _| dialog.preset_inputs[0].env.clone());
+        editor.update(cx, |editor, cx| {
+            assert_eq!(editor.vars.len(), 2, "one row per variable");
+            assert_eq!(editor.vars[1].name.read(cx).value(), "GREETING");
             assert_eq!(
-                env[1].value.read(cx).value(),
+                editor.vars[1].value.read(cx).value(),
                 "hello there",
                 "the quotes belong to the stored form, not to the value"
             );
         });
     }
 
-    /// Added at the end, under the `+` that was pressed and above nothing —
-    /// and an empty row is not yet a variable, so saving before it is filled
-    /// in writes out what was there before.
+    /// Added at the end, under the `+` that was pressed — and an empty row is
+    /// not yet a variable, so saving before it is filled in writes out what
+    /// was there before.
     #[gpui::test]
     fn adding_a_variable_appends_it_and_saves_nothing_until_named(cx: &mut gpui::TestAppContext) {
         let (dialog, cx) = settings_over(cx, "A=1 B=2");
-        cx.update(|window, cx| dialog.update(cx, |dialog, cx| dialog.add_env_row(0, window, cx)));
-        dialog.update(cx, |dialog, cx| {
-            let env = &dialog.preset_inputs[0].env;
-            assert_eq!(env.len(), 3);
-            assert_eq!(env[0].name.read(cx).value(), "A");
-            assert_eq!(env[1].name.read(cx).value(), "B");
-            assert_eq!(env[2].name.read(cx).value(), "", "the new row is the last one");
+        let editor = dialog.read_with(cx, |dialog, _| dialog.preset_inputs[0].env.clone());
+        cx.update(|window, cx| editor.update(cx, |editor, cx| editor.add_row(window, cx)));
+        editor.update(cx, |editor, cx| {
+            assert_eq!(editor.vars.len(), 3);
+            assert_eq!(editor.vars[0].name.read(cx).value(), "A");
+            assert_eq!(editor.vars[1].name.read(cx).value(), "B");
+            assert_eq!(editor.vars[2].name.read(cx).value(), "", "the new row is last");
         });
         let values = dialog.read_with(cx, |dialog, cx| dialog.values(cx));
         assert_eq!(values.presets[0].env, "A=1 B=2");
     }
 
     /// Nothing is dropped on the press alone: the question goes up and the
-    /// list is untouched until it is answered.
+    /// list is untouched until it is answered. The dialog underneath — a
+    /// settings panel with everything else typed into it — stays open.
     #[gpui::test]
     fn removing_a_variable_asks_before_it_drops_anything(cx: &mut gpui::TestAppContext) {
         let (dialog, cx) = settings_over(cx, "A=1 B=2");
-        cx.update(|window, cx| {
-            dialog.update(cx, |dialog, cx| dialog.remove_env_row(0, 0, window, cx))
-        });
+        let editor = dialog.read_with(cx, |dialog, _| dialog.preset_inputs[0].env.clone());
+        cx.update(|window, cx| editor.update(cx, |editor, cx| editor.remove_row(0, window, cx)));
         cx.run_until_parked();
 
         assert!(
             cx.update(|window, cx| window.has_active_dialog(cx)),
             "the variable was dropped without asking"
         );
-        dialog.update(cx, |dialog, _| {
-            assert_eq!(dialog.preset_inputs[0].env.len(), 2, "nothing goes until it is agreed to");
+        editor.update(cx, |editor, _| {
+            assert_eq!(editor.vars.len(), 2, "nothing goes until it is agreed to");
         });
 
         // And the answer is what actually drops it.
-        dialog.update(cx, |dialog, cx| {
-            dialog.drop_env_row(0, 0, cx);
-            let env = &dialog.preset_inputs[0].env;
-            assert_eq!(env.len(), 1);
-            assert_eq!(env[0].name.read(cx).value(), "B");
+        editor.update(cx, |editor, cx| {
+            editor.drop_row(0, cx);
+            assert_eq!(editor.vars.len(), 1);
+            assert_eq!(editor.vars[0].name.read(cx).value(), "B");
         });
+    }
+
+    /// The agent dialog holds the same editor over the agent's own copy of an
+    /// environment, so what a command refers to is visible beside it rather
+    /// than only in state.json.
+    #[gpui::test]
+    fn an_agents_environment_is_editable_beside_its_command(cx: &mut gpui::TestAppContext) {
+        let (dialog, cx) = agent_over(cx, Vec::new());
+        cx.update(|window, cx| {
+            dialog.update(cx, |dialog, cx| {
+                dialog.set_values("agent", "claude", "MODE=sandbox HOST=beverin", window, cx)
+            })
+        });
+        let editor = dialog.read_with(cx, |dialog, _| dialog.env.clone());
+        editor.update(cx, |editor, cx| {
+            assert_eq!(editor.vars.len(), 2);
+            assert_eq!(editor.vars[1].name.read(cx).value(), "HOST");
+        });
+        // Edited here, it comes back out of the dialog the way a record
+        // stores it.
+        editor.update(cx, |editor, cx| editor.drop_row(0, cx));
+        assert_eq!(
+            dialog.read_with(cx, |dialog, cx| dialog.values(cx)).env,
+            "HOST=beverin"
+        );
     }
 
     #[test]

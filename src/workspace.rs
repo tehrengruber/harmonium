@@ -1991,15 +1991,18 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<Entity<AgentDialog>> {
         let record = self.state.agent(&id)?;
-        let (name, command) = (
+        let (name, command, env) = (
             record.name.clone(),
             record.command.clone().unwrap_or_default(),
+            record.env.clone().unwrap_or_default(),
         );
         // Cloned because the dialog outlives this borrow of state, and a
         // preset edited later must not change what this dialog offers.
         let presets = self.state.settings.presets.clone();
         let dialog = cx.new(|cx| AgentDialog::new(&presets, window, cx));
-        dialog.update(cx, |dialog, cx| dialog.set_values(&name, &command, window, cx));
+        dialog.update(cx, |dialog, cx| {
+            dialog.set_values(&name, &command, &env, window, cx)
+        });
         cx.subscribe_in(&dialog, window, move |this, dialog, event, window, cx| {
             match event {
                 AgentEvent::Cancel => this.close_dialog(window, cx),
@@ -2013,12 +2016,9 @@ impl Workspace {
                         // the agent falls back to the built-in on its next
                         // start rather than trying to run nothing.
                         record.command = (!values.command.is_empty()).then_some(values.command);
-                        // Only when a preset was applied. Editing the command
-                        // by hand leaves the environment alone, which is what
-                        // a dialog with no environment field has to do.
-                        if let Some(env) = values.env {
-                            record.env = (!env.is_empty()).then_some(env);
-                        }
+                        // Emptied the same way the command is: no variables
+                        // is the absence of an environment, not a blank one.
+                        record.env = (!values.env.is_empty()).then_some(values.env);
                     }
                     this.close_dialog(window, cx);
                     this.persist(cx);
@@ -4269,7 +4269,7 @@ mod tests {
 
         cx.update(|window, cx| {
             dialog.update(cx, |dialog, cx| {
-                dialog.set_values("after", "claude --x", window, cx)
+                dialog.set_values("after", "claude --x", "MODE=sandbox", window, cx)
             })
         });
         cx.update(|_, cx| dialog.update(cx, |_, cx| cx.emit(crate::dialogs::AgentEvent::Save)));
@@ -4278,6 +4278,8 @@ mod tests {
         let agent = workspace.read_with(cx, |this, _| this.state.agent("a1").cloned().unwrap());
         assert_eq!(agent.name, "after");
         assert_eq!(agent.command.as_deref(), Some("claude --x"));
+        // The environment is edited here too, and saved with the rest.
+        assert_eq!(agent.env.as_deref(), Some("MODE=sandbox"));
         // And the resume line follows the command it was just given.
         assert_eq!(agent.resume_command(), "claude --x --continue");
     }

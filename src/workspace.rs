@@ -1995,21 +1995,30 @@ impl Workspace {
             record.name.clone(),
             record.command.clone().unwrap_or_default(),
         );
-        let dialog = cx.new(|cx| AgentDialog::new(window, cx));
+        // Cloned because the dialog outlives this borrow of state, and a
+        // preset edited later must not change what this dialog offers.
+        let presets = self.state.settings.presets.clone();
+        let dialog = cx.new(|cx| AgentDialog::new(&presets, window, cx));
         dialog.update(cx, |dialog, cx| dialog.set_values(&name, &command, window, cx));
         cx.subscribe_in(&dialog, window, move |this, dialog, event, window, cx| {
             match event {
                 AgentEvent::Cancel => this.close_dialog(window, cx),
                 AgentEvent::Save => {
-                    let (name, command) = dialog.read(cx).values(cx);
+                    let values = dialog.read(cx).values(cx);
                     if let Some(record) = this.state.agent_mut(&id) {
-                        if !name.is_empty() {
-                            record.name = name;
+                        if !values.name.is_empty() {
+                            record.name = values.name;
                         }
                         // An emptied command is a removed one, not a blank:
                         // the agent falls back to the built-in on its next
                         // start rather than trying to run nothing.
-                        record.command = (!command.is_empty()).then_some(command);
+                        record.command = (!values.command.is_empty()).then_some(values.command);
+                        // Only when a preset was applied. Editing the command
+                        // by hand leaves the environment alone, which is what
+                        // a dialog with no environment field has to do.
+                        if let Some(env) = values.env {
+                            record.env = (!env.is_empty()).then_some(env);
+                        }
                     }
                     this.close_dialog(window, cx);
                     this.persist(cx);

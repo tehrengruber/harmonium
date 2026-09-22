@@ -540,6 +540,15 @@ pub enum AgentEvent {
     Cancel,
 }
 
+/// What the agent dialog edits, read out of its fields on save.
+pub struct AgentValues {
+    pub name: String,
+    pub command: String,
+    /// The environment to replace the agent's with — `Some` only when a
+    /// preset was applied in this visit. `None` leaves it as it was.
+    pub env: Option<String>,
+}
+
 /// Editing one agent: what it is called, and the command line it was spawned
 /// with.
 ///
@@ -547,9 +556,45 @@ pub enum AgentEvent {
 /// created, so editing a preset never reaches an agent already running from
 /// it. That is the point — but it also means a command that turns out to be
 /// wrong has, until now, been unreachable without hand-editing state.json.
+/// One entry in the agent dialog's preset dropdown. The value is the entry's
+/// own position, so the command and environment it stands for are looked up
+/// from one list rather than carried through the select.
+#[derive(Clone)]
+struct PresetOption {
+    label: SharedString,
+    row: usize,
+}
+
+impl SelectItem for PresetOption {
+    type Value = usize;
+
+    fn title(&self) -> SharedString {
+        self.label.clone()
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.row
+    }
+}
+
+type PresetSelect = SelectState<SearchableVec<PresetOption>>;
+
 pub struct AgentDialog {
     name: Entity<InputState>,
     command: Entity<InputState>,
+    /// Picks a preset to copy into the fields above. Offered because the
+    /// command here is a snapshot: the way back to what a preset says now,
+    /// short of retyping it, did not otherwise exist.
+    preset: Entity<PresetSelect>,
+    /// The presets the dropdown offers, already flattened — what spawning
+    /// from each would have run. Templates are left out: a fragment is not
+    /// something to put in an agent. Indexed by a `PresetOption`'s row.
+    presets: Vec<PresetRecord>,
+    picked: Option<usize>,
+    /// The environment of the preset last applied, if one was. `None` leaves
+    /// the agent's own alone, which is every visit that does not touch the
+    /// dropdown.
+    applied_env: Option<String>,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -557,8 +602,11 @@ pub struct AgentDialog {
 impl EventEmitter<AgentEvent> for AgentDialog {}
 
 impl AgentDialog {
-    /// Empty; the caller fills it with [`Self::set_values`].
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// Empty; the caller fills it with [`Self::set_values`]. `presets` is the
+    /// whole saved list — templates included, since a spawnable preset may
+    /// extend one — and is flattened here, once, so the dropdown offers what
+    /// spawning from each would actually run.
+    pub fn new(presets: &[PresetRecord], window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut subscriptions = Vec::new();
         let field = |placeholder: &'static str, rows: Option<usize>,
                      subs: &mut Vec<Subscription>,
@@ -587,6 +635,30 @@ impl AgentDialog {
             }));
             input
         };
+        let offered: Vec<PresetRecord> = presets
+            .iter()
+            .filter(|preset| !preset.template)
+            .map(|preset| preset.resolved(presets))
+            .collect();
+        let options: Vec<PresetOption> = offered
+            .iter()
+            .enumerate()
+            .map(|(row, preset)| PresetOption {
+                label: ellipsize(&preset.name, CHIP_LABEL_CHARS).into(),
+                row,
+            })
+            .collect();
+        let preset = cx.new(|cx| PresetSelect::new(SearchableVec::from(options), None, window, cx));
+        subscriptions.push(cx.subscribe(
+            &preset,
+            |this: &mut Self, _, event: &SelectEvent<SearchableVec<PresetOption>>, cx| {
+                let SelectEvent::Confirm(row) = event;
+                // Remembered, not applied: the button is what overwrites a
+                // command, so picking the wrong entry costs nothing.
+                this.picked = *row;
+                cx.notify();
+            },
+        ));
         Self {
             name: field("Agent name", None, &mut subscriptions, window, cx),
             command: field(
@@ -599,9 +671,31 @@ impl AgentDialog {
                 window,
                 cx,
             ),
+            preset,
+            presets: offered,
+            picked: None,
+            applied_env: None,
             focus_handle: cx.focus_handle(),
             _subscriptions: subscriptions,
         }
+    }
+
+    /// Copy the picked preset into the command field, and take its
+    /// environment along with it.
+    ///
+    /// Both, because only the command would be a half-move: an agent given
+    /// the command of a preset whose environment it does not have runs a
+    /// command line with `$VAR`s nothing defines. The environment is not on
+    /// screen here, so the line under the field says it is coming too.
+    fn apply_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(preset) = self.picked.and_then(|row| self.presets.get(row)) else {
+            return;
+        };
+        let (command, env) = (preset.command.clone(), preset.env.clone());
+        self.command
+            .update(cx, |state, cx| state.set_value(command, window, cx));
+        self.applied_env = Some(env);
+        cx.notify();
     }
 
     pub fn first_focus(&self, cx: &App) -> FocusHandle {
@@ -625,11 +719,12 @@ impl AgentDialog {
 
     /// What the fields hold. An empty name keeps the one the agent had: a row
     /// with no label is unclickable, and the agent still has to be findable.
-    pub fn values(&self, cx: &App) -> (String, String) {
-        (
-            self.name.read(cx).value().trim().to_string(),
-            self.command.read(cx).value().trim().to_string(),
-        )
+    pub fn values(&self, cx: &App) -> AgentValues {
+        AgentValues {
+            name: self.name.read(cx).value().trim().to_string(),
+            command: self.command.read(cx).value().trim().to_string(),
+            env: self.applied_env.clone(),
+        }
     }
 }
 
@@ -653,16 +748,53 @@ impl Render for AgentDialog {
                 dialog_body("agent-body")
                     .child(row("Name", &self.name, false))
                     .child(row("Command", &self.command, true))
+                    // Under the field it fills, and only a way *in* to it:
+                    // whatever a preset puts there stays editable.
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(setting_label(""))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Select::new(&self.preset).small().cleanable(false)),
+                            )
+                            .child(
+                                ui::control("agent-use-preset")
+                                    .flex_none()
+                                    .px_3()
+                                    .border_color(theme::border())
+                                    .text_color(if self.picked.is_some() {
+                                        theme::fg()
+                                    } else {
+                                        theme::fg_dim()
+                                    })
+                                    .hover(|s| s.bg(theme::hover_bg()))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.apply_preset(window, cx)
+                                    }))
+                                    .child("Use"),
+                            ),
+                    )
                     .child(
                         div()
                             .pl_24()
                             .text_color(theme::fg_dim())
                             .text_xs()
-                            .child(
+                            .child(if self.applied_env.is_some() {
+                                "The preset's environment is saved with its \
+                                 command, replacing this agent's. Takes effect \
+                                 the next time this agent's session starts."
+                            } else {
                                 "Long commands wrap; enter adds a line and \
-                                 ctrl-enter saves. The command takes effect the \
-                                 next time this agent's session starts.",
-                            ),
+                                 ctrl-enter saves. Using a preset replaces the \
+                                 command and the agent's environment with it. \
+                                 The command takes effect the next time this \
+                                 agent's session starts."
+                            }),
                     ),
             )
             .child(dialog_buttons(
@@ -1738,6 +1870,89 @@ mod tests {
         });
         let dialog = holder.borrow().clone().expect("the dialog was built");
         (dialog, cx)
+    }
+
+    /// An agent dialog over `presets`, in a window shaped like the real one.
+    fn agent_over(
+        cx: &mut gpui::TestAppContext,
+        presets: Vec<PresetRecord>,
+    ) -> (Entity<AgentDialog>, &mut gpui::VisualTestContext) {
+        cx.update(gpui_component::init);
+        let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let keep = holder.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let dialog = cx.new(|cx| AgentDialog::new(&presets, window, cx));
+            *keep.borrow_mut() = Some(dialog.clone());
+            gpui_component::Root::new(gpui::AnyView::from(dialog), window, cx)
+        });
+        let dialog = holder.borrow().clone().expect("the dialog was built");
+        (dialog, cx)
+    }
+
+    /// The point of the dropdown: a preset reaches an agent *flattened* —
+    /// its ancestors' command spliced in and their environment in front of
+    /// its own — because that is what spawning from it would have used. And
+    /// the environment comes with the command, since a command full of
+    /// `$VAR`s and no environment to resolve them is not a working agent.
+    #[gpui::test]
+    fn using_a_preset_fills_the_command_and_brings_its_environment(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let preset = |name: &str, command: &str, env: &str, parent: Option<&str>| PresetRecord {
+            name: name.into(),
+            command: command.into(),
+            resume_command: None,
+            env: env.into(),
+            parent: parent.map(str::to_string),
+            template: parent.is_none(),
+        };
+        let presets = vec![
+            preset("site base", "slurm-run $SITE_HOST", "SALLOC_ACCOUNT=proj01", None),
+            preset(
+                "site gpu",
+                &format!("${} -- claude-isol", state::PARENT_COMMAND_VAR),
+                "SITE_HOST=gpu01",
+                Some("site base"),
+            ),
+        ];
+        let (dialog, cx) = agent_over(cx, presets);
+        cx.update(|window, cx| {
+            dialog.update(cx, |dialog, cx| {
+                dialog.set_values("agent", "claude", window, cx)
+            })
+        });
+
+        // The template is a fragment, not something to put in an agent.
+        dialog.update(cx, |dialog, _| {
+            assert_eq!(dialog.presets.len(), 1, "only the spawnable preset is offered");
+        });
+
+        // Picking alone changes nothing — the button is what overwrites.
+        // Emitted through the select rather than set on the dialog, so the
+        // handler that decides how much a pick does is the one under test.
+        let select = dialog.read_with(cx, |dialog, _| dialog.preset.clone());
+        select.update(cx, |_, cx| {
+            cx.emit(SelectEvent::<SearchableVec<PresetOption>>::Confirm(Some(0)))
+        });
+        cx.run_until_parked();
+        dialog.update(cx, |dialog, _| {
+            assert_eq!(dialog.picked, Some(0), "the pick was not registered");
+        });
+        let untouched = dialog.read_with(cx, |dialog, cx| dialog.values(cx));
+        assert_eq!(untouched.command, "claude");
+        assert_eq!(untouched.env, None, "the agent's own environment is left alone");
+
+        cx.update(|window, cx| dialog.update(cx, |dialog, cx| dialog.apply_preset(window, cx)));
+        let applied = dialog.read_with(cx, |dialog, cx| dialog.values(cx));
+        assert_eq!(
+            applied.command, "slurm-run $SITE_HOST -- claude-isol",
+            "the ancestor's command is spliced in, not left as a variable"
+        );
+        assert_eq!(
+            applied.env.as_deref(),
+            Some("SALLOC_ACCOUNT=proj01 SITE_HOST=gpu01"),
+            "the whole chain's environment comes with it, oldest first"
+        );
     }
 
     /// What is on screen is the variables, not the string they are stored

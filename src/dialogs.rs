@@ -31,10 +31,11 @@ use crate::ui;
 /// long description pushes the Spawn button off the bottom of the window.
 const MAX_TASK_ROWS: usize = 12;
 
-/// How tall an agent's command field grows before it scrolls. A wrapper, its
-/// mounts and the agent behind it is already several lines written out; fewer
-/// rows than this and the thing being edited is never all on screen at once.
-const MAX_COMMAND_ROWS: usize = 8;
+/// How tall an agent's command field is. Fixed rather than growing with the
+/// content: a long command wraps inside it, and the box below the name stays
+/// the same size whether the command is one word or a wrapper with four
+/// mounts. Explicit newlines still work and scroll once they pass this.
+const COMMAND_ROWS: usize = 3;
 
 /// How much of a preset name a chip shows before eliding the rest.
 const CHIP_LABEL_CHARS: usize = 40;
@@ -439,7 +440,9 @@ impl AgentDialog {
             let input = cx.new(|cx| {
                 let state = InputState::new(window, cx).placeholder(placeholder);
                 match rows {
-                    Some(rows) => state.multi_line(true).auto_grow(1, rows),
+                    // soft_wrap is a multi-line input's default; set here so
+                    // that staying on is a decision rather than an accident.
+                    Some(rows) => state.multi_line(true).rows(rows).soft_wrap(true),
                     None => state,
                 }
             });
@@ -460,7 +463,7 @@ impl AgentDialog {
             name: field("Agent name", None, &mut subscriptions, window, cx),
             command: field(
                 "Command — the task, --continue or the planner's flags are appended",
-                Some(MAX_COMMAND_ROWS),
+                Some(COMMAND_ROWS),
                 &mut subscriptions,
                 window,
                 cx,
@@ -504,9 +507,9 @@ impl Render for AgentDialog {
         let row = |label: &'static str, input: &Entity<InputState>, top: bool| {
             div()
                 .flex()
-                // A label beside a field that is one line tall centres; beside
-                // one that grows to eight it has to sit at the top, or it
-                // drifts down the side of the box as the command gets longer.
+                // A label beside a one-line field centres; beside a box
+                // three rows tall it sits at the top, where the first line of
+                // the thing it names is.
                 .items_start()
                 .gap_2()
                 .child(setting_label(label).when(!top, |label| label.pt_0p5()))
@@ -525,7 +528,8 @@ impl Render for AgentDialog {
                             .text_color(theme::fg_dim())
                             .text_xs()
                             .child(
-                                "Ctrl-enter saves. The command takes effect the \
+                                "Long commands wrap; enter adds a line and \
+                                 ctrl-enter saves. The command takes effect the \
                                  next time this agent's session starts.",
                             ),
                     ),

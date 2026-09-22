@@ -35,6 +35,12 @@ const MAX_TASK_ROWS: usize = 12;
 /// [`max_growth_rows`] to leave anything.
 const MIN_GROWTH_ROWS: usize = 2;
 
+/// Rows a preset's command grows to before it scrolls instead. A count
+/// rather than a share of the window like the agent dialog's, because a
+/// preset row is one of many stacked in a scrolling list: a field free to
+/// take the whole window would push every other preset out of view.
+const MAX_PRESET_COMMAND_ROWS: usize = 6;
+
 /// Everything the agent dialog draws that is not the command field: the
 /// title, the name row, the hint under the command, the buttons and the gaps
 /// between them. Only used to decide where the field stops growing, so a
@@ -859,6 +865,7 @@ impl SettingsDialog {
         let planner_command = Self::make_input(
             "Full command; leave empty to use the model below",
             &settings.planner_command,
+            None,
             &mut subscriptions,
             window,
             cx,
@@ -866,6 +873,7 @@ impl SettingsDialog {
         let planner_model = Self::make_input(
             planner::DEFAULT_MODEL,
             &settings.planner_model,
+            None,
             &mut subscriptions,
             window,
             cx,
@@ -873,6 +881,7 @@ impl SettingsDialog {
         let terminal_font = Self::make_input(
             theme::DEFAULT_TERMINAL_FONT,
             &settings.terminal_font,
+            None,
             &mut subscriptions,
             window,
             cx,
@@ -880,6 +889,7 @@ impl SettingsDialog {
         let ui_font = Self::make_input(
             theme::DEFAULT_UI_FONT,
             &settings.ui_font,
+            None,
             &mut subscriptions,
             window,
             cx,
@@ -906,9 +916,15 @@ impl SettingsDialog {
 
     /// One text field, wired to the same save-on-enter handling as the
     /// preset fields.
+    ///
+    /// `rows` makes it a box that wraps and grows with what is typed, up to
+    /// that many lines — for the fields holding a command, which is long
+    /// enough often enough that scrolling it sideways through a one-line slot
+    /// means never seeing the half that isn't under the cursor.
     fn make_input(
         placeholder: &'static str,
         value: &str,
+        rows: Option<usize>,
         subscriptions: &mut Vec<Subscription>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -916,14 +932,25 @@ impl SettingsDialog {
         let value = value.to_string();
         let input = cx.new(|cx| {
             let mut state = InputState::new(window, cx).placeholder(placeholder);
+            if let Some(rows) = rows {
+                // soft_wrap is a multi-line input's default; set here so that
+                // staying on is a decision and not an accident.
+                state = state.multi_line(true).auto_grow(1, rows).soft_wrap(true);
+            }
             if !value.is_empty() {
                 state.set_value(value, window, cx);
             }
             state
         });
-        subscriptions.push(cx.subscribe(&input, |_, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                cx.emit(SettingsEvent::Save);
+        // A one-line field saves on enter. A multi-line one cannot: enter is
+        // how you add a line there, so only ctrl-enter saves — the same split
+        // the spawn and agent dialogs make.
+        let multiline = rows.is_some();
+        subscriptions.push(cx.subscribe(&input, move |_, _, event: &InputEvent, cx| {
+            if let InputEvent::PressEnter { secondary } = event {
+                if *secondary || !multiline {
+                    cx.emit(SettingsEvent::Save);
+                }
             }
         }));
         input
@@ -935,10 +962,11 @@ impl SettingsDialog {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> PresetInputs {
-        let name = Self::make_input("Preset name", &preset.name, subscriptions, window, cx);
+        let name = Self::make_input("Preset name", &preset.name, None, subscriptions, window, cx);
         let command = Self::make_input(
             "Command (task, --continue or planner flags appended)",
             &preset.command,
+            Some(MAX_PRESET_COMMAND_ROWS),
             subscriptions,
             window,
             cx,
@@ -982,7 +1010,14 @@ impl SettingsDialog {
         PresetInputs {
             name,
             command,
-            env: Self::make_input("KEY=value KEY2=value2", &preset.env, subscriptions, window, cx),
+            env: Self::make_input(
+                "KEY=value KEY2=value2",
+                &preset.env,
+                None,
+                subscriptions,
+                window,
+                cx,
+            ),
             parent_row: None,
             parent,
             template: preset.template,
@@ -1326,9 +1361,17 @@ impl Render for SettingsDialog {
                     .child(
                         div()
                             .flex()
-                            .items_center()
+                            // The command box grows downwards, so its label
+                            // sits at the top rather than drifting down the
+                            // side of it as the command gets longer.
+                            .items_start()
                             .gap_2()
-                            .child(label("Command"))
+                            // Tagged so a test can measure the row: the panel
+                            // around it is capped at a share of the window and
+                            // is that tall whatever is in it, so the row's own
+                            // height is the only place a wrap shows.
+                            .debug_selector(|| "preset-command".into())
+                            .child(label("Command").pt_0p5())
                             .child(div().flex_1().min_w_0().child(ui::field(&inputs.command))),
                     )
                     .child(

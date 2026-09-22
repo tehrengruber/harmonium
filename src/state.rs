@@ -1451,6 +1451,66 @@ mod tests {
         assert_eq!(resolved.env, "A=1 B=2 C=3");
     }
 
+    /// Inheritance is a chain, not a single link: presets keep resolving
+    /// through as many levels as they are built out of. Five here because
+    /// three is the depth a "parent and grandparent" mistake would still
+    /// pass at.
+    #[test]
+    fn inheritance_goes_as_deep_as_it_is_built() {
+        let mut presets = vec![extending("l0", "wrapper", "V0=0", None)];
+        for level in 1..5 {
+            presets.push(extending(
+                &format!("l{level}"),
+                &format!("${PARENT_COMMAND_VAR} --l{level}"),
+                &format!("V{level}={level}"),
+                Some(&format!("l{}", level - 1)),
+            ));
+        }
+        let resolved = presets[4].resolved(&presets);
+        assert_eq!(resolved.command, "wrapper --l1 --l2 --l3 --l4");
+        assert_eq!(resolved.env, "V0=0 V1=1 V2=2 V3=3 V4=4");
+        // Flattened: what comes out is something to run, not another link.
+        assert_eq!(resolved.parent, None);
+        assert!(!resolved.template);
+    }
+
+    /// Referring to the parent's command is what splices it in, so a preset
+    /// that doesn't refer to it replaces it — including for everything built
+    /// on top, which never sees the command it dropped. The environment is
+    /// not conditional that way: the whole chain's is inherited regardless.
+    ///
+    /// Worth pinning because the two halves of inheritance behave
+    /// differently, and a grandchild is where that first becomes visible.
+    #[test]
+    fn a_link_that_ignores_its_parent_drops_the_command_and_keeps_the_env() {
+        let presets = vec![
+            extending("root", "wrapper", "A=1", None),
+            extending("middle", "own-command --middle", "B=2", Some("root")),
+            extending("leaf", &format!("${PARENT_COMMAND_VAR} --leaf"), "C=3", Some("middle")),
+        ];
+        let resolved = presets[2].resolved(&presets);
+        assert_eq!(resolved.command, "own-command --middle --leaf");
+        assert_eq!(resolved.env, "A=1 B=2 C=3");
+    }
+
+    /// What a splice inserts is not scanned again. A root with no parent has
+    /// nothing to splice, so a `$HARMONIUM_PARENT_PRESET_CMD` left in its
+    /// command stays a literal — it must not be filled in later with some
+    /// descendant's idea of what the parent is, which would be a command
+    /// nobody wrote.
+    #[test]
+    fn a_splice_does_not_rescan_what_it_inserted() {
+        let presets = vec![
+            extending("root", &format!("wrapper ${PARENT_COMMAND_VAR}"), "", None),
+            extending("middle", &format!("${PARENT_COMMAND_VAR} --middle"), "", Some("root")),
+            extending("leaf", &format!("${PARENT_COMMAND_VAR} --leaf"), "", Some("middle")),
+        ];
+        assert_eq!(
+            presets[2].resolved(&presets).command,
+            format!("wrapper ${PARENT_COMMAND_VAR} --middle --leaf")
+        );
+    }
+
     /// A chain that loops, or names a preset that was deleted, must not hang
     /// or vanish — it stops where it breaks and keeps what it had.
     #[test]

@@ -31,11 +31,16 @@ use crate::ui;
 /// long description pushes the Spawn button off the bottom of the window.
 const MAX_TASK_ROWS: usize = 12;
 
-/// How tall an agent's command field is. Fixed rather than growing with the
-/// content: a long command wraps inside it, and the box below the name stays
-/// the same size whether the command is one word or a wrapper with four
-/// mounts. Explicit newlines still work and scroll once they pass this.
-const COMMAND_ROWS: usize = 3;
+/// The fewest rows a growing field is ever given, for a window too short for
+/// [`max_growth_rows`] to leave anything.
+const MIN_GROWTH_ROWS: usize = 2;
+
+/// Everything the agent dialog draws that is not the command field: the
+/// title, the name row, the hint under the command, the buttons and the gaps
+/// between them. Only used to decide where the field stops growing, so a
+/// rough figure is enough — [`dialog_body`] scrolls whatever this misjudges,
+/// and the point of the cap is that in a window with room it never has to.
+const AGENT_DIALOG_CHROME: Pixels = px(150.);
 
 /// How much of a preset name a chip shows before eliding the rest.
 const CHIP_LABEL_CHARS: usize = 40;
@@ -147,6 +152,18 @@ pub fn shell_width(rems: f32, window: &Window, cx: &App) -> Pixels {
 /// the height is held to, and doubles as the ceiling for every other dialog.
 pub fn full_width(window: &Window) -> Pixels {
     px(f32::from(window.viewport_size().width) * DIALOG_WINDOW_FRACTION)
+}
+
+/// How far a field may grow with its content, in lines: what is left of the
+/// frame once `chrome` — everything else the dialog draws — is taken out.
+///
+/// Derived from the window rather than fixed, because a fixed count is a
+/// different share of every window: the twelve lines that leave room to spare
+/// full-screen are more than a half-height window can show at all.
+fn max_growth_rows(chrome: Pixels, window: &Window) -> usize {
+    let frame = (max_shell_height(window) - DIALOG_SHELL_CHROME).max(MIN_DIALOG_HEIGHT);
+    let lines = f32::from(frame - chrome) / f32::from(window.line_height());
+    (lines as usize).max(MIN_GROWTH_ROWS)
 }
 
 /// A dialog's outer frame: a column no taller than the window can show, with
@@ -440,9 +457,11 @@ impl AgentDialog {
             let input = cx.new(|cx| {
                 let state = InputState::new(window, cx).placeholder(placeholder);
                 match rows {
-                    // soft_wrap is a multi-line input's default; set here so
-                    // that staying on is a decision rather than an accident.
-                    Some(rows) => state.multi_line(true).rows(rows).soft_wrap(true),
+                    // Grows with the content from one line up to `rows`, and
+                    // wraps rather than scrolling sideways — soft wrap is a
+                    // multi-line input's default, set here so that staying on
+                    // is a decision and not an accident.
+                    Some(rows) => state.multi_line(true).auto_grow(1, rows).soft_wrap(true),
                     None => state,
                 }
             });
@@ -463,7 +482,10 @@ impl AgentDialog {
             name: field("Agent name", None, &mut subscriptions, window, cx),
             command: field(
                 "Command — the task, --continue or the planner's flags are appended",
-                Some(COMMAND_ROWS),
+                // Measured once, when the dialog opens: a window resized
+                // under an open dialog leaves the cap behind, and the body's
+                // scroll is what catches that.
+                Some(max_growth_rows(AGENT_DIALOG_CHROME, window)),
                 &mut subscriptions,
                 window,
                 cx,
@@ -507,9 +529,9 @@ impl Render for AgentDialog {
         let row = |label: &'static str, input: &Entity<InputState>, top: bool| {
             div()
                 .flex()
-                // A label beside a one-line field centres; beside a box
-                // three rows tall it sits at the top, where the first line of
-                // the thing it names is.
+                // A label beside a one-line field centres; beside a box that
+                // grows downwards it sits at the top, or it drifts down the
+                // side of the box as the command gets longer.
                 .items_start()
                 .gap_2()
                 .child(setting_label(label).when(!top, |label| label.pt_0p5()))

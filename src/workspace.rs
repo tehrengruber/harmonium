@@ -4167,6 +4167,58 @@ mod tests {
         );
     }
 
+    /// The command field grows with what is typed into it, so a long enough
+    /// command is a dialog taller than the window — the growth is capped
+    /// against the window for that reason, and the body scrolls whatever the
+    /// cap misjudges. Either way the buttons stay reachable.
+    #[gpui::test]
+    fn a_long_agent_command_keeps_the_dialog_on_screen(cx: &mut gpui::TestAppContext) {
+        let (workspace, cx) = test_window(cx);
+
+        let mut record = agent("long", None);
+        // Far more lines than any window shows, and each one long enough to
+        // wrap on its own.
+        record.command = Some(
+            (0..200)
+                .map(|i| format!("claude-isol -v /repo-{i}:/repo-{i} --long-flag-name=value"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        workspace.update(cx, |this, cx| {
+            let mut project = ProjectRecord::new(PathBuf::from("/repo"));
+            project.agents.push(record);
+            this.state.projects.push(project);
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.open_agent_dialog("long".to_string(), window, cx)
+            })
+        })
+        .expect("the agent is in state, so the dialog opens");
+        cx.run_until_parked();
+
+        let window_height = cx.update(|window, _| window.viewport_size().height);
+        let buttons = cx
+            .debug_bounds("dialog-buttons")
+            .expect("the dialog's buttons were never drawn");
+        assert!(
+            buttons.bottom() <= window_height,
+            "the agent dialog's buttons sit {} past the bottom of a {} window",
+            buttons.bottom() - window_height,
+            window_height
+        );
+        // The other half of it: the field is meant to grow into the room the
+        // window has, not sit at a couple of lines and scroll everything.
+        assert!(
+            buttons.bottom() > window_height / 2.,
+            "a 200-line command left the dialog {} tall in a {} window — the \
+             field stopped growing far short of the room it had",
+            buttons.bottom(),
+            window_height
+        );
+    }
+
     fn agent(name: &str, group: Option<&str>) -> AgentRecord {
         AgentRecord {
             id: name.to_string(),

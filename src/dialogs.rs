@@ -117,8 +117,8 @@ pub fn max_shell_height(window: &Window) -> Pixels {
 /// of pixels. Fixed pixel widths looked right only at the scale and font size
 /// they were drawn at: the same 620px is 58 rems of text at font size 8 and
 /// 33 at size 14, which is the difference between roomy and cramped.
-/// At the default font size these are the 620/560/460px they replace.
-pub const SETTINGS_WIDTH: f32 = 38.75;
+/// At the default font size these are the 560/460px they replace. Settings is
+/// not among them: it follows the window, see [`full_width`].
 pub const CONFIRM_WIDTH: f32 = 26.;
 pub const NEW_AGENT_WIDTH: f32 = 35.;
 pub const SEARCH_WIDTH: f32 = 28.75;
@@ -129,6 +129,18 @@ pub fn shell_width(rems: f32, window: &Window, cx: &App) -> Pixels {
     let wanted = f32::from(theme::rem_size(cx)) * rems;
     let cap = f32::from(window.viewport_size().width) * DIALOG_WINDOW_FRACTION;
     px(wanted.min(cap))
+}
+
+/// The width for a dialog that should follow the window rather than sit in the
+/// middle of it — settings, whose rows are a label and a field with nowhere to
+/// grow.
+///
+/// A fraction, not a count of rems: a fixed width is a different share of the
+/// window at every size, and on a full-screen window the 38.75 rems settings
+/// used to ask for came out at about a fifth of it. This is the same fraction
+/// the height is held to, and doubles as the ceiling for every other dialog.
+pub fn full_width(window: &Window) -> Pixels {
+    px(f32::from(window.viewport_size().width) * DIALOG_WINDOW_FRACTION)
 }
 
 /// A dialog's outer frame: a column no taller than the window can show, with

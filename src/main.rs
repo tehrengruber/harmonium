@@ -77,7 +77,10 @@ fn main() {
         let planner_settings = planner::PlannerSettings {
             command: settings.planner_command,
             preset_argv: preset
-                .map(|p| workspace::planner_argv(p, &settings.planner_model, &repo))
+                .map(|p| {
+                    let name = state::project_name_from_path(&repo);
+                    workspace::planner_argv(p, &settings.planner_model, &name, &repo)
+                })
                 .unwrap_or_default(),
             env: Vec::new(),
             model: settings.planner_model,

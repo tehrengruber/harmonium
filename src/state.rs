@@ -107,12 +107,18 @@ fn default_true() -> bool {
     true
 }
 
+/// What a project at `path` is called before anyone renames it: the
+/// directory it lives in. Also the fallback wherever a project's name is
+/// wanted but only its path is in hand.
+pub fn project_name_from_path(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
 impl ProjectRecord {
     pub fn new(path: PathBuf) -> Self {
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        let name = project_name_from_path(&path);
         Self {
             path,
             name,

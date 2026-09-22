@@ -306,6 +306,7 @@ impl Workspace {
         };
         let mut env = task_env(
             Some(id),
+            &project.name,
             &project.path,
             &record.workdir,
             record.branch.as_deref(),
@@ -1273,17 +1274,28 @@ impl Workspace {
     fn planner_settings(&self, repo: &Path) -> planner::PlannerSettings {
         let model = self.state.settings.planner_model.clone();
         let preset = self.planner_preset();
+        // The project's own name, not the directory's, so a renamed project
+        // is called the same thing while planning as it is once the agent is
+        // running — a preset that names a directory after it would otherwise
+        // get two.
+        let name = self
+            .state
+            .projects
+            .iter()
+            .find(|project| project.path == repo)
+            .map(|project| project.name.clone())
+            .unwrap_or_else(|| state::project_name_from_path(repo));
         planner::PlannerSettings {
             command: self.state.settings.planner_command.clone(),
             preset_argv: preset
                 .as_ref()
-                .map(|preset| planner_argv(preset, &model, repo))
+                .map(|preset| planner_argv(preset, &model, &name, repo))
                 .unwrap_or_default(),
             // The planner is a one-shot run of the same agent, so it gets the
             // preset's environment too, expanded against the same variables.
             env: preset
                 .as_ref()
-                .map(|preset| parse_env(&preset.env, &planner_task_env(repo)))
+                .map(|preset| parse_env(&preset.env, &planner_task_env(&name, repo)))
                 .unwrap_or_default(),
             model,
         }
@@ -3512,11 +3524,18 @@ fn is_var_name(name: &str) -> bool {
 /// workdir has no working git.
 fn task_env(
     agent: Option<&AgentId>,
+    project_name: &str,
     project_path: &Path,
     workdir: &Path,
     branch: Option<&str>,
 ) -> Vec<(String, String)> {
     let mut env = vec![
+        // Not `HARMONIUM_TASK_`, unlike everything under it: the project is
+        // what the tasks belong to, and outlives any of them.
+        (
+            "HARMONIUM_PROJECT_NAME".to_string(),
+            project_name.to_string(),
+        ),
         (
             "HARMONIUM_TASK_GIT_ROOT".to_string(),
             project_path.to_string_lossy().into_owned(),
@@ -3545,15 +3564,20 @@ fn task_env(
 /// The task variables that exist before there is a task: the project is
 /// known, a worktree is not. `WORKDIR` is the repository itself, which is
 /// where the planner runs, so a preset that mounts either still resolves.
-fn planner_task_env(repo: &Path) -> Vec<(String, String)> {
-    task_env(None, repo, repo, None)
+fn planner_task_env(project_name: &str, repo: &Path) -> Vec<(String, String)> {
+    task_env(None, project_name, repo, repo, None)
 }
 
 /// A planner preset's command, split and `$VAR`-expanded the same way an agent
 /// spawn would do it. Without this a mounted preset reaches the wrapper with a
 /// literal `$HARMONIUM_TASK_GIT_ROOT`, which it rejects as an invalid path.
-pub fn planner_argv(preset: &PresetRecord, model: &str, repo: &Path) -> Vec<String> {
-    let vars = planner_task_env(repo);
+pub fn planner_argv(
+    preset: &PresetRecord,
+    model: &str,
+    project_name: &str,
+    repo: &Path,
+) -> Vec<String> {
+    let vars = planner_task_env(project_name, repo);
     planner::split_command(&preset.planner_command(model))
         .iter()
         .map(|word| expand_vars(word, &vars))
@@ -3785,6 +3809,9 @@ mod tests {
     fn vars() -> Vec<(String, String)> {
         task_env(
             Some(&"agent-1".to_string()),
+            // Renamed in the UI, so it is not the directory's name: what the
+            // variable carries is the project's own.
+            "Harmonium",
             Path::new("/repos/harmonium"),
             Path::new("/data/worktrees/fix-login"),
             Some("fix-login"),
@@ -3828,6 +3855,7 @@ mod tests {
         assert_eq!(
             vars(),
             vec![
+                ("HARMONIUM_PROJECT_NAME".to_string(), "Harmonium".to_string()),
                 (
                     "HARMONIUM_TASK_GIT_ROOT".to_string(),
                     "/repos/harmonium".to_string()
@@ -3845,10 +3873,13 @@ mod tests {
         // staying literal there is visible, where an empty expansion would
         // quietly name a per-agent resource after nothing.
         let root = Path::new("/repos/harmonium");
-        let base = task_env(None, root, root, None);
+        let base = task_env(None, "harmonium", root, root, None);
         assert!(base.iter().all(|(k, _)| k != "HARMONIUM_TASK_BRANCH"));
         assert!(base.iter().all(|(k, _)| k != "HARMONIUM_TASK_AGENT_ID"));
-        assert_eq!(base, planner_task_env(root));
+        assert_eq!(base, planner_task_env("harmonium", root));
+        // The project is named whether or not there is a task in it — unlike
+        // the branch and the agent id, which the planner runs without.
+        assert!(base.iter().any(|(k, v)| k == "HARMONIUM_PROJECT_NAME" && v == "harmonium"));
     }
 
     #[test]

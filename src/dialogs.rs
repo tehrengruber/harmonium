@@ -53,6 +53,12 @@ const MAX_ENV_VALUE_ROWS: usize = 3;
 /// value. A share rather than a width, so it holds at every font size.
 const ENV_NAME_SHARE: f32 = 0.3;
 
+/// Variables one preset is assumed not to exceed, used only to pack a preset
+/// row and a variable within it into the single number an element id holds.
+/// Nothing enforces it; a preset with more would give two buttons one id,
+/// and a thousand environment variables is not a thing that happens.
+const MAX_ENV_ROWS: usize = 1000;
+
 /// Everything the agent dialog draws that is not the command field: the
 /// title, the name row, the hint under the command, the buttons and the gaps
 /// between them. Only used to decide where the field stops growing, so a
@@ -1373,26 +1379,7 @@ impl SettingsDialog {
     /// getting the quoting of a value with spaces right by hand is not.
     fn render_env_rows(&self, row: usize, cx: &Context<Self>) -> gpui::AnyElement {
         let env = &self.preset_inputs[row].env;
-        let add = |slot: usize, cx: &Context<Self>| {
-            row_button(("env-add", row * 1000 + slot), "+", false)
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.add_env_row(row, slot, window, cx)
-                }))
-        };
         let mut list = div().flex().flex_col().gap_1();
-        if env.is_empty() {
-            // Nothing to label yet, but there has to be a way to start.
-            return list
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(setting_label("Env"))
-                        .child(add(0, cx)),
-                )
-                .into_any_element();
-        }
         for (slot, var) in env.iter().enumerate() {
             list = list.child(
                 div()
@@ -1411,30 +1398,45 @@ impl SettingsDialog {
                             .child(ui::field(&var.name)),
                     )
                     .child(div().flex_1().min_w_0().child(ui::field(&var.value)))
-                    // Adds below this one, so a list is built top to bottom.
-                    .child(add(slot + 1, cx))
                     .child(
-                        row_button(("env-remove", row * 1000 + slot), "×", true)
+                        // Packed into one id because an element id is a name
+                        // and a single number, and both the preset and the
+                        // variable within it have to be in it.
+                        row_button(("env-remove", row * MAX_ENV_ROWS + slot), "×", true)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.remove_env_row(row, slot, window, cx)
                             })),
                     ),
             );
         }
-        list.into_any_element()
+        // One `+`, under the last variable rather than on every one of them:
+        // a list is written top to bottom, so the end is where the next line
+        // goes. It carries the label when there is nothing above it to.
+        list.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(setting_label(if env.is_empty() { "Env" } else { "" }))
+                .child(
+                    row_button(("env-add", row), "+", false).on_click(cx.listener(
+                        move |this, _, window, cx| this.add_env_row(row, window, cx),
+                    )),
+                ),
+        )
+        .into_any_element()
     }
 
-    /// Add an empty variable at `slot`, and put the cursor in it — the point
-    /// of pressing this is to type a name.
-    fn add_env_row(&mut self, row: usize, slot: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(inputs) = self.preset_inputs.get(row) else {
+    /// Add an empty variable at the end, and put the cursor in it — the
+    /// point of pressing this is to type a name.
+    fn add_env_row(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if row >= self.preset_inputs.len() {
             return;
-        };
-        let slot = slot.min(inputs.env.len());
+        }
         let mut subscriptions = Vec::new();
         let var = Self::make_env_inputs("", "", &mut subscriptions, window, cx);
         window.focus(&var.name.focus_handle(cx));
-        self.preset_inputs[row].env.insert(slot, var);
+        self.preset_inputs[row].env.push(var);
         self.subscriptions.extend(subscriptions);
         cx.notify();
     }
@@ -1755,23 +1757,19 @@ mod tests {
         });
     }
 
-    /// Added below the one whose button was pressed, so a list is built top
-    /// to bottom — and an empty row is not yet a variable, so saving before
-    /// it is filled in writes out what was there before.
+    /// Added at the end, under the `+` that was pressed and above nothing —
+    /// and an empty row is not yet a variable, so saving before it is filled
+    /// in writes out what was there before.
     #[gpui::test]
-    fn adding_a_variable_puts_it_below_and_saves_nothing_until_named(
-        cx: &mut gpui::TestAppContext,
-    ) {
+    fn adding_a_variable_appends_it_and_saves_nothing_until_named(cx: &mut gpui::TestAppContext) {
         let (dialog, cx) = settings_over(cx, "A=1 B=2");
-        cx.update(|window, cx| {
-            dialog.update(cx, |dialog, cx| dialog.add_env_row(0, 1, window, cx))
-        });
+        cx.update(|window, cx| dialog.update(cx, |dialog, cx| dialog.add_env_row(0, window, cx)));
         dialog.update(cx, |dialog, cx| {
             let env = &dialog.preset_inputs[0].env;
             assert_eq!(env.len(), 3);
             assert_eq!(env[0].name.read(cx).value(), "A");
-            assert_eq!(env[1].name.read(cx).value(), "", "the new row is in the middle");
-            assert_eq!(env[2].name.read(cx).value(), "B");
+            assert_eq!(env[1].name.read(cx).value(), "B");
+            assert_eq!(env[2].name.read(cx).value(), "", "the new row is the last one");
         });
         let values = dialog.read_with(cx, |dialog, cx| dialog.values(cx));
         assert_eq!(values.presets[0].env, "A=1 B=2");

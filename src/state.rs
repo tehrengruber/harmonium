@@ -47,6 +47,12 @@ pub struct AgentRecord {
 pub struct TerminalTabRecord {
     pub id: String,
     pub name: String,
+    /// Where this tab's shell was the last time state was written, so a
+    /// restored tab comes back in the directory it was left in rather than at
+    /// the agent's workdir. Optional: tabs saved before this existed have
+    /// none, and so does one whose shell died before it could be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
 }
 
 /// A named run of agents inside a project — "review", "on hold", whatever
@@ -1284,6 +1290,21 @@ mod tests {
         assert_eq!(
             wrapped.planner_command("haiku"),
             "claude-isol -v /r:/r -- -p --model haiku"
+        );
+    }
+
+    #[test]
+    fn a_tab_saved_before_cwds_existed_still_loads() {
+        let tab: TerminalTabRecord =
+            serde_json::from_str(r#"{"id":"t1","name":"shell"}"#).expect("an older tab record");
+        assert_eq!(tab.cwd, None, "a missing cwd is not an error, just unknown");
+
+        // And an unknown cwd leaves the file as it was: no null to explain to
+        // the next reader, and a state.json that is byte-identical until a
+        // shell actually moves.
+        assert_eq!(
+            serde_json::to_string(&tab).expect("serialises"),
+            r#"{"id":"t1","name":"shell"}"#
         );
     }
 

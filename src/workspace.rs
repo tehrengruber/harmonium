@@ -325,10 +325,7 @@ impl Workspace {
             return;
         };
         self.restored.insert(id.clone());
-        let resume = record
-            .resume_command
-            .clone()
-            .unwrap_or_else(|| "claude --continue".into());
+        let resume = record.resume_command();
         let task_env = self.agent_task_env(id);
         if !self.terminals.contains_key(id) {
             self.start_agent_terminal(
@@ -1273,7 +1270,8 @@ impl Workspace {
             workdir: workspace.workdir.clone(),
             branch: workspace.branch.clone(),
             command: Some(preset.command.clone()),
-            resume_command: Some(preset.resume_command()),
+            // Never written: derived from `command` by `resume_command()`.
+            resume_command: None,
             env: Some(preset.env.clone()),
             terminals: Vec::new(),
             group: None,
@@ -1681,10 +1679,7 @@ impl Workspace {
         }
 
         let workdir = record.workdir.clone();
-        let resume = record
-            .resume_command
-            .clone()
-            .unwrap_or_else(|| "claude --continue".into());
+        let resume = record.resume_command();
         log::info(format!("agent {}: resuming with `{resume}`", record.name));
         let task_env = self.agent_task_env(&id);
         self.start_agent_terminal(&id, resume, Vec::new(), workdir.clone(), task_env.clone(), cx);

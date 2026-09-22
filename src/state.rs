@@ -19,8 +19,11 @@ pub struct AgentRecord {
     /// Command line this agent was spawned with (from the preset).
     #[serde(default)]
     pub command: Option<String>,
-    /// Command line used to resume this agent's session.
-    #[serde(default)]
+    /// Legacy: the command line to resume with. Read from old state files
+    /// and never written back — it is the spawn command plus [`RESUME_FLAG`],
+    /// so a stored copy is only something that can disagree with the command
+    /// beside it. See [`AgentRecord::resume_command`].
+    #[serde(default, skip_serializing)]
     pub resume_command: Option<String>,
     /// `KEY=value` words from the preset, given to every process started for
     /// this agent. Snapshotted at spawn like the commands above, so editing a
@@ -259,11 +262,6 @@ impl ProjectRecord {
 }
 
 impl PresetRecord {
-    /// The command line that resumes a session started by this preset.
-    pub fn resume_command(&self) -> String {
-        format!("{} {RESUME_FLAG}", self.command.trim())
-    }
-
     /// The command line that runs this preset's agent as the planner: print
     /// mode, a model, and (appended by the planner itself) the prompt.
     pub fn planner_command(&self, model: &str) -> String {
@@ -506,6 +504,26 @@ impl WorkspaceMode {
             WorkspaceMode::Auto => "Auto",
             WorkspaceMode::NewWorktree => "New worktree",
             WorkspaceMode::MainBranch => "Main branch",
+        }
+    }
+}
+
+impl AgentRecord {
+    /// The command line that resumes this agent's session: what it was
+    /// spawned with, plus the resume flag.
+    ///
+    /// Derived, not stored. The two were written side by side and could only
+    /// ever say the same thing, so keeping both meant keeping them in step —
+    /// and the migration that adds a missing mount had to remember to patch
+    /// each one. An old state file still carries the stored copy; it is used
+    /// only when the spawn command is missing, and dropped on the next save.
+    pub fn resume_command(&self) -> String {
+        match self.command.as_deref().map(str::trim) {
+            Some(command) if !command.is_empty() => format!("{command} {RESUME_FLAG}"),
+            _ => self
+                .resume_command
+                .clone()
+                .unwrap_or_else(|| format!("claude {RESUME_FLAG}")),
         }
     }
 }
@@ -1079,17 +1097,16 @@ fn parse_state(contents: &str) -> Result<AppState> {
     // a sandbox with no git. The snapshot is there to keep *preference*
     // changes away from running agents; a missing mount isn't one.
     for agent in state.projects.iter_mut().flat_map(|p| p.agents.iter_mut()) {
-        for command in [&mut agent.command, &mut agent.resume_command]
-            .into_iter()
-            .filter_map(Option::as_mut)
-        {
-            if let Some(mounted) = with_git_root_mount(command) {
-                crate::log::info(format!(
-                    "agent `{}`: added the git root mount to `{command}`",
-                    agent.name
-                ));
-                *command = mounted;
-            }
+        // Only the spawn command: the resume line is derived from it.
+        let Some(command) = agent.command.as_mut() else {
+            continue;
+        };
+        if let Some(mounted) = with_git_root_mount(command) {
+            crate::log::info(format!(
+                "agent `{}`: added the git root mount to `{command}`",
+                agent.name
+            ));
+            *command = mounted;
         }
     }
     // A hand-edited state file can name a group twice, leave one unnamed, or
@@ -1257,15 +1274,13 @@ mod tests {
     }
 
     #[test]
-    fn resume_and_planner_commands_are_appended_to_the_one_command() {
+    fn the_planner_command_is_appended_to_the_one_command() {
         let plain = preset("claude", None);
-        assert_eq!(plain.resume_command(), "claude --continue");
         assert_eq!(plain.planner_command("haiku"), "claude -p --model haiku");
 
         // A wrapper carries its separator in the command, so everything
         // appended lands on the agent rather than on the wrapper.
         let wrapped = preset("claude-isol -v /r:/r --", None);
-        assert_eq!(wrapped.resume_command(), "claude-isol -v /r:/r -- --continue");
         assert_eq!(
             wrapped.planner_command("haiku"),
             "claude-isol -v /r:/r -- -p --model haiku"
@@ -1279,7 +1294,6 @@ mod tests {
         p.migrate_resume_command();
         assert_eq!(p.command, "claude");
         assert_eq!(p.resume_command, None);
-        assert_eq!(p.resume_command(), "claude --continue");
 
         // The separator between the two is what the wrapper needs, and moves
         // into the command so spawning passes the task through it too.
@@ -1289,7 +1303,7 @@ mod tests {
         );
         p.migrate_resume_command();
         assert_eq!(p.command, "claude-isol -v /r:/r --");
-        assert_eq!(p.resume_command(), "claude-isol -v /r:/r -- --continue");
+        assert_eq!(p.resume_command, None);
 
         // Not expressible: the command is left alone (and a note is logged).
         let mut p = preset("claude", Some("claude --resume deadbeef"));
@@ -1485,6 +1499,39 @@ mod tests {
         assert_eq!(resolved.env, "K=v");
     }
 
+    /// The resume line is the spawn command plus the flag, so storing it only
+    /// created a second thing to keep in step. An old file still carries one;
+    /// it is read, used if the command is missing, and never written back.
+    #[test]
+    fn an_agents_resume_command_is_derived_and_not_persisted() {
+        let state = parse_state(
+            r#"{"projects": [{"path": "/repo", "name": "repo", "agents": [
+                {"id": "a", "name": "one", "description": "", "workdir": "/w",
+                 "command": "  claude --model haiku  ",
+                 "resume_command": "something stale and wrong"},
+                {"id": "b", "name": "two", "description": "", "workdir": "/w2",
+                 "resume_command": "legacy --continue"}
+            ]}]}"#,
+        )
+        .unwrap();
+        let agents = &state.projects[0].agents;
+
+        // The command wins over whatever the file happened to hold.
+        assert_eq!(
+            agents[0].resume_command(),
+            format!("claude --model haiku {RESUME_FLAG}")
+        );
+        // With no command at all, the stored line is still the best guess.
+        assert_eq!(agents[1].resume_command(), "legacy --continue");
+
+        // And it is gone from what gets written back.
+        let json = serde_json::to_string(&state).unwrap();
+        assert!(
+            !json.contains("resume_command"),
+            "resume_command should not be serialised: {json}"
+        );
+    }
+
     #[test]
     fn saved_presets_and_agents_are_migrated_on_load() {
         let state = parse_state(
@@ -1504,18 +1551,16 @@ mod tests {
 
         let preset = &state.settings.presets[0];
         assert_eq!(preset.command, format!("claude-isol --local {MOUNT_GIT_ROOT} --"));
+
+        // The agent's own snapshot too, or it would resume without git — and
+        // the resume line follows the command rather than being patched
+        // alongside it.
+        let agent = &state.projects[0].agents[0];
+        assert!(agent.command.as_deref().unwrap().contains(MOUNT_GIT_ROOT));
         assert_eq!(
-            preset.resume_command(),
+            agent.resume_command(),
             format!("claude-isol --local {MOUNT_GIT_ROOT} -- {RESUME_FLAG}")
         );
-
-        // The agent's own snapshot too, or it would resume without git.
-        let agent = &state.projects[0].agents[0];
-        assert_eq!(
-            agent.resume_command.as_deref().unwrap(),
-            format!("claude-isol --local {MOUNT_GIT_ROOT} -- --continue")
-        );
-        assert!(agent.command.as_deref().unwrap().contains(MOUNT_GIT_ROOT));
     }
 
     #[test]

@@ -1382,6 +1382,56 @@ mod tests {
         );
     }
 
+    /// A name can be assigned more than once on the way to a spawn — each
+    /// link of a preset chain having its say, a preset overriding a task
+    /// variable — and the pairs arrive here in the order they were decided.
+    /// The last one is what the process gets, which is what lets a child
+    /// overwrite what its parent already overwrote.
+    ///
+    /// Asserted against a real process rather than the map: everything
+    /// upstream is written assuming this, including how a `$VAR` reading one
+    /// of these resolves, so it is worth knowing from the outside.
+    #[gpui::test]
+    fn the_last_assignment_of_a_name_is_the_one_that_reaches_the_process(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let terminal = cx
+            .update(|cx| {
+                Terminal::create(
+                    "env-test".to_string(),
+                    "/bin/sh".to_string(),
+                    vec![
+                        "-c".to_string(),
+                        "printf 'MODE=[%s]\n' \"$MODE\"; sleep 30".to_string(),
+                    ],
+                    vec![
+                        ("MODE".to_string(), "grandparent".to_string()),
+                        ("MODE".to_string(), "parent".to_string()),
+                        ("MODE".to_string(), "child".to_string()),
+                    ],
+                    std::env::temp_dir(),
+                    false,
+                    cx,
+                )
+            })
+            .expect("spawning a shell");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let screen = loop {
+            let screen = cx.update(|cx| terminal.read(cx).capture_history().join("\n"));
+            if screen.contains("MODE=[") || std::time::Instant::now() > deadline {
+                break screen;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        cx.update(|cx| terminal.read(cx).shutdown());
+
+        assert!(
+            screen.contains("MODE=[child]"),
+            "the process was given an earlier assignment than the last: {screen:?}"
+        );
+    }
+
     #[test]
     fn search_queries_are_literal() {
         // A search box is not a regex console: metacharacters match themselves.

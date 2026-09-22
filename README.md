@@ -181,8 +181,8 @@ Details worth knowing:
 ### Preset environment
 
 A preset has an **Env** list, edited one variable to a line: a name, and a
-value that wraps rather than scrolling sideways. `+` adds a variable below the
-one you pressed it on, `×` removes one after asking.
+value that wraps rather than scrolling sideways. `+` under the last one adds
+another, `×` removes one after asking.
 
 ```
 CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN   1

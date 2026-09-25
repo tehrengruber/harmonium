@@ -116,6 +116,50 @@ fn row_button(id: impl Into<ElementId>, glyph: &'static str, danger: bool) -> St
         .child(glyph)
 }
 
+/// One text field, built the same way wherever a dialog needs one: a
+/// placeholder, what it starts out holding, and `rows` to make it a box that
+/// wraps and grows with what is typed instead of a slot that scrolls
+/// sideways.
+///
+/// `submit` is what enter means here, and only the caller knows that — one
+/// dialog spawns, another saves, the search box searches. When enter *fires*
+/// is not the caller's, though: a one-line field submits on it, and a
+/// multi-line one cannot, because enter is how a line is added there and only
+/// the secondary chord (ctrl-enter) is left. That rule was written out at
+/// every field before this, and drifted.
+fn text_field<V: 'static>(
+    placeholder: &'static str,
+    value: &str,
+    rows: Option<usize>,
+    submit: impl Fn(&mut V, &mut Context<V>) + 'static,
+    subscriptions: &mut Vec<Subscription>,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) -> Entity<InputState> {
+    let value = value.to_string();
+    let input = cx.new(|cx| {
+        let mut state = InputState::new(window, cx).placeholder(placeholder);
+        if let Some(rows) = rows {
+            // soft_wrap is a multi-line input's default; set here so that
+            // staying on is a decision and not an accident.
+            state = state.multi_line(true).auto_grow(1, rows).soft_wrap(true);
+        }
+        if !value.is_empty() {
+            state.set_value(value, window, cx);
+        }
+        state
+    });
+    let multiline = rows.is_some();
+    subscriptions.push(cx.subscribe(&input, move |this, _, event: &InputEvent, cx| {
+        if let InputEvent::PressEnter { secondary } = event {
+            if *secondary || !multiline {
+                submit(this, cx);
+            }
+        }
+    }));
+    input
+}
+
 /// One selector chip, styled the same in every dialog. Drawn on the shared
 /// control metric (see [`crate::ui`]), so it is the same size as the field
 /// above it and says what it is with colour alone.
@@ -378,7 +422,7 @@ pub struct NewAgentDialog {
     /// settings list. Snapshotted at open: presets only change through the
     /// settings dialog, which can't be open at the same time as this one.
     selectable_presets: Vec<(usize, String)>,
-    _subscription: Subscription,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<NewAgentEvent> for NewAgentDialog {}
@@ -391,20 +435,19 @@ impl NewAgentDialog {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Describe the task… (ctrl-enter to spawn)")
-                .multi_line(true)
-                .auto_grow(1, MAX_TASK_ROWS)
-        });
-        let subscription = cx.subscribe(&input, |_, _, event: &InputEvent, cx| {
-            // Multi-line: plain enter inserts a newline, the secondary chord
-            // (ctrl-enter here) spawns. Escape is handled by the dialog
-            // layer, which owns it for every dialog.
-            if let InputEvent::PressEnter { secondary: true } = event {
-                cx.emit(NewAgentEvent::Spawn);
-            }
-        });
+        // Escape is handled by the dialog layer, which owns it for every
+        // dialog; enter belongs to the field and, being multi-line, only
+        // ctrl-enter reaches this.
+        let mut subscriptions = Vec::new();
+        let input = text_field(
+            "Describe the task… (ctrl-enter to spawn)",
+            "",
+            Some(MAX_TASK_ROWS),
+            |_, cx| cx.emit(NewAgentEvent::Spawn),
+            &mut subscriptions,
+            window,
+            cx,
+        );
         Self {
             project_path,
             group,
@@ -433,7 +476,7 @@ impl NewAgentDialog {
                 .filter(|(_, preset)| !preset.template)
                 .map(|(index, preset)| (index, preset.name.clone()))
                 .collect(),
-            _subscription: subscription,
+            _subscriptions: subscriptions,
         }
     }
 
@@ -609,33 +652,20 @@ impl AgentDialog {
     /// spawning from each would actually run.
     pub fn new(presets: &[PresetRecord], window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut subscriptions = Vec::new();
-        let field = |placeholder: &'static str, rows: Option<usize>,
-                     subs: &mut Vec<Subscription>,
-                     window: &mut Window, cx: &mut Context<Self>| {
-            let input = cx.new(|cx| {
-                let state = InputState::new(window, cx).placeholder(placeholder);
-                match rows {
-                    // Grows with the content from one line up to `rows`, and
-                    // wraps rather than scrolling sideways — soft wrap is a
-                    // multi-line input's default, set here so that staying on
-                    // is a decision and not an accident.
-                    Some(rows) => state.multi_line(true).auto_grow(1, rows).soft_wrap(true),
-                    None => state,
-                }
-            });
-            // A one-line field submits on enter. A multi-line one cannot:
-            // enter is how you add a line, so only the secondary chord
-            // (ctrl-enter) saves — the same split the spawn dialog makes.
-            let multiline = rows.is_some();
-            subs.push(cx.subscribe(&input, move |_, _, event: &InputEvent, cx| {
-                if let InputEvent::PressEnter { secondary } = event {
-                    if *secondary || !multiline {
-                        cx.emit(AgentEvent::Save);
-                    }
-                }
-            }));
-            input
-        };
+        let save = |_: &mut Self, cx: &mut Context<Self>| cx.emit(AgentEvent::Save);
+        let name = text_field("Agent name", "", None, save, &mut subscriptions, window, cx);
+        let command = text_field(
+            "Command — the task, --continue or the planner's flags are appended",
+            "",
+            // Measured once, when the dialog opens: a window resized under an
+            // open dialog leaves the cap behind, and the body's scroll is
+            // what catches that.
+            Some(max_growth_rows(AGENT_DIALOG_CHROME, window)),
+            save,
+            &mut subscriptions,
+            window,
+            cx,
+        );
         let offered: Vec<PresetRecord> = presets
             .iter()
             .filter(|preset| !preset.template)
@@ -665,17 +695,8 @@ impl AgentDialog {
             },
         ));
         Self {
-            name: field("Agent name", None, &mut subscriptions, window, cx),
-            command: field(
-                "Command — the task, --continue or the planner's flags are appended",
-                // Measured once, when the dialog opens: a window resized
-                // under an open dialog leaves the cap behind, and the body's
-                // scroll is what catches that.
-                Some(max_growth_rows(AGENT_DIALOG_CHROME, window)),
-                &mut subscriptions,
-                window,
-                cx,
-            ),
+            name,
+            command,
             preset,
             presets: offered,
             picked: None,
@@ -893,26 +914,30 @@ pub struct SearchDialog {
     pub wrap: bool,
     /// Result of the last search — "no matches", "wrapped", …
     pub status: Option<String>,
-    _subscription: Subscription,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<SearchEvent> for SearchDialog {}
 
 impl SearchDialog {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in terminal…"));
-        let subscription = cx.subscribe(&input, |_, _, event: &InputEvent, cx| {
-            // Enter walks forward through the matches.
-            if let InputEvent::PressEnter { .. } = event {
-                cx.emit(SearchEvent::Search { forward: true });
-            }
-        });
+        let mut subscriptions = Vec::new();
+        // Enter walks forward through the matches.
+        let input = text_field(
+            "Find in terminal…",
+            "",
+            None,
+            |_, cx| cx.emit(SearchEvent::Search { forward: true }),
+            &mut subscriptions,
+            window,
+            cx,
+        );
         Self {
             input,
             match_case: false,
             wrap: true,
             status: None,
-            _subscription: subscription,
+            _subscriptions: subscriptions,
         }
     }
 
@@ -1121,36 +1146,19 @@ impl EnvEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> EnvInputs {
-        let mut field = |placeholder: &'static str, value: &str, rows: Option<usize>| {
-            let value = value.to_string();
-            let input = cx.new(|cx| {
-                let mut state = InputState::new(window, cx).placeholder(placeholder);
-                if let Some(rows) = rows {
-                    // soft_wrap is a multi-line input's default; set here so
-                    // that staying on is a decision and not an accident.
-                    state = state.multi_line(true).auto_grow(1, rows).soft_wrap(true);
-                }
-                if !value.is_empty() {
-                    state.set_value(value, window, cx);
-                }
-                state
-            });
-            // A one-line field submits on enter. A multi-line one cannot:
-            // enter is how you add a line there, so only ctrl-enter does.
-            let multiline = rows.is_some();
-            self.subscriptions
-                .push(cx.subscribe(&input, move |_, _, event: &InputEvent, cx| {
-                    if let InputEvent::PressEnter { secondary } = event {
-                        if *secondary || !multiline {
-                            cx.emit(EnvSubmit);
-                        }
-                    }
-                }));
-            input
-        };
+        let submit = |_: &mut Self, cx: &mut Context<Self>| cx.emit(EnvSubmit);
+        let subs = &mut self.subscriptions;
         EnvInputs {
-            name: field("NAME", name, None),
-            value: field("value", value, Some(MAX_ENV_VALUE_ROWS)),
+            name: text_field("NAME", name, None, submit, subs, window, cx),
+            value: text_field(
+                "value",
+                value,
+                Some(MAX_ENV_VALUE_ROWS),
+                submit,
+                subs,
+                window,
+                cx,
+            ),
         }
     }
 
@@ -1377,31 +1385,15 @@ impl SettingsDialog {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<InputState> {
-        let value = value.to_string();
-        let input = cx.new(|cx| {
-            let mut state = InputState::new(window, cx).placeholder(placeholder);
-            if let Some(rows) = rows {
-                // soft_wrap is a multi-line input's default; set here so that
-                // staying on is a decision and not an accident.
-                state = state.multi_line(true).auto_grow(1, rows).soft_wrap(true);
-            }
-            if !value.is_empty() {
-                state.set_value(value, window, cx);
-            }
-            state
-        });
-        // A one-line field saves on enter. A multi-line one cannot: enter is
-        // how you add a line there, so only ctrl-enter saves — the same split
-        // the spawn and agent dialogs make.
-        let multiline = rows.is_some();
-        subscriptions.push(cx.subscribe(&input, move |_, _, event: &InputEvent, cx| {
-            if let InputEvent::PressEnter { secondary } = event {
-                if *secondary || !multiline {
-                    cx.emit(SettingsEvent::Save);
-                }
-            }
-        }));
-        input
+        text_field(
+            placeholder,
+            value,
+            rows,
+            |_, cx| cx.emit(SettingsEvent::Save),
+            subscriptions,
+            window,
+            cx,
+        )
     }
 
     /// An environment editor whose enter key saves this dialog, like every
@@ -2074,6 +2066,59 @@ mod tests {
             assert_eq!(editor.vars.len(), 1);
             assert_eq!(editor.vars[0].name.read(cx).value(), "B");
         });
+    }
+
+    /// When enter submits is the one rule every dialog's fields share, and
+    /// the only one [`text_field`] decides for them: a one-line field is
+    /// finished by enter, a box that grows is not — enter is how a line is
+    /// added there, leaving only ctrl-enter.
+    ///
+    /// Written out at each field before they were one function, which is how
+    /// it came to differ between them.
+    #[gpui::test]
+    fn enter_submits_a_one_line_field_and_only_ctrl_enter_a_growing_one(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (dialog, cx) = agent_over(cx, Vec::new());
+        cx.update(|window, cx| {
+            dialog.update(cx, |dialog, cx| {
+                dialog.set_values("agent", "claude", "NAME=value", window, cx)
+            })
+        });
+        let editor = dialog.read_with(cx, |dialog, _| dialog.env.clone());
+        let (name, value) = editor.update(cx, |editor, _| {
+            (editor.vars[0].name.clone(), editor.vars[0].value.clone())
+        });
+
+        let submits = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = submits.clone();
+        let _guard = cx.update(|_, cx| {
+            cx.subscribe(&editor, move |_, _: &EnvSubmit, _| {
+                seen.set(seen.get() + 1);
+            })
+        });
+
+        let press = |cx: &mut gpui::VisualTestContext,
+                     input: &Entity<InputState>,
+                     secondary: bool| {
+            input.update(cx, |_, cx| cx.emit(InputEvent::PressEnter { secondary }));
+            cx.run_until_parked();
+        };
+
+        // The name is one line: plain enter finishes it.
+        press(cx, &name, false);
+        assert_eq!(submits.get(), 1, "enter did not submit a one-line field");
+
+        // The value grows and wraps: plain enter is a newline, not a submit.
+        press(cx, &value, false);
+        assert_eq!(
+            submits.get(),
+            1,
+            "enter submitted a growing field instead of adding a line to it"
+        );
+
+        press(cx, &value, true);
+        assert_eq!(submits.get(), 2, "ctrl-enter did not submit a growing field");
     }
 
     /// The agent dialog holds the same editor over the agent's own copy of an

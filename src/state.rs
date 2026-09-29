@@ -593,6 +593,19 @@ impl AgentRecord {
                 .unwrap_or_else(|| format!("claude {RESUME_FLAG}")),
         }
     }
+
+    /// The command line that starts this agent's session over: what it was
+    /// spawned with, and nothing appended. The session it had is left on
+    /// disk — nothing here deletes it — but the new one does not open it.
+    pub fn start_command(&self) -> String {
+        // The legacy stored resume line is a command *plus* the flag, so it
+        // is no use here; a record with no command of its own falls back to
+        // the same built-in the resume path does.
+        match self.command.as_deref().map(str::trim) {
+            Some(command) if !command.is_empty() => command.to_string(),
+            _ => "claude".to_string(),
+        }
+    }
 }
 
 /// A named agent command configuration selectable when spawning a task.
@@ -1682,6 +1695,43 @@ mod tests {
         let resolved = presets[0].resolved(&presets);
         assert_eq!(resolved.command, "claude");
         assert_eq!(resolved.env, "K=v");
+    }
+
+    /// Restarting without the flag is the same command line with nothing
+    /// appended — not a different command, and not the stored legacy resume
+    /// line, which already has the flag baked into it and would defeat the
+    /// whole point of asking for a new session.
+    #[test]
+    fn starting_over_is_the_command_without_the_resume_flag() {
+        let agent = |command: Option<&str>, legacy: Option<&str>| AgentRecord {
+            id: "a".into(),
+            name: "a".into(),
+            description: String::new(),
+            workdir: PathBuf::from("/w"),
+            branch: None,
+            command: command.map(str::to_string),
+            resume_command: legacy.map(str::to_string),
+            env: None,
+            terminals: Vec::new(),
+            group: None,
+        };
+
+        let spawned = agent(Some("  claude-isol -v /r:/r --  "), None);
+        assert_eq!(spawned.start_command(), "claude-isol -v /r:/r --");
+        assert_eq!(
+            spawned.resume_command(),
+            format!("claude-isol -v /r:/r -- {RESUME_FLAG}")
+        );
+
+        // An old record with only the legacy line: the flag is inside it, so
+        // starting over falls back to the built-in rather than reusing it.
+        let legacy = agent(None, Some("claude --continue"));
+        assert_eq!(legacy.start_command(), "claude");
+        assert_eq!(legacy.resume_command(), "claude --continue");
+
+        let bare = agent(None, None);
+        assert_eq!(bare.start_command(), "claude");
+        assert_eq!(bare.resume_command(), format!("claude {RESUME_FLAG}"));
     }
 
     /// The resume line is the spawn command plus the flag, so storing it only

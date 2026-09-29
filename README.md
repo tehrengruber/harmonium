@@ -39,7 +39,11 @@ same workdir. Shell scrollback is written to disk on exit and replayed above
 the new prompt on the next start, colors included. Terminals are restored
 lazily — nothing spawns until an agent is selected, and its session then
 restarts with the preset's command plus `--continue`; a *Resume session*
-button restarts it if it exits.
+button restarts it if it exits. Restarting one that is still running asks
+first, and that question carries a **Start a new session (no `--continue`)**
+box — for a session that comes back wedged, or one whose history is simply
+finished with. Nothing is deleted either way; the old session is still on
+disk, the new one just doesn't open it.
 
 Worktrees live under `~/.local/share/harmonium/worktrees/<repo>-<hash>/<branch>`
 and state in `~/.local/share/harmonium/state.json`.

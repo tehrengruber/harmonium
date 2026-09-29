@@ -1438,22 +1438,48 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        Self::confirm_with(
+            question,
+            detail,
+            confirm_label,
+            None,
+            move |this, _, window, cx| action(this, window, cx),
+            window,
+            cx,
+        );
+    }
+
+    /// The same, with a tick-box whose state the action is given — for a
+    /// confirmation that is not purely yes/no.
+    ///
+    /// No receiver: it only opens the dialog and hands the answer back
+    /// through `cx`, and the workspace it acts on arrives with that answer.
+    fn confirm_with(
+        question: impl Into<SharedString>,
+        detail: Option<SharedString>,
+        confirm_label: &'static str,
+        checkbox: Option<&'static str>,
+        action: impl Fn(&mut Self, bool, &mut Window, &mut Context<Self>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<dialogs::ConfirmDialog> {
         dialogs::confirm(
             question,
             detail,
             confirm_label,
-            move |this: &mut Self, confirmed, window, cx| {
+            checkbox,
+            move |this: &mut Self, answer, window, cx| {
                 // Nothing of ours is open underneath — the workspace asks
                 // these from the agent list, not from another panel — so the
                 // keyboard goes back to the terminal either way.
                 this.focus_active_terminal(window, cx);
-                if confirmed {
-                    action(this, window, cx);
+                if answer.confirmed {
+                    action(this, answer.checked, window, cx);
                 }
             },
             window,
             cx,
-        );
+        )
     }
 
     fn open_search_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1716,35 +1742,51 @@ impl Workspace {
     /// The row's restart action. A session that has exited restarts without
     /// asking — there is nothing to lose. A live one is interrupted, so it
     /// asks first.
-    fn restart_agent(&mut self, id: AgentId, window: &mut Window, cx: &mut Context<Self>) {
+    /// Returns the confirmation it raised, or `None` when there was nothing
+    /// running to interrupt and the session was simply started again.
+    fn restart_agent(
+        &mut self,
+        id: AgentId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<dialogs::ConfirmDialog>> {
         let running = self
             .terminals
             .get(&id)
             .is_some_and(|view| !view.read(cx).terminal.read(cx).exited);
         if !running {
-            self.resume_agent(id, cx);
-            return;
+            // Nothing to interrupt and nothing to ask about: a dead session
+            // is resumed straight from the row's own button.
+            self.resume_agent(id, false, cx);
+            return None;
         }
         let name = self
             .state
             .agent(&id)
             .map(|record| record.name.clone())
             .unwrap_or_default();
-        self.confirm(
+        Some(Self::confirm_with(
             format!("Restart the session for “{name}”?"),
             Some(
                 "The running session is stopped and started again with \
-                 --continue. Shell tabs are left alone."
+                 --continue, so it picks up the conversation it had. Shell \
+                 tabs are left alone."
                     .into(),
             ),
             "Restart",
-            move |this, _, cx| this.resume_agent(id.clone(), cx),
+            Some("Start a new session (no --continue)"),
+            move |this, fresh, _, cx| this.resume_agent(id.clone(), fresh, cx),
             window,
             cx,
-        );
+        ))
     }
 
-    fn resume_agent(&mut self, id: AgentId, cx: &mut Context<Self>) {
+    /// Start this agent's session again. `fresh` leaves the resume flag off,
+    /// so the agent opens on nothing rather than on the conversation it had
+    /// — for a session that comes back wedged on whatever it was doing, or
+    /// one whose history is simply finished with. Nothing is deleted: the
+    /// old session is still on disk, this one just does not open it.
+    fn resume_agent(&mut self, id: AgentId, fresh: bool, cx: &mut Context<Self>) {
         let Some(record) = self.state.agent(&id).cloned() else {
             return;
         };
@@ -1776,8 +1818,12 @@ impl Workspace {
         // replaying scrollback into a fresh one is not the same shell.
 
         let workdir = record.workdir.clone();
-        let resume = record.resume_command();
-        log::info(format!("agent {}: resuming with `{resume}`", record.name));
+        let (resume, how) = if fresh {
+            (record.start_command(), "starting over with")
+        } else {
+            (record.resume_command(), "resuming with")
+        };
+        log::info(format!("agent {}: {how} `{resume}`", record.name));
         let task_env = self.agent_task_env(&id);
         self.start_agent_terminal(&id, resume, Vec::new(), workdir.clone(), task_env.clone(), cx);
         if !self.terminals.contains_key(&id) {
@@ -2651,7 +2697,7 @@ impl Workspace {
                                     theme::accent(),
                                     Self::row_icon("icons/rotate.svg", theme::accent()),
                                     move |this, window, cx| {
-                                        this.restart_agent(resume_id.clone(), window, cx)
+                                        this.restart_agent(resume_id.clone(), window, cx);
                                     },
                                     cx,
                                 ))
@@ -3275,7 +3321,7 @@ impl Workspace {
             .text_color(theme::accent())
             .hover(|s| s.bg(theme::hover_bg()))
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.resume_agent(id.clone(), cx);
+                this.resume_agent(id.clone(), false, cx);
             }))
             .child("Resume session")
     }
@@ -4282,6 +4328,74 @@ mod tests {
         assert_eq!(agent.env.as_deref(), Some("MODE=sandbox"));
         // And the resume line follows the command it was just given.
         assert_eq!(agent.resume_command(), "claude --x --continue");
+    }
+
+    /// The restart confirmation's tick-box has to reach the command line the
+    /// session comes back on: ticked, the agent starts over instead of
+    /// opening the conversation it had. Driven through the real dialog,
+    /// because the wiring between the box and the command is the whole
+    /// feature — each end works on its own and proves nothing.
+    #[gpui::test]
+    fn restarting_with_the_box_ticked_drops_the_resume_flag(cx: &mut gpui::TestAppContext) {
+        // Through `sh -c`, so the appended flag lands where a shell ignores
+        // it ($0) instead of on a program that rejects it and exits — a dead
+        // session is not confirmed, it is just restarted.
+        const COMMAND: &str = "/bin/sh -c 'sleep 30'";
+        for (ticked, expected) in [
+            (false, format!("{COMMAND} --continue")),
+            (true, COMMAND.to_string()),
+        ] {
+            // Named for this iteration alone. The log is one buffer for the
+            // whole process and the tests run in parallel, so the line to
+            // look for has to be one only this agent could have written.
+            let name = format!("restart-probe-{ticked}");
+            let (workspace, cx) = test_window(cx);
+            workspace.update(cx, |this, _| {
+                let mut project = ProjectRecord::new(PathBuf::from("/repo"));
+                let mut record = agent(&name, None);
+                // A command that really runs and stays up, so the session
+                // counts as live and the confirmation is raised at all.
+                record.command = Some(COMMAND.to_string());
+                record.workdir = std::env::temp_dir();
+                project.agents.push(record);
+                this.state.projects.push(project);
+            });
+            // A live session to interrupt.
+            workspace.update(cx, |this, cx| this.resume_agent(name.clone(), false, cx));
+            cx.run_until_parked();
+
+            let before = crate::log::entries().len();
+            let dialog = cx
+                .update(|window, cx| {
+                    workspace.update(cx, |this, cx| this.restart_agent(name.clone(), window, cx))
+                })
+                .expect("a running session is confirmed before it is interrupted");
+            dialog.update(cx, |dialog, _| dialog.set_checked_for_test(ticked));
+            dialog.update(cx, |_, cx| cx.emit(crate::dialogs::ConfirmEvent::Confirm));
+            cx.run_until_parked();
+
+            // The command line it came back on, as the log records it —
+            // this agent's line, from after the restart.
+            let line = crate::log::entries()
+                .into_iter()
+                .skip(before)
+                .map(|entry| entry.message)
+                .find(|message| message.starts_with(&format!("agent {name}:")))
+                .expect("the restart logged the command it used");
+            let used = line.split('`').nth(1).unwrap_or_default().to_string();
+            assert_eq!(
+                used, expected,
+                "with the box {}ticked the session came back on `{used}`",
+                if ticked { "" } else { "un" }
+            );
+            // Leave no `sleep` behind for the next iteration or the next
+            // test to inherit.
+            workspace.update(cx, |this, cx| {
+                for terminal in this.live_terminals(cx) {
+                    terminal.update(cx, |terminal, _| terminal.shutdown());
+                }
+            });
+        }
     }
 
     /// Opening a dialog has to reach the dialog layer — the layer is the

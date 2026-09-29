@@ -377,23 +377,29 @@ pub fn confirm<V: 'static>(
     question: impl Into<SharedString>,
     detail: Option<SharedString>,
     confirm_label: &'static str,
-    answered: impl Fn(&mut V, bool, &mut Window, &mut Context<V>) + 'static,
+    checkbox: Option<&'static str>,
+    answered: impl Fn(&mut V, ConfirmAnswer, &mut Window, &mut Context<V>) + 'static,
     window: &mut Window,
     cx: &mut Context<V>,
-) {
-    let dialog = cx.new(|cx| ConfirmDialog::new(question, detail, confirm_label, cx));
-    cx.subscribe_in(&dialog, window, move |this, _, event, window, cx| {
+) -> Entity<ConfirmDialog> {
+    let dialog = cx.new(|cx| ConfirmDialog::new(question, detail, confirm_label, checkbox, cx));
+    cx.subscribe_in(&dialog, window, move |this, dialog, event, window, cx| {
+        // Read before the dialog is popped, and off the dialog rather than
+        // the event: the tick is state it holds, not something the press
+        // carries.
+        let answer = dialog.read(cx).answer(matches!(event, ConfirmEvent::Confirm));
         // Popped before the answer is acted on: the action may open a dialog
         // of its own, and may report a failure into the status line behind
         // this one.
         window.close_dialog(cx);
-        answered(this, matches!(event, ConfirmEvent::Confirm), window, cx);
+        answered(this, answer, window, cx);
     })
     .detach();
     let focus = dialog.read(cx).first_focus(cx);
     let width = shell_width(CONFIRM_WIDTH, window, cx);
-    present(dialog, width, window, cx);
+    present(dialog.clone(), width, window, cx);
     window.focus(&focus);
+    dialog
 }
 
 // ---- New agent ----
@@ -840,6 +846,14 @@ pub enum ConfirmEvent {
     Cancel,
 }
 
+/// What a confirmation came back with: whether it was agreed to, and the
+/// state of its checkbox — `false` for the dialogs that have none.
+#[derive(Clone, Copy, Debug)]
+pub struct ConfirmAnswer {
+    pub confirmed: bool,
+    pub checked: bool,
+}
+
 /// A yes/no in front of something that cannot be undone. It only asks — the
 /// workspace holds what to do and does it if this says yes, so the same
 /// dialog serves every such action without knowing about any of them.
@@ -847,6 +861,12 @@ pub struct ConfirmDialog {
     question: SharedString,
     detail: Option<SharedString>,
     confirm_label: &'static str,
+    /// An optional tick-box between the question and the buttons, for the
+    /// confirmations that are not purely yes/no — restarting a session can
+    /// also mean starting it over rather than continuing it. Its label is
+    /// what it is; the caller reads the state back with the answer.
+    checkbox: Option<&'static str>,
+    checked: bool,
     focus_handle: FocusHandle,
 }
 
@@ -855,13 +875,29 @@ impl ConfirmDialog {
         question: impl Into<SharedString>,
         detail: Option<SharedString>,
         confirm_label: &'static str,
+        checkbox: Option<&'static str>,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
             question: question.into(),
             detail,
             confirm_label,
+            checkbox,
+            checked: false,
             focus_handle: cx.focus_handle(),
+        }
+    }
+
+    /// Tick the box from a test, where there is no pointer to click it.
+    #[cfg(test)]
+    pub fn set_checked_for_test(&mut self, checked: bool) {
+        self.checked = checked;
+    }
+
+    pub fn answer(&self, confirmed: bool) -> ConfirmAnswer {
+        ConfirmAnswer {
+            confirmed,
+            checked: self.checked,
         }
     }
 
@@ -886,6 +922,18 @@ impl Render for ConfirmDialog {
                         .text_color(theme::fg_dim())
                         .text_xs()
                         .child(detail),
+                )
+            })
+            .when_some(self.checkbox, |frame, label| {
+                frame.child(
+                    Checkbox::new("confirm-option")
+                        .small()
+                        .checked(self.checked)
+                        .label(label)
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            this.checked = *checked;
+                            cx.notify();
+                        })),
                 )
             })
             .child(dialog_buttons(
@@ -1189,8 +1237,9 @@ impl EnvEditor {
             question,
             Some("It is gone once this dialog is saved.".into()),
             "Remove",
-            move |this: &mut Self, confirmed, _window, cx| {
-                if confirmed {
+            None,
+            move |this: &mut Self, answer, _window, cx| {
+                if answer.confirmed {
                     this.drop_row(slot, cx);
                 }
             },
@@ -2066,6 +2115,68 @@ mod tests {
             assert_eq!(editor.vars.len(), 1);
             assert_eq!(editor.vars[0].name.read(cx).value(), "B");
         });
+    }
+
+    /// A view with nothing in it but somewhere to put the answer, so the
+    /// confirmation can be driven the way a dialog drives it.
+    struct ConfirmHost {
+        answer: Option<ConfirmAnswer>,
+    }
+
+    impl Render for ConfirmHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    /// A confirmation with a tick-box is two answers, not one, and the
+    /// second is the state of a box nobody has to touch — so it has to reach
+    /// the action alongside the yes, and be false when the box is not there.
+    #[gpui::test]
+    fn a_confirmations_checkbox_reaches_the_action(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let keep = holder.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let host = cx.new(|_| ConfirmHost { answer: None });
+            *keep.borrow_mut() = Some(host.clone());
+            gpui_component::Root::new(gpui::AnyView::from(host), window, cx)
+        });
+        let host = holder.borrow().clone().expect("the host was built");
+
+        let ask = |cx: &mut gpui::VisualTestContext, checkbox: Option<&'static str>| {
+            cx.update(|window, cx| {
+                host.update(cx, |_, cx| {
+                    confirm(
+                        "Restart?",
+                        None,
+                        "Restart",
+                        checkbox,
+                        |this: &mut ConfirmHost, answer, _, _| this.answer = Some(answer),
+                        window,
+                        cx,
+                    )
+                })
+            })
+        };
+
+        // Ticked, then agreed to: both halves arrive.
+        let dialog = ask(cx, Some("Start a new session"));
+        dialog.update(cx, |dialog, _| dialog.checked = true);
+        dialog.update(cx, |_, cx| cx.emit(ConfirmEvent::Confirm));
+        cx.run_until_parked();
+        let answer = host.read_with(cx, |host, _| host.answer).expect("answered");
+        assert!(answer.confirmed);
+        assert!(answer.checked, "the tick did not reach the action");
+
+        // A confirmation without a box says false rather than nothing.
+        host.update(cx, |host, _| host.answer = None);
+        let dialog = ask(cx, None);
+        dialog.update(cx, |_, cx| cx.emit(ConfirmEvent::Confirm));
+        cx.run_until_parked();
+        let answer = host.read_with(cx, |host, _| host.answer).expect("answered");
+        assert!(answer.confirmed);
+        assert!(!answer.checked);
     }
 
     /// When enter submits is the one rule every dialog's fields share, and

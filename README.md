@@ -130,9 +130,9 @@ for that run**, which is handy for one-off experiments.
 | `HARMONIUM_DATA_DIR` | – | `~/.local/share/harmonium` | State + worktrees. Env-only: it decides where `state.json` itself lives. |
 | `HARMONIUM_AGENT_BIN` | – | – | Replaces the preset command entirely (testing). Env-only. |
 
-### Presets
+### Agent presets
 
-A preset is one **Command** and one **Env**, plus two fields about how it
+An agent preset is one **Command** and one **Env**, plus two fields about how it
 relates to the others — **Extends** and **Template**, both below. Everything
 else is appended to the command as further arguments: the task text when spawning, `--continue` when
 resuming, and `-p --model <model>` plus the prompt when the preset is used for
@@ -150,9 +150,11 @@ so spawning runs `claude-isol … -- <task>` and resuming `claude-isol … --
 --continue`. The resume flag is fixed at `--continue`; an agent CLI that spells
 it differently can't be expressed as a preset today.
 
-### Preset inheritance
+### Agent preset inheritance
 
-A preset can **extend** another one, picked per preset in Settings. It inherits
+An agent preset can **extend** one other agent preset, picked per preset in
+Settings — one, where an environment takes several, because a preset is a
+command and there is only one of those to run. It inherits
 the parent's environment, and reaches the parent's command as
 `$HARMONIUM_PARENT_PRESET_CMD`:
 
@@ -207,7 +209,7 @@ debug     MODE=debug
 
 An agent extending `gpu` and `debug` gets `ACCOUNT`, `MODE=batch`, `GPUS`,
 then `MODE=debug` — `cluster` comes along once however many paths reach it,
-and a preset listed later overrides one listed earlier. Order is the order
+and an environment listed later overrides one listed earlier. Order is the order
 **Settings lists them in**, not the order they were ticked, so precedence is
 visible in one place. The agent's own Env is applied last and beats all of
 them.
@@ -217,9 +219,9 @@ re-read on every session start, so fixing a mount here reaches every agent
 extending it. That is the point of naming one. A loop or a name nothing
 matches is logged and skipped rather than refusing to start the agent.
 
-### Preset environment
+### An agent preset's own Env
 
-A preset has an **Env** list, edited one variable to a line: a name, and a
+An agent preset has an **Env** list, edited one variable to a line: a name, and a
 value that wraps rather than scrolling sideways. `+` under the last one adds
 another, `×` removes one after asking.
 

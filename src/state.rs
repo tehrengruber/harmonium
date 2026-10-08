@@ -618,7 +618,7 @@ impl AgentRecord {
 /// A named bundle of environment variables, extendable and attachable.
 ///
 /// Separate from [`PresetRecord`] because the two are shaped differently: a
-/// command preset is one command with one lineage, while an environment is a
+/// agent preset is one command with one lineage, while an environment is a
 /// set, and sets combine. Several of these can be put on one agent — a
 /// cluster's account and partition, a wrapper's paths, a debugging switch —
 /// where asking for several *commands* would be meaningless.
@@ -629,13 +629,13 @@ pub struct EnvPresetRecord {
     #[serde(default)]
     pub env: String,
     /// Environment presets this one is built out of. Several, unlike a
-    /// command preset's single parent: combining sets is well defined, and
+    /// an agent preset's single parent: combining sets is well defined, and
     /// the whole reason to name one is to put it in more than one place.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extends: Vec<String>,
 }
 
-/// Flatten `names` — environment presets, by name — into the one string an
+/// Flatten `names` — environments, by name — into the one string an
 /// environment is held as, ancestors ahead of the presets that extend them.
 ///
 /// Each preset contributes once however many times it is reached: extending
@@ -644,7 +644,7 @@ pub struct EnvPresetRecord {
 /// many paths led to it. It lands at the earliest point something needed it,
 /// so what is built on it still comes after.
 ///
-/// Unlike a command preset's lineage, this is resolved at every start rather
+/// Unlike an agent preset's lineage, this is resolved at every start rather
 /// than snapshotted onto the agent: fixing a mount in one place and having
 /// it reach the agents that extend it is the point. A name nothing matches,
 /// or a cycle, is logged and skipped — the alternative is an agent that
@@ -667,14 +667,14 @@ pub fn resolve_env_presets(names: &[String], presets: &[EnvPresetRecord]) -> Str
         }
         if path.contains(&name) {
             crate::log::error(format!(
-                "environment preset `{name}`: extends itself through this chain — \
+                "environment `{name}`: extends itself through this chain — \
                  the loop is ignored"
             ));
             return;
         }
         let Some(preset) = presets.iter().find(|preset| preset.name == name) else {
             crate::log::error(format!(
-                "environment preset `{name}`: no preset is named this — skipped"
+                "environment `{name}`: nothing is named this — skipped"
             ));
             return;
         };

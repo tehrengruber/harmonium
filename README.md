@@ -192,6 +192,31 @@ Details worth knowing:
   into a *fresh* `state.json`. Saved flat presets keep working exactly as they
   are.
 
+### Environments
+
+Settings ▸ **Environments** holds named sets of variables, separate from the
+agent presets. One can **extend several others** — combining sets is well
+defined in a way asking for several *commands* would not be — and an agent can
+be given **several of them**, ticked in its edit dialog.
+
+```
+cluster   ACCOUNT=proj01  MODE=batch
+gpu       extends cluster  GPUS=4
+debug     MODE=debug
+```
+
+An agent extending `gpu` and `debug` gets `ACCOUNT`, `MODE=batch`, `GPUS`,
+then `MODE=debug` — `cluster` comes along once however many paths reach it,
+and a preset listed later overrides one listed earlier. Order is the order
+**Settings lists them in**, not the order they were ticked, so precedence is
+visible in one place. The agent's own Env is applied last and beats all of
+them.
+
+Unlike the command, these are **not snapshotted onto the agent**: they are
+re-read on every session start, so fixing a mount here reaches every agent
+extending it. That is the point of naming one. A loop or a name nothing
+matches is logged and skipped rather than refusing to start the agent.
+
 ### Preset environment
 
 A preset has an **Env** list, edited one variable to a line: a name, and a

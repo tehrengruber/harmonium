@@ -35,6 +35,13 @@ pub struct AgentRecord {
     /// in the agent's workdir.
     #[serde(default)]
     pub terminals: Vec<TerminalTabRecord>,
+    /// Environment presets this agent is given, by name. Applied ahead of
+    /// `env` above — in the order they appear in settings, so precedence is
+    /// something you can see and not something that depends on the order
+    /// they were ticked — and resolved at every start rather than
+    /// snapshotted, unlike the command.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_presets: Vec<String>,
     /// Name of the [`AgentGroup`] this agent sits under in the sidebar.
     /// `None` — or a name the project has no group for — is the ungrouped
     /// run rendered above the first header.
@@ -608,6 +615,86 @@ impl AgentRecord {
     }
 }
 
+/// A named bundle of environment variables, extendable and attachable.
+///
+/// Separate from [`PresetRecord`] because the two are shaped differently: a
+/// command preset is one command with one lineage, while an environment is a
+/// set, and sets combine. Several of these can be put on one agent — a
+/// cluster's account and partition, a wrapper's paths, a debugging switch —
+/// where asking for several *commands* would be meaningless.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct EnvPresetRecord {
+    pub name: String,
+    /// `KEY=value` words, as [`PresetRecord::env`] holds them.
+    #[serde(default)]
+    pub env: String,
+    /// Environment presets this one is built out of. Several, unlike a
+    /// command preset's single parent: combining sets is well defined, and
+    /// the whole reason to name one is to put it in more than one place.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extends: Vec<String>,
+}
+
+/// Flatten `names` — environment presets, by name — into the one string an
+/// environment is held as, ancestors ahead of the presets that extend them.
+///
+/// Each preset contributes once however many times it is reached: extending
+/// two presets that both extend a third is the obvious way to use these, and
+/// a variable applied twice would be a variable whose value depends on how
+/// many paths led to it. It lands at the earliest point something needed it,
+/// so what is built on it still comes after.
+///
+/// Unlike a command preset's lineage, this is resolved at every start rather
+/// than snapshotted onto the agent: fixing a mount in one place and having
+/// it reach the agents that extend it is the point. A name nothing matches,
+/// or a cycle, is logged and skipped — the alternative is an agent that
+/// either does not start or starts with half an environment and no word
+/// about it.
+pub fn resolve_env_presets(names: &[String], presets: &[EnvPresetRecord]) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    let mut done: Vec<&str> = Vec::new();
+    let mut path: Vec<&str> = Vec::new();
+
+    fn visit<'a>(
+        name: &'a str,
+        presets: &'a [EnvPresetRecord],
+        parts: &mut Vec<&'a str>,
+        done: &mut Vec<&'a str>,
+        path: &mut Vec<&'a str>,
+    ) {
+        if done.contains(&name) {
+            return;
+        }
+        if path.contains(&name) {
+            crate::log::error(format!(
+                "environment preset `{name}`: extends itself through this chain — \
+                 the loop is ignored"
+            ));
+            return;
+        }
+        let Some(preset) = presets.iter().find(|preset| preset.name == name) else {
+            crate::log::error(format!(
+                "environment preset `{name}`: no preset is named this — skipped"
+            ));
+            return;
+        };
+        path.push(name);
+        for parent in &preset.extends {
+            visit(parent, presets, parts, done, path);
+        }
+        path.pop();
+        done.push(name);
+        if !preset.env.trim().is_empty() {
+            parts.push(preset.env.trim());
+        }
+    }
+
+    for name in names {
+        visit(name, presets, &mut parts, &mut done, &mut path);
+    }
+    parts.join(" ")
+}
+
 /// A named agent command configuration selectable when spawning a task.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct PresetRecord {
@@ -777,6 +864,10 @@ pub struct SettingsRecord {
     pub ui_font: String,
     /// Whether the log panel is showing under the terminal.
     pub log_panel_open: bool,
+    /// Named environment bundles an agent can be given several of. Absent
+    /// from state files written before they existed.
+    #[serde(default)]
+    pub env_presets: Vec<EnvPresetRecord>,
 }
 
 pub const DEFAULT_SIDEBAR_WIDTH: f32 = 280.;
@@ -796,6 +887,7 @@ impl Default for SettingsRecord {
             terminal_font: crate::theme::DEFAULT_TERMINAL_FONT.to_string(),
             ui_font: crate::theme::DEFAULT_UI_FONT.to_string(),
             log_panel_open: false,
+            env_presets: Vec::new(),
         }
     }
 }
@@ -1223,6 +1315,7 @@ mod tests {
                     command: None,
                     resume_command: None,
                     env: None,
+                    env_presets: Vec::new(),
                     terminals: Vec::new(),
                     group,
                 }
@@ -1697,6 +1790,85 @@ mod tests {
         assert_eq!(resolved.env, "K=v");
     }
 
+    fn env_preset(name: &str, env: &str, extends: &[&str]) -> EnvPresetRecord {
+        EnvPresetRecord {
+            name: name.to_string(),
+            env: env.to_string(),
+            extends: extends.iter().map(|name| name.to_string()).collect(),
+        }
+    }
+
+    /// Several presets at once, each one's ancestors ahead of it, and the
+    /// later ones able to override what the earlier ones set — which is what
+    /// makes a list of these a composition rather than a pick.
+    #[test]
+    fn environment_presets_resolve_ancestors_first_and_in_order() {
+        let presets = vec![
+            env_preset("cluster", "ACCOUNT=proj01 MODE=batch", &[]),
+            env_preset("gpu", "GPUS=4", &["cluster"]),
+            env_preset("debug", "MODE=debug", &[]),
+        ];
+
+        // One preset drags its parent in ahead of itself.
+        assert_eq!(
+            resolve_env_presets(&["gpu".to_string()], &presets),
+            "ACCOUNT=proj01 MODE=batch GPUS=4"
+        );
+        // Two, in the order asked for: `debug` last, so its MODE wins.
+        assert_eq!(
+            resolve_env_presets(&["gpu".to_string(), "debug".to_string()], &presets),
+            "ACCOUNT=proj01 MODE=batch GPUS=4 MODE=debug"
+        );
+        // The other way round, and it does not.
+        assert_eq!(
+            resolve_env_presets(&["debug".to_string(), "gpu".to_string()], &presets),
+            "MODE=debug ACCOUNT=proj01 MODE=batch GPUS=4"
+        );
+        assert_eq!(resolve_env_presets(&[], &presets), "");
+    }
+
+    /// The shape multiple inheritance is actually for: two presets built on
+    /// one. The shared ancestor is applied once, at the earliest point
+    /// something needed it, so what is built on it still comes after — and a
+    /// variable does not take a value that depends on how many paths led to
+    /// it.
+    #[test]
+    fn a_shared_ancestor_is_applied_once() {
+        let presets = vec![
+            env_preset("base", "ROOT=/opt COUNT=1", &[]),
+            env_preset("left", "LEFT=yes", &["base"]),
+            env_preset("right", "RIGHT=yes", &["base"]),
+            env_preset("both", "", &["left", "right"]),
+        ];
+        assert_eq!(
+            resolve_env_presets(&["both".to_string()], &presets),
+            "ROOT=/opt COUNT=1 LEFT=yes RIGHT=yes"
+        );
+        // Named twice at the top level, it is still applied once.
+        assert_eq!(
+            resolve_env_presets(&["left".to_string(), "left".to_string()], &presets),
+            "ROOT=/opt COUNT=1 LEFT=yes"
+        );
+    }
+
+    /// A loop and a name nothing matches both have to come back with the rest
+    /// of the environment rather than hanging or vanishing.
+    #[test]
+    fn a_broken_environment_preset_is_skipped_not_fatal() {
+        let looped = vec![
+            env_preset("a", "A=1", &["b"]),
+            env_preset("b", "B=2", &["a"]),
+        ];
+        // Whatever it resolves to, it resolves — and keeps both halves.
+        let resolved = resolve_env_presets(&["a".to_string()], &looped);
+        assert!(resolved.contains("A=1"), "got {resolved:?}");
+        assert!(resolved.contains("B=2"), "got {resolved:?}");
+
+        let orphan = vec![env_preset("only", "X=1", &["gone"])];
+        assert_eq!(resolve_env_presets(&["only".to_string()], &orphan), "X=1");
+        assert_eq!(resolve_env_presets(&["missing".to_string()], &orphan), "");
+    }
+
     /// Restarting without the flag is the same command line with nothing
     /// appended — not a different command, and not the stored legacy resume
     /// line, which already has the flag baked into it and would defeat the
@@ -1713,6 +1885,7 @@ mod tests {
             resume_command: legacy.map(str::to_string),
             env: None,
             terminals: Vec::new(),
+            env_presets: Vec::new(),
             group: None,
         };
 

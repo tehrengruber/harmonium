@@ -332,11 +332,38 @@ impl Workspace {
             &record.workdir,
             record.branch.as_deref(),
         );
-        // Appended, so a preset variable overrides a task variable of the same
-        // name — the same precedence a `KEY=value` command prefix has.
-        let preset_env = parse_env(record.env.as_deref().unwrap_or_default(), &env);
-        env.extend(preset_env);
+        // Appended, so each of these overrides a name set before it — the
+        // same precedence a `KEY=value` command prefix has. The agent's own
+        // environment comes last: the presets it extends are a shared floor,
+        // and what was typed into this one agent beats them.
+        //
+        // Resolved here rather than read off the record, which is the one
+        // deliberate difference from the command: editing an environment
+        // preset is meant to reach the agents built on it, on their next
+        // start.
+        let attached = state::resolve_env_presets(
+            &self.ordered_env_presets(&record.env_presets),
+            &self.state.settings.env_presets,
+        );
+        let attached = parse_env(&attached, &env);
+        env.extend(attached);
+        let own = parse_env(record.env.as_deref().unwrap_or_default(), &env);
+        env.extend(own);
         env
+    }
+
+    /// The agent's environment presets in the order they are *listed* in
+    /// settings, whatever order they were attached in. Precedence between
+    /// two presets is then something visible in one place rather than a
+    /// property of the clicks that attached them.
+    fn ordered_env_presets(&self, attached: &[String]) -> Vec<String> {
+        self.state
+            .settings
+            .env_presets
+            .iter()
+            .map(|preset| preset.name.clone())
+            .filter(|name| attached.contains(name))
+            .collect()
     }
 
     /// Respawn the live processes for a saved agent: the agent session with
@@ -1122,9 +1149,20 @@ impl Workspace {
             terminal_font,
             ui_font,
             presets,
+            env_presets,
             planner_preset,
         } = values;
         self.state.settings.presets = presets;
+        // Agents hold these by name, so a renamed or deleted one has to stop
+        // being referenced rather than silently resolving to nothing on the
+        // next start.
+        let kept: Vec<&str> = env_presets.iter().map(|p| p.name.as_str()).collect();
+        for project in &mut self.state.projects {
+            for agent in &mut project.agents {
+                agent.env_presets.retain(|name| kept.contains(&name.as_str()));
+            }
+        }
+        self.state.settings.env_presets = env_presets;
         self.state.settings.planner_preset = planner_preset;
         self.state.settings.last_preset = self
             .state
@@ -1364,6 +1402,7 @@ impl Workspace {
             // Never written: derived from `command` by `resume_command()`.
             resume_command: None,
             env: Some(preset.env.clone()),
+            env_presets: Vec::new(),
             terminals: Vec::new(),
             group: None,
         };
@@ -2059,17 +2098,19 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<Entity<AgentDialog>> {
         let record = self.state.agent(&id)?;
-        let (name, command, env) = (
+        let (name, command, env, attached) = (
             record.name.clone(),
             record.command.clone().unwrap_or_default(),
             record.env.clone().unwrap_or_default(),
+            record.env_presets.clone(),
         );
         // Cloned because the dialog outlives this borrow of state, and a
         // preset edited later must not change what this dialog offers.
         let presets = self.state.settings.presets.clone();
-        let dialog = cx.new(|cx| AgentDialog::new(&presets, window, cx));
+        let env_presets = self.state.settings.env_presets.clone();
+        let dialog = cx.new(|cx| AgentDialog::new(&presets, &env_presets, window, cx));
         dialog.update(cx, |dialog, cx| {
-            dialog.set_values(&name, &command, &env, window, cx)
+            dialog.set_values(&name, &command, &env, &attached, window, cx)
         });
         cx.subscribe_in(&dialog, window, move |this, dialog, event, window, cx| {
             match event {
@@ -2087,6 +2128,7 @@ impl Workspace {
                         // Emptied the same way the command is: no variables
                         // is the absence of an environment, not a blank one.
                         record.env = (!values.env.is_empty()).then_some(values.env);
+                        record.env_presets = values.env_presets;
                     }
                     this.close_dialog(window, cx);
                     this.persist(cx);
@@ -4188,6 +4230,61 @@ mod tests {
         assert_eq!(value("MODE"), Some("sandbox-remote"));
     }
 
+    /// The whole point, end to end: an agent given two named environments
+    /// gets both — their ancestors included, each once — ahead of its own,
+    /// which still wins. And the order is the one settings lists, not the
+    /// order they were attached in.
+    #[gpui::test]
+    fn an_agents_environment_presets_are_applied_ahead_of_its_own(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (workspace, cx) = test_window(cx);
+        workspace.update(cx, |this, _| {
+            let env_preset = |name: &str, env: &str, extends: &[&str]| state::EnvPresetRecord {
+                name: name.into(),
+                env: env.into(),
+                extends: extends.iter().map(|name| name.to_string()).collect(),
+            };
+            this.state.settings.env_presets = vec![
+                env_preset("cluster", "ACCOUNT=proj01 MODE=batch", &[]),
+                env_preset("gpu", "GPUS=4", &["cluster"]),
+                env_preset("debug", "MODE=debug", &[]),
+            ];
+            let mut project = ProjectRecord::new(PathBuf::from("/repo"));
+            let mut record = agent("a1", None);
+            record.env = Some("MODE=mine".to_string());
+            // Attached back to front, to show the order comes from settings.
+            record.env_presets = vec!["debug".into(), "gpu".into()];
+            project.agents.push(record);
+            this.state.projects.push(project);
+        });
+
+        let env = workspace.read_with(cx, |this, _| this.agent_task_env(&"a1".to_string()));
+        let value = |name: &str| {
+            env.iter()
+                .rev()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+        };
+
+        // The shared ancestor came along, once.
+        assert_eq!(value("ACCOUNT"), Some("proj01"));
+        assert_eq!(value("GPUS"), Some("4"));
+        // `gpu` is listed before `debug`, so `debug` overrides it whichever
+        // order they were ticked in — and the agent's own beats both.
+        assert_eq!(value("MODE"), Some("mine"));
+        let modes: Vec<&str> = env
+            .iter()
+            .filter(|(key, _)| key == "MODE")
+            .map(|(_, value)| value.as_str())
+            .collect();
+        assert_eq!(
+            modes,
+            ["batch", "debug", "mine"],
+            "applied in the order settings lists them, with the agent's own last"
+        );
+    }
+
     /// The same thing three levels deep, and resolved rather than written
     /// out by hand: a grandchild is evaluated after both its ancestors, so it
     /// builds on what the parent made of a grandparent's value and still
@@ -4351,6 +4448,7 @@ mod tests {
             resume_command: None,
             env: None,
             terminals,
+            env_presets: Vec::new(),
             group: None,
         };
         workspace.update(cx, |this, _| {
@@ -4442,6 +4540,7 @@ mod tests {
                 resume_command: None,
                 env: None,
                 terminals: Vec::new(),
+                env_presets: Vec::new(),
                 group: None,
             });
             this.state.projects.push(project);
@@ -4457,7 +4556,7 @@ mod tests {
 
         cx.update(|window, cx| {
             dialog.update(cx, |dialog, cx| {
-                dialog.set_values("after", "claude --x", "MODE=sandbox", window, cx)
+                dialog.set_values("after", "claude --x", "MODE=sandbox", &[], window, cx)
             })
         });
         cx.update(|_, cx| dialog.update(cx, |_, cx| cx.emit(crate::dialogs::AgentEvent::Save)));
@@ -5127,6 +5226,7 @@ mod tests {
             resume_command: None,
             env: None,
             terminals: Vec::new(),
+            env_presets: Vec::new(),
             group: group.map(str::to_string),
         }
     }

@@ -57,6 +57,16 @@ refused in either case, with the dialog left open and the occupying task
 reword this one onto a different branch (when the clash is on a branch) or
 pick *New worktree* (when it is on the main checkout).
 
+A **filter** above the list narrows it to what matches, as a plain
+case-insensitive substring — not a pattern. A project whose *name* matches
+brings all of its agents with it; a project that does not match is still shown
+when one of its agents does, narrowed to those agents, since an agent with no
+project over it cannot be told apart from one in another repository. So
+`pattern` against a `some_pattern_bla` project and a `some_project` holding
+`some_pattern_agent` shows the first whole and the second with that one agent.
+A filter opens whatever it needs to show, and clearing it puts every fold back
+as it was; nothing about it is saved.
+
 **Groups** split a project's agents into named runs — work you are only
 reviewing, kept apart from work you are doing. *New group* under a project
 creates one and opens its name for editing; drag agents onto it (or onto its

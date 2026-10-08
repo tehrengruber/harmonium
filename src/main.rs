@@ -158,7 +158,8 @@ fn main() {
                 ..Default::default()
             },
             |window, cx| {
-                let workspace = cx.new(|cx| workspace::Workspace::new(state, state_file, cx));
+                let workspace =
+                    cx.new(|cx| workspace::Workspace::new(state, state_file, window, cx));
                 // A window-manager close (e.g. i3 `kill` sending
                 // WM_DELETE_WINDOW) only reaches us through this hook; gpui
                 // removes the window — and drops the workspace — before any

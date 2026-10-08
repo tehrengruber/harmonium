@@ -596,7 +596,7 @@ pub struct AgentValues {
     /// The agent's environment as the dialog leaves it. Empty means the
     /// agent has none, which is what a record with no environment says.
     pub env: String,
-    /// Names of the environment presets it is given.
+    /// Names of the environments it is given.
     pub env_presets: Vec<String>,
 }
 
@@ -1394,7 +1394,7 @@ struct EnvPresetInputs {
     name: Entity<InputState>,
     env: Entity<EnvEditor>,
     /// Rows this one extends, held as indices so renaming one in the same
-    /// visit still points at it — the same reason a command preset's parent
+    /// visit still points at it — the same reason an agent preset's parent
     /// is a row and not a name.
     extends: Vec<usize>,
 }
@@ -1727,7 +1727,7 @@ impl SettingsDialog {
                     .and_then(|parent| saved_name.get(parent).cloned().flatten()),
             });
         }
-        // Rows with no name are dropped, as command preset rows are: a
+        // Rows with no name are dropped, as agent preset rows are: a
         // nameless environment is one nothing could ask for.
         let env_names: Vec<Option<String>> = self
             .env_preset_inputs
@@ -1866,7 +1866,7 @@ impl SettingsDialog {
     ///
     /// What it extends is a row of chips rather than a dropdown, because
     /// several are allowed at once — that is the difference between these
-    /// and a command preset, which has one parent and a `Select` to pick it.
+    /// and an agent preset, which has one parent and a `Select` to pick it.
     fn render_env_preset_row(&self, row: usize, cx: &Context<Self>) -> gpui::AnyElement {
         let inputs = &self.env_preset_inputs[row];
         let mut extends = div()

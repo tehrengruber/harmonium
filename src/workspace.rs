@@ -352,7 +352,7 @@ impl Workspace {
         env
     }
 
-    /// The agent's environment presets in the order they are *listed* in
+    /// The agent's environments in the order they are *listed* in
     /// settings, whatever order they were attached in. Precedence between
     /// two presets is then something visible in one place rather than a
     /// property of the clicks that attached them.

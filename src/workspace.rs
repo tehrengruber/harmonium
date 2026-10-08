@@ -4704,7 +4704,6 @@ mod tests {
             workspace.update(cx, |this, cx| this.resume_agent(name.clone(), false, cx));
             cx.run_until_parked();
 
-            let before = crate::log::entries().len();
             let dialog = cx
                 .update(|window, cx| {
                     workspace.update(cx, |this, cx| this.restart_agent(name.clone(), window, cx))
@@ -4714,13 +4713,16 @@ mod tests {
             dialog.update(cx, |_, cx| cx.emit(crate::dialogs::ConfirmEvent::Confirm));
             cx.run_until_parked();
 
-            // The command line it came back on, as the log records it —
-            // this agent's line, from after the restart.
+            // The command line it came back on, as the log records it. The
+            // *last* line this agent wrote, not an offset into the buffer:
+            // the log is one capped ring for the whole process, so an index
+            // taken before the restart can be trimmed away by whatever else
+            // is logging in parallel. This agent logged twice — the session
+            // it started with, then the restart — and the restart is last.
             let line = crate::log::entries()
                 .into_iter()
-                .skip(before)
                 .map(|entry| entry.message)
-                .find(|message| message.starts_with(&format!("agent {name}:")))
+                .rfind(|message| message.starts_with(&format!("agent {name}:")))
                 .expect("the restart logged the command it used");
             let used = line.split('`').nth(1).unwrap_or_default().to_string();
             assert_eq!(

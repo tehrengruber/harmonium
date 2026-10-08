@@ -4579,6 +4579,97 @@ mod tests {
         );
     }
 
+    /// The flip the drag preview hangs on is "is the row I am over above the
+    /// one I am dragging?", answered over the whole list. Filtering removes
+    /// rows but never reorders them, so the answer for any two rows still on
+    /// screen is the same with the gaps as without — which is why the preview
+    /// does not need to know about the filter at all.
+    #[test]
+    fn hidden_rows_do_not_change_which_row_is_above_which() {
+        // Five projects, no drag in progress.
+        for (hovered, dragged) in [(0, 4), (4, 0), (1, 3), (3, 1)] {
+            assert_eq!(
+                Workspace::shown_before(5, None, hovered, dragged),
+                hovered < dragged,
+                "hovered {hovered} vs dragged {dragged}"
+            );
+        }
+        // With a preview applied it is the dragged row's *previewed* place
+        // that counts, not its index: dragged to the end, everything else is
+        // above it; dragged to the front, nothing is.
+        assert!(
+            Workspace::shown_before(5, Some((0, 4)), 1, 0),
+            "row 0 is previewed at the end, so row 1 is above it"
+        );
+        assert!(
+            !Workspace::shown_before(5, Some((4, 0)), 1, 4),
+            "row 4 is previewed at the front, so row 1 is below it"
+        );
+    }
+
+    /// Reordering still works with rows hidden between the ones on screen.
+    /// The drag handlers carry *state* indices and the preview is computed
+    /// over the whole list, so the question is whether what lands on screen
+    /// is what was asked for when some of that list is not drawn.
+    #[gpui::test]
+    fn reordering_across_a_hidden_row_moves_what_is_on_screen(cx: &mut gpui::TestAppContext) {
+        let (workspace, cx) = test_window(cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                let named = |name: &str| {
+                    let mut record = ProjectRecord::new(PathBuf::from(format!("/repos/{name}")));
+                    record.name = name.to_string();
+                    record
+                };
+                // The middle one does not match, so it sits between the two
+                // on screen without being one of them.
+                this.state.projects = vec![named("keep-one"), named("hidden"), named("keep-two")];
+                this.filter.update(cx, |state, cx| {
+                    state.set_value("keep".to_string(), window, cx)
+                });
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+
+        let row_y = |cx: &mut gpui::VisualTestContext, what: &'static str| {
+            f32::from(
+                cx.debug_bounds(what)
+                    .unwrap_or_else(|| panic!("{what} was not drawn"))
+                    .origin
+                    .y,
+            )
+        };
+        assert!(
+            row_y(cx, "project:keep-one") < row_y(cx, "project:keep-two"),
+            "the two visible rows did not start in this order"
+        );
+        assert!(
+            cx.debug_bounds("project:hidden").is_none(),
+            "the row between them is supposed to be filtered out"
+        );
+
+        // Drag the second visible row onto the first — indices 2 → 0, as the
+        // row's own handler would report them.
+        workspace.update(cx, |this, cx| this.move_project(2, 0, cx));
+        cx.run_until_parked();
+
+        assert!(
+            row_y(cx, "project:keep-two") < row_y(cx, "project:keep-one"),
+            "the drop did not move the row it was dropped on past the other"
+        );
+        // And the hidden row is still there, between them or not.
+        workspace.read_with(cx, |this, _| {
+            let names: Vec<&str> = this
+                .state
+                .projects
+                .iter()
+                .map(|project| project.name.as_str())
+                .collect();
+            assert_eq!(names, ["keep-two", "keep-one", "hidden"]);
+        });
+    }
+
     /// The restart confirmation's tick-box has to reach the command line the
     /// session comes back on: ticked, the agent starts over instead of
     /// opening the conversation it had. Driven through the real dialog,

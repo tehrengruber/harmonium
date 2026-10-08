@@ -192,6 +192,10 @@ pub struct Workspace {
     /// Scroll position of the project/agent list, kept across renders so the
     /// list does not jump back to the top every time a row redraws.
     sidebar_scroll: ScrollHandle,
+    /// Narrows the list to what matches it. Not saved: a filter is where you
+    /// are looking right now, not how the sidebar is set up.
+    filter: Entity<InputState>,
+    _filter_subscription: Subscription,
     /// Scroll position of the log panel, so new output can pin to the bottom.
     log_scroll: ScrollHandle,
     /// Log version last rendered, and the task polling for more output while
@@ -208,12 +212,28 @@ impl Workspace {
     /// be read stops harmonium before the window opens (see `main`), so by
     /// here there is always a session to show. The handle it was read through
     /// comes along, because saving needs to know what the file held then.
-    pub fn new(state: AppState, state_file: StateFile, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        state: AppState,
+        state_file: StateFile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         cx.set_global(theme::FontSettings {
             base: state.settings.font_size,
         });
         theme::set_mode(state.settings.theme, cx);
         theme::set_fonts(&state.settings.ui_font, &state.settings.terminal_font);
+        let filter = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Filter projects and agents…")
+        });
+        // Filtering is live, so every keystroke has to redraw the list; the
+        // input owns no part of the saved state, which is why nothing here
+        // persists.
+        let filter_subscription = cx.subscribe(&filter, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
         let mut workspace = Self {
             state,
             state_file,
@@ -231,6 +251,8 @@ impl Workspace {
             drag_target: None,
             hovered_row: None,
             sidebar_scroll: ScrollHandle::new(),
+            filter,
+            _filter_subscription: filter_subscription,
             log_scroll: ScrollHandle::new(),
             log_version: log::version(),
             log_task: None,
@@ -2278,6 +2300,15 @@ impl Workspace {
 
     // ---- Render helpers ----
 
+    /// Empty the filter and put the keyboard back in it, which is where
+    /// somebody who just cleared a filter is about to type.
+    fn clear_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter
+            .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+        window.focus(&self.filter.focus_handle(cx));
+        cx.notify();
+    }
+
     fn render_sidebar(&self, cx: &Context<Self>) -> gpui::AnyElement {
         // Collapsed: a narrow strip with just an expand button.
         if self.state.settings.sidebar_collapsed {
@@ -2311,6 +2342,11 @@ impl Workspace {
                 .into_any_element();
         }
 
+        // As typed: `filter_project` folds the case, and the line that says
+        // nothing matched should quote the box, not a flattened copy of it.
+        let needle = self.filter.read(cx).value().trim().to_string();
+        let filtering = !needle.is_empty();
+
         let mut list = div().flex().flex_col().gap_0p5().p_2();
 
         if self.state.projects.is_empty() {
@@ -2323,6 +2359,14 @@ impl Workspace {
             );
         }
 
+        let no_matches = |needle: &str| {
+            div()
+                .p_2()
+                .text_color(theme::fg_dim())
+                .text_sm()
+                .child(format!("Nothing matches “{needle}”."))
+        };
+
         let project_order = {
             let (from, to) = match &self.drag_target {
                 Some(DragTarget::Project { from, to }) => (Some(*from), Some(*to)),
@@ -2330,9 +2374,18 @@ impl Workspace {
             };
             Self::preview_order(self.state.projects.len(), from, to)
         };
+        let mut matched_any = false;
         for project_index in project_order {
             let project = &self.state.projects[project_index];
-            let expanded = project.expanded;
+            let kept = filter_project(project, &needle);
+            if kept == Filtered::Nothing {
+                continue;
+            }
+            matched_any = true;
+            // A match inside a folded project has to be reachable, so a
+            // filter opens what it needs to show. The saved fold is
+            // untouched: clearing the filter puts the list back as it was.
+            let expanded = project.expanded || filtering;
             let project_path = project.path.clone();
 
             let hovered_row = HoveredRow::Project(project_index);
@@ -2341,6 +2394,13 @@ impl Workspace {
             list = list.child(
                 Self::sidebar_row(("project", project_index))
                     .py_1()
+                    // Tagged so a test can see which rows the filter left:
+                    // what the sidebar *draws* is the feature, and the rules
+                    // deciding it pass on their own either way.
+                    .debug_selector({
+                        let name = project.name.clone();
+                        move || format!("project:{name}")
+                    })
                     .on_hover(cx.listener({
                         let row = hovered_row.clone();
                         move |this, hovered: &bool, _window, cx| {
@@ -2442,7 +2502,10 @@ impl Workspace {
                             .child("no agents"),
                     );
                 }
-                let rows = project.previewed_agents(self.pending_agent_move(project_index));
+                let mut rows = project.previewed_agents(self.pending_agent_move(project_index));
+                if let Filtered::Agents(kept) = &kept {
+                    rows.retain(|(index, _)| kept.contains(index));
+                }
                 // The ungrouped run comes first and carries no header:
                 // ungrouped is the default state, and naming it would make
                 // every project pay for a label it never asked for.
@@ -2457,14 +2520,25 @@ impl Workspace {
                         .filter(|(_, name)| name.as_deref() == Some(record.name.as_str()))
                         .map(|(index, _)| *index)
                         .collect();
+                    // A project that matched shows all of itself, empty
+                    // groups included. One that is only lending its name to
+                    // some agents shows no header for a group none of them
+                    // are in — it would claim there is something under it.
+                    if matches!(kept, Filtered::Agents(_)) && members.is_empty() {
+                        continue;
+                    }
                     items.push(SidebarItem::Header(group));
                     // A folded group keeps its header: it is still a drop
                     // target, and the only way back to what it holds.
-                    if record.expanded {
+                    if record.expanded || filtering {
                         items.extend(members.into_iter().map(SidebarItem::Agent));
                     }
                 }
-                items.push(SidebarItem::NewGroup);
+                // An action, not content: a filtered list is something to
+                // read, and this is a row that offers to change it.
+                if !filtering {
+                    items.push(SidebarItem::NewGroup);
+                }
 
                 for item in items {
                     let agent_index = match item {
@@ -2530,6 +2604,10 @@ impl Workspace {
 
                     list = list.child(
                         Self::sidebar_row(("agent", project_index * 1000 + agent_index))
+                            .debug_selector({
+                                let name = agent.name.clone();
+                                move || format!("agent:{name}")
+                            })
                             .gap_2()
                             .ml_4()
                             .py_1()
@@ -2710,6 +2788,10 @@ impl Workspace {
         // Adding a project is part of the list rather than a separate button:
         // the row lines up with the project headers, with a `+` where their
         // expand/collapse triangle goes.
+        if filtering && !matched_any {
+            list = list.child(no_matches(&needle));
+        }
+
         list = list.child(
             Self::sidebar_row("new-project")
                 .py_1()
@@ -2738,6 +2820,25 @@ impl Workspace {
             .bg(theme::panel_bg())
             .border_r_1()
             .border_color(theme::border())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .pt_2()
+                    .child(div().flex_1().min_w_0().child(ui::field(&self.filter)))
+                    .when(filtering, |row| {
+                        row.child(Self::row_action(
+                            "clear-filter",
+                            theme::fg_dim(),
+                            theme::fg(),
+                            "×",
+                            |this, window, cx| this.clear_filter(window, cx),
+                            cx,
+                        ))
+                    }),
+            )
             .child(
                 div()
                     .id("sidebar-list")
@@ -3622,6 +3723,47 @@ fn task_env(
     env
 }
 
+/// What the sidebar filter leaves of one project: nothing, the whole thing,
+/// or some of its agents.
+#[derive(Debug, PartialEq, Eq)]
+enum Filtered {
+    /// The project itself matches, so all of it is shown — the agents under
+    /// a matching project are part of what was asked for, not candidates to
+    /// be filtered again.
+    Project,
+    /// The project does not match but these agents do, by index. Shown under
+    /// their project, because an agent with no project over it is an agent
+    /// you cannot tell apart from one in another repository.
+    Agents(Vec<usize>),
+    /// Neither, so the project is not drawn at all.
+    Nothing,
+}
+
+/// Apply `needle` to one project. Case-insensitive substring, not a pattern
+/// language: the thing being searched is a list of names someone typed, and
+/// `.` or `*` in one of those means itself.
+///
+/// `needle` is taken as typed and folded here. Expecting it folded already
+/// made this quietly wrong for anyone who passed what was in the box.
+fn filter_project(project: &ProjectRecord, needle: &str) -> Filtered {
+    let needle = needle.to_lowercase();
+    if needle.is_empty() || project.name.to_lowercase().contains(&needle) {
+        return Filtered::Project;
+    }
+    let agents: Vec<usize> = project
+        .agents
+        .iter()
+        .enumerate()
+        .filter(|(_, agent)| agent.name.to_lowercase().contains(&needle))
+        .map(|(index, _)| index)
+        .collect();
+    if agents.is_empty() {
+        Filtered::Nothing
+    } else {
+        Filtered::Agents(agents)
+    }
+}
+
 /// The task variables that exist before there is a task: the project is
 /// known, a worktree is not. `WORKDIR` is the repository itself, which is
 /// where the planner runs, so a preset that mounts either still resolves.
@@ -4180,7 +4322,7 @@ mod tests {
         let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
         let keep = holder.clone();
         let (_root, cx) = cx.add_window_view(move |window, cx| {
-            let workspace = cx.new(|cx| Workspace::new(state, state_file, cx));
+            let workspace = cx.new(|cx| Workspace::new(state, state_file, window, cx));
             *keep.borrow_mut() = Some(workspace.clone());
             // Built the same way the real window is, `WindowRoot` and all:
             // the dialog layer is placed there, so a test window without it
@@ -4328,6 +4470,113 @@ mod tests {
         assert_eq!(agent.env.as_deref(), Some("MODE=sandbox"));
         // And the resume line follows the command it was just given.
         assert_eq!(agent.resume_command(), "claude --x --continue");
+    }
+
+    /// The rule the filter exists for: a project whose *name* matches brings
+    /// all of its agents with it, and a project that does not match is still
+    /// shown — narrowed to the agents that do — because an agent with no
+    /// project over it cannot be told apart from one in another repository.
+    #[test]
+    fn a_matching_project_keeps_its_agents_and_a_matching_agent_keeps_its_project() {
+        let project = |name: &str, agents: &[&str]| {
+            let mut record = ProjectRecord::new(PathBuf::from(format!("/repos/{name}")));
+            record.name = name.to_string();
+            record.agents = agents.iter().map(|agent| super::tests::agent(agent, None)).collect();
+            record
+        };
+        // The example from the request, spelled out.
+        let named = project("some_pattern_bla", &["unrelated-one", "unrelated-two"]);
+        let other = project("some_project", &["some_pattern_agent", "another-agent"]);
+
+        assert_eq!(
+            filter_project(&named, "pattern"),
+            Filtered::Project,
+            "the project matched, so all of it is shown"
+        );
+        assert_eq!(
+            filter_project(&other, "pattern"),
+            Filtered::Agents(vec![0]),
+            "only the agent that matched, under the project that did not"
+        );
+
+        // A project nothing in it matches is not drawn at all.
+        assert_eq!(filter_project(&other, "nothing-here"), Filtered::Nothing);
+
+        // Case is ignored, and the needle is a substring rather than a
+        // pattern language — a dot is a dot.
+        assert_eq!(filter_project(&named, "SOME_PATTERN"), Filtered::Project);
+        assert_eq!(filter_project(&named, "some.pattern"), Filtered::Nothing);
+
+        // An empty filter is not a filter: everything stays.
+        assert_eq!(filter_project(&other, ""), Filtered::Project);
+    }
+
+    /// The same rule, as the sidebar actually draws it: a folded project is
+    /// opened by the filter so a match inside it is reachable, and the rows
+    /// that survive are exactly the ones asked for.
+    #[gpui::test]
+    fn the_filter_draws_a_matching_project_whole_and_a_matching_agent_alone(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (workspace, cx) = test_window(cx);
+        workspace.update(cx, |this, cx| {
+            let mut named = ProjectRecord::new(PathBuf::from("/repos/some_pattern_bla"));
+            named.name = "some_pattern_bla".into();
+            named.agents = vec![agent("unrelated-one", None), agent("unrelated-two", None)];
+            // Folded, so the filter has to open it to show anything.
+            named.expanded = false;
+
+            let mut other = ProjectRecord::new(PathBuf::from("/repos/some_project"));
+            other.name = "some_project".into();
+            other.agents = vec![agent("some_pattern_agent", None), agent("another-agent", None)];
+
+            this.state.projects = vec![named, other];
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        fn drawn(cx: &mut gpui::VisualTestContext, what: &'static str) -> bool {
+            cx.debug_bounds(what).is_some()
+        }
+
+        // Nothing typed: both projects, and the folded one shows no agents.
+        assert!(drawn(cx, "project:some_pattern_bla"));
+        assert!(!drawn(cx, "agent:unrelated-one"), "a folded project shows no agents");
+
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.filter
+                    .update(cx, |state, cx| {
+                        state.set_value("pattern".to_string(), window, cx)
+                    });
+            })
+        });
+        cx.run_until_parked();
+
+        // The project that matched: itself and both its agents, folded or not.
+        assert!(drawn(cx, "project:some_pattern_bla"));
+        assert!(
+            drawn(cx, "agent:unrelated-one") && drawn(cx, "agent:unrelated-two"),
+            "a matching project brings all of its agents, and is unfolded to show them"
+        );
+        // The project that did not: shown, but only the agent that matched.
+        assert!(
+            drawn(cx, "project:some_project"),
+            "a matching agent keeps the project over it"
+        );
+        assert!(drawn(cx, "agent:some_pattern_agent"));
+        assert!(
+            !drawn(cx, "agent:another-agent"),
+            "an agent that did not match is not drawn under a project that did not either"
+        );
+
+        // Cleared: back to what it was, fold included.
+        cx.update(|window, cx| workspace.update(cx, |this, cx| this.clear_filter(window, cx)));
+        cx.run_until_parked();
+        assert!(
+            !drawn(cx, "agent:unrelated-one"),
+            "clearing the filter left the project unfolded"
+        );
     }
 
     /// The restart confirmation's tick-box has to reach the command line the

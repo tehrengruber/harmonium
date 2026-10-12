@@ -48,6 +48,18 @@ disk, the new one just doesn't open it.
 Worktrees live under `~/.local/share/harmonium/worktrees/<repo>-<hash>/<branch>`
 and state in `~/.local/share/harmonium/state.json`.
 
+**Fetch origin first** is ticked in the spawn dialog by default, so the base
+branch is measured against a current remote rather than whenever you last
+fetched — without it, a local `main` that is behind cannot even be detected as
+behind. If the base branch turns out to have commits `origin` already has,
+spawning is **refused** with the count, and nothing is created: a worktree cut
+from a stale base is an agent working on code that was replaced, which it
+finds out at review time. Update the branch and spawn again. Untick the box to
+work offline — a fetch that fails stops the spawn, since measuring against a
+stale ref and calling it current would be the thing this is here to prevent.
+Harmonium never updates the base branch itself: it may be checked out, and it
+may carry commits of your own.
+
 **One task per directory.** Git allows a branch to be checked out in only one
 worktree, so a plan naming a branch that another agent already occupies would
 drop the new task into that agent's directory; the project's own checkout can

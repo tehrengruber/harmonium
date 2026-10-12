@@ -1198,7 +1198,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (project_path, task, group, preset_index, workspace_mode) = {
+        let (project_path, task, group, preset_index, workspace_mode, fetch) = {
             let dialog = dialog.read(cx);
             if dialog.planning {
                 return;
@@ -1209,6 +1209,7 @@ impl Workspace {
                 dialog.group.clone(),
                 dialog.preset,
                 dialog.workspace_mode,
+                dialog.fetch,
             )
         };
         if task.is_empty() {
@@ -1252,6 +1253,15 @@ impl Workspace {
             let result = cx
                 .background_executor()
                 .spawn(async move {
+                    // Before the planner, not alongside it: the planner
+                    // picks the base branch, and the whole point is that what
+                    // it picks is compared against a current remote. A
+                    // failure here stops the spawn rather than quietly
+                    // measuring against a stale ref — the box exists for
+                    // working offline.
+                    if fetch {
+                        planner::fetch_origin(&repo_for_bg)?;
+                    }
                     // No fallback: if the planner fails (e.g. usage limit
                     // reached), report it instead of inventing a branch. It
                     // runs even when the workspace is already decided — the

@@ -494,6 +494,38 @@ fn remote_ref_for_branch(repo: &Path, branch: &str) -> Option<String> {
         .find(|r| r.split_once('/').map(|(_, b)| b == branch).unwrap_or(false))
 }
 
+/// Bring `origin` up to date, so what the base branch is measured against
+/// is current rather than whenever it was last fetched.
+///
+/// A repository with no `origin` is nothing to do rather than a failure —
+/// a worktree off a purely local branch cannot be behind anything.
+pub fn fetch_origin(repo: &Path) -> Result<()> {
+    let remotes = git(repo, &["remote"]).unwrap_or_default();
+    if !remotes.lines().any(|remote| remote.trim() == "origin") {
+        return Ok(());
+    }
+    git(repo, &["fetch", "--quiet", "origin"])
+        .map(|_| ())
+        .context("fetching origin")
+}
+
+/// How many commits `origin/<branch>` has that `branch` does not.
+///
+/// `None` when there is nothing to compare against — no such remote branch,
+/// or no remote at all. Zero and `None` are deliberately different: one
+/// means up to date, the other means unknowable, and only the first is
+/// something to report as fine.
+pub fn commits_behind_origin(repo: &Path, branch: &str) -> Option<usize> {
+    let remote = format!("refs/remotes/origin/{branch}");
+    git(repo, &["rev-parse", "--verify", "--quiet", &remote]).ok()?;
+    let range = format!("{branch}..origin/{branch}");
+    git(repo, &["rev-list", "--count", &range])
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
 /// Resolve a plan into an actual directory, creating a worktree if necessary.
 pub fn resolve_workspace(repo: &Path, plan: &TaskPlan, task: &str) -> Result<Workspace> {
     let agent_name = plan
@@ -550,6 +582,21 @@ pub fn resolve_workspace(repo: &Path, plan: &TaskPlan, task: &str) -> Result<Wor
                     // Planner said "new" but it already exists; just use it.
                     git(repo, &["worktree", "add", &dir_str, &branch])?;
                 } else {
+                    // Refused rather than silently started behind: a worktree
+                    // cut from a stale base is an agent working on code that
+                    // was replaced, and it finds out at review time. Updating
+                    // the base is not done here — it may be checked out, and
+                    // it may carry commits of its own.
+                    if let Some(behind) = commits_behind_origin(repo, &base) {
+                        if behind > 0 {
+                            bail!(
+                                "`{base}` is {behind} commit{} behind `origin/{base}`. \
+                                 Update it first — a worktree cut from it now would \
+                                 start without those commits.",
+                                if behind == 1 { "" } else { "s" }
+                            );
+                        }
+                    }
                     git(repo, &["worktree", "add", "-b", &branch, &dir_str, &base])?;
                 }
             }
@@ -609,6 +656,107 @@ mod tests {
         .unwrap();
         assert_eq!(plan.mode, "base");
         assert!(plan.branch.is_none());
+    }
+
+    /// A worktree cut from a base that `origin` has moved past would start
+    /// without those commits, and the agent finds out at review time. It is
+    /// refused instead — and "no remote to compare with" is not the same
+    /// answer as "up to date".
+    #[test]
+    fn a_base_branch_behind_origin_refuses_the_worktree() {
+        // Unique per run as well as per process: the directory is created
+        // and torn down inside the test, so a name that could repeat is a
+        // name two runs can meet in.
+        let base = std::env::temp_dir().join(format!(
+            "harmonium-behind-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|since| since.as_nanos())
+                .unwrap_or_default()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let (origin, repo) = (base.join("origin.git"), base.join("repo"));
+        std::fs::create_dir_all(&base).unwrap();
+
+        let git_in = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let seed = base.join("seed");
+        std::fs::create_dir_all(&seed).unwrap();
+        git_in(&seed, &["init", "-b", "main"]);
+        git_in(&seed, &["config", "user.email", "t@t"]);
+        git_in(&seed, &["config", "user.name", "t"]);
+        std::fs::write(seed.join("a"), "a").unwrap();
+        git_in(&seed, &["add", "."]);
+        git_in(&seed, &["commit", "-m", "first"]);
+        let out = Command::new("git")
+            .args(["clone", "--bare", "--quiet"])
+            .arg(&seed)
+            .arg(&origin)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        for target in [&repo, &base.join("other")] {
+            let out = Command::new("git")
+                .args(["clone", "--quiet"])
+                .arg(&origin)
+                .arg(target)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        }
+
+        // No remote branch to compare with is unknowable, not fine.
+        assert_eq!(commits_behind_origin(&seed, "main"), None);
+        // A fresh clone is level with its origin.
+        assert_eq!(commits_behind_origin(&repo, "main"), Some(0));
+
+        // Somebody else pushes.
+        let other = base.join("other");
+        git_in(&other, &["config", "user.email", "t@t"]);
+        git_in(&other, &["config", "user.name", "t"]);
+        std::fs::write(other.join("b"), "b").unwrap();
+        git_in(&other, &["add", "."]);
+        git_in(&other, &["commit", "-m", "second"]);
+        git_in(&other, &["push", "--quiet", "origin", "main"]);
+
+        // Unknown until the fetch — which is why it runs before the planner.
+        assert_eq!(commits_behind_origin(&repo, "main"), Some(0));
+        fetch_origin(&repo).expect("fetching the clone's own origin");
+        assert_eq!(commits_behind_origin(&repo, "main"), Some(1));
+
+        let plan = TaskPlan {
+            mode: "new_branch".into(),
+            branch: Some("harmonium/stale-base".into()),
+            base_branch: Some("main".into()),
+            agent_name: Some("stale base".into()),
+        };
+        // `HARMONIUM_DATA_DIR` is deliberately left alone: `worktree_lifecycle`
+        // sets it, these tests share a process, and two of them writing one
+        // global would be a race. Under `cfg(test)` `data_dir()` already
+        // refuses to resolve to a real session, which is all this needs.
+        let error = resolve_workspace(&repo, &plan, "stale base")
+            .expect_err("a base behind origin must not be branched from")
+            .to_string();
+        assert!(
+            error.contains("1 commit behind `origin/main`"),
+            "the message has to say what is behind and by how much: {error}"
+        );
+        // And nothing was created on the way out.
+        assert!(!branch_exists_locally(&repo, "harmonium/stale-base"));
+
+        // Up to date, and the same plan goes through.
+        git_in(&repo, &["merge", "--ff-only", "--quiet", "origin/main"]);
+        assert_eq!(commits_behind_origin(&repo, "main"), Some(0));
+        resolve_workspace(&repo, &plan, "stale base").expect("a level base is fine");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

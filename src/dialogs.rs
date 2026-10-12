@@ -423,6 +423,11 @@ pub struct NewAgentDialog {
     /// is nothing to pick, which spawns the built-in `claude`.
     pub preset: Option<usize>,
     pub workspace_mode: WorkspaceMode,
+    /// Fetch `origin` before planning, so the base branch is measured
+    /// against a current remote rather than whenever it was last fetched.
+    /// On every time the dialog opens, like the workspace mode: it is about
+    /// the task being spawned, not a preference.
+    pub fetch: bool,
     pub error: Option<String>,
     /// The presets that can actually be spawned, each with its index in the
     /// settings list. Snapshotted at open: presets only change through the
@@ -459,6 +464,7 @@ impl NewAgentDialog {
             group,
             input,
             planning: false,
+            fetch: true,
             // The last preset used, unless it has since become a template or
             // gone away — then the first one that can still be spawned.
             preset: [settings.last_preset]
@@ -543,6 +549,16 @@ impl Render for NewAgentDialog {
             );
         }
         panel = panel.child(modes);
+        panel = panel.child(
+            Checkbox::new("new-agent-fetch")
+                .small()
+                .checked(self.fetch)
+                .label("Fetch origin first")
+                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                    this.fetch = *checked;
+                    cx.notify();
+                })),
+        );
 
         if let Some(error) = &self.error {
             panel = panel.child(

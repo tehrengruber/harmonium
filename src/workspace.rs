@@ -59,6 +59,14 @@ struct AgentDrag {
 }
 
 #[derive(Clone)]
+struct GroupDrag {
+    /// Groups belong to a project, like the agents in them: a run dragged
+    /// onto another project's rows is ignored.
+    project: usize,
+    index: usize,
+}
+
+#[derive(Clone)]
 struct TabDrag {
     agent: AgentId,
     id: String,
@@ -90,6 +98,11 @@ enum DragTarget {
         to: Option<AgentId>,
         /// Group the row lands in — the target row's, or the header's.
         group: Option<String>,
+    },
+    Group {
+        project: usize,
+        from: usize,
+        to: usize,
     },
     Tab {
         agent: AgentId,
@@ -848,6 +861,7 @@ impl Workspace {
                 to,
                 group,
             } => self.move_agent(project_index, &from, to.as_ref(), group, cx),
+            DragTarget::Group { project, from, to } => self.move_group(project, from, to, cx),
             DragTarget::Tab { agent, from, to } => self.move_tab(&agent, &from, &to, cx),
         }
         true
@@ -954,6 +968,18 @@ impl Workspace {
             self.drag_target = Some(target);
             cx.notify();
         }
+    }
+
+    /// Reorder a project's runs. The agents come with it without being
+    /// touched: a row belongs to a group by *name*, and the list is drawn
+    /// group by group, so moving the header moves everything under it.
+    fn move_group(&mut self, project: usize, from: usize, to: usize, cx: &mut Context<Self>) {
+        self.drag_target = None;
+        if let Some(project) = self.state.projects.get_mut(project) {
+            Self::reorder(&mut project.groups, from, to);
+        }
+        self.persist(cx);
+        cx.notify();
     }
 
     fn move_project(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
@@ -2566,7 +2592,19 @@ impl Workspace {
                     .filter(|(_, group)| group.is_none())
                     .map(|(index, _)| SidebarItem::Agent(*index))
                     .collect();
-                for (group, record) in project.groups.iter().enumerate() {
+                let group_order = {
+                    let (from, to) = match &self.drag_target {
+                        Some(DragTarget::Group { project, from, to })
+                            if *project == project_index =>
+                        {
+                            (Some(*from), Some(*to))
+                        }
+                        _ => (None, None),
+                    };
+                    Self::preview_order(project.groups.len(), from, to)
+                };
+                for group in group_order {
+                    let record = &project.groups[group];
                     let members: Vec<usize> = rows
                         .iter()
                         .filter(|(_, name)| name.as_deref() == Some(record.name.as_str()))
@@ -3037,9 +3075,72 @@ impl Workspace {
         Self::sidebar_row(("group", key))
             .ml_4()
             .py_0p5()
+            // Tagged alongside the project and agent rows, so a test can read
+            // the order the sidebar actually draws them in.
+            .debug_selector({
+                let name = name.clone();
+                move || format!("group:{name}")
+            })
             .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
                 this.set_hovered_row(row.clone(), *hovered, cx)
             }))
+            .on_drag(
+                GroupDrag {
+                    project: project_index,
+                    index: group_index,
+                },
+                |_, _, _, cx| cx.new(|_| DragGhost),
+            )
+            // A header hovered by *another header* is an ordering question —
+            // above or below — and so needs the half-way test the agent rows
+            // use. Hovered by an agent it is not: see the handler below.
+            .on_drag_move(cx.listener(
+                move |this, event: &gpui::DragMoveEvent<GroupDrag>, _, cx| {
+                    if !Self::spans_row(event.bounds, event.event.position) {
+                        return;
+                    }
+                    let drag = event.drag(cx);
+                    if drag.project != project_index || drag.index == group_index {
+                        return;
+                    }
+                    let groups = this
+                        .state
+                        .projects
+                        .get(project_index)
+                        .map(|project| project.groups.len())
+                        .unwrap_or_default();
+                    let pending = match &this.drag_target {
+                        Some(DragTarget::Group { project, from, to }) if *project == project_index => {
+                            Some((*from, *to))
+                        }
+                        _ => None,
+                    };
+                    let shown_before =
+                        Self::shown_before(groups, pending, group_index, drag.index);
+                    let middle = event.bounds.origin.y + event.bounds.size.height / 2.;
+                    if !Self::past_middle(shown_before, middle, event.event.position.y) {
+                        return;
+                    }
+                    this.set_drag_target(
+                        DragTarget::Group {
+                            project: project_index,
+                            from: drag.index,
+                            to: group_index,
+                        },
+                        cx,
+                    );
+                },
+            ))
+            .on_drop(cx.listener(
+                move |this, drag: &GroupDrag, _, cx| {
+                    if this.apply_drag_target(cx) {
+                        return;
+                    }
+                    if drag.project == project_index {
+                        this.move_group(project_index, drag.index, group_index, cx);
+                    }
+                },
+            ))
             // A header is an unambiguous target — there is no "which half"
             // to resolve — so it claims the drag as soon as it is hovered.
             .on_drag_move(cx.listener({
@@ -4714,6 +4815,176 @@ mod tests {
             !Workspace::shown_before(5, Some((4, 0)), 1, 4),
             "row 4 is previewed at the front, so row 1 is below it"
         );
+    }
+
+    /// A run is dragged by its header, and the agents in it come along —
+    /// they belong to a group by name and the list is drawn group by group,
+    /// so nothing about the agents themselves has to move.
+    #[gpui::test]
+    fn dragging_a_group_moves_the_run_under_it(cx: &mut gpui::TestAppContext) {
+        let (workspace, cx) = test_window(cx);
+        workspace.update(cx, |this, cx| {
+            let mut project = ProjectRecord::new(PathBuf::from("/repo"));
+            project.groups = vec![AgentGroup::new("alpha"), AgentGroup::new("beta")];
+            project.agents = vec![
+                agent("in-alpha", Some("alpha")),
+                agent("in-beta", Some("beta")),
+            ];
+            this.state.projects.push(project);
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        fn y(cx: &mut gpui::VisualTestContext, what: &'static str) -> f32 {
+            f32::from(
+                cx.debug_bounds(what)
+                    .unwrap_or_else(|| panic!("{what} was not drawn"))
+                    .origin
+                    .y,
+            )
+        }
+        assert!(y(cx, "group:alpha") < y(cx, "group:beta"), "wrong starting order");
+        assert!(
+            y(cx, "agent:in-alpha") < y(cx, "group:beta"),
+            "alpha's agent should sit under alpha's header"
+        );
+
+        // What the drop does: beta's header onto alpha's.
+        workspace.update(cx, |this, cx| this.move_group(0, 1, 0, cx));
+        cx.run_until_parked();
+
+        workspace.read_with(cx, |this, _| {
+            let names: Vec<&str> = this.state.projects[0]
+                .groups
+                .iter()
+                .map(|group| group.name.as_str())
+                .collect();
+            assert_eq!(names, ["beta", "alpha"]);
+            // The agents were never touched — only the order of the runs.
+            let groups: Vec<Option<&str>> = this.state.projects[0]
+                .agents
+                .iter()
+                .map(|agent| agent.group.as_deref())
+                .collect();
+            assert_eq!(groups, [Some("alpha"), Some("beta")]);
+        });
+        assert!(y(cx, "group:beta") < y(cx, "group:alpha"));
+        assert!(
+            y(cx, "agent:in-beta") < y(cx, "group:alpha"),
+            "beta's agent did not come with beta's header"
+        );
+    }
+
+    /// The drag itself: pressed on one header, moved onto another, and the
+    /// list reorders *before* the release. The preview is the whole point of
+    /// a drag — without it the rows do not move until the drop, and there is
+    /// nothing to aim at.
+    #[gpui::test]
+    fn dragging_a_header_previews_the_move_before_the_drop(cx: &mut gpui::TestAppContext) {
+        let (workspace, cx) = test_window(cx);
+        workspace.update(cx, |this, cx| {
+            let mut project = ProjectRecord::new(PathBuf::from("/repo"));
+            project.groups = vec![AgentGroup::new("alpha"), AgentGroup::new("beta")];
+            this.state.projects.push(project);
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let centre = |cx: &mut gpui::VisualTestContext, what: &'static str| {
+            let bounds = cx
+                .debug_bounds(what)
+                .unwrap_or_else(|| panic!("{what} was not drawn"));
+            bounds.center()
+        };
+        let (alpha, beta) = (centre(cx, "group:alpha"), centre(cx, "group:beta"));
+        assert!(alpha.y < beta.y, "wrong starting order");
+
+        let modifiers = gpui::Modifiers::default();
+        cx.simulate_mouse_down(alpha, gpui::MouseButton::Left, modifiers);
+        // Away from where it started, so gpui treats it as a drag rather
+        // than a click, then onto the far side of the other header.
+        cx.simulate_mouse_move(
+            gpui::Point::new(alpha.x, alpha.y + gpui::px(4.)),
+            gpui::MouseButton::Left,
+            modifiers,
+        );
+        cx.simulate_mouse_move(
+            gpui::Point::new(beta.x, beta.y + gpui::px(4.)),
+            gpui::MouseButton::Left,
+            modifiers,
+        );
+        cx.run_until_parked();
+
+        workspace.read_with(cx, |this, _| {
+            assert!(
+                matches!(
+                    this.drag_target,
+                    Some(DragTarget::Group { project: 0, from: 0, to: 1 })
+                ),
+                "the hovered header did not claim the drag"
+            );
+            // Previewed, not committed.
+            let names: Vec<&str> = this.state.projects[0]
+                .groups
+                .iter()
+                .map(|group| group.name.as_str())
+                .collect();
+            assert_eq!(names, ["alpha", "beta"], "the preview wrote to state");
+        });
+        assert!(
+            centre(cx, "group:beta").y < centre(cx, "group:alpha").y,
+            "the headers did not swap while the drag was still held"
+        );
+
+        cx.simulate_mouse_up(
+            gpui::Point::new(beta.x, beta.y + gpui::px(4.)),
+            gpui::MouseButton::Left,
+            modifiers,
+        );
+        cx.run_until_parked();
+        workspace.read_with(cx, |this, _| {
+            let names: Vec<&str> = this.state.projects[0]
+                .groups
+                .iter()
+                .map(|group| group.name.as_str())
+                .collect();
+            assert_eq!(names, ["beta", "alpha"], "the release did not commit it");
+        });
+    }
+
+    /// A drag released outside the list never reaches a drop handler, so the
+    /// next frame commits whatever the preview was showing rather than
+    /// snapping back. That path is a `match` over every kind of drag, and a
+    /// new kind missing from it would preview a move the release threw away.
+    #[gpui::test]
+    fn a_group_preview_released_outside_the_list_is_still_committed(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (workspace, cx) = test_window(cx);
+        workspace.update(cx, |this, cx| {
+            let mut project = ProjectRecord::new(PathBuf::from("/repo"));
+            project.groups = vec![AgentGroup::new("alpha"), AgentGroup::new("beta")];
+            this.state.projects.push(project);
+            this.set_drag_target(
+                DragTarget::Group {
+                    project: 0,
+                    from: 0,
+                    to: 1,
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        workspace.read_with(cx, |this, _| {
+            let names: Vec<&str> = this.state.projects[0]
+                .groups
+                .iter()
+                .map(|group| group.name.as_str())
+                .collect();
+            assert_eq!(names, ["beta", "alpha"]);
+            assert!(this.drag_target.is_none(), "the target outlived the drag");
+        });
     }
 
     /// Reordering still works with rows hidden between the ones on screen.

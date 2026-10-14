@@ -83,7 +83,9 @@ as it was; nothing about it is saved.
 reviewing, kept apart from work you are doing. *New group* under a project
 creates one and opens its name for editing; drag agents onto it (or onto its
 header, which drops at the top) to move them in, and click the header to fold
-the run away, leaving just the label. The `+` on a header spawns straight into
+the run away, leaving just the label. **Drag a header** to reorder the runs
+themselves; the agents in one come along, since a row belongs to a group by
+name and the list is drawn group by group. The `+` on a header spawns straight into
 that group. Ungrouped agents stay at the top with no header, so
 a project you never group looks exactly as it did before. Deleting a group
 (`×`) only dissolves it — its agents return to the ungrouped run.

@@ -126,6 +126,12 @@ Only the parts that aren't obvious from the UI:
   is a literal, not a regex. Each match is *selected*, so it stays visible
   after closing the dialog and `ctrl-shift-c` copies it; searching again
   continues from that selection, so clicking elsewhere resumes from there.
+- A warning or error appears in a line under the terminal and stays until
+  something replaces it. The `×` at its end puts it away; the message is in
+  the **Log** panel either way, so dismissing loses nothing.
+- The log panel's text is a field, not a label: drag to select across
+  entries and `ctrl-shift-c` copies. A field is one colour throughout, so an
+  error reads `12:00:01  error: …` rather than being shown in red.
 - `ctrl-q` quits.
 
 ## Configuration

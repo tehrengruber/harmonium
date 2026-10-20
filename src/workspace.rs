@@ -38,6 +38,11 @@ use crate::ui;
 /// How often live scrollback is written out. Long enough that a chatty build
 /// log isn't rewriting its file continuously, short enough that a session
 /// killed without warning loses seconds of scrollback rather than all of it.
+/// Lines the log field grows to before it scrolls. The buffer it shows
+/// holds 500 entries, and a wrapped one costs more than a row — so this is
+/// generous rather than exact, and the panel scrolls either way.
+const LOG_MAX_ROWS: usize = 2000;
+
 const HISTORY_AUTOSAVE: std::time::Duration = std::time::Duration::from_secs(15);
 
 const MIN_SIDEBAR_WIDTH: f32 = 180.;
@@ -208,6 +213,10 @@ pub struct Workspace {
     /// Narrows the list to what matches it. Not saved: a filter is where you
     /// are looking right now, not how the sidebar is set up.
     filter: Entity<InputState>,
+    /// The log panel's contents, held in a field so they can be selected.
+    /// Rewritten only when something is actually logged, so a selection
+    /// survives for as long as nothing new arrives.
+    log_text: Entity<InputState>,
     _filter_subscription: Subscription,
     /// Scroll position of the log panel, so new output can pin to the bottom.
     log_scroll: ScrollHandle,
@@ -239,6 +248,15 @@ impl Workspace {
         let filter = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Filter projects and agents…")
         });
+        // The log is a field rather than a column of labels so it can be
+        // selected and copied. Multi-line and wrapping, because the lines
+        // that matter are the long ones.
+        let log_text = cx.new(|cx| {
+            InputState::new(window, cx)
+                .multi_line(true)
+                .auto_grow(1, LOG_MAX_ROWS)
+                .soft_wrap(true)
+        });
         // Filtering is live, so every keystroke has to redraw the list; the
         // input owns no part of the saved state, which is why nothing here
         // persists.
@@ -268,12 +286,14 @@ impl Workspace {
             _filter_subscription: filter_subscription,
             log_scroll: ScrollHandle::new(),
             log_version: log::version(),
+            log_text,
             log_task: None,
             history_task: None,
             focus_handle: cx.focus_handle(),
         };
         if workspace.state.settings.log_panel_open {
-            workspace.start_log_polling(cx);
+            workspace.sync_log_text(window, cx);
+            workspace.start_log_polling(window, cx);
         }
         workspace.start_history_autosave(cx);
         cx.on_app_quit(|this, cx| {
@@ -553,6 +573,13 @@ impl Workspace {
         }
     }
 
+    /// Take the status line down. The message is in the log either way —
+    /// `set_status` writes it there — so dismissing loses nothing.
+    fn dismiss_status(&mut self, cx: &mut Context<Self>) {
+        self.status = None;
+        cx.notify();
+    }
+
     fn set_status(&mut self, message: String, is_error: bool, cx: &mut Context<Self>) {
         if is_error {
             log::error(message.clone());
@@ -565,12 +592,14 @@ impl Workspace {
 
     // ---- Log panel ----
 
-    fn toggle_log_panel(&mut self, cx: &mut Context<Self>) {
+    fn toggle_log_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let open = !self.state.settings.log_panel_open;
         self.state.settings.log_panel_open = open;
         if open {
+            self.log_version = log::version();
+            self.sync_log_text(window, cx);
             self.log_scroll.scroll_to_bottom();
-            self.start_log_polling(cx);
+            self.start_log_polling(window, cx);
         } else {
             self.log_task = None;
         }
@@ -578,22 +607,42 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Put the log into the field that displays it. Called only when the
+    /// log has actually changed: rewriting a field drops whatever was
+    /// selected in it, and a panel that cleared your selection every tick
+    /// would be a panel you cannot copy out of.
+    fn sync_log_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = log::entries()
+            .into_iter()
+            .map(|entry| match entry.level {
+                // The level has to survive in the text: one field is one
+                // colour, so there is no red line to scan for any more.
+                log::Level::Error => format!("{}  error: {}", entry.time, entry.message),
+                log::Level::Info => format!("{}  {}", entry.time, entry.message),
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.log_text
+            .update(cx, |state, cx| state.set_value(text, window, cx));
+    }
+
     /// Writers to the log have no handle to the UI, so while the panel is
     /// open we poll its version and repaint when it changes.
-    fn start_log_polling(&mut self, cx: &mut Context<Self>) {
-        self.log_task = Some(cx.spawn(async move |this, cx| {
+    fn start_log_polling(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.log_task = Some(cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(400))
                     .await;
                 let keep_polling = this
-                    .update(cx, |this, cx| {
+                    .update_in(cx, |this, window, cx| {
                         if !this.state.settings.log_panel_open {
                             return false;
                         }
                         let version = log::version();
                         if version != this.log_version {
                             this.log_version = version;
+                            this.sync_log_text(window, cx);
                             this.log_scroll.scroll_to_bottom();
                             cx.notify();
                         }
@@ -608,46 +657,22 @@ impl Workspace {
     }
 
     fn render_log_panel(&self, cx: &Context<Self>) -> gpui::AnyElement {
-        let entries = log::entries();
-        let mut list = div()
-            .flex()
-            .flex_col()
-            .gap_0p5()
+        let empty = log::entries().is_empty();
+        let body = div()
             .p_2()
             .font_family(theme::terminal_font().family.clone())
-            .text_size(px(theme::base_font_size(cx) - 1.));
-        if entries.is_empty() {
-            list = list.child(
-                div()
-                    .text_color(theme::fg_dim())
-                    .child("Nothing logged yet."),
-            );
-        }
-        for entry in entries {
-            let color = match entry.level {
-                log::Level::Error => theme::error(),
-                log::Level::Info => theme::fg(),
-            };
-            list = list.child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .items_start()
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(theme::fg_dim())
-                            .child(SharedString::from(entry.time)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_color(color)
-                            .child(SharedString::from(entry.message)),
-                    ),
-            );
-        }
+            .text_size(px(theme::base_font_size(cx) - 1.))
+            .when(empty, |body| {
+                body.text_color(theme::fg_dim()).child("Nothing logged yet.")
+            })
+            // One field holding the whole log, so a selection can run across
+            // entries and `ctrl-shift-c` takes the lot. The cost is colour:
+            // a field is one colour throughout, so the level is written into
+            // the line instead of shown in red.
+            .when(!empty, |body| {
+                body.text_color(theme::fg())
+                    .child(ui::readonly_field(&self.log_text))
+            });
 
         let button = |id: &'static str, label: &'static str| {
             div()
@@ -686,15 +711,16 @@ impl Workspace {
                             .items_center()
                             .gap_1()
                             .child(button("log-clear", "Clear").on_click(cx.listener(
-                                |this, _, _, cx| {
+                                |this, _, window, cx| {
                                     log::clear();
                                     this.log_version = log::version();
+                                    this.sync_log_text(window, cx);
                                     cx.notify();
                                 },
                             )))
                             .child(button("log-close", "×").on_click(cx.listener(
-                                |this, _, _, cx| {
-                                    this.toggle_log_panel(cx);
+                                |this, _, window, cx| {
+                                    this.toggle_log_panel(window, cx);
                                 },
                             ))),
                     ),
@@ -706,7 +732,7 @@ impl Workspace {
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.log_scroll)
-                    .child(list),
+                    .child(body),
             )
             .into_any_element()
     }
@@ -2993,8 +3019,8 @@ impl Workspace {
                                         theme::fg_dim()
                                     })
                                     .hover(|s| s.bg(theme::hover_bg()).text_color(theme::fg()))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_log_panel(cx);
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_log_panel(window, cx);
                                     }))
                                     .child("Log"),
                             )
@@ -3665,19 +3691,45 @@ impl Workspace {
         }
 
         if let Some((message, is_error)) = &self.status {
+            let tint = if *is_error {
+                theme::error()
+            } else {
+                theme::fg_dim()
+            };
             pane = pane.child(
                 div()
+                    .flex()
+                    .items_start()
+                    .gap_2()
                     .px_3()
                     .py_1()
                     .border_t_1()
                     .border_color(theme::border())
                     .text_xs()
-                    .text_color(if *is_error {
-                        theme::error()
-                    } else {
-                        theme::fg_dim()
-                    })
-                    .child(SharedString::from(message.clone())),
+                    .text_color(tint)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(SharedString::from(message.clone())),
+                    )
+                    // Dismissable, because the line stays until something
+                    // else replaces it — and the thing it is reporting is
+                    // often the last thing that happens for a while.
+                    .child(
+                        Self::row_action(
+                            "dismiss-status",
+                            tint,
+                            theme::fg(),
+                            "×",
+                            |this, _window, cx| this.dismiss_status(cx),
+                            cx,
+                        )
+                        .text_xs()
+                        // Tagged so a test can assert the line comes with a
+                        // way out of it, not just with a message.
+                        .debug_selector(|| "dismiss-status".into()),
+                    ),
             );
         }
 
@@ -4815,6 +4867,69 @@ mod tests {
             !Workspace::shown_before(5, Some((4, 0)), 1, 4),
             "row 4 is previewed at the front, so row 1 is below it"
         );
+    }
+
+    /// A warning sits there until something replaces it, and what it is
+    /// reporting is often the last thing to happen for a while — so it can
+    /// be put away. Nothing is lost: `set_status` writes every message to
+    /// the log before showing it.
+    #[gpui::test]
+    fn a_status_message_can_be_dismissed(cx: &mut gpui::TestAppContext) {
+        let (workspace, cx) = test_window(cx);
+        workspace.update(cx, |this, cx| {
+            this.set_status("something went wrong".into(), true, cx)
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("dismiss-status").is_some(),
+            "a status line is drawn with a way to put it away"
+        );
+
+        workspace.update(cx, |this, cx| this.dismiss_status(cx));
+        cx.run_until_parked();
+        workspace.read_with(cx, |this, _| assert!(this.status.is_none()));
+        assert!(cx.debug_bounds("dismiss-status").is_none(), "the line is gone");
+
+        // And it is still in the log, which is the point of dismissing
+        // being cheap.
+        assert!(
+            crate::log::entries()
+                .iter()
+                .any(|entry| entry.message == "something went wrong"),
+            "dismissing a message must not be the only record of it"
+        );
+    }
+
+    /// The log panel shows its entries in a field rather than as labels, so
+    /// they can be selected and copied. The level has to survive that: one
+    /// field is one colour, so an error is marked in the text.
+    #[gpui::test]
+    fn the_log_panel_holds_its_text_in_a_selectable_field(cx: &mut gpui::TestAppContext) {
+        let (workspace, cx) = test_window(cx);
+        // Written, not cleared: the log is one buffer for the whole process
+        // and the tests run in parallel, so wiping it would take entries
+        // another test is about to read.
+        crate::log::info("log-field-probe: a plain note");
+        crate::log::error("log-field-probe: a thing that failed");
+
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| this.toggle_log_panel(window, cx))
+        });
+        cx.run_until_parked();
+
+        let shown = workspace.read_with(cx, |this, cx| this.log_text.read(cx).value().to_string());
+        assert!(shown.contains("log-field-probe: a plain note"), "{shown:?}");
+        assert!(
+            shown.contains("error: log-field-probe: a thing that failed"),
+            "an error has to stay distinguishable without colour: {shown:?}"
+        );
+        // One field holding every entry, so a selection can run across them
+        // rather than stopping at a line.
+        let probes = shown
+            .lines()
+            .filter(|line| line.contains("log-field-probe"))
+            .count();
+        assert_eq!(probes, 2, "both entries are in the one field: {shown:?}");
     }
 
     /// A run is dragged by its header, and the agents in it come along —

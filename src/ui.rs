@@ -45,3 +45,11 @@ pub fn control(id: impl Into<ElementId>) -> Stateful<Div> {
 pub fn field(state: &Entity<InputState>) -> Input {
     Input::new(state).px_1p5().py_0p5().h_auto()
 }
+
+/// A field that shows text rather than taking it: the pointer still selects
+/// and `ctrl-shift-c` still copies, but nothing can be typed into it.
+/// `disabled` on an input stops text being *replaced*, which leaves
+/// selection alone — that is the whole trick here.
+pub fn readonly_field(state: &Entity<InputState>) -> Input {
+    Input::new(state).appearance(false).h_auto().disabled(true)
+}

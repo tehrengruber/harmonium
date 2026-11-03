@@ -27,7 +27,13 @@ the project's own checkout, with no branch or worktree of its own. **The agent
 name is LLM-derived in every mode** — the planner runs regardless, only its
 workspace decision is overridden. The dialog opens on *Auto* every time: a
 forced workspace applies to the task you are spawning, not to the next one.
-The preset, in contrast, is remembered. A
+The preset, in contrast, is remembered. Picking one fills the dialog's
+**Command** and **Env** from it, both editable for this one task — a task that
+needs one more mount or one more flag is not a reason to edit the preset
+itself — and **Extends** ticks named environments onto the new agent. Picking
+a different preset refills Command and Env, since the chips are the choice of
+what to start from; clearing Command falls back to the preset's, while
+clearing Env means this task wants none of it. A
 preset is a named command plus an environment, optionally built on another
 preset; the defaults cover plain `claude` plus the sandboxed
 [claude-isol](https://github.com/tehrengruber/claude-container-isolation)

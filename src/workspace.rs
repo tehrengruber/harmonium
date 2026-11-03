@@ -1250,7 +1250,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (project_path, task, group, preset_index, workspace_mode, fetch) = {
+        let (project_path, task, group, preset_index, workspace_mode, fetch, overrides) = {
             let dialog = dialog.read(cx);
             if dialog.planning {
                 return;
@@ -1262,6 +1262,7 @@ impl Workspace {
                 dialog.preset,
                 dialog.workspace_mode,
                 dialog.fetch,
+                dialog.overrides(cx),
             )
         };
         if task.is_empty() {
@@ -1276,7 +1277,7 @@ impl Workspace {
         // record below snapshots a command and an environment, and nothing
         // downstream knows which preset — let alone which chain of them — it
         // came from.
-        let preset = preset_index
+        let mut preset = preset_index
             .and_then(|index| self.state.settings.presets.get(index))
             .map(|preset| preset.resolved(&self.state.settings.presets))
             .unwrap_or_else(|| PresetRecord {
@@ -1287,6 +1288,8 @@ impl Workspace {
                 parent: None,
                 template: false,
             });
+        let (command, env, env_presets) = overrides;
+        apply_overrides(&mut preset, command, env);
         if let Some(index) = preset_index {
             self.state.settings.last_preset = index;
         }
@@ -1363,7 +1366,9 @@ impl Workspace {
                 match outcome {
                     Ok(workspace) => {
                         window.close_dialog(cx);
-                        this.finish_spawn(repo, group, task, workspace, preset, window, cx);
+                        this.finish_spawn(
+                            repo, group, task, workspace, preset, env_presets, window, cx,
+                        );
                     }
                     Err(message) => {
                         // Keep the dialog open so the task text isn't lost;
@@ -1449,6 +1454,7 @@ impl Workspace {
         task: String,
         workspace: planner::Workspace,
         preset: PresetRecord,
+        env_presets: Vec<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1464,7 +1470,7 @@ impl Workspace {
             // Never written: derived from `command` by `resume_command()`.
             resume_command: None,
             env: Some(preset.env.clone()),
-            env_presets: Vec::new(),
+            env_presets,
             terminals: Vec::new(),
             group: None,
         };
@@ -4001,6 +4007,21 @@ pub fn planner_argv(
 /// empty expansion would turn a typo into a plausible-looking `-v :/repo`,
 /// whereas the literal text points straight at the mistake. `$$` is a
 /// literal `$`.
+/// Fold the spawn dialog's command and environment into the preset the task
+/// is starting from.
+///
+/// What the dialog holds wins: both fields were filled from the preset when
+/// it was picked and may since have been changed for this one task. An
+/// emptied command falls back to the preset's, because clearing a field is
+/// not a way to ask for an agent that runs nothing — an emptied environment
+/// *is* meaningful, though, so that one is taken as given.
+fn apply_overrides(preset: &mut PresetRecord, command: String, env: String) {
+    if !command.is_empty() {
+        preset.command = command;
+    }
+    preset.env = env;
+}
+
 /// How long a `$(…)` in an environment value gets before it is abandoned.
 /// It runs on the thread that is drawing the window, so a command that never
 /// returns would take the whole app with it; five seconds is long enough for
@@ -4631,6 +4652,38 @@ mod tests {
         // Straight past the parent, which says nothing about ROOT.
         assert_eq!(value("SEEN"), Some("grandparent"));
         assert_eq!(resolved.command, "wrapper --middle --leaf");
+    }
+
+    /// The spawn dialog's fields are what the new agent gets, not the
+    /// preset's — they were filled from the preset and then possibly
+    /// changed for this one task.
+    #[test]
+    fn the_spawn_dialogs_fields_override_the_preset() {
+        let base = || PresetRecord {
+            name: "p".into(),
+            command: "claude".into(),
+            resume_command: None,
+            env: "A=1".into(),
+            parent: None,
+            template: false,
+        };
+
+        let mut preset = base();
+        apply_overrides(&mut preset, "claude-isol --".into(), "B=2".into());
+        assert_eq!(preset.command, "claude-isol --");
+        assert_eq!(preset.env, "B=2");
+
+        // An emptied command falls back: clearing the field is not a way to
+        // ask for an agent that runs nothing.
+        let mut preset = base();
+        apply_overrides(&mut preset, String::new(), "B=2".into());
+        assert_eq!(preset.command, "claude");
+
+        // An emptied environment is meaningful — it means this task wants
+        // none of what the preset sets.
+        let mut preset = base();
+        apply_overrides(&mut preset, "claude".into(), String::new());
+        assert_eq!(preset.env, "");
     }
 
     /// `$(…)` in an environment value is run by bash and replaced with what

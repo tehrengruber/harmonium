@@ -3873,12 +3873,7 @@ fn parse_env(text: &str, vars: &[(String, String)]) -> Vec<(String, String)> {
             Some((name, value)) => {
                 let mut scope = vars.to_vec();
                 scope.extend(parsed.iter().cloned());
-                // Commands first, with `scope` as their environment, so a
-                // `$VAR` *inside* the substitution is bash's to expand and
-                // arrives with the quoting bash gives it. Then `$VAR` in
-                // whatever is left, which is ours.
-                let value = substitute_commands(&value, &scope);
-                parsed.push((name, expand_vars(&value, &scope)));
+                parsed.push((name, expand_value(&value, &scope)));
             }
             None => log::error(format!(
                 "preset environment: ignoring `{word}`, expected KEY=value"
@@ -4012,48 +4007,63 @@ pub fn planner_argv(
 /// `git rev-parse` on a cold cache and short enough to notice.
 const SUBSTITUTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Replace every `$(command)` in `text` with what bash makes of it.
+/// Resolve one environment value: `$VAR` and `$$` in the text, `$(command)`
+/// by running it through bash.
 ///
-/// Run with `vars` as the environment and the agent's workdir as the working
-/// directory, so the usual things work: `$(git rev-parse --abbrev-ref HEAD)`,
-/// `$(nproc)`, `$(cat $HARMONIUM_TASK_WORKDIR/.venv/name)`. Through bash
-/// rather than parsed here, because the point of writing `$(…)` is to get a
-/// shell and everything a shell does inside it.
+/// Both in a single left-to-right pass, because the order matters and the
+/// obvious two passes get it wrong: what a command *prints* is data, and
+/// expanding it again would rewrite a `$` that came out of the command. A
+/// password holding `$HOME` is the case that shows it — the output is
+/// inserted exactly as the command gave it, which is what a shell does too.
 ///
-/// `$$(` is left alone, the same escape `$$VAR` uses. A command that fails,
-/// cannot be started, or runs past [`SUBSTITUTION_TIMEOUT`] leaves its
-/// `$(…)` in the value untouched and says so in the log — visible in what
-/// the agent is handed, where an empty string would look like a value
-/// somebody meant.
-fn substitute_commands(text: &str, vars: &[(String, String)]) -> String {
+/// Run with `vars` as the environment and the agent's workdir as the
+/// working directory, so the usual things work: `$(git rev-parse
+/// --abbrev-ref HEAD)`, `$(nproc)`, `$(secret-tool lookup …)`.
+///
+/// `$$(` is the literal-dollar escape, so it yields the text rather than
+/// running anything. A command that fails, cannot be started, or runs past
+/// [`SUBSTITUTION_TIMEOUT`] leaves its `$(…)` as written and says so in the
+/// log — visible in what the agent is handed, where an empty string would
+/// look like a value somebody meant.
+fn expand_value(text: &str, vars: &[(String, String)]) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find("$(") {
-        // `$$(` is an escaped dollar followed by a paren, not a command.
-        if rest[..at].ends_with('$') {
-            let (head, tail) = rest.split_at(at + 2);
-            out.push_str(head);
-            rest = tail;
+    let bytes = text.as_bytes();
+    // Start of the run of ordinary text waiting to be expanded.
+    let mut literal = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'$' {
+            i += 1;
             continue;
         }
-        out.push_str(&rest[..at]);
-        let Some(end) = planner::substitution_end(&rest[at + 2..]) else {
-            // Unbalanced: the rest is not a substitution, so it is text.
-            crate::log::error(format!(
-                "environment: `{}` has no closing `)` — left as written",
-                &rest[at..]
-            ));
-            out.push_str(rest);
-            return out;
-        };
-        let command = &rest[at + 2..at + 2 + end];
-        match run_substitution(command, vars) {
-            Some(output) => out.push_str(&output),
-            None => out.push_str(&rest[at..at + 2 + end + 1]),
+        match bytes.get(i + 1) {
+            // An escaped dollar stays in the literal run, so the `(` after
+            // `$$(` is text and `$$$(…)` still runs.
+            Some(b'$') => i += 2,
+            Some(b'(') => {
+                out.push_str(&expand_vars(&text[literal..i], vars));
+                let Some(end) = planner::substitution_end(&text[i + 2..]) else {
+                    crate::log::error(format!(
+                        "environment: `{}` has no closing `)` — left as written",
+                        &text[i..]
+                    ));
+                    out.push_str(&text[i..]);
+                    return out;
+                };
+                let close = i + 2 + end;
+                match run_substitution(&text[i + 2..close], vars) {
+                    // Verbatim. Expanding it again would reach into a value
+                    // the command produced.
+                    Some(output) => out.push_str(&output),
+                    None => out.push_str(&text[i..=close]),
+                }
+                i = close + 1;
+                literal = i;
+            }
+            _ => i += 1,
         }
-        rest = &rest[at + 2 + end + 1..];
     }
-    out.push_str(rest);
+    out.push_str(&expand_vars(&text[literal..], vars));
     out
 }
 
@@ -4648,6 +4658,13 @@ mod tests {
         assert_eq!(value("V=$(echo $(echo inner))"), "inner");
         // A paren inside quotes is text, not the end of the substitution.
         assert_eq!(value("V=$(echo 'a)b')"), "a)b");
+        // What a command prints is data. A `$` in it is a character the
+        // command produced, not something to expand — a secret holding one
+        // is the case that matters, and a shell does not re-expand either.
+        assert_eq!(value("V=$(printf 'pw-a$HOME-b')"), "pw-a$HOME-b");
+        assert_eq!(value("V=$(printf '%s' '$(echo nested)')"), "$(echo nested)");
+        // The text *around* a substitution is still expanded as always.
+        assert_eq!(value("W=w V=$W-$(echo s)-$W"), "w-s-w");
         // The shell gets the variables resolved so far, so it can use them.
         assert_eq!(
             value("W=from-w V=$(echo \"[$W]\")"),

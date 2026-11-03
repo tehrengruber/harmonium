@@ -330,6 +330,15 @@ Details worth knowing:
   started, or runs longer than five seconds is **left as written** and
   logged — it runs on the thread drawing the window, so it cannot be allowed
   to hang. Commands are not substituted, only Env values.
+- **What a command prints is inserted verbatim.** A `$` in its output is a
+  character the command produced, not something to expand again — which is
+  what makes `$(secret-tool lookup …)` safe for a secret containing `$`. The
+  text *around* a substitution is expanded as usual.
+- **The raw text is what gets stored.** An agent snapshots the preset's Env
+  as written, `$(…)` and all, and re-runs it at every start — so a secret
+  fetched this way is never written to `state.json`. It does reach the
+  environment of the agent and its shell tabs, where anything running as you
+  can read it from `/proc`.
 - **Unknown names are left literal.** A mistyped `$HARMONIUM_TASK_GITROOT`
   reaches the program as written instead of expanding to nothing and quietly
   producing `-v :/repo`. Write `$$` for a literal `$`.

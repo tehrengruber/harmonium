@@ -382,6 +382,49 @@ pub fn fallback_plan(repo: &Path, task: &str) -> TaskPlan {
 
 /// Split a command line into program + args, honoring quotes and backslash
 /// escapes (a small subset of shell word splitting).
+/// Where the `$(` opened immediately before `rest` is closed, as a byte
+/// offset into `rest` — or `None` when it never is.
+///
+/// One function, because the rule is needed in two places that must agree:
+/// the splitter keeps a substitution inside a single word, and the
+/// expansion finds the command to run. Two copies of it is how a value
+/// comes to be split one way and expanded another.
+///
+/// Quoting follows a shell. A single-quoted run ends only at the next
+/// quote — a backslash in there is a backslash. Inside double quotes, and
+/// outside quotes, a backslash escapes whatever follows. Parentheses are
+/// counted, so a nested `$(…)` is part of this one, and a `)` inside quotes
+/// is text.
+pub(crate) fn substitution_end(rest: &str) -> Option<usize> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Quote {
+        None,
+        Single,
+        Double,
+    }
+    let mut depth = 0usize;
+    let mut quote = Quote::None;
+    let mut chars = rest.char_indices();
+    while let Some((index, c)) = chars.next() {
+        match (quote, c) {
+            (Quote::Single, '\'') => quote = Quote::None,
+            (Quote::Single, _) => {}
+            (Quote::Double, '\\') | (Quote::None, '\\') => {
+                chars.next();
+            }
+            (Quote::Double, '"') => quote = Quote::None,
+            (Quote::Double, _) => {}
+            (Quote::None, '\'') => quote = Quote::Single,
+            (Quote::None, '"') => quote = Quote::Double,
+            (Quote::None, '(') => depth += 1,
+            (Quote::None, ')') if depth == 0 => return Some(index),
+            (Quote::None, ')') => depth -= 1,
+            (Quote::None, _) => {}
+        }
+    }
+    None
+}
+
 pub fn split_command(input: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let mut current = String::new();
@@ -416,20 +459,24 @@ pub fn split_command(input: &str) -> Vec<String> {
             // do with it. Without this a value like `$(git rev-parse HEAD)`
             // is three words and nothing can put it back together.
             '$' if !in_single && chars.as_str().starts_with('(') => {
-                current.push('$');
-                current.push(chars.next().unwrap_or('('));
-                let mut depth = 0usize;
-                let mut quote: Option<char> = None;
-                for c in chars.by_ref() {
-                    current.push(c);
-                    match (quote, c) {
-                        (Some(q), c) if c == q => quote = None,
-                        (Some(_), _) => {}
-                        (None, '\'') | (None, '"') => quote = Some(c),
-                        (None, '(') => depth += 1,
-                        (None, ')') if depth == 0 => break,
-                        (None, ')') => depth -= 1,
-                        (None, _) => {}
+                chars.next();
+                let rest = chars.as_str();
+                match substitution_end(rest) {
+                    Some(end) => {
+                        current.push_str("$(");
+                        current.push_str(&rest[..=end]);
+                        chars = rest[end + 1..].chars();
+                    }
+                    // Never closed. Everything after it belongs to the
+                    // unterminated substitution, as it does for a shell
+                    // hitting EOF while looking for the `)` — so the word
+                    // keeps the text whole and the expansion reports it,
+                    // rather than the value being truncated at the next
+                    // space and a stray word turning into a second error.
+                    None => {
+                        current.push_str("$(");
+                        current.push_str(rest);
+                        chars = "".chars();
                     }
                 }
             }
@@ -657,6 +704,66 @@ mod tests {
         assert_eq!(
             split_command("cmd a\\ b"),
             vec!["cmd".to_string(), "a b".to_string()]
+        );
+    }
+
+    /// The one rule two places depend on: the splitter keeps a substitution
+    /// inside a word, and the expansion finds the command inside it. They
+    /// were separate scanners that already disagreed about backslashes,
+    /// which is a value that splits one way and expands another.
+    #[test]
+    fn a_substitution_ends_where_a_shell_would_end_it() {
+        // `rest` is what follows the opening `$(`; the offset is the `)`.
+        fn end(rest: &str) -> Option<&str> {
+            substitution_end(rest).map(|at| &rest[..at])
+        }
+
+        assert_eq!(end("echo hi)"), Some("echo hi"));
+        assert_eq!(end("echo hi) trailing"), Some("echo hi"));
+        // Nested substitutions and bare subshells are counted, not ended at.
+        assert_eq!(end("echo $(echo in))"), Some("echo $(echo in)"));
+        assert_eq!(end("(cd /tmp && pwd))"), Some("(cd /tmp && pwd)"));
+        // A paren inside quotes is text.
+        assert_eq!(end("echo 'a)b')"), Some("echo 'a)b'"));
+        assert_eq!(end("echo \"a)b\")"), Some("echo \"a)b\""));
+        // A quote inside the other kind of quote does not open a run.
+        assert_eq!(end("echo \"it's )\")"), Some("echo \"it's )\""));
+        // Backslash escapes the next character outside quotes and inside
+        // double quotes — this is where the two old copies differed.
+        assert_eq!(end("echo \\))"), Some("echo \\)"));
+        assert_eq!(end("echo \"\\\"\" )"), Some("echo \"\\\"\" "));
+        // ...but not inside single quotes, where a backslash is a backslash.
+        assert_eq!(end("echo '\\')"), Some("echo '\\'"));
+        // Never closed.
+        assert_eq!(end("echo unterminated"), None);
+        assert_eq!(end("echo 'unclosed quote)"), None);
+        assert_eq!(end("echo $(nested unclosed)"), None);
+        // Empty is closed immediately.
+        assert_eq!(end(")"), Some(""));
+    }
+
+    /// And the splitter applies it: a substitution is one word however much
+    /// whitespace is inside it.
+    #[test]
+    fn a_substitution_stays_in_one_word() {
+        assert_eq!(
+            split_command("V=$(git rev-parse --abbrev-ref HEAD) W=2"),
+            vec!["V=$(git rev-parse --abbrev-ref HEAD)".to_string(), "W=2".to_string()]
+        );
+        assert_eq!(
+            split_command("a $(echo 'x y') b"),
+            vec!["a".to_string(), "$(echo 'x y')".to_string(), "b".to_string()]
+        );
+        // Unterminated: the rest of the input belongs to it, rather than the
+        // word being cut at the next space.
+        assert_eq!(
+            split_command("V=$(echo oops and more"),
+            vec!["V=$(echo oops and more".to_string()]
+        );
+        // Inside single quotes `$(` is text, and the quotes still group.
+        assert_eq!(
+            split_command("'$(not a substitution)'"),
+            vec!["$(not a substitution)".to_string()]
         );
     }
 

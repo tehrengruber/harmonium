@@ -411,6 +411,28 @@ pub fn split_command(input: &str) -> Vec<String> {
                     None => {}
                 }
             }
+            // `$(…)` is one piece of a word, spaces and all, the way a
+            // shell keeps a substitution together before deciding what to
+            // do with it. Without this a value like `$(git rev-parse HEAD)`
+            // is three words and nothing can put it back together.
+            '$' if !in_single && chars.as_str().starts_with('(') => {
+                current.push('$');
+                current.push(chars.next().unwrap_or('('));
+                let mut depth = 0usize;
+                let mut quote: Option<char> = None;
+                for c in chars.by_ref() {
+                    current.push(c);
+                    match (quote, c) {
+                        (Some(q), c) if c == q => quote = None,
+                        (Some(_), _) => {}
+                        (None, '\'') | (None, '"') => quote = Some(c),
+                        (None, '(') => depth += 1,
+                        (None, ')') if depth == 0 => break,
+                        (None, ')') => depth -= 1,
+                        (None, _) => {}
+                    }
+                }
+            }
             c if c.is_whitespace() && !in_single && !in_double => {
                 if !current.is_empty() || had_quotes {
                     parts.push(std::mem::take(&mut current));

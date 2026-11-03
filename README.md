@@ -321,6 +321,15 @@ Details worth knowing:
 - Expansion looks at the task variables first, then the preset's own Env
   entries, then harmonium's environment — so `$HOME` and friends work too, and
   a command can reuse a value defined once in Env.
+- **`$(command)` in an Env value is run by bash** and replaced with what it
+  printed, trailing newlines dropped. It runs at spawn with the variables
+  resolved so far as its environment and the agent's workdir as its working
+  directory, so `$(git rev-parse --abbrev-ref HEAD)` and `$(nproc)` do the
+  obvious thing, and a substitution can use an entry above it. Nesting and
+  quoted parens are handled; `$$(` is a literal. One that fails, cannot be
+  started, or runs longer than five seconds is **left as written** and
+  logged — it runs on the thread drawing the window, so it cannot be allowed
+  to hang. Commands are not substituted, only Env values.
 - **Unknown names are left literal.** A mistyped `$HARMONIUM_TASK_GITROOT`
   reaches the program as written instead of expanding to nothing and quietly
   producing `-v :/repo`. Write `$$` for a literal `$`.

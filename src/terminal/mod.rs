@@ -453,11 +453,19 @@ impl Terminal {
     /// foreground doesn't move it; the shell itself never chdirs for one.
     ///
     /// `None` once the process is gone, and for a directory that has been
-    /// deleted underneath it — the kernel marks that path `(deleted)` and it
-    /// is no longer somewhere a new shell could start.
+    /// deleted underneath it — the kernel marks that path `(deleted)`.
+    ///
+    /// That marker is why there is no `is_dir()` here. This runs for every
+    /// live terminal on every save, and a worktree on a network share would
+    /// make each one a round trip to the server — a slow share would stall
+    /// the window on every click, a hung one would stop it dead, and an
+    /// `fsync` or a `stat` already in flight cannot be cancelled. The
+    /// `readlink` costs nothing by comparison: the kernel answers it out of
+    /// the dentry cache without touching the filesystem at all.
     pub fn cwd(&self) -> Option<PathBuf> {
         let cwd = std::fs::read_link(format!("/proc/{}/cwd", self.pid)).ok()?;
-        cwd.is_dir().then_some(cwd)
+        let deleted = cwd.as_os_str().as_encoded_bytes().ends_with(b" (deleted)");
+        (!deleted).then_some(cwd)
     }
 
     /// Skip the history write on drop, leaving any file on disk untouched.
@@ -1372,14 +1380,25 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         };
-        cx.update(|cx| terminal.read(cx).shutdown());
-        let _ = std::fs::remove_dir_all(&root);
-
         assert_eq!(
             seen.as_deref(),
             Some(moved.as_path()),
             "cwd reported {seen:?}, not where the shell went"
         );
+
+        // A directory pulled out from under the shell reads as gone — from
+        // the `(deleted)` the kernel puts on the link, not from a `stat`,
+        // which on a network share would be a round trip for every terminal
+        // on every save.
+        std::fs::remove_dir_all(&moved).expect("removing the shell's cwd");
+        assert_eq!(
+            cx.update(|cx| terminal.read(cx).cwd()),
+            None,
+            "a deleted working directory is not somewhere to restart"
+        );
+
+        cx.update(|cx| terminal.read(cx).shutdown());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A name can be assigned more than once on the way to a spawn — each

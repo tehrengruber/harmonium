@@ -4037,7 +4037,7 @@ fn substitute_commands(text: &str, vars: &[(String, String)]) -> String {
             continue;
         }
         out.push_str(&rest[..at]);
-        let Some(end) = closing_paren(&rest[at + 2..]) else {
+        let Some(end) = planner::substitution_end(&rest[at + 2..]) else {
             // Unbalanced: the rest is not a substitution, so it is text.
             crate::log::error(format!(
                 "environment: `{}` has no closing `)` — left as written",
@@ -4055,34 +4055,6 @@ fn substitute_commands(text: &str, vars: &[(String, String)]) -> String {
     }
     out.push_str(rest);
     out
-}
-
-/// Offset of the `)` that closes a substitution opened just before `text`.
-///
-/// Counts nesting so `$(dirname $(which cargo))` is one command, and skips
-/// quoted runs so a `)` inside `'…'` or `"…"` is text rather than the end.
-fn closing_paren(text: &str) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    for (index, c) in text.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match (quote, c) {
-            (Some('\''), '\'') | (Some('"'), '"') => quote = None,
-            (Some('"'), '\\') => escaped = true,
-            (Some(_), _) => {}
-            (None, '\'') | (None, '"') => quote = Some(c),
-            (None, '\\') => escaped = true,
-            (None, '(') => depth += 1,
-            (None, ')') if depth == 0 => return Some(index),
-            (None, ')') => depth -= 1,
-            (None, _) => {}
-        }
-    }
-    None
 }
 
 /// Run one substitution through bash. `None` when it could not be run, said

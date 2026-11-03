@@ -3873,6 +3873,11 @@ fn parse_env(text: &str, vars: &[(String, String)]) -> Vec<(String, String)> {
             Some((name, value)) => {
                 let mut scope = vars.to_vec();
                 scope.extend(parsed.iter().cloned());
+                // Commands first, with `scope` as their environment, so a
+                // `$VAR` *inside* the substitution is bash's to expand and
+                // arrives with the quoting bash gives it. Then `$VAR` in
+                // whatever is left, which is ours.
+                let value = substitute_commands(&value, &scope);
                 parsed.push((name, expand_vars(&value, &scope)));
             }
             None => log::error(format!(
@@ -4001,6 +4006,165 @@ pub fn planner_argv(
 /// empty expansion would turn a typo into a plausible-looking `-v :/repo`,
 /// whereas the literal text points straight at the mistake. `$$` is a
 /// literal `$`.
+/// How long a `$(…)` in an environment value gets before it is abandoned.
+/// It runs on the thread that is drawing the window, so a command that never
+/// returns would take the whole app with it; five seconds is long enough for
+/// `git rev-parse` on a cold cache and short enough to notice.
+const SUBSTITUTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Replace every `$(command)` in `text` with what bash makes of it.
+///
+/// Run with `vars` as the environment and the agent's workdir as the working
+/// directory, so the usual things work: `$(git rev-parse --abbrev-ref HEAD)`,
+/// `$(nproc)`, `$(cat $HARMONIUM_TASK_WORKDIR/.venv/name)`. Through bash
+/// rather than parsed here, because the point of writing `$(…)` is to get a
+/// shell and everything a shell does inside it.
+///
+/// `$$(` is left alone, the same escape `$$VAR` uses. A command that fails,
+/// cannot be started, or runs past [`SUBSTITUTION_TIMEOUT`] leaves its
+/// `$(…)` in the value untouched and says so in the log — visible in what
+/// the agent is handed, where an empty string would look like a value
+/// somebody meant.
+fn substitute_commands(text: &str, vars: &[(String, String)]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("$(") {
+        // `$$(` is an escaped dollar followed by a paren, not a command.
+        if rest[..at].ends_with('$') {
+            let (head, tail) = rest.split_at(at + 2);
+            out.push_str(head);
+            rest = tail;
+            continue;
+        }
+        out.push_str(&rest[..at]);
+        let Some(end) = closing_paren(&rest[at + 2..]) else {
+            // Unbalanced: the rest is not a substitution, so it is text.
+            crate::log::error(format!(
+                "environment: `{}` has no closing `)` — left as written",
+                &rest[at..]
+            ));
+            out.push_str(rest);
+            return out;
+        };
+        let command = &rest[at + 2..at + 2 + end];
+        match run_substitution(command, vars) {
+            Some(output) => out.push_str(&output),
+            None => out.push_str(&rest[at..at + 2 + end + 1]),
+        }
+        rest = &rest[at + 2 + end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Offset of the `)` that closes a substitution opened just before `text`.
+///
+/// Counts nesting so `$(dirname $(which cargo))` is one command, and skips
+/// quoted runs so a `)` inside `'…'` or `"…"` is text rather than the end.
+fn closing_paren(text: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (index, c) in text.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match (quote, c) {
+            (Some('\''), '\'') | (Some('"'), '"') => quote = None,
+            (Some('"'), '\\') => escaped = true,
+            (Some(_), _) => {}
+            (None, '\'') | (None, '"') => quote = Some(c),
+            (None, '\\') => escaped = true,
+            (None, '(') => depth += 1,
+            (None, ')') if depth == 0 => return Some(index),
+            (None, ')') => depth -= 1,
+            (None, _) => {}
+        }
+    }
+    None
+}
+
+/// Run one substitution through bash. `None` when it could not be run, said
+/// it failed, or took too long — the caller then keeps the text as written.
+fn run_substitution(command: &str, vars: &[(String, String)]) -> Option<String> {
+    use std::io::Read as _;
+
+    let workdir = vars
+        .iter()
+        .rev()
+        .find(|(key, _)| key == "HARMONIUM_TASK_WORKDIR")
+        .map(|(_, value)| PathBuf::from(value))
+        .filter(|path| path.is_dir());
+    let mut child = std::process::Command::new("bash");
+    child
+        .arg("-c")
+        .arg(command)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    // Everything resolved so far, so a substitution can build on the task
+    // variables and on the entries above it.
+    for (name, value) in vars {
+        child.env(name, value);
+    }
+    if let Some(workdir) = &workdir {
+        child.current_dir(workdir);
+    }
+    let mut child = match child.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            crate::log::error(format!("environment: cannot run `{command}`: {error}"));
+            return None;
+        }
+    };
+
+    // Polled rather than waited on: this is the window's thread.
+    let deadline = std::time::Instant::now() + SUBSTITUTION_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                crate::log::error(format!(
+                    "environment: `{command}` ran longer than {}s — left as written",
+                    SUBSTITUTION_TIMEOUT.as_secs()
+                ));
+                return None;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Err(error) => {
+                crate::log::error(format!("environment: `{command}` failed: {error}"));
+                return None;
+            }
+        }
+    };
+
+    let mut stdout = String::new();
+    if let Some(mut pipe) = child.stdout.take() {
+        let _ = pipe.read_to_string(&mut stdout);
+    }
+    if !status.success() {
+        let mut stderr = String::new();
+        if let Some(mut pipe) = child.stderr.take() {
+            let _ = pipe.read_to_string(&mut stderr);
+        }
+        crate::log::error(format!(
+            "environment: `{command}` exited {} — left as written{}",
+            status.code().unwrap_or(-1),
+            if stderr.trim().is_empty() {
+                String::new()
+            } else {
+                format!(": {}", stderr.trim())
+            }
+        ));
+        return None;
+    }
+    // Trailing newlines go, as a shell drops them; anything else is the value.
+    Some(stdout.trim_end_matches('\n').to_string())
+}
+
 fn expand_vars(word: &str, vars: &[(String, String)]) -> String {
     let lookup = |name: &str| -> Option<String> {
         if !is_var_name(name) {
@@ -4485,6 +4649,71 @@ mod tests {
         // Straight past the parent, which says nothing about ROOT.
         assert_eq!(value("SEEN"), Some("grandparent"));
         assert_eq!(resolved.command, "wrapper --middle --leaf");
+    }
+
+    /// `$(…)` in an environment value is run by bash and replaced with what
+    /// it printed — the point being to get a shell and everything a shell
+    /// does inside the parentheses.
+    #[test]
+    fn a_command_in_an_environment_value_is_run() {
+        let vars = vec![("HARMONIUM_TASK_WORKDIR".to_string(), "/".to_string())];
+        let value = |text: &str| {
+            parse_env(text, &vars)
+                .into_iter()
+                .find(|(name, _)| name == "V")
+                .map(|(_, value)| value)
+                .unwrap_or_default()
+        };
+
+        assert_eq!(value("V=$(echo hello)"), "hello");
+        // Trailing newlines go, as a shell drops them.
+        assert_eq!(value("V=$(printf 'a\n\n')"), "a");
+        // Around other text, and more than once.
+        assert_eq!(value("V=pre-$(echo mid)-post"), "pre-mid-post");
+        assert_eq!(value("V=$(echo a)$(echo b)"), "ab");
+        // Nested, which is why the closing paren is matched rather than
+        // found with `find`.
+        assert_eq!(value("V=$(echo $(echo inner))"), "inner");
+        // A paren inside quotes is text, not the end of the substitution.
+        assert_eq!(value("V=$(echo 'a)b')"), "a)b");
+        // The shell gets the variables resolved so far, so it can use them.
+        assert_eq!(
+            value("W=from-w V=$(echo \"[$W]\")"),
+            "[from-w]",
+            "a substitution has to see the entries above it"
+        );
+        // And the task variables.
+        assert_eq!(value("V=$(echo $HARMONIUM_TASK_WORKDIR)"), "/");
+    }
+
+    /// Escaped and broken substitutions are left as written rather than
+    /// turning into an empty string, which would look like a value somebody
+    /// meant. The same rule `$VAR` follows.
+    #[test]
+    fn a_substitution_that_cannot_run_is_left_as_written() {
+        let vars: Vec<(String, String)> = Vec::new();
+        let value = |text: &str| {
+            parse_env(text, &vars)
+                .into_iter()
+                .find(|(name, _)| name == "V")
+                .map(|(_, value)| value)
+                .unwrap_or_default()
+        };
+
+        // `$$(` is the same escape `$$VAR` uses: the substitution is
+        // skipped, and the `$$` then collapses to one `$` like any other
+        // escaped dollar — so what comes out is the text, not the output.
+        assert_eq!(value("V=$$(echo no)"), "$(echo no)");
+        // A command that fails keeps its text.
+        assert_eq!(value("V=$(exit 3)"), "$(exit 3)");
+        assert_eq!(
+            value("V=$(this-command-does-not-exist-anywhere)"),
+            "$(this-command-does-not-exist-anywhere)"
+        );
+        // So does one with no closing paren.
+        assert_eq!(value("V=$(echo unterminated"), "$(echo unterminated");
+        // A plain value is untouched, and so is a `$VAR` with no parens.
+        assert_eq!(value("V=plain"), "plain");
     }
 
     /// The other half of the same ordering: a preset's Env entry overrides a

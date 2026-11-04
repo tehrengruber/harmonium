@@ -96,6 +96,12 @@ that group. Ungrouped agents stay at the top with no header, so
 a project you never group looks exactly as it did before. Deleting a group
 (`×`) only dissolves it — its agents return to the ungrouped run.
 
+Removing a **project** (the `×` on its row) is refused while it still has
+tasks under it, naming how many — it would otherwise take their terminals and
+scrollback with it and leave their worktrees on disk with nothing pointing at
+them, skipping the per-task check below. Remove the tasks first; empty groups
+don't count.
+
 Removing an agent (the `×` in the sidebar) deletes its worktree too, but only
 if that worktree is **clean** — staged, modified or untracked files block the
 removal with a message naming the directory, since killing the session and

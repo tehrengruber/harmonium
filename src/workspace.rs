@@ -797,8 +797,30 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Remove a project — but only once nothing is working in it.
+    ///
+    /// A project with tasks under it used to go anyway, taking their
+    /// terminals and scrollback with it and leaving their worktrees on disk
+    /// with nothing referring to them. That also walked straight past the
+    /// check [`Self::remove_agent`] makes: one task at a time cannot be
+    /// removed while its worktree is dirty, and removing the project did
+    /// twenty of them without looking.
     fn remove_project(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index >= self.state.projects.len() {
+        let Some(project) = self.state.projects.get(index) else {
+            return;
+        };
+        let tasks = project.agents.len();
+        if tasks > 0 {
+            let name = project.name.clone();
+            self.set_status(
+                format!(
+                    "{name}: still has {tasks} task{} — remove {} first",
+                    if tasks == 1 { "" } else { "s" },
+                    if tasks == 1 { "it" } else { "them" }
+                ),
+                true,
+                cx,
+            );
             return;
         }
         // An inline edit is positional for groups: the indices behind this
@@ -5201,6 +5223,50 @@ mod tests {
             .filter(|line| line.contains("log-field-probe"))
             .count();
         assert_eq!(probes, 2, "both entries are in the one field: {shown:?}");
+    }
+
+    /// Removing a project used to take every task under it — terminals and
+    /// scrollback gone, worktrees left on disk with nothing pointing at
+    /// them, and `remove_agent`'s refusal to drop a dirty worktree never
+    /// consulted. It says no instead, and says how many are in the way.
+    #[gpui::test]
+    fn a_project_with_tasks_is_not_removed(cx: &mut gpui::TestAppContext) {
+        let (workspace, cx) = test_window(cx);
+        workspace.update(cx, |this, cx| {
+            let mut occupied = ProjectRecord::new(PathBuf::from("/repos/occupied"));
+            occupied.name = "occupied".into();
+            occupied.agents = vec![agent("one", None), agent("two", None)];
+            let mut empty = ProjectRecord::new(PathBuf::from("/repos/empty"));
+            empty.name = "empty".into();
+            this.state.projects = vec![occupied, empty];
+            cx.notify();
+        });
+
+        workspace.update(cx, |this, cx| this.remove_project(0, cx));
+        workspace.read_with(cx, |this, _| {
+            assert_eq!(this.state.projects.len(), 2, "the project was removed anyway");
+            let status = this.status.as_ref().expect("a refusal is reported");
+            assert!(status.1, "it is an error, not a note");
+            assert!(
+                status.0.contains("occupied") && status.0.contains("2 tasks"),
+                "the message has to name the project and how many are in the way: {}",
+                status.0
+            );
+            // The tasks are untouched — not torn down on the way to refusing.
+            assert_eq!(this.state.projects[0].agents.len(), 2);
+        });
+
+        // One with nothing under it still goes.
+        workspace.update(cx, |this, cx| this.remove_project(1, cx));
+        workspace.read_with(cx, |this, _| {
+            let names: Vec<&str> = this
+                .state
+                .projects
+                .iter()
+                .map(|project| project.name.as_str())
+                .collect();
+            assert_eq!(names, ["occupied"]);
+        });
     }
 
     /// A run is dragged by its header, and the agents in it come along —

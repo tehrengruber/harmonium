@@ -109,13 +109,21 @@ jobs:
           chown -R builder:builder .
           sudo -u builder bash -c 'cd packaging/arch && makepkg -sf --noconfirm'
 
-      - name: Inspect and install-test the package
+      - name: Inspect and install-test the packages
+        # makepkg builds a -debug split package beside the real one (`debug`
+        # is in the default OPTIONS), and `find -print -quit` took whichever
+        # the directory happened to list first. When that was harmonium-debug
+        # — which ships only /usr/lib/debug — `command -v harmonium` found
+        # nothing and the job failed. Every package built here is uploaded and
+        # attached to the release, so install-test all of them, which is also
+        # one less thing to get wrong if the split ever changes.
         run: |
           set -eux
-          pkg=$(find packaging/arch -maxdepth 1 -name '*.pkg.tar.zst' -print -quit)
-          pacman -Qip "$pkg"
-          pacman -Qlp "$pkg"
-          pacman -U --noconfirm "$pkg"
+          for pkg in packaging/arch/*.pkg.tar.zst; do
+            pacman -Qip "$pkg"
+            pacman -Qlp "$pkg"
+          done
+          pacman -U --noconfirm packaging/arch/*.pkg.tar.zst
           command -v harmonium
 
       - uses: actions/upload-artifact@v4

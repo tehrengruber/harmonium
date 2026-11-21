@@ -1142,7 +1142,7 @@ impl Workspace {
         let focus = dialog.read(cx).first_focus(cx);
         self.present_dialog(
             dialog,
-            dialogs::shell_width(dialogs::NEW_AGENT_WIDTH, window, cx),
+            dialogs::DialogWidth::Rems(dialogs::NEW_AGENT_WIDTH),
             window,
             cx,
         );
@@ -1178,7 +1178,7 @@ impl Workspace {
         let focus = dialog.read(cx).first_focus(cx);
         self.present_dialog(
             dialog.clone(),
-            dialogs::full_width(window),
+            dialogs::DialogWidth::Full,
             window,
             cx,
         );
@@ -1664,7 +1664,7 @@ impl Workspace {
         let focus = dialog.read(cx).first_focus(cx);
         self.present_dialog(
             dialog,
-            dialogs::shell_width(dialogs::SEARCH_WIDTH, window, cx),
+            dialogs::DialogWidth::Rems(dialogs::SEARCH_WIDTH),
             window,
             cx,
         );
@@ -2230,7 +2230,7 @@ impl Workspace {
         let focus = dialog.read(cx).first_focus(cx);
         self.present_dialog(
             dialog.clone(),
-            dialogs::shell_width(dialogs::AGENT_WIDTH, window, cx),
+            dialogs::DialogWidth::Rems(dialogs::AGENT_WIDTH),
             window,
             cx,
         );
@@ -3772,7 +3772,7 @@ impl Workspace {
     fn present_dialog(
         &mut self,
         view: impl Into<gpui::AnyView>,
-        width: Pixels,
+        width: dialogs::DialogWidth,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -5656,6 +5656,82 @@ mod tests {
             "the dialog's buttons sit {} past the bottom of a {} window",
             buttons.bottom() - window_height,
             window_height
+        );
+    }
+
+    /// The other half of the same bargain, across the window's width: a
+    /// dialog takes nine tenths of it, and when that is still too narrow for
+    /// a label column beside a field the rows keep their width and the body
+    /// scrolls to them. Squeezing instead is what the floor exists to stop —
+    /// it collapsed every field towards nothing and put the buttons at the
+    /// right-hand edge of the rows out of reach.
+    #[gpui::test]
+    fn a_dialog_covers_most_of_the_window_but_never_squeezes_its_rows(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (workspace, cx) = test_window(cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| this.open_settings_dialog(window, cx))
+        });
+        cx.run_until_parked();
+
+        let wide = cx.update(|window, _| window.viewport_size().width);
+        let frame = cx
+            .debug_bounds("dialog-frame")
+            .expect("the dialog's frame was never drawn");
+        // Comfortably past the old four fifths, and still inside the window.
+        assert!(
+            frame.size.width > wide * 0.8 && frame.right() <= wide,
+            "a dialog in a {wide} window drew {} wide",
+            frame.size.width
+        );
+
+        // Now a window too narrow for a label column beside a field. The rows
+        // keep their width and the frame scrolls to reach them, rather than
+        // every field collapsing to nothing.
+        cx.simulate_resize(gpui::size(px(420.), px(700.)));
+        cx.run_until_parked();
+
+        let narrow = cx.update(|window, _| window.viewport_size().width);
+        let frame = cx
+            .debug_bounds("dialog-frame")
+            .expect("the dialog's frame was never drawn");
+        let body = cx
+            .debug_bounds("dialog-body")
+            .expect("the dialog's body was never drawn");
+        assert!(
+            frame.size.width <= narrow,
+            "the dialog grew past a {narrow} window to {}",
+            frame.size.width
+        );
+        assert!(
+            body.size.width > frame.size.width,
+            "the rows shrank to the frame ({} wide) instead of overflowing it",
+            frame.size.width
+        );
+        assert!(
+            body.size.width > narrow,
+            "the rows gave up their width ({}) in a {narrow} window",
+            body.size.width
+        );
+
+        // And the part hanging off the edge is reachable: keeping the width
+        // without a way to scroll to it would just hide the right-hand half.
+        let before = body.origin.x;
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: frame.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(-80.), px(0.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        let after = cx
+            .debug_bounds("dialog-body")
+            .expect("the dialog's body was never drawn")
+            .origin
+            .x;
+        assert!(
+            after < before,
+            "the frame did not scroll sideways: the rows stayed at {before}"
         );
     }
 

@@ -13,15 +13,16 @@ use std::path::PathBuf;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, px, relative, App, AppContext as _, Context, Div, ElementId, Entity, EventEmitter,
-    FocusHandle,
-    Focusable as _, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render,
-    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    div, px, relative, AnyElement, App, AppContext as _, Context, Div, ElementId, Entity,
+    EventEmitter, FocusHandle, Focusable as _, InteractiveElement as _, IntoElement,
+    ParentElement, Pixels, Render, RenderOnce, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window,
 };
 use gpui_component::checkbox::Checkbox;
 use gpui_component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 use gpui_component::Sizable as _;
 use gpui_component::input::{InputEvent, InputState};
+use gpui_component::scroll::{Scrollbar, ScrollbarAxis, ScrollbarShow};
 use gpui_component::WindowExt as _;
 
 use crate::planner;
@@ -185,8 +186,28 @@ fn chip(id: impl Into<ElementId>, selected: bool) -> Stateful<Div> {
 
 /// How much of the window's height a dialog may cover. gpui-component drops
 /// its shell a tenth of the window down (`Dialog`'s default `margin_top`,
-/// dialog.rs:367), and this leaves about as much free underneath.
-pub const DIALOG_WINDOW_FRACTION: f32 = 0.8;
+/// dialog.rs:367), and this leaves about as much free underneath. Height and
+/// width are separate numbers for that reason: a dialog as tall as it is
+/// wide would start a tenth down and finish flush against the bottom edge.
+const DIALOG_HEIGHT_FRACTION: f32 = 0.8;
+
+/// How much of the window's width a dialog may cover. Nothing sits beside a
+/// dialog, so this is only about leaving the panel edges visible.
+pub const DIALOG_WIDTH_FRACTION: f32 = 0.9;
+
+/// The narrowest a dialog's contents are laid out at. A label column and a
+/// field beside it stop making sense below this, so rather than squeeze them
+/// the frame scrolls sideways and the rows keep their shape. In rems, like
+/// the per-dialog widths, so it tracks the font-size setting.
+const MIN_DIALOG_CONTENT_WIDTH: f32 = 32.;
+
+/// The floor for one dialog, whose own width is `rems` — [`full_width`] for a
+/// dialog sized from the window. Capped by that width, because a floor wider
+/// than the dialog was ever meant to be would scroll it at every window size
+/// instead of only the cramped ones.
+fn min_content_width(rems: f32, cx: &App) -> Pixels {
+    px(f32::from(theme::rem_size(cx)) * rems.min(MIN_DIALOG_CONTENT_WIDTH))
+}
 
 /// What the shell adds around a dialog's own frame: 24px of padding above and
 /// below (`Edges::all(px(24.))`, dialog.rs:373), its 1px border, and a little
@@ -209,7 +230,7 @@ const MIN_DIALOG_HEIGHT: Pixels = px(160.);
 /// and then the shell's own scroll area takes over rather than the panel
 /// growing off the screen.
 pub fn max_shell_height(window: &Window) -> Pixels {
-    (window.viewport_size().height * DIALOG_WINDOW_FRACTION).max(MIN_DIALOG_HEIGHT)
+    (window.viewport_size().height * DIALOG_HEIGHT_FRACTION).max(MIN_DIALOG_HEIGHT)
 }
 
 /// How wide each dialog wants to be, in rems — so it grows with the text it
@@ -225,9 +246,9 @@ pub const SEARCH_WIDTH: f32 = 28.75;
 
 /// A dialog's width: what it asks for, capped so it never outgrows the
 /// window — the same fraction its height is held to.
-pub fn shell_width(rems: f32, window: &Window, cx: &App) -> Pixels {
+fn shell_width(rems: f32, window: &Window, cx: &App) -> Pixels {
     let wanted = f32::from(theme::rem_size(cx)) * rems;
-    let cap = f32::from(window.viewport_size().width) * DIALOG_WINDOW_FRACTION;
+    let cap = f32::from(window.viewport_size().width) * DIALOG_WIDTH_FRACTION;
     px(wanted.min(cap))
 }
 
@@ -239,8 +260,8 @@ pub fn shell_width(rems: f32, window: &Window, cx: &App) -> Pixels {
 /// window at every size, and on a full-screen window the 38.75 rems settings
 /// used to ask for came out at about a fifth of it. This is the same fraction
 /// the height is held to, and doubles as the ceiling for every other dialog.
-pub fn full_width(window: &Window) -> Pixels {
-    px(f32::from(window.viewport_size().width) * DIALOG_WINDOW_FRACTION)
+fn full_width(window: &Window) -> Pixels {
+    px(f32::from(window.viewport_size().width) * DIALOG_WIDTH_FRACTION)
 }
 
 /// How far a field may grow with its content, in lines: what is left of the
@@ -259,12 +280,16 @@ fn max_growth_rows(chrome: Pixels, window: &Window) -> usize {
 /// the title above and the buttons below whatever [`dialog_body`] holds. The
 /// cap is what makes the body's `flex_1` mean something — an uncapped column
 /// grows to its content and nothing ever scrolls.
+///
+/// Only the body scrolls: the title stays readable and the buttons stay where
+/// they can be clicked.
 fn dialog_frame(window: &Window) -> Div {
     div()
         .flex()
         .flex_col()
         .gap_2()
         .max_h((max_shell_height(window) - DIALOG_SHELL_CHROME).max(MIN_DIALOG_HEIGHT))
+        .debug_selector(|| "dialog-frame".into())
 }
 
 /// The scrolling middle of a dialog: everything that may grow without bound —
@@ -275,19 +300,94 @@ fn dialog_frame(window: &Window) -> Div {
 /// its content, so it refuses to shrink below it however small the frame is.
 /// `min_h_0` is what allows the box to be shorter than what's in it, which is
 /// the point at which the overflow becomes scrollable.
-fn dialog_body(id: impl Into<ElementId>) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex()
-        .flex_col()
-        .gap_2()
-        .flex_1()
-        .min_h_0()
-        // Wrapping rows (chips) and inputs size themselves against this, and
-        // a child that refuses to shrink would scroll sideways instead.
-        .min_w_0()
-        .overflow_x_hidden()
-        .overflow_y_scroll()
+///
+/// An element of its own rather than a styled `div` because three nested
+/// pieces have to cooperate, and a builder the callers add rows to can only
+/// ever hand them the innermost one:
+///
+/// - a still outer box, which is what the scrollbars are measured and drawn
+///   against. Inside the scroller they would be laid out in content space and
+///   slide away with the rows they describe.
+/// - the scroller, as wide as the dialog.
+/// - the rows, held to [`min_content_width`]. This is what makes the scroller
+///   have somewhere to scroll to: in a window too narrow for a label beside a
+///   field, the rows keep their shape and the scroller moves instead.
+#[derive(IntoElement)]
+struct DialogBody {
+    /// Names the scroller and, suffixed, its scrollbars — two separate bits
+    /// of per-dialog state, so they must not share one id.
+    id: &'static str,
+    /// The width the dialog asked for, which caps the rows' minimum.
+    rems: f32,
+    children: Vec<AnyElement>,
+}
+
+fn dialog_body(id: &'static str, rems: f32) -> DialogBody {
+    DialogBody {
+        id,
+        rems,
+        children: Vec::new(),
+    }
+}
+
+impl ParentElement for DialogBody {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.children.extend(elements);
+    }
+}
+
+impl RenderOnce for DialogBody {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        // Keyed on the body's own id, so the offset survives a re-render and
+        // each dialog scrolls separately.
+        let scroll = window
+            .use_keyed_state(ElementId::from(self.id), cx, |_, _| ScrollHandle::default())
+            .read(cx)
+            .clone();
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .child(
+                div()
+                    .id(self.id)
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .track_scroll(&scroll)
+                    .overflow_scroll()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .min_w(min_content_width(self.rems, cx))
+                            .children(self.children)
+                            .debug_selector(|| "dialog-body".into()),
+                    ),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .child(
+                        Scrollbar::new(&scroll)
+                            .id(SharedString::from(format!("{}-scrollbar", self.id)))
+                            .axis(ScrollbarAxis::Both)
+                            // The theme's default fades the bar out when idle,
+                            // which leaves a cramped dialog looking as though
+                            // its fields were simply cut off. `Always` is only
+                            // ever drawn for an axis that does overflow — an
+                            // axis with room to spare is skipped — so this
+                            // shows a bar exactly when there is more to reach.
+                            .scrollbar_show(ScrollbarShow::Always),
+                    ),
+            )
+    }
 }
 
 /// The Cancel/submit pair at the foot of a dialog. The handlers emit the
@@ -332,21 +432,45 @@ fn dialog_buttons<V: 'static>(
         )
 }
 
+/// How wide a dialog asks to be.
+///
+/// Carried as the request rather than as a measurement, because [`present`]
+/// resolves it on every frame: a dialog that measured the window once would
+/// keep the old window's width after a resize — and on a tiling compositor a
+/// window changes size under a dialog all the time.
+#[derive(Clone, Copy)]
+pub enum DialogWidth {
+    /// A width in rems, so it tracks the font-size setting. Still held under
+    /// the window's share, which is what makes it a request.
+    Rems(f32),
+    /// As wide as the window allows.
+    Full,
+}
+
+impl DialogWidth {
+    fn resolve(self, window: &Window, cx: &App) -> Pixels {
+        match self {
+            Self::Rems(rems) => shell_width(rems, window, cx),
+            Self::Full => full_width(window),
+        }
+    }
+}
+
 /// Hand a dialog to gpui-component's layer, which is the only owner of "a
 /// dialog is open". Dialogs stack: this one is pushed on top of whatever was
 /// already there, and closing it uncovers that again.
 pub fn present<V: 'static>(
     view: impl Into<gpui::AnyView>,
-    width: Pixels,
+    width: DialogWidth,
     window: &mut Window,
     cx: &mut Context<V>,
 ) {
     let view = view.into();
-    let max_width = full_width(window);
-    let max_height = max_shell_height(window);
-    window.open_dialog(cx, move |dialog, _window, _cx| {
+    window.open_dialog(cx, move |dialog, window, cx| {
+        let max_width = full_width(window);
+        let max_height = max_shell_height(window);
         dialog
-            .w(width)
+            .w(width.resolve(window, cx))
             // Never wider than the window; a long preset name used to push
             // the buttons off the edge. `width` is already held to this, so
             // it only catches a caller that asked for more.
@@ -396,8 +520,7 @@ pub fn confirm<V: 'static>(
     })
     .detach();
     let focus = dialog.read(cx).first_focus(cx);
-    let width = shell_width(CONFIRM_WIDTH, window, cx);
-    present(dialog.clone(), width, window, cx);
+    present(dialog.clone(), DialogWidth::Rems(CONFIRM_WIDTH), window, cx);
     window.focus(&focus);
     dialog
 }
@@ -613,7 +736,7 @@ impl NewAgentDialog {
 
 impl Render for NewAgentDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut panel = dialog_body("new-agent-body").child(ui::field(&self.input));
+        let mut panel = dialog_body("new-agent-body", NEW_AGENT_WIDTH).child(ui::field(&self.input));
 
         // Preset selector.
         // Same gap the settings dialog sets between a label and its chips,
@@ -981,7 +1104,7 @@ impl Render for AgentDialog {
             .track_focus(&self.focus_handle)
             .child(div().text_color(theme::fg()).child("Edit agent"))
             .child(
-                dialog_body("agent-body")
+                dialog_body("agent-body", AGENT_WIDTH)
                     .child(row("Name", &self.name, false))
                     .child(row("Command", &self.command, true))
                     // Under the field it fills, and only a way *in* to it:
@@ -1199,7 +1322,7 @@ impl SearchDialog {
 
 impl Render for SearchDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut panel = dialog_body("search-body")
+        let mut panel = dialog_body("search-body", SEARCH_WIDTH)
             .child(ui::field(&self.input))
             .child(
                 div()
@@ -2274,7 +2397,7 @@ impl Render for SettingsDialog {
             .track_focus(&self.focus_handle)
             .child(div().text_color(theme::fg()).child("Settings"))
             .child(
-                dialog_body("settings-body")
+                dialog_body("settings-body", MIN_DIALOG_CONTENT_WIDTH)
                     .child(self.render_font_size_row(cx))
                     .child(self.render_theme_row(cx))
                     .child(section("Fonts"))

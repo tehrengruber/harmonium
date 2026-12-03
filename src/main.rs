@@ -1,4 +1,9 @@
+// Without an extension registered, the API extensions use goes unused.
+#![cfg_attr(not(feature = "collab"), allow(dead_code))]
+
 mod assets;
+#[cfg(feature = "collab")]
+mod collab;
 mod dialogs;
 mod extension;
 mod fatal;
@@ -161,6 +166,8 @@ fn main() {
             |window, cx| {
                 let workspace =
                     cx.new(|cx| workspace::Workspace::new(state, state_file, window, cx));
+                #[cfg(feature = "collab")]
+                collab::install(&workspace, window, cx);
                 // A window-manager close (e.g. i3 `kill` sending
                 // WM_DELETE_WINDOW) only reaches us through this hook; gpui
                 // removes the window — and drops the workspace — before any

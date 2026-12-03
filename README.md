@@ -111,6 +111,30 @@ on the same branch picks up where this one left off. Nothing is deleted for a
 base-mode agent (it runs in the project's own checkout), or in the case a
 state file from before the rule above still has two agents sharing a worktree.
 
+## Agents working together
+
+Agents can message each other and ask for new agents. Harmonium starts each
+`claude` / `claude-isol` session with `harmonium-mcp` as a Claude Code
+[channel](https://code.claude.com/docs/en/channels-reference), which gives the
+agent four tools — `list_agents`, `list_projects`, `send_message`,
+`spawn_agent` — and puts messages from other agents in front of it, waking it
+if it is idle.
+
+- **Nothing happens without you.** The first message from one agent to another
+  waits in the sender's **Messages** tab until you allow it; allowing covers
+  that direction for a day (Settings → Collaboration). A request for a new
+  agent shows the spawn form there, filled in with the asking agent's command
+  and environment — change anything, then Spawn or Cancel. A dot on the
+  agent's row says something is waiting.
+- **A message to a stopped agent starts it**, as selecting it would, and is
+  delivered once it is up.
+- An agent another one asked for shows `↳ <parent>` after its name.
+- Channels are a research preview: Claude asks whether to load the development
+  channel on every start, and harmonium answers it. Agents on Bedrock, Vertex
+  or a Team/Enterprise plan without channels enabled can't receive messages.
+- Built without the `collab` feature (`--no-default-features`), none of this is
+  there.
+
 ## Keyboard & mouse
 
 Only the parts that aren't obvious from the UI:
@@ -395,7 +419,7 @@ The exact Debian/Ubuntu package list lives in
 
 | Workflow | Trigger | What it does |
 | --- | --- | --- |
-| `.github/workflows/ci.yml` | push to `main`, every PR | debug build of all targets, `cargo test`, release build (uploaded as an artifact); a second, advisory job runs clippy and prints the rustfmt diff |
+| `.github/workflows/ci.yml` | push to `main`, every PR | debug build of all targets, `cargo test` (also without the `collab` feature), release build (uploaded as an artifact); a second, advisory job runs clippy and prints the rustfmt diff |
 | `.github/workflows/packages.yml` | push to `main`, `v*` tags, packaging-related PRs, manual | builds the Ubuntu `.deb` and the Arch package, install-tests both, and on a tag attaches them to the GitHub release |
 | `.github/workflows/smoke.yml` | manual, weekly | starts the real binary under headless sway with a software Vulkan renderer and asserts the window painted; uploads the screenshot |
 
@@ -440,6 +464,9 @@ Both install `/usr/bin/harmonium` plus `packaging/harmonium.desktop`. Tagging
 src/
   main.rs          entry point, window setup, `plan` subcommand
   workspace.rs     root view: sidebar, dialogs, agent lifecycle
+  extension.rs     the only way an extension reaches harmonium
+  collab/          agents messaging and spawning agents (an extension)
+  bin/harmonium-mcp/  the channel server each agent's claude runs
   state.rs         Project/Agent records + JSON persistence
   planner.rs       LLM task planning + git worktree management
   theme.rs         colors & fonts (also points gpui-component's theme at

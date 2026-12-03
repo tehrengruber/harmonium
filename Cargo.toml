@@ -44,8 +44,24 @@ unicode-segmentation = "1"
 shlex = "1"
 # Only `harmonium-mcp` uses these: the MCP server an agent's claude spawns to
 # reach the app. Kept to the stdio server; no client, no macros, no HTTP.
-rmcp = { version = "3.11.0", default-features = false, features = ["server", "transport-io"] }
-tokio = { version = "1", features = ["rt", "macros", "net", "io-util", "io-std", "time", "sync"] }
+rmcp = { version = "3.11.0", default-features = false, features = ["server", "transport-io"], optional = true }
+tokio = { version = "1", features = ["rt", "macros", "net", "io-util", "io-std", "time", "sync"], optional = true }
+
+[features]
+default = ["collab"]
+# Agents messaging each other and spawning agents, through harmonium-mcp.
+# Everything it needs from the rest of harmonium goes through
+# `src/extension.rs`, which is what building without it checks.
+collab = ["dep:rmcp", "dep:tokio"]
+
+[[bin]]
+name = "harmonium-mcp"
+path = "src/bin/harmonium-mcp/main.rs"
+required-features = ["collab"]
+
+[[test]]
+name = "harmonium_mcp"
+required-features = ["collab"]
 
 [dev-dependencies]
 # Drives windows and views without a compositor, which is the only way to

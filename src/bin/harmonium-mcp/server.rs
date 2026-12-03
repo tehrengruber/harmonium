@@ -43,8 +43,9 @@ const INSTRUCTIONS: &str = "\
 This server connects you to harmonium, the app that runs you alongside other coding agents.
 
 Messages from other harmonium agents arrive as \
-<channel source=\"harmonium\" from=\"<agent id>\" from_name=\"<agent name>\" msg_id=\"<message id>\" reply_to=\"<message id>\">text</channel>. \
+<channel source=\"harmonium\" from=\"<agent id>\" from_name=\"<agent name>\" msg_id=\"<message id>\" reply_to=\"<message id>\" to_name=\"<your name>\">text</channel>. \
 reply_to is present only when the message answers one you sent. \
+to_name is your own name in harmonium: a message mentioning that name is about you. \
 To answer a message, call send_message with to set to its from value, your text, and reply_to set to its msg_id. \
 The first message to an agent may wait for the user to allow it.
 
@@ -83,6 +84,9 @@ pub fn channel_notification(message: &ChannelMessage) -> ServerNotification {
     meta.insert("msg_id".into(), message.msg_id.clone().into());
     if let Some(reply_to) = &message.reply_to {
         meta.insert("reply_to".into(), reply_to.clone().into());
+    }
+    if let Some(to_name) = &message.to_name {
+        meta.insert("to_name".into(), to_name.clone().into());
     }
     ServerNotification::CustomNotification(CustomNotification::new(
         CHANNEL_METHOD,

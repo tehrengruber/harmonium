@@ -25,6 +25,7 @@ plain-language task description, and drive each agent through an embedded \
 PTY terminal."""
 assets = [
     ["target/release/harmonium", "usr/bin/", "755"],
+    ["target/release/harmonium-mcp", "usr/bin/", "755"],
     ["packaging/harmonium.desktop", "usr/share/applications/harmonium.desktop", "644"],
     ["README.md", "usr/share/doc/harmonium/README.md", "644"],
 ]

@@ -62,7 +62,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get install -y "$PWD/${{ steps.pkg.outputs.path }}"
-          command -v harmonium
+          command -v harmonium harmonium-mcp
           dpkg -s harmonium | sed -n '1,20p'
 
       - uses: actions/upload-artifact@v4
@@ -124,7 +124,7 @@ jobs:
             pacman -Qlp "$pkg"
           done
           pacman -U --noconfirm packaging/arch/*.pkg.tar.zst
-          command -v harmonium
+          command -v harmonium harmonium-mcp
 
       - uses: actions/upload-artifact@v4
         with:

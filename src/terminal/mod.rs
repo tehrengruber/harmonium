@@ -1480,7 +1480,7 @@ mod tests {
     /// wrapping. The modified chords have to arrive as something else.
     #[test]
     fn modified_enter_asks_for_a_newline() {
-        let bytes = |keys: &str| {
+        let bytes = |keys: &'static str| {
             keystroke_to_bytes(&Keystroke::parse(keys).unwrap(), TermMode::default())
         };
         assert_eq!(bytes("enter"), Some(b"\r".to_vec()));

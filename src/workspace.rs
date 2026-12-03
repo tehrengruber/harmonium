@@ -1,7 +1,7 @@
 //! Root view: project/agent sidebar on the left, terminal pane on the right.
 //! The modal dialogs are views of their own in [`crate::dialogs`]; this view
-//! opens them, draws gpui-component's dialog layer over itself, and reacts to
-//! the events they emit.
+//! opens them and reacts to the events they emit, and gpui-component draws
+//! them over it.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -14,7 +14,7 @@ use gpui::{
     Styled as _, Subscription, Task, WeakEntity, Window,
 };
 
-use gpui_component::input::{InputEvent, InputState, SelectAll};
+use gpui_component::input::{InputEvent, InputState, SelectAll, TextareaState};
 use gpui_component::WindowExt as _;
 
 use crate::dialogs::{
@@ -224,7 +224,7 @@ pub struct Workspace {
     /// The log panel's contents, held in a field so they can be selected.
     /// Rewritten only when something is actually logged, so a selection
     /// survives for as long as nothing new arrives.
-    log_text: Entity<InputState>,
+    log_text: Entity<TextareaState>,
     _filter_subscription: Subscription,
     /// Scroll position of the log panel, so new output can pin to the bottom.
     log_scroll: ScrollHandle,
@@ -240,6 +240,9 @@ pub struct Workspace {
     /// agent terminal, with when it was launched.
     auto_answers: HashMap<String, (std::time::Instant, Vec<extension::AutoAnswer>)>,
     focus_handle: FocusHandle,
+    /// How many times it has rendered, for the test that keeps it cached.
+    #[cfg(test)]
+    renders: usize,
 }
 
 impl Workspace {
@@ -265,8 +268,7 @@ impl Workspace {
         // selected and copied. Multi-line and wrapping, because the lines
         // that matter are the long ones.
         let log_text = cx.new(|cx| {
-            InputState::new(window, cx)
-                .multi_line(true)
+            TextareaState::new(window, cx)
                 .auto_grow(1, LOG_MAX_ROWS)
                 .soft_wrap(true)
         });
@@ -305,6 +307,8 @@ impl Workspace {
             extensions: Vec::new(),
             auto_answers: HashMap::new(),
             focus_handle: cx.focus_handle(),
+            #[cfg(test)]
+            renders: 0,
         };
         if workspace.state.settings.log_panel_open {
             workspace.sync_log_text(window, cx);
@@ -1375,7 +1379,7 @@ impl Workspace {
         );
         // After presenting, never before: opening the dialog layer focuses
         // the dialog itself, which would take the keyboard off the field.
-        window.focus(&focus);
+        window.focus(&focus, cx);
     }
 
     // ---- Settings ----
@@ -1428,7 +1432,7 @@ impl Workspace {
             window,
             cx,
         );
-        window.focus(&focus);
+        window.focus(&focus, cx);
         // Handed back for the focus test; every in-app caller drops it.
         dialog
     }
@@ -1451,7 +1455,7 @@ impl Workspace {
         if let Some(id) = self.selected.clone() {
             if let Some(view) = self.active_terminal(&id) {
                 let handle = view.focus_handle(cx);
-                window.focus(&handle);
+                window.focus(&handle, cx);
             }
         }
         cx.notify();
@@ -1937,7 +1941,8 @@ impl Workspace {
                 cx.notify();
             });
             // Select the old query so the next keystroke replaces it.
-            window.focus(&dialog.read(cx).first_focus(cx));
+            let focus = dialog.read(cx).first_focus(cx);
+            window.focus(&focus, cx);
             window.dispatch_action(Box::new(SelectAll), cx);
             cx.notify();
             return;
@@ -1956,7 +1961,7 @@ impl Workspace {
             window,
             cx,
         );
-        window.focus(&focus);
+        window.focus(&focus, cx);
     }
 
     /// Run one search step against the terminal the user is looking at, and
@@ -2471,7 +2476,7 @@ impl Workspace {
         self.restore_agent(&id, cx);
         if let Some(view) = self.active_terminal(&id) {
             let handle = view.focus_handle(cx);
-            window.focus(&handle);
+            window.focus(&handle, cx);
         }
         cx.notify();
     }
@@ -2488,11 +2493,11 @@ impl Workspace {
         match self.active_terminal(&agent_id) {
             Some(view) => {
                 let handle = view.focus_handle(cx);
-                window.focus(&handle);
+                window.focus(&handle, cx);
             }
             // A contributed tab: typing must not go on into the terminal
             // that is no longer on screen.
-            None => window.focus(&self.focus_handle),
+            None => window.focus(&self.focus_handle, cx),
         }
         cx.notify();
     }
@@ -2556,7 +2561,7 @@ impl Workspace {
             window,
             cx,
         );
-        window.focus(&focus);
+        window.focus(&focus, cx);
         Some(dialog)
     }
 
@@ -2638,7 +2643,7 @@ impl Workspace {
                 this.commit_inline_edit(&committed, &text, cx);
             }
         });
-        window.focus(&input.focus_handle(cx));
+        window.focus(&input.focus_handle(cx), cx);
         self.inline_edit = Some(InlineEdit {
             target,
             input,
@@ -2759,7 +2764,7 @@ impl Workspace {
     fn clear_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.filter
             .update(cx, |state, cx| state.set_value(String::new(), window, cx));
-        window.focus(&self.filter.focus_handle(cx));
+        window.focus(&self.filter.focus_handle(cx), cx);
         cx.notify();
     }
 
@@ -4637,6 +4642,10 @@ impl Focusable for Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.renders += 1;
+        }
         // A release outside the list never reaches a drop handler, but the
         // preview showed where the item would land, so commit it rather than
         // snapping back.
@@ -4716,18 +4725,12 @@ impl Render for Workspace {
     }
 }
 
-/// The window's root view: the workspace, with gpui-component's dialog layer
-/// over it.
+/// The window's root view: the workspace, as a cached view.
 ///
-/// `Root` owns the open dialog but renders only the view it is handed, so
-/// placing the layer is the app's job — and it deliberately does not happen
-/// in [`Workspace::render`]. This view separates "I am the workspace" from
-/// "I place the window's overlays", and it keeps a whole class of panic
-/// unreachable: the dialogs render themselves today, but should one ever
-/// read workspace state while it renders, drawing the layer from inside the
-/// workspace's own render would re-enter the workspace ("cannot update ...
-/// while it is already being updated"). Here the entity being updated is
-/// this one, and the workspace stays free.
+/// gpui-component's `Root` draws its layers — dialogs among them — after the
+/// view it is handed. Handed the workspace directly, every frame a dialog
+/// needed would rebuild the workspace too; behind this view, it is reused
+/// until it notifies.
 pub struct WindowRoot {
     workspace: Entity<Workspace>,
 }
@@ -4739,33 +4742,15 @@ impl WindowRoot {
 }
 
 impl Render for WindowRoot {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Our rem, not gpui-component's: `Root::render` has just set the
-        // window's rem from its own theme, and everything below — the
-        // workspace *and* the dialog layer's widgets — must scale with the
-        // app's font-size setting instead. The workspace sets the same value
-        // again for itself, but the layer renders here, not under the
-        // workspace, so without this its widgets would pick up the
-        // component library's rem.
-        window.set_rem_size(theme::rem_size(cx));
-        div()
-            .relative()
-            .size_full()
-            // Cached: the dialog layer drawn over it redraws on every frame
-            // a dialog scrolls or a cursor blinks in it, and rebuilding the
-            // whole sidebar and terminal under it each time is what made
-            // dialogs crawl. The workspace still redraws when it notifies.
-            .child(
-                gpui::AnyView::from(self.workspace.clone())
-                    .cached(gpui::StyleRefinement::default().size_full()),
-            )
-            .children(gpui_component::Root::render_dialog_layer(window, cx).map(|layer| {
-                // Tagged so a test can assert the layer is actually placed
-                // here. `debug_selector` compiles away outside tests, and the
-                // wrapper takes no space of its own — the layer inside it
-                // positions itself against the root above.
-                div().debug_selector(|| "dialog-layer".into()).child(layer)
-            }))
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        // Cached: dialogs are drawn over it, on every frame one scrolls or a
+        // cursor blinks in it, and rebuilding the whole sidebar and terminal
+        // under them each time is what made dialogs crawl. The workspace
+        // still redraws whenever it notifies.
+        div().relative().size_full().child(
+            gpui::AnyView::from(self.workspace.clone())
+                .cached(gpui::StyleRefinement::default().size_full()),
+        )
     }
 }
 
@@ -5249,9 +5234,8 @@ mod tests {
         let (_root, cx) = cx.add_window_view(move |window, cx| {
             let workspace = cx.new(|cx| Workspace::new(state, state_file, window, cx));
             *keep.borrow_mut() = Some(workspace.clone());
-            // Built the same way the real window is, `WindowRoot` and all:
-            // the dialog layer is placed there, so a test window without it
-            // would pass on dialogs the app never draws.
+            // Built the same way the real window is, `WindowRoot` and all, so
+            // what a test sees drawn is what the app draws.
             let root = cx.new(|_| WindowRoot::new(workspace));
             gpui_component::Root::new(root, window, cx)
         });
@@ -5626,6 +5610,30 @@ mod tests {
                 "the agent's override reaches what refers to it"
             );
         });
+    }
+
+    /// A dialog redraws on every frame it scrolls or a cursor blinks in it.
+    /// None of those may rebuild the workspace drawn under it — the sidebar,
+    /// the terminal — which is what made a dialog over a busy workspace
+    /// crawl. It held only once the workspace was a cached view *and* the
+    /// text fields in it stopped marking it changed on every paint.
+    #[gpui::test]
+    fn a_dialog_redrawing_does_not_redraw_the_workspace(cx: &mut gpui::TestAppContext) {
+        let (workspace, cx) = test_window(cx);
+        let dialog = cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| this.open_settings_dialog(window, cx))
+        });
+        cx.run_until_parked();
+        let before = workspace.read_with(cx, |this, _| this.renders);
+        for _ in 0..10 {
+            dialog.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            workspace.read_with(cx, |this, _| this.renders),
+            before,
+            "the workspace was rebuilt for frames only the dialog needed"
+        );
     }
 
     #[gpui::test]
@@ -6046,10 +6054,10 @@ mod tests {
             })
         });
         assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
-        // Holding the state is not the point: `Root` draws only the view it
-        // is given, so a dialog whose layer nobody renders takes the keyboard
-        // and stays invisible — indistinguishable from a button that does
-        // nothing. Assert the layer reached the screen, not just the state.
+        // Holding the state is not the point: a dialog whose layer nobody
+        // renders takes the keyboard and stays invisible — indistinguishable
+        // from a button that does nothing. Assert the layer reached the
+        // screen, not just the state; gpui-component tags it.
         cx.run_until_parked();
         assert!(
             cx.debug_bounds("dialog-layer").is_some(),
@@ -6181,7 +6189,7 @@ mod tests {
         // And the part hanging off the edge is reachable: keeping the width
         // without a way to scroll to it would just hide the right-hand half.
         let before = body.origin.x;
-        cx.simulate_event(gpui::ScrollWheelEvent {
+        cx.simulate_event(gpui::ScrollEvent {
             position: frame.center(),
             delta: gpui::ScrollDelta::Pixels(gpui::point(px(-80.), px(0.))),
             ..Default::default()
@@ -6292,6 +6300,11 @@ mod tests {
             })
         })
         .expect("the agent is in state, so the dialog opens");
+        cx.run_until_parked();
+        // A growing field sizes itself from its previous paint, and asks for
+        // the frame that shows the new size only when the size changed; the
+        // app draws that frame on its own, a test has to ask for it.
+        cx.update(|window, _| window.refresh());
         cx.run_until_parked();
 
         let window_height = cx.update(|window, _| window.viewport_size().height);

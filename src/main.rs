@@ -16,7 +16,7 @@ mod ui;
 mod workspace;
 
 use gpui::{
-    actions, px, size, App, AppContext as _, Application, Bounds, KeyBinding, TitlebarOptions,
+    actions, px, size, App, AppContext as _, Bounds, KeyBinding, TitlebarOptions,
     WindowBounds, WindowOptions,
 };
 
@@ -110,7 +110,7 @@ fn main() {
     // that runs while the platform client's RefCell is borrowed for the
     // event being handled, and `App::quit` re-enters it ("RefCell already
     // borrowed"). Hence the deferred quit one tick later, below.
-    let app = Application::new().with_assets(assets::Assets);
+    let app = gpui_platform::application().with_assets(assets::Assets);
 
     app.run(|cx: &mut App| {
         // Component library: must be initialised before any of its widgets
@@ -121,10 +121,10 @@ fn main() {
         terminal::view::init(cx);
         theme::sync_component_theme(cx);
 
-        cx.on_window_closed(|cx| {
+        cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.spawn(async move |cx| {
-                    cx.update(|cx| cx.quit()).ok();
+                    cx.update(|cx| cx.quit());
                 })
                 .detach();
             }
@@ -180,9 +180,9 @@ fn main() {
                     }
                 });
                 // gpui-component keeps dialog state on `Root`, so it has to be
-                // the window's root element — but it draws only the view it is
-                // given, so `WindowRoot` sits in between and places the dialog
-                // layer over the workspace.
+                // the window's root element; it draws the dialogs over the view
+                // it is given, `WindowRoot`, which keeps the workspace cached
+                // under them.
                 let root = cx.new(|_| workspace::WindowRoot::new(workspace));
                 cx.new(|cx| gpui_component::Root::new(gpui::AnyView::from(root), window, cx))
             },

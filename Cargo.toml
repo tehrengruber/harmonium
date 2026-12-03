@@ -31,8 +31,12 @@ assets = [
 ]
 
 [dependencies]
-gpui = "0.2.2"
-gpui-component = "0.5.1"
+# gpui-component builds on a prerelease of gpui published as `gpui-pre`, pinned
+# exactly; ours has to be that same one, or there are two incompatible gpuis.
+gpui = { package = "gpui-pre", version = "=0.3.15" }
+# The platform layer — windows, Wayland/X11, rendering — is a crate of its own.
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15", features = ["font-kit", "wayland", "x11"] }
+gpui-component = "0.12.0"
 alacritty_terminal = "0.25"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -66,7 +70,7 @@ required-features = ["collab"]
 [dev-dependencies]
 # Drives windows and views without a compositor, which is the only way to
 # test dialog and focus behaviour in this sandbox.
-gpui = { version = "0.2.2", features = ["test-support"] }
+gpui = { package = "gpui-pre", version = "=0.3.15", features = ["test-support"] }
 
 [profile.dev]
 debug = "line-tables-only"

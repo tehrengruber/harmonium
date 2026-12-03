@@ -23,6 +23,9 @@ license=('MIT')
 # picked up automatically.
 depends=('gcc-libs' 'glibc' 'libxkbcommon' 'libxkbcommon-x11' 'libxcb' 'libxau'
          'libxdmcp' 'wayland' 'vulkan-icd-loader' 'fontconfig' 'git')
+# Needs Rust 1.100 or newer (Cargo.toml's rust-version says so when it is
+# not). Not written as a version here: `rust` provides `cargo` unversioned,
+# and so does rustup, so `cargo>=…` could never be satisfied.
 makedepends=('cargo' 'cmake' 'clang' 'pkgconf' 'git' 'wayland-protocols'
              'vulkan-headers' 'freetype2' 'alsa-lib' 'openssl' 'zstd')
 optdepends=('vulkan-swrast: software Vulkan renderer for machines without a GPU driver'

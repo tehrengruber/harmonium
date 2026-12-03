@@ -21,8 +21,8 @@ use gpui::{
 use gpui_component::checkbox::Checkbox;
 use gpui_component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 use gpui_component::Sizable as _;
-use gpui_component::input::{InputEvent, InputState};
-use gpui_component::scroll::{Scrollbar, ScrollbarAxis, ScrollbarShow};
+use gpui_component::input::{InputEvent, InputState, TextareaState};
+use gpui_component::scroll::{Scrollbar, ScrollbarAxis, ScrollbarMode};
 use gpui_component::WindowExt as _;
 
 use crate::planner;
@@ -117,6 +117,15 @@ fn row_button(id: impl Into<ElementId>, glyph: &'static str, danger: bool) -> St
         .child(glyph)
 }
 
+/// A field of an Env row, read-only for an environment harmonium provides.
+fn env_field<S: ui::TextState>(state: &Entity<S>, read_only: bool) -> gpui::AnyElement {
+    if read_only {
+        ui::readonly_field(state)
+    } else {
+        ui::field(state)
+    }
+}
+
 /// The switch beside an Env variable between its value being one argument
 /// where the command names it, and being split into several. Lit when it
 /// splits; explained on hover, since an icon alone can't say this.
@@ -159,7 +168,6 @@ fn split_toggle(id: impl Into<ElementId>, split: bool) -> Stateful<Div> {
 fn text_field<V: 'static>(
     placeholder: &'static str,
     value: &str,
-    rows: Option<usize>,
     submit: impl Fn(&mut V, &mut Context<V>) + 'static,
     subscriptions: &mut Vec<Subscription>,
     window: &mut Window,
@@ -168,22 +176,46 @@ fn text_field<V: 'static>(
     let value = value.to_string();
     let input = cx.new(|cx| {
         let mut state = InputState::new(window, cx).placeholder(placeholder);
-        if let Some(rows) = rows {
-            // soft_wrap is a multi-line input's default; set here so that
-            // staying on is a decision and not an accident.
-            state = state.multi_line(true).auto_grow(1, rows).soft_wrap(true);
-        }
         if !value.is_empty() {
             state.set_value(value, window, cx);
         }
         state
     });
-    let multiline = rows.is_some();
     subscriptions.push(cx.subscribe(&input, move |this, _, event: &InputEvent, cx| {
-        if let InputEvent::PressEnter { secondary } = event {
-            if *secondary || !multiline {
-                submit(this, cx);
-            }
+        if matches!(event, InputEvent::PressEnter { .. }) {
+            submit(this, cx);
+        }
+    }));
+    input
+}
+
+/// The same for a box of up to `rows` lines that wraps and grows with what
+/// is typed. Enter adds a line here, so only ctrl-enter submits.
+fn text_area<V: 'static>(
+    placeholder: &'static str,
+    value: &str,
+    rows: usize,
+    submit: impl Fn(&mut V, &mut Context<V>) + 'static,
+    subscriptions: &mut Vec<Subscription>,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) -> Entity<TextareaState> {
+    let value = value.to_string();
+    let input = cx.new(|cx| {
+        // soft_wrap is a multi-line input's default; set here so that
+        // staying on is a decision and not an accident.
+        let mut state = TextareaState::new(window, cx)
+            .placeholder(placeholder)
+            .auto_grow(1, rows)
+            .soft_wrap(true);
+        if !value.is_empty() {
+            state.set_value(value, window, cx);
+        }
+        state
+    });
+    subscriptions.push(cx.subscribe(&input, move |this, _, event: &InputEvent, cx| {
+        if let InputEvent::PressEnter { secondary: true, .. } = event {
+            submit(this, cx);
         }
     }));
     input
@@ -412,7 +444,7 @@ impl RenderOnce for DialogBody {
                             // ever drawn for an axis that does overflow — an
                             // axis with room to spare is skipped — so this
                             // shows a bar exactly when there is more to reach.
-                            .scrollbar_show(ScrollbarShow::Always),
+                            .mode(ScrollbarMode::Always),
                     ),
             )
     }
@@ -549,7 +581,7 @@ pub fn confirm<V: 'static>(
     .detach();
     let focus = dialog.read(cx).first_focus(cx);
     present(dialog.clone(), DialogWidth::Rems(CONFIRM_WIDTH), window, cx);
-    window.focus(&focus);
+    window.focus(&focus, cx);
     dialog
 }
 
@@ -567,7 +599,7 @@ pub struct NewAgentDialog {
     /// Group the new agent lands in, when the spawn was started from a
     /// group header rather than the project row.
     pub group: Option<String>,
-    pub input: Entity<InputState>,
+    pub input: Entity<TextareaState>,
     pub planning: bool,
     /// Index into the settings' preset list, not into the chips: templates
     /// are left out of the row, so the two do not line up. `None` when there
@@ -588,7 +620,7 @@ pub struct NewAgentDialog {
     /// The picked preset's command, for this one task. Prefilled from the
     /// preset and editable, because a task often needs one more mount or
     /// one more flag and that is not a reason to edit the preset itself.
-    command: Entity<InputState>,
+    command: Entity<TextareaState>,
     /// Likewise its environment.
     env: Entity<EnvEditor>,
     /// Named environments on offer, and which of them this task takes.
@@ -616,10 +648,10 @@ impl NewAgentDialog {
         // dialog; enter belongs to the field and, being multi-line, only
         // ctrl-enter reaches this.
         let mut subscriptions = Vec::new();
-        let input = text_field(
+        let input = text_area(
             "Describe the task… (ctrl-enter to spawn)",
             "",
-            Some(MAX_TASK_ROWS),
+            MAX_TASK_ROWS,
             |_, cx| cx.emit(NewAgentEvent::Spawn),
             &mut subscriptions,
             window,
@@ -649,10 +681,10 @@ impl NewAgentDialog {
                 .find(|(at, _)| *at == index)
                 .map(|(_, preset)| preset)
         });
-        let command = text_field(
+        let command = text_area(
             "Command — the task is appended",
             picked.map(|preset| preset.command.as_str()).unwrap_or("claude"),
-            Some(MAX_TASK_ROWS),
+            MAX_TASK_ROWS,
             |_, cx| cx.emit(NewAgentEvent::Spawn),
             &mut subscriptions,
             window,
@@ -950,7 +982,7 @@ type PresetSelect = SelectState<SearchableVec<PresetOption>>;
 
 pub struct AgentDialog {
     name: Entity<InputState>,
-    command: Entity<InputState>,
+    command: Entity<TextareaState>,
     /// Picks a preset to copy into the fields above. Offered because the
     /// command here is a snapshot: the way back to what a preset says now,
     /// short of retyping it, did not otherwise exist.
@@ -990,14 +1022,14 @@ impl AgentDialog {
     ) -> Self {
         let mut subscriptions = Vec::new();
         let save = |_: &mut Self, cx: &mut Context<Self>| cx.emit(AgentEvent::Save);
-        let name = text_field("Agent name", "", None, save, &mut subscriptions, window, cx);
-        let command = text_field(
+        let name = text_field("Agent name", "", save, &mut subscriptions, window, cx);
+        let command = text_area(
             "Command — the task, --continue or the planner's flags are appended",
             "",
             // Measured once, when the dialog opens: a window resized under an
             // open dialog leaves the cap behind, and the body's scroll is
             // what catches that.
-            Some(max_growth_rows(AGENT_DIALOG_CHROME, window)),
+            max_growth_rows(AGENT_DIALOG_CHROME, window),
             save,
             &mut subscriptions,
             window,
@@ -1127,11 +1159,10 @@ impl AgentDialog {
         cx: &mut Context<Self>,
     ) {
         self.attached = attached.to_vec();
-        for (input, value) in [(&self.name, name), (&self.command, command)] {
-            input.update(cx, |state, cx| {
-                state.set_value(value.to_string(), window, cx)
-            });
-        }
+        self.name
+            .update(cx, |state, cx| state.set_value(name.to_string(), window, cx));
+        self.command
+            .update(cx, |state, cx| state.set_value(command.to_string(), window, cx));
         self.env
             .update(cx, |editor, cx| editor.set_value(env, window, cx));
     }
@@ -1150,7 +1181,7 @@ impl AgentDialog {
 
 impl Render for AgentDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let row = |label: &'static str, input: &Entity<InputState>, top: bool| {
+        let row = |label: &'static str, field: gpui::AnyElement, top: bool| {
             div()
                 .flex()
                 // A label beside a one-line field centres; beside a box that
@@ -1159,15 +1190,15 @@ impl Render for AgentDialog {
                 .items_start()
                 .gap_2()
                 .child(setting_label(label).when(!top, |label| label.pt_0p5()))
-                .child(div().flex_1().min_w_0().child(ui::field(input)))
+                .child(div().flex_1().min_w_0().child(field))
         };
         dialog_frame(window)
             .track_focus(&self.focus_handle)
             .child(div().text_color(theme::fg()).child("Edit agent"))
             .child(
                 dialog_body("agent-body", AGENT_WIDTH)
-                    .child(row("Name", &self.name, false))
-                    .child(row("Command", &self.command, true))
+                    .child(row("Name", ui::field(&self.name), false))
+                    .child(row("Command", ui::field(&self.command), true))
                     // Under the field it fills, and only a way *in* to it:
                     // whatever a preset puts there stays editable.
                     .child(
@@ -1361,7 +1392,6 @@ impl SearchDialog {
         let input = text_field(
             "Find in terminal…",
             "",
-            None,
             |_, cx| cx.emit(SearchEvent::Search { forward: true }),
             &mut subscriptions,
             window,
@@ -1507,7 +1537,7 @@ type ParentSelect = SelectState<SearchableVec<ParentOption>>;
 /// the `NAME=value` word it is stored as.
 struct EnvInputs {
     name: Entity<InputState>,
-    value: Entity<InputState>,
+    value: Entity<TextareaState>,
     /// See [`state::EnvVar::split`].
     split: bool,
 }
@@ -1572,10 +1602,9 @@ impl EnvEditor {
     /// What is in it, as a record holds it. Whitespace around a value is
     /// dropped: it is never what was meant.
     pub fn value(&self, cx: &App) -> Env {
-        let text = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
         Env::from_vars(self.vars.iter().map(|var| state::EnvVar {
-            name: text(&var.name),
-            value: text(&var.value),
+            name: ui::text(&var.name, cx),
+            value: ui::text(&var.value, cx),
             split: var.split,
         }))
     }
@@ -1594,11 +1623,11 @@ impl EnvEditor {
         let submit = |_: &mut Self, cx: &mut Context<Self>| cx.emit(EnvSubmit);
         let subs = &mut self.subscriptions;
         EnvInputs {
-            name: text_field("NAME", name, None, submit, subs, window, cx),
-            value: text_field(
+            name: text_field("NAME", name, submit, subs, window, cx),
+            value: text_area(
                 "value",
                 value,
-                Some(MAX_ENV_VALUE_ROWS),
+                MAX_ENV_VALUE_ROWS,
                 submit,
                 subs,
                 window,
@@ -1612,7 +1641,7 @@ impl EnvEditor {
     /// point of pressing this is to type a name.
     fn add_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let var = self.make_var("", "", false, window, cx);
-        window.focus(&var.name.focus_handle(cx));
+        window.focus(&var.name.focus_handle(cx), cx);
         self.vars.push(var);
         cx.notify();
     }
@@ -1663,13 +1692,6 @@ impl Render for EnvEditor {
         let id = |name: &'static str, slot: usize| (name, self.instance * MAX_ENV_ROWS + slot);
         let mut list = div().flex().flex_col().gap_1();
         let read_only = self.read_only;
-        let field = |input: &Entity<InputState>| {
-            if read_only {
-                ui::readonly_field(input)
-            } else {
-                ui::field(input)
-            }
-        };
         for (slot, var) in self.vars.iter().enumerate() {
             let toggle = split_toggle(id("env-split", slot), var.split);
             let toggle = if read_only {
@@ -1696,9 +1718,9 @@ impl Render for EnvEditor {
                         div()
                             .w(relative(ENV_NAME_SHARE))
                             .flex_none()
-                            .child(field(&var.name)),
+                            .child(env_field(&var.name, read_only)),
                     )
-                    .child(div().flex_1().min_w_0().child(field(&var.value)))
+                    .child(div().flex_1().min_w_0().child(env_field(&var.value, read_only)))
                     .child(toggle)
                     .when(!read_only, |row| {
                         row.child(row_button(id("env-remove", slot), "×", true).on_click(
@@ -1730,7 +1752,7 @@ impl Render for EnvEditor {
 
 struct PresetInputs {
     name: Entity<InputState>,
-    command: Entity<InputState>,
+    command: Entity<TextareaState>,
     env: Entity<EnvEditor>,
     /// Row of the preset this one extends, held as an index rather than a
     /// name so renaming the parent in this same visit still points at it.
@@ -1820,7 +1842,6 @@ impl SettingsDialog {
         let planner_command = Self::make_input(
             "Full command; leave empty to use the model below",
             &settings.planner_command,
-            None,
             &mut subscriptions,
             window,
             cx,
@@ -1828,7 +1849,6 @@ impl SettingsDialog {
         let planner_model = Self::make_input(
             planner::DEFAULT_MODEL,
             &settings.planner_model,
-            None,
             &mut subscriptions,
             window,
             cx,
@@ -1836,7 +1856,6 @@ impl SettingsDialog {
         let terminal_font = Self::make_input(
             theme::DEFAULT_TERMINAL_FONT,
             &settings.terminal_font,
-            None,
             &mut subscriptions,
             window,
             cx,
@@ -1844,7 +1863,6 @@ impl SettingsDialog {
         let ui_font = Self::make_input(
             theme::DEFAULT_UI_FONT,
             &settings.ui_font,
-            None,
             &mut subscriptions,
             window,
             cx,
@@ -1853,7 +1871,7 @@ impl SettingsDialog {
             .env_presets
             .iter()
             .map(|preset| EnvPresetInputs {
-                name: Self::make_input("Name", &preset.name, None, &mut subscriptions, window, cx),
+                name: Self::make_input("Name", &preset.name, &mut subscriptions, window, cx),
                 env: Self::make_env_editor(&preset.env, &mut subscriptions, window, cx),
                 extends: Vec::new(),
             })
@@ -1940,12 +1958,33 @@ impl SettingsDialog {
     fn make_input(
         placeholder: &'static str,
         value: &str,
-        rows: Option<usize>,
         subscriptions: &mut Vec<Subscription>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<InputState> {
         text_field(
+            placeholder,
+            value,
+            |_, cx| cx.emit(SettingsEvent::Save),
+            subscriptions,
+            window,
+            cx,
+        )
+    }
+
+    /// The same as a box that wraps and grows, for the fields holding a
+    /// command, which is long enough often enough that scrolling it sideways
+    /// through a one-line slot means never seeing the half that isn't under
+    /// the cursor.
+    fn make_area(
+        placeholder: &'static str,
+        value: &str,
+        rows: usize,
+        subscriptions: &mut Vec<Subscription>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<TextareaState> {
+        text_area(
             placeholder,
             value,
             rows,
@@ -1977,28 +2016,28 @@ impl SettingsDialog {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> PresetInputs {
-        let name = Self::make_input("Preset name", &preset.name, None, subscriptions, window, cx);
-        let command = Self::make_input(
+        let name = Self::make_input("Preset name", &preset.name, subscriptions, window, cx);
+        let command = Self::make_area(
             "Command (task, --continue or planner flags appended)",
             &preset.command,
-            Some(MAX_PRESET_COMMAND_ROWS),
+            MAX_PRESET_COMMAND_ROWS,
             subscriptions,
             window,
             cx,
         );
         // A row is labelled by its name, or by its command when unnamed, so
         // every other row's dropdown has to be rebuilt when either changes.
-        for input in [&name, &command] {
-            subscriptions.push(cx.subscribe_in(
-                input,
-                window,
-                |this, _, event: &InputEvent, window, cx| {
-                    if matches!(event, InputEvent::Change) {
-                        this.refresh_parent_options(window, cx);
-                    }
-                },
-            ));
-        }
+        let refresh = |this: &mut Self, event: &InputEvent, window: &mut Window, cx: &mut Context<Self>| {
+            if matches!(event, InputEvent::Change) {
+                this.refresh_parent_options(window, cx);
+            }
+        };
+        subscriptions.push(cx.subscribe_in(&name, window, move |this, _, event, window, cx| {
+            refresh(this, event, window, cx)
+        }));
+        subscriptions.push(cx.subscribe_in(&command, window, move |this, _, event, window, cx| {
+            refresh(this, event, window, cx)
+        }));
         // Options are filled in by `refresh_parent_options`, which is the
         // only place the other rows are known.
         let parent = cx.new(|cx| {
@@ -2095,7 +2134,6 @@ impl SettingsDialog {
 
     /// What the fields hold, ready for the workspace to apply and persist.
     pub fn values(&self, cx: &App) -> SettingsValues {
-        let text = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
         // What each row will be saved as, or `None` for a row about to be
         // dropped. Both the planner and a preset's parent point at rows, and
         // a row that survives can name one that does not, so the mapping has
@@ -2104,7 +2142,7 @@ impl SettingsDialog {
             .preset_inputs
             .iter()
             .map(|inputs| {
-                let (name, command) = (text(&inputs.name), text(&inputs.command));
+                let (name, command) = (ui::text(&inputs.name, cx), ui::text(&inputs.command, cx));
                 match (name.is_empty(), command.is_empty()) {
                     (true, true) => None,
                     (true, false) => Some(command),
@@ -2118,7 +2156,7 @@ impl SettingsDialog {
             .env_preset_inputs
             .iter()
             .map(|inputs| {
-                let name = text(&inputs.name);
+                let name = ui::text(&inputs.name, cx);
                 (!name.is_empty()).then_some(name)
             })
             .collect();
@@ -2133,7 +2171,7 @@ impl SettingsDialog {
             }
             presets.push(PresetRecord {
                 name,
-                command: text(&inputs.command),
+                command: ui::text(&inputs.command, cx),
                 resume_command: None,
                 env: inputs.env.read(cx).value(cx),
                 template: inputs.template,
@@ -2173,10 +2211,10 @@ impl SettingsDialog {
             .collect();
 
         SettingsValues {
-            planner_command: text(&self.planner_command),
-            planner_model: text(&self.planner_model),
-            terminal_font: text(&self.terminal_font),
-            ui_font: text(&self.ui_font),
+            planner_command: ui::text(&self.planner_command, cx),
+            planner_model: ui::text(&self.planner_model, cx),
+            terminal_font: ui::text(&self.terminal_font, cx),
+            ui_font: ui::text(&self.ui_font, cx),
             presets,
             env_presets,
             planner_preset,
@@ -2188,7 +2226,7 @@ impl SettingsDialog {
         let inputs =
             Self::make_preset_inputs(&PresetRecord::default(), &mut subscriptions, window, cx);
         // Typing should land in the row that was just added.
-        window.focus(&inputs.name.focus_handle(cx));
+        window.focus(&inputs.name.focus_handle(cx), cx);
         self.preset_inputs.push(inputs);
         self.subscriptions.extend(subscriptions);
         self.refresh_parent_options(window, cx);
@@ -2356,11 +2394,11 @@ impl SettingsDialog {
     fn add_env_preset_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut subscriptions = Vec::new();
         let inputs = EnvPresetInputs {
-            name: Self::make_input("Name", "", None, &mut subscriptions, window, cx),
+            name: Self::make_input("Name", "", &mut subscriptions, window, cx),
             env: Self::make_env_editor(&Env::default(), &mut subscriptions, window, cx),
             extends: Vec::new(),
         };
-        window.focus(&inputs.name.focus_handle(cx));
+        window.focus(&inputs.name.focus_handle(cx), cx);
         self.env_preset_inputs.push(inputs);
         self.subscriptions.extend(subscriptions);
         cx.notify();
@@ -3182,12 +3220,19 @@ mod tests {
             })
         });
 
-        let press = |cx: &mut gpui::VisualTestContext,
-                     input: &Entity<InputState>,
-                     secondary: bool| {
-            input.update(cx, |_, cx| cx.emit(InputEvent::PressEnter { secondary }));
+        fn press<S: EventEmitter<InputEvent>>(
+            cx: &mut gpui::VisualTestContext,
+            input: &Entity<S>,
+            secondary: bool,
+        ) {
+            input.update(cx, |_, cx| {
+                cx.emit(InputEvent::PressEnter {
+                    secondary,
+                    shift: false,
+                })
+            });
             cx.run_until_parked();
-        };
+        }
 
         // The name is one line: plain enter finishes it.
         press(cx, &name, false);

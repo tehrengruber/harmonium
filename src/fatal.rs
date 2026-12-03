@@ -9,7 +9,7 @@
 //! and nothing it could do but say why and end.
 
 use gpui::{
-    div, px, size, App, AppContext as _, Application, Bounds, Context, FocusHandle, InteractiveElement as _,
+    div, px, size, App, AppContext as _, Bounds, Context, FocusHandle, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
     Styled as _, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
@@ -32,7 +32,7 @@ impl Fatal {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
-        window.focus(&focus_handle);
+        window.focus(&focus_handle, cx);
         Self {
             headline,
             paragraphs,
@@ -116,7 +116,7 @@ impl Render for Fatal {
 /// in place of one.
 pub fn show(headline: impl Into<SharedString>, paragraphs: Vec<SharedString>) {
     let headline = headline.into();
-    Application::new()
+    gpui_platform::application()
         .with_assets(crate::assets::Assets)
         .run(move |cx: &mut App| {
             gpui_component::init(cx);
@@ -126,10 +126,10 @@ pub fn show(headline: impl Into<SharedString>, paragraphs: Vec<SharedString>) {
             // the process — deferred a tick for the same reason as in `main`:
             // quitting inside gpui's window teardown re-enters a borrow the
             // teardown itself holds.
-            cx.on_window_closed(|cx| {
+            cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.spawn(async move |cx| {
-                        cx.update(|cx| cx.quit()).ok();
+                        cx.update(|cx| cx.quit());
                     })
                     .detach();
                 }

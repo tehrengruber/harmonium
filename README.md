@@ -436,11 +436,12 @@ cargo build --release
 ```
 
 Needs the usual GPUI Linux dependencies (Wayland/X11 headers, fontconfig,
-freetype, libxkbcommon, Vulkan loader). GPUI comes from crates.io (`0.2.2`),
-which is the release [gpui-component](https://github.com/longbridge/gpui-component)
-builds against — the widget library the dialogs and text fields are built
-from. Both resolve to one `gpui`; pinning the Zed git tag instead would pull
-in a second, incompatible copy.
+freetype, libxkbcommon, Vulkan loader). GPUI is `gpui-pre` from crates.io,
+pinned to exactly the release [gpui-component](https://github.com/longbridge/gpui-component)
+(the widget library the dialogs and text fields are built from) depends on, so
+both resolve to one gpui; any other version would pull in a second,
+incompatible copy. Its platform layer comes as `gpui-pre-platform`, pinned the
+same way.
 The exact Debian/Ubuntu package list lives in
 `.github/actions/linux-build-deps/action.yml`; the Arch list is in
 `packaging/arch/PKGBUILD` (and in the headless-testing skill).

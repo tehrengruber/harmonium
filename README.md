@@ -122,24 +122,24 @@ if it is idle.
 
 It is opt-in, and nothing about it is added to a command behind your back. An
 agent takes part when it has the **collaboration** environment ticked (offered
-next to your own under Extends). That environment provides two variables and
-nothing else, so the preset's command has to use them:
+next to your own under Extends). That environment only provides variables, so
+the preset's command has to use them:
 
 ```
-claude --mcp-config=$HARMONIUM_MCP_CONFIG --dangerously-load-development-channels=server:harmonium --allowedTools=mcp__harmonium
+claude $HARMONIUM_COLLAB_CLAUDE_FLAGS
+claude-isol … -v $HARMONIUM_CONTROL_DIR:$HARMONIUM_CONTROL_DIR -- $HARMONIUM_COLLAB_CLAUDE_FLAGS
 ```
 
-and a `claude-isol` preset also mounts the directory the socket and the server
-live in, in front of its `--`:
-
-```
-claude-isol … -v $HARMONIUM_CONTROL_DIR:$HARMONIUM_CONTROL_DIR -- --mcp-config=$HARMONIUM_MCP_CONFIG …
-```
-
-Write the flags with `=`: these options take any number of values, and in the
-`--flag value` form the task after them would be read as one more.
-`$HARMONIUM_MCP_CONFIG` is a file written at each launch, readable only by you,
-holding the agent's token. Settings → Collaboration shows these lines to copy.
+`$HARMONIUM_COLLAB_CLAUDE_FLAGS` is split into arguments, like an Env variable
+with that toggle on, and stands for
+`--mcp-config=$HARMONIUM_MCP_CONFIG`,
+`--dangerously-load-development-channels=server:harmonium` and
+`--allowedTools=mcp__harmonium`. Write them out yourself instead to leave one
+out or add your own `--mcp-config=` next to it; keep the `=`, since these
+options take any number of values and spaced out would take the task as one
+more. `$HARMONIUM_MCP_CONFIG` is a file written at each launch, readable only
+by you, holding the agent's token; `$HARMONIUM_CONTROL_DIR` is where it, the
+socket and the server live. Settings → Collaboration shows these to copy.
 
 - **Nothing happens without you.** The first message from one agent to another
   waits in the sender's **Messages** tab until you allow it; allowing covers
@@ -322,6 +322,15 @@ environment), and an entry may reference one assigned earlier in the same
 field. Like the commands, the field is snapshotted onto the agent at spawn
 time, so editing a preset later doesn't change the environment of agents
 already spawned from it. Words that aren't `KEY=value` are ignored and logged.
+
+Where a command says `$NAME`, a variable's value is **one argument**, spaces
+and all — a path with a space in it stays one path. The small icon beside each
+variable switches that one to **split into arguments**: its value is put into
+the command before it is split, so `FLAGS=--verbose --model haiku` behind
+`claude $FLAGS` passes three arguments, quoted the way a shell would read them.
+In `state.json` such a variable is stored with an `@` in front, as
+`'@FLAGS=--verbose --model haiku'`. This applies to the agent's command line
+only; its processes are given the value like any other variable.
 
 A preset *command* may also start with `KEY=value` words, as in a shell:
 

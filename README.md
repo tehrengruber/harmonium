@@ -435,7 +435,7 @@ Details worth knowing:
 cargo build --release
 ```
 
-Needs the usual GPUI Linux dependencies (Wayland/X11 headers, fontconfig,
+Needs Rust 1.100 or newer (gpui uses `std::mem::DropGuard`), and the usual GPUI Linux dependencies (Wayland/X11 headers, fontconfig,
 freetype, libxkbcommon, Vulkan loader). GPUI is `gpui-pre` from crates.io,
 pinned to exactly the release [gpui-component](https://github.com/longbridge/gpui-component)
 (the widget library the dialogs and text fields are built from) depends on, so

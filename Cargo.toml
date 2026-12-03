@@ -2,6 +2,10 @@
 name = "harmonium"
 version = "0.1.0"
 edition = "2021"
+# gpui-pre uses `std::mem::DropGuard`, stable since 1.100. It declares no
+# minimum itself, so without this an older compiler fails deep inside it
+# rather than saying it is too old.
+rust-version = "1.100"
 description = "A GPUI-based agent orchestrator: projects, agents, and embedded terminals"
 license = "MIT"
 # Two binaries: `cargo run` means the app, not the MCP bridge.

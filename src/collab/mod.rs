@@ -27,7 +27,7 @@ use crate::extension::{
     SpawnRequest, TabContribution,
 };
 use crate::log;
-use crate::state::{self, AgentId};
+use crate::state::{self, AgentId, EnvPresetRecord};
 use crate::workspace::Workspace;
 
 use protocol::{
@@ -60,12 +60,10 @@ fn start(workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App) -> an
     let mut events = server::listen(&paths.socket)?;
     let tokens = Rc::new(RefCell::new(HashMap::new()));
     let host = Host::new(workspace.downgrade());
-    let collab = cx.new(|cx| Collab::new(host, paths, tokens.clone(), cx));
+    let extension = CollabExtension::new(paths.clone(), tokens.clone());
+    let collab = cx.new(|cx| Collab::new(host, paths, tokens, cx));
     workspace.update(cx, |workspace, _| {
-        workspace.register_extension(Box::new(CollabExtension {
-            collab: collab.clone(),
-            tokens,
-        }))
+        workspace.register_extension(Box::new(extension(collab.clone())))
     });
     let collab = collab.downgrade();
     window
@@ -82,6 +80,7 @@ fn start(workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App) -> an
     Ok(())
 }
 
+#[derive(Clone)]
 struct Paths {
     /// Mounted into sandboxed agents, so it holds everything they need: the
     /// socket and the binary.
@@ -132,21 +131,49 @@ const ENVIRONMENT: &str = "collaboration";
 /// stands for all of them.
 const FLAGS_VAR: &str = "HARMONIUM_COLLAB_CLAUDE_FLAGS";
 
-/// What a command line needs to say for its session to take part. Shown in
-/// the settings.
+/// What a command needs to say to take part: claude's flags, and for a
+/// sandbox, the mount in front of its `--`. Shown in the settings.
 pub const AGENT_FLAGS: &str = "$HARMONIUM_COLLAB_CLAUDE_FLAGS";
 pub const SANDBOX_MOUNT: &str = "-v $HARMONIUM_CONTROL_DIR:$HARMONIUM_CONTROL_DIR";
 
-/// The flags behind [`FLAGS_VAR`]. Each in `--flag=value` form: claude's
-/// options take any number of values, and spaced out, the task after them
-/// would be read as one more.
-fn claude_flags(config: &Path) -> String {
-    let config = config.to_string_lossy().into_owned();
-    let config = shlex::try_quote(&config).map_or_else(|_| config.clone(), |quoted| quoted.into_owned());
-    format!(
-        "--mcp-config={config} --dangerously-load-development-channels=server:{SERVER_NAME} \
-         --allowedTools=mcp__{SERVER_NAME}"
-    )
+/// The environment, the same for every agent: what differs between them is
+/// filled in from their own `$HARMONIUM_TASK_AGENT_ID` when it is applied.
+fn environment(paths: &Paths) -> EnvPresetRecord {
+    let var = |name: &str, value: String, split: bool| state::EnvVar {
+        name: name.into(),
+        value,
+        split,
+    };
+    EnvPresetRecord {
+        name: ENVIRONMENT.into(),
+        env: state::Env::from_vars([
+            var(
+                "HARMONIUM_CONTROL_DIR",
+                paths.control.to_string_lossy().into_owned(),
+                false,
+            ),
+            // Where `launch` writes it.
+            var(
+                "HARMONIUM_MCP_CONFIG",
+                "$HARMONIUM_CONTROL_DIR/agents/$HARMONIUM_TASK_AGENT_ID.json".into(),
+                false,
+            ),
+            // Each flag in `--flag=value` form: claude's options take any
+            // number of values, and spaced out, the task after them would be
+            // read as one more. Quoted, so a path with a space in it stays
+            // one argument.
+            var(
+                FLAGS_VAR,
+                format!(
+                    "\"--mcp-config=$HARMONIUM_MCP_CONFIG\" \
+                     --dangerously-load-development-channels=server:{SERVER_NAME} \
+                     --allowedTools=mcp__{SERVER_NAME}"
+                ),
+                true,
+            ),
+        ]),
+        extends: Vec::new(),
+    }
 }
 
 fn takes_part(agent: &AgentInfo) -> bool {
@@ -154,9 +181,9 @@ fn takes_part(agent: &AgentInfo) -> bool {
 }
 
 /// Write the agent's MCP config, token and all, where `$HARMONIUM_MCP_CONFIG`
-/// will point: in the control directory, which a sandbox mounts anyway, and
+/// points: in the control directory, which a sandbox mounts anyway, and
 /// readable by the user alone — the token is the agent's identity.
-fn write_config(agent: &AgentInfo, token: &str, paths: &Paths) -> std::io::Result<PathBuf> {
+fn write_config(agent: &AgentInfo, token: &str, paths: &Paths) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     let path = |path: &Path| path.to_string_lossy().into_owned();
@@ -169,71 +196,65 @@ fn write_config(agent: &AgentInfo, token: &str, paths: &Paths) -> std::io::Resul
         }
     });
     std::fs::create_dir_all(&paths.configs)?;
-    let file = paths.config(&agent.id);
     std::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .mode(0o600)
-        .open(&file)?
-        .write_all(config.to_string().as_bytes())?;
-    Ok(file)
-}
-
-fn launch_additions(config: &Path, paths: &Paths) -> LaunchAdditions {
-    let path = |path: &Path| path.to_string_lossy().into_owned();
-    let var = |name: &str, value: String, split: bool| state::EnvVar {
-        name: name.into(),
-        value,
-        split,
-    };
-    LaunchAdditions {
-        env: state::Env::from_vars([
-            var("HARMONIUM_CONTROL_DIR", path(&paths.control), false),
-            var("HARMONIUM_MCP_CONFIG", path(config), false),
-            var(FLAGS_VAR, claude_flags(config), true),
-        ]),
-        auto_answers: vec![AutoAnswer {
-            screen_contains: CHANNEL_PROMPT.into(),
-            input: "\r".into(),
-        }],
-    }
+        .open(paths.config(&agent.id))?
+        .write_all(config.to_string().as_bytes())
 }
 
 struct CollabExtension {
     collab: Entity<Collab>,
+    /// Held here rather than read off `collab`: harmonium asks for them
+    /// while collaboration may be in the middle of an update of its own —
+    /// building a spawn form, say.
+    paths: Paths,
+    environment: EnvPresetRecord,
     /// Shared with [`Collab`]: issued here, at launch, checked there.
     tokens: Rc<RefCell<HashMap<AgentId, String>>>,
 }
 
+impl CollabExtension {
+    /// The extension, once the collaboration it serves exists.
+    fn new(
+        paths: Paths,
+        tokens: Rc<RefCell<HashMap<AgentId, String>>>,
+    ) -> impl FnOnce(Entity<Collab>) -> Self {
+        move |collab| Self {
+            collab,
+            environment: environment(&paths),
+            paths,
+            tokens,
+        }
+    }
+}
+
 impl Extension for CollabExtension {
-    fn environments(&self) -> Vec<String> {
-        vec![ENVIRONMENT.into()]
+    fn environments(&self, _cx: &App) -> Vec<EnvPresetRecord> {
+        vec![self.environment.clone()]
     }
 
-    fn split_vars(&self) -> Vec<String> {
-        vec![FLAGS_VAR.into()]
-    }
-
-    fn launch(&self, agent: &AgentInfo, cx: &App) -> LaunchAdditions {
+    fn launch(&self, agent: &AgentInfo, _cx: &App) -> LaunchAdditions {
         if !takes_part(agent) {
             return LaunchAdditions::default();
         }
-        let paths = &self.collab.read(cx).paths;
         // New with every launch: whatever was running before is gone.
         let token = uuid::Uuid::new_v4().to_string();
-        match write_config(agent, &token, paths) {
-            Ok(config) => {
-                self.tokens.borrow_mut().insert(agent.id.clone(), token);
-                launch_additions(&config, paths)
-            }
-            Err(error) => {
-                log::error(format!(
-                    "collaboration: cannot write the config for {}: {error}",
-                    agent.name
-                ));
-                LaunchAdditions::default()
-            }
+        if let Err(error) = write_config(agent, &token, &self.paths) {
+            log::error(format!(
+                "collaboration: cannot write the config for {}: {error}",
+                agent.name
+            ));
+            return LaunchAdditions::default();
+        }
+        self.tokens.borrow_mut().insert(agent.id.clone(), token);
+        LaunchAdditions {
+            auto_answers: vec![AutoAnswer {
+                screen_contains: CHANNEL_PROMPT.into(),
+                input: "\r".into(),
+            }],
         }
     }
 
@@ -878,12 +899,11 @@ mod tests {
                 ("b".to_string(), "t-b".to_string()),
             ])));
             let host = Host::new(workspace.downgrade());
-            let collab = cx.new(|cx| Collab::new(host, Paths::new(&dir), tokens.clone(), cx));
+            let paths = Paths::new(&dir);
+            let extension = CollabExtension::new(paths.clone(), tokens.clone());
+            let collab = cx.new(|cx| Collab::new(host, paths, tokens, cx));
             workspace.update(cx, |workspace, _| {
-                workspace.register_extension(Box::new(CollabExtension {
-                    collab: collab.clone(),
-                    tokens,
-                }))
+                workspace.register_extension(Box::new(extension(collab.clone())))
             });
             *keep.borrow_mut() = Some(Fixture {
                 workspace: workspace.clone(),
@@ -1123,11 +1143,12 @@ mod tests {
     }
 
     #[test]
-    fn a_launch_gets_variables_and_a_private_config() {
+    fn the_environment_points_at_the_config_a_launch_writes() {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = state::data_dir().join(format!("collab-cfg-{}", uuid::Uuid::new_v4().simple()));
         let paths = Paths::new(&dir);
-        let config = write_config(&agent("1", "a", "claude"), "t", &paths).unwrap();
+        write_config(&agent("1", "a", "claude"), "t", &paths).unwrap();
+        let config = paths.config("1");
         let mode = std::fs::metadata(&config).unwrap().permissions().mode();
         assert_eq!(mode & 0o077, 0, "others can read the token");
         let written: serde_json::Value =
@@ -1137,15 +1158,25 @@ mod tests {
             written["mcpServers"]["harmonium"]["args"],
             serde_json::json!(["--agent", "1", "--token", "t", "--socket", socket])
         );
-        let additions = launch_additions(&config, &paths);
-        let names: Vec<&str> = additions.env.vars().iter().map(|var| var.name.as_str()).collect();
+        let env = environment(&paths).env;
+        let names: Vec<&str> = env.vars().iter().map(|var| var.name.as_str()).collect();
         assert_eq!(names, ["HARMONIUM_CONTROL_DIR", "HARMONIUM_MCP_CONFIG", FLAGS_VAR]);
         assert!(SANDBOX_MOUNT.contains("$HARMONIUM_CONTROL_DIR"));
-        assert_eq!(additions.env.split_names(), [FLAGS_VAR]);
+        assert_eq!(env.split_names(), [FLAGS_VAR]);
         assert_eq!(AGENT_FLAGS, format!("${FLAGS_VAR}"));
-        let flags = &additions.env.vars()[2].value;
+        // Applied as harmonium applies it: each value against the ones
+        // before it and the agent's own id, then the flags spliced in and
+        // what they name filled in word by word.
+        let control = paths.control.to_string_lossy().into_owned();
+        let config_path = env.vars()[1]
+            .value
+            .replace("$HARMONIUM_CONTROL_DIR", &control)
+            .replace("$HARMONIUM_TASK_AGENT_ID", "1");
+        assert_eq!(Path::new(&config_path), config, "the environment names another file");
+        let flags = &env.vars()[2].value;
         let spliced =
             state::splice_var(&format!("claude {AGENT_FLAGS} --continue"), FLAGS_VAR, flags);
+        let spliced = spliced.replace("$HARMONIUM_MCP_CONFIG", &config_path);
         let words = crate::planner::split_command(&spliced);
         assert_eq!(
             words,

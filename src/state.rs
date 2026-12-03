@@ -200,18 +200,20 @@ impl Env {
             .collect()
     }
 
-    /// `other` laid over this one, as a child over what it inherits. A name
-    /// both have takes `other`'s value and place, with `$NAME` in it
-    /// standing for the value it replaces — so `PATH=$PATH:/x` extends an
-    /// inherited `PATH` rather than referring to nothing.
+    /// `other` laid over this one, as a child over what it inherits, the
+    /// way a dict is updated: a name both have keeps its place and takes
+    /// `other`'s value — so whatever refers to it sees the override — with
+    /// `$NAME` in that value standing for the one it replaces, so
+    /// `PATH=$PATH:/x` extends an inherited `PATH`. New names go at the end.
     pub fn merge(&mut self, other: &Env) {
         for var in &other.vars {
-            let mut var = var.clone();
-            if let Some(at) = self.vars.iter().position(|held| held.name == var.name) {
-                let earlier = self.vars.remove(at);
-                var.value = splice_var(&var.value, &var.name, &earlier.value);
+            match self.vars.iter_mut().find(|held| held.name == var.name) {
+                Some(held) => {
+                    held.value = splice_var(&var.value, &var.name, &held.value);
+                    held.split = var.split;
+                }
+                None => self.vars.push(var.clone()),
             }
-            self.vars.push(var);
         }
     }
 }
@@ -1903,7 +1905,7 @@ mod tests {
         let old: Env = serde_json::from_str(r#""A=1 stray =2 2B=x 'B_2=o k' A=3""#).unwrap();
         assert_eq!(
             old.vars(),
-            [var("B_2", "o k", false), var("A", "3", false)],
+            [var("A", "3", false), var("B_2", "o k", false)],
             "words that aren't assignments are dropped, a repeated name is merged"
         );
         assert_eq!(serde_json::from_str::<Env>("null").unwrap(), Env::default());
@@ -1915,7 +1917,7 @@ mod tests {
     fn merging_lets_a_variable_extend_the_one_it_replaces() {
         let mut env = Env::parse("PATH=/a MODE=parent KEEP=1");
         env.merge(&Env::parse("PATH=$PATH:/b MODE=child"));
-        assert_eq!(env, "KEEP=1 PATH=/a:/b MODE=child");
+        assert_eq!(env.to_string(), "PATH=/a:/b MODE=child KEEP=1");
     }
 
     /// A preset that extends nothing comes out exactly as written — the

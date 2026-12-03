@@ -13,30 +13,24 @@ use std::path::PathBuf;
 
 use gpui::{AnyView, App, SharedString, WeakEntity, Window};
 
-use crate::state::{AgentId, WorkspaceMode};
+use crate::state::{AgentId, EnvPresetRecord, WorkspaceMode};
 use crate::workspace::Workspace;
 
 pub trait Extension: 'static {
-    /// Environments this extension offers next to the user's own. An agent
-    /// takes part in what one stands for only by having it ticked.
-    fn environments(&self) -> Vec<String> {
+    /// Environments offered beside the user's own: listed with them in the
+    /// settings, read-only, and ticked onto an agent the same way. They are
+    /// the only way an extension reaches a session's command line, so what
+    /// a session runs with is always written where the user can see it.
+    ///
+    /// A variable split into arguments that an agent doesn't have — it
+    /// lacks the environment, or it is the planner — stands for nothing
+    /// rather than reaching the program as literal text.
+    fn environments(&self, _cx: &App) -> Vec<EnvPresetRecord> {
         Vec::new()
     }
 
-    /// Names of the variables split into arguments this extension may
-    /// provide in [`LaunchAdditions::env`].
-    /// Where one isn't provided — an agent without the environment, the
-    /// planner — it stands for nothing, rather than reaching the program as
-    /// literal text.
-    fn split_vars(&self) -> Vec<String> {
-        Vec::new()
-    }
-
-    /// What the launch of an agent's session — first start and every resume
-    /// alike — gets from this extension. Never words on the command line:
-    /// only variables, which do nothing unless the user's command or
-    /// environment names them, so everything a session runs with is written
-    /// where the user can see it.
+    /// Called as an agent's session is launched, first start and every
+    /// resume alike.
     fn launch(&self, _agent: &AgentInfo, _cx: &App) -> LaunchAdditions {
         LaunchAdditions::default()
     }
@@ -60,10 +54,6 @@ pub trait Extension: 'static {
 
 #[derive(Default, Clone, Debug, PartialEq)]
 pub struct LaunchAdditions {
-    /// Variables for the command line's `$VAR`s and the session's process,
-    /// laid under the agent's own environment, which can override them —
-    /// split into arguments where marked, as a user's can be.
-    pub env: crate::state::Env,
     /// Prompts the session may stop at on its way up, and what to type at
     /// them. Each is answered at most once, and only for a while after the
     /// launch — see [`AUTO_ANSWER_WINDOW`].

@@ -329,29 +329,31 @@ impl Workspace {
         }
     }
 
-    /// The user's environments followed by those extensions offer, as the
-    /// dialogs list them to tick. An extension's has no variables of its own
-    /// here: what it stands for is worked out at launch.
-    fn offered_environments(&self) -> Vec<state::EnvPresetRecord> {
+    /// The environments extensions offer. One named like one of the user's
+    /// is left out: the user's is the one their agents mean.
+    fn provided_environments(&self, cx: &App) -> Vec<state::EnvPresetRecord> {
+        let own = &self.state.settings.env_presets;
+        self.extensions
+            .iter()
+            .flat_map(|extension| extension.environments(cx))
+            .filter(|provided| !own.iter().any(|preset| preset.name == provided.name))
+            .collect()
+    }
+
+    /// The user's environments followed by those extensions offer: what
+    /// the dialogs list to tick, and what an agent's are looked up in.
+    fn offered_environments(&self, cx: &App) -> Vec<state::EnvPresetRecord> {
         let mut offered = self.state.settings.env_presets.clone();
-        for name in self.extensions.iter().flat_map(|extension| extension.environments()) {
-            if !offered.iter().any(|preset| preset.name == name) {
-                offered.push(state::EnvPresetRecord {
-                    name,
-                    env: state::Env::default(),
-                    extends: Vec::new(),
-                });
-            }
-        }
+        offered.extend(self.provided_environments(cx));
         offered
     }
 
-    /// `command` with every extension split variable still in it gone: one
-    /// that wasn't provided for this launch stands for nothing.
-    fn without_unprovided_split_vars(&self, command: &str) -> String {
-        self.extensions
+    /// `command` with every variable an extension's environment splits into
+    /// arguments gone — for where it wasn't given: it stands for nothing.
+    fn without_unprovided_split_vars(&self, command: &str, cx: &App) -> String {
+        self.provided_environments(cx)
             .iter()
-            .flat_map(|extension| extension.split_vars())
+            .flat_map(|provided| provided.env.split_names())
             .fold(command.to_string(), |command, name| {
                 state::splice_var(&command, &name, "")
             })
@@ -435,7 +437,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyView {
-        let environments = self.offered_environments();
+        let environments = self.offered_environments(cx);
         let dialog = cx.new(|cx| {
             let mut dialog = NewAgentDialog::new(
                 request.project_path.clone(),
@@ -554,11 +556,14 @@ impl Workspace {
     /// Resolved here rather than read off the record, which is the one
     /// deliberate difference from the command: editing an environment is
     /// meant to reach the agents built on it, on their next start.
-    fn agent_env(&self, record: &AgentRecord) -> state::Env {
-        let mut env = state::resolve_env_presets(
-            &self.ordered_env_presets(&record.env_presets),
-            &self.state.settings.env_presets,
-        );
+    fn agent_env(&self, record: &AgentRecord, cx: &App) -> state::Env {
+        let offered = self.offered_environments(cx);
+        let ordered: Vec<String> = offered
+            .iter()
+            .map(|preset| preset.name.clone())
+            .filter(|name| record.env_presets.contains(name))
+            .collect();
+        let mut env = state::resolve_env_presets(&ordered, &offered);
         env.merge(&record.env);
         env
     }
@@ -568,17 +573,13 @@ impl Workspace {
     /// state at spawn time so resume and lazy restore see the same values as
     /// the first spawn — including the owning project's path, which the agent
     /// record doesn't store.
-    fn agent_task_env(&self, id: &AgentId) -> Vec<(String, String)> {
-        self.agent_launch_env(id, state::Env::default()).0
+    fn agent_task_env(&self, id: &str, cx: &App) -> Vec<(String, String)> {
+        self.agent_launch_env(id, cx).0
     }
 
-    /// [`Self::agent_task_env`] with `provided` laid under the agent's own
-    /// environment, and the names of the variables to split into arguments.
-    fn agent_launch_env(
-        &self,
-        id: &str,
-        provided: state::Env,
-    ) -> (Vec<(String, String)>, Vec<String>) {
+    /// [`Self::agent_task_env`], and the names of the variables to split
+    /// into arguments.
+    fn agent_launch_env(&self, id: &str, cx: &App) -> (Vec<(String, String)>, Vec<String>) {
         let Some(project) = self.state.project_for_agent(id) else {
             return (Vec::new(), Vec::new());
         };
@@ -592,25 +593,10 @@ impl Workspace {
             &record.workdir,
             record.branch.as_deref(),
         );
-        let mut env = provided;
-        env.merge(&self.agent_env(record));
+        let env = self.agent_env(record, cx);
         let own = expand_env(&env, &vars);
         vars.extend(own);
         (vars, env.split_names())
-    }
-
-    /// The agent's environments in the order they are *listed* in
-    /// settings, whatever order they were attached in. Precedence between
-    /// two presets is then something visible in one place rather than a
-    /// property of the clicks that attached them.
-    fn ordered_env_presets(&self, attached: &[String]) -> Vec<String> {
-        self.state
-            .settings
-            .env_presets
-            .iter()
-            .map(|preset| preset.name.clone())
-            .filter(|name| attached.contains(name))
-            .collect()
     }
 
     /// Respawn the live processes for a saved agent: the agent session with
@@ -630,7 +616,7 @@ impl Workspace {
         if !self.terminals.contains_key(id) {
             self.start_agent_terminal(id, resume, Vec::new(), record.workdir.clone(), cx);
         }
-        let task_env = self.agent_task_env(id);
+        let task_env = self.agent_task_env(id, cx);
         for tab in &record.terminals {
             // Guard against restoring a tab that was just spawned by hand.
             if !self.terminals.contains_key(&tab.id) {
@@ -1369,7 +1355,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let environments = self.offered_environments();
+        let environments = self.offered_environments(cx);
         let dialog = cx.new(|cx| {
             NewAgentDialog::new(project_path, group, &self.state.settings, environments, window, cx)
         });
@@ -1409,9 +1395,11 @@ impl Workspace {
             .map(|section| (section.view, section.save))
             .unzip();
         let saves = std::cell::RefCell::new(saves);
+        let provided = self.provided_environments(cx);
         let dialog = cx.new(|cx| {
             let mut dialog = SettingsDialog::new(&self.state.settings, window, cx);
             dialog.extra_sections = views;
+            dialog.show_provided_environments(&provided, window, cx);
             dialog
         });
         cx.subscribe_in(&dialog, window, move |this, dialog, event, window, cx| match event {
@@ -1488,15 +1476,15 @@ impl Workspace {
         // Agents hold these by name, so a renamed or deleted one has to stop
         // being referenced rather than silently resolving to nothing on the
         // next start.
-        let offered: Vec<String> = self
-            .extensions
-            .iter()
-            .flat_map(|extension| extension.environments())
+        let provided: Vec<String> = self
+            .provided_environments(cx)
+            .into_iter()
+            .map(|provided| provided.name)
             .collect();
         let kept: Vec<&str> = env_presets
             .iter()
             .map(|p| p.name.as_str())
-            .chain(offered.iter().map(String::as_str))
+            .chain(provided.iter().map(String::as_str))
             .collect();
         for project in &mut self.state.projects {
             for agent in &mut project.agents {
@@ -1590,7 +1578,7 @@ impl Workspace {
         cx.notify();
 
         let repo = project_path.clone();
-        let planner_settings = self.planner_settings(&project_path);
+        let planner_settings = self.planner_settings(&project_path, cx);
         // Weak: escape may close the dialog while the planner runs, and a
         // dead handle is how the completion learns the error has nowhere to
         // go but the status line.
@@ -1703,11 +1691,11 @@ impl Workspace {
             .map(|preset| preset.resolved(presets))
     }
 
-    fn planner_settings(&self, repo: &Path) -> planner::PlannerSettings {
+    fn planner_settings(&self, repo: &Path, cx: &App) -> planner::PlannerSettings {
         let model = self.state.settings.planner_model.clone();
-        // Nothing an extension provides to agents is provided to the planner.
+        // The planner is no agent, so no extension's environment is its.
         let preset = self.planner_preset().map(|mut preset| {
-            preset.command = self.without_unprovided_split_vars(&preset.command);
+            preset.command = self.without_unprovided_split_vars(&preset.command, cx);
             preset
         });
         // The project's own name, not the directory's, so a renamed project
@@ -2023,7 +2011,7 @@ impl Workspace {
             return;
         };
         let tab_id = uuid::Uuid::new_v4().to_string();
-        let task_env = self.agent_task_env(&agent_id);
+        let task_env = self.agent_task_env(&agent_id, cx);
         self.start_shell_tab(&tab_id, &record.workdir, task_env, cx);
         if let Some(record) = self.state.agent_mut(&agent_id) {
             record.terminals.push(TerminalTabRecord {
@@ -2086,17 +2074,14 @@ impl Workspace {
         // Asked before anything is split or expanded, since the command may
         // name what an extension provides.
         let mut auto_answers = Vec::new();
-        let mut provided = state::Env::default();
         if let Some(agent) = self.agent_infos(cx).into_iter().find(|agent| agent.id == id) {
             for extension in &self.extensions {
-                let additions = extension.launch(&agent, cx);
-                provided.merge(&additions.env);
-                auto_answers.extend(additions.auto_answers);
+                auto_answers.extend(extension.launch(&agent, cx).auto_answers);
             }
         }
-        let (task_env, split_vars) = self.agent_launch_env(id, provided);
+        let (task_env, split_vars) = self.agent_launch_env(id, cx);
         command = splice_split_vars(&command, &split_vars, &task_env);
-        command = self.without_unprovided_split_vars(&command);
+        command = self.without_unprovided_split_vars(&command, cx);
         let mut parts = planner::split_command(&command);
         // Leading `KEY=value` words are environment for the child, as in a
         // shell — e.g. `CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1 claude`, which
@@ -2517,7 +2502,7 @@ impl Workspace {
         // Cloned because the dialog outlives this borrow of state, and a
         // preset edited later must not change what this dialog offers.
         let presets = self.state.settings.presets.clone();
-        let env_presets = self.offered_environments();
+        let env_presets = self.offered_environments(cx);
         let dialog = cx.new(|cx| AgentDialog::new(&presets, &env_presets, window, cx));
         dialog.update(cx, |dialog, cx| {
             dialog.set_values(&name, &command, &env, &attached, window, cx)
@@ -4980,7 +4965,7 @@ mod tests {
             this.state.projects.push(project);
         });
 
-        let env = workspace.read_with(cx, |this, _| this.agent_task_env(&"a1".to_string()));
+        let env = workspace.read_with(cx, |this, cx| this.agent_task_env("a1", cx));
         let value = |name: &str| {
             env.iter()
                 .rev()
@@ -5532,15 +5517,9 @@ mod tests {
     /// as a literal `$NAME`, which claude would take for the prompt.
     #[gpui::test]
     fn an_unprovided_split_variable_stands_for_nothing(cx: &mut gpui::TestAppContext) {
-        struct Words;
-        impl Extension for Words {
-            fn split_vars(&self) -> Vec<String> {
-                vec!["EXT_FLAGS".into()]
-            }
-        }
         let (workspace, cx) = test_window(cx);
         workspace.update(cx, |this, _| {
-            this.register_extension(Box::new(Words));
+            this.register_extension(Box::new(Provides));
             this.state.settings.presets.push(PresetRecord {
                 name: "with-flags".into(),
                 command: "claude $EXT_FLAGS ${EXT_FLAGS}".into(),
@@ -5548,15 +5527,76 @@ mod tests {
             });
             this.state.settings.planner_preset = Some("with-flags".into());
         });
-        workspace.read_with(cx, |this, _| {
+        workspace.read_with(cx, |this, cx| {
             assert_eq!(
-                planner::split_command(&this.without_unprovided_split_vars("claude $EXT_FLAGS --continue")),
+                planner::split_command(
+                    &this.without_unprovided_split_vars("claude $EXT_FLAGS --continue", cx)
+                ),
                 ["claude", "--continue"]
             );
-            let argv = this.planner_settings(Path::new("/repo")).preset_argv;
+            let argv = this.planner_settings(Path::new("/repo"), cx).preset_argv;
             assert!(
                 !argv.iter().any(|word| word.contains("EXT_FLAGS")),
                 "the planner was given {argv:?}"
+            );
+        });
+    }
+
+    /// An extension whose environment, `provided`, sets a value per agent
+    /// and a variable that splits into arguments.
+    struct Provides;
+    impl Extension for Provides {
+        fn environments(&self, _: &App) -> Vec<state::EnvPresetRecord> {
+            vec![state::EnvPresetRecord {
+                name: "provided".into(),
+                env: state::Env::from_vars([
+                    state::EnvVar {
+                        name: "EXT_FILE".into(),
+                        value: "/x/$HARMONIUM_TASK_AGENT_ID.json".into(),
+                        split: false,
+                    },
+                    state::EnvVar {
+                        name: "EXT_FLAGS".into(),
+                        value: "--file=$EXT_FILE --on".into(),
+                        split: true,
+                    },
+                ]),
+                extends: Vec::new(),
+            }]
+        }
+    }
+
+    /// Ticked on an agent, an extension's environment is applied like one
+    /// of the user's: offered beside them, its values filled in for that
+    /// agent, its split variable as several arguments — and the agent's own
+    /// still wins.
+    #[gpui::test]
+    fn a_provided_environment_is_applied_like_the_users(cx: &mut gpui::TestAppContext) {
+        let (workspace, cx) = test_window(cx);
+        workspace.update(cx, |this, _| {
+            this.register_extension(Box::new(Provides));
+            let mut project = ProjectRecord::new(PathBuf::from("/repo"));
+            let mut record = agent("a1", None);
+            record.env_presets = vec!["provided".into()];
+            record.env = "EXT_FILE=$EXT_FILE.bak".into();
+            project.agents.push(record);
+            this.state.projects.push(project);
+        });
+        workspace.read_with(cx, |this, cx| {
+            let offered: Vec<String> =
+                this.offered_environments(cx).into_iter().map(|env| env.name).collect();
+            assert!(offered.contains(&"provided".to_string()));
+            let (vars, split) = this.agent_launch_env("a1", cx);
+            let value = |name: &str| {
+                vars.iter().rev().find(|(key, _)| key == name).map(|(_, v)| v.clone())
+            };
+            assert_eq!(value("EXT_FILE").as_deref(), Some("/x/a1.json.bak"));
+            assert_eq!(split, ["EXT_FLAGS"]);
+            let command = splice_split_vars("claude $EXT_FLAGS", &split, &vars);
+            assert_eq!(
+                planner::split_command(&command),
+                ["claude", "--file=/x/a1.json.bak", "--on"],
+                "the agent's override reaches what refers to it"
             );
         });
     }

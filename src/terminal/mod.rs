@@ -482,6 +482,20 @@ impl Terminal {
         let _ = std::fs::remove_file(state::terminal_history_path(&self.id));
     }
 
+    /// The visible screen as plain text, one line per row.
+    pub fn screen_text(&self) -> String {
+        let term = self.term.lock();
+        let grid = term.grid();
+        let mut text = String::new();
+        for line in 0..grid.screen_lines() {
+            for cell in grid[Line(line as i32)].into_iter() {
+                text.push(if cell.c == '\0' { ' ' } else { cell.c });
+            }
+            text.push('\n');
+        }
+        text
+    }
+
     /// Capture all lines currently in the terminal grid (scrollback + visible)
     /// as ANSI-styled text: cell colors and attributes are re-encoded as SGR
     /// escape sequences so a replay through the PTY restores the styling.

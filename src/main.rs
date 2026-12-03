@@ -1,5 +1,6 @@
 mod assets;
 mod dialogs;
+mod extension;
 mod fatal;
 mod log;
 mod planner;

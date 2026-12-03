@@ -258,10 +258,8 @@ impl Extension for CollabExtension {
         }
     }
 
-    fn agent_event(&self, event: &extension::AgentEvent, cx: &mut App) {
-        if let extension::AgentEvent::Removed(agent) = event {
-            self.collab.update(cx, |collab, cx| collab.forget(agent, cx));
-        }
+    fn agent_removed(&self, agent: &AgentId, cx: &mut App) {
+        self.collab.update(cx, |collab, cx| collab.forget(agent, cx));
     }
 
     fn agent_tabs(&self, agent: &AgentId, cx: &App) -> Vec<TabContribution> {
@@ -1124,7 +1122,6 @@ mod tests {
             name: name.into(),
             project: "p".into(),
             project_path: "/p".into(),
-            workdir: "/p".into(),
             branch: None,
             command: command.into(),
             env: state::Env::default(),

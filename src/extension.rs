@@ -35,7 +35,8 @@ pub trait Extension: 'static {
         LaunchAdditions::default()
     }
 
-    fn agent_event(&self, _event: &AgentEvent, _cx: &mut App) {}
+    /// The agent is gone for good: forget whatever is kept about it.
+    fn agent_removed(&self, _agent: &AgentId, _cx: &mut App) {}
 
     /// Tabs to show after an agent's shell tabs.
     fn agent_tabs(&self, _agent: &AgentId, _cx: &App) -> Vec<TabContribution> {
@@ -70,14 +71,6 @@ pub struct AutoAnswer {
 /// How long after a launch an [`AutoAnswer`] is still looked for.
 pub const AUTO_ANSWER_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum AgentEvent {
-    Created(AgentId),
-    Removed(AgentId),
-    SessionStarted(AgentId),
-    SessionExited(AgentId),
-}
-
 pub struct TabContribution {
     /// Unique among one agent's contributed tabs.
     pub id: SharedString,
@@ -106,7 +99,6 @@ pub struct AgentInfo {
     pub name: String,
     pub project: String,
     pub project_path: PathBuf,
-    pub workdir: PathBuf,
     pub branch: Option<String>,
     /// What a fresh session is started with.
     pub command: String,

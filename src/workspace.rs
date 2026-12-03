@@ -327,12 +327,6 @@ impl Workspace {
         self.extensions.push(extension);
     }
 
-    fn emit_agent_event(&self, event: extension::AgentEvent, cx: &mut App) {
-        for extension in &self.extensions {
-            extension.agent_event(&event, cx);
-        }
-    }
-
     /// The environments extensions offer. One named like one of the user's
     /// is left out: the user's is the one their agents mean.
     fn provided_environments(&self, cx: &App) -> Vec<state::EnvPresetRecord> {
@@ -396,7 +390,6 @@ impl Workspace {
                     name: agent.name.clone(),
                     project: project.name.clone(),
                     project_path: project.path.clone(),
-                    workdir: agent.workdir.clone(),
                     branch: agent.branch.clone(),
                     command: agent.start_command(),
                     env: agent.env.clone(),
@@ -1811,9 +1804,6 @@ impl Workspace {
             project.normalize_agent_order();
         }
         self.persist(cx);
-        // Before the session starts, so an extension knows the agent by the
-        // time it hears from it.
-        self.emit_agent_event(extension::AgentEvent::Created(id.clone()), cx);
 
         self.start_agent_terminal(&id, command, vec![task], workspace.workdir, cx);
         // A brand-new agent has nothing saved to restore.
@@ -2143,7 +2133,6 @@ impl Workspace {
                 self.auto_answers
                     .insert(id.to_string(), (std::time::Instant::now(), auto_answers));
             }
-            self.emit_agent_event(extension::AgentEvent::SessionStarted(id.to_string()), cx);
         }
     }
 
@@ -2188,12 +2177,6 @@ impl Workspace {
                         }
                         if matches!(event, TerminalEvent::Exited) {
                             log::info(format!("terminal {terminal_id}: process exited"));
-                            if this.state.agent(&terminal_id).is_some() {
-                                this.emit_agent_event(
-                                    extension::AgentEvent::SessionExited(terminal_id.clone()),
-                                    cx,
-                                );
-                            }
                         }
                         if !matches!(event, TerminalEvent::Output) {
                             cx.notify();
@@ -2434,7 +2417,9 @@ impl Workspace {
         self.auto_answers.remove(&id);
         self.inline_edit = None;
         self.persist(cx);
-        self.emit_agent_event(extension::AgentEvent::Removed(id), cx);
+        for extension in &self.extensions {
+            extension.agent_removed(&id, cx);
+        }
         cx.notify();
     }
 

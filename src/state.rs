@@ -131,6 +131,41 @@ pub fn is_var_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// One variable of an Env field.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EnvVar {
+    pub name: String,
+    pub value: String,
+    /// Split into arguments: where the command names it, the value stands
+    /// for the several arguments it splits into, shell-style, rather than
+    /// for one. Stored as [`SPLIT_MARKER`] in front of the assignment.
+    pub split: bool,
+}
+
+/// How an Env field stores [`EnvVar::split`]: in front of the assignment,
+/// as in `@FLAGS=--a --b`. Never typed — the dialogs show a toggle.
+pub const SPLIT_MARKER: char = '@';
+
+/// One word of an Env field as an assignment, and whether it is marked to
+/// split into arguments.
+pub fn split_env_word(word: &str) -> Option<(String, String, bool)> {
+    let (assignment, split) = match word.strip_prefix(SPLIT_MARKER) {
+        Some(rest) => (rest, true),
+        None => (word, false),
+    };
+    split_assignment(assignment).map(|(name, value)| (name, value, split))
+}
+
+/// Names of the variables in an Env field that split into arguments.
+pub fn split_vars(text: &str) -> Vec<String> {
+    crate::planner::split_command(text)
+        .iter()
+        .filter_map(|word| split_env_word(word))
+        .filter(|(_, _, split)| *split)
+        .map(|(name, _, _)| name)
+        .collect()
+}
+
 /// A preset's Env field split into the assignments it is made of, for
 /// editing them one at a time. The stored form is shell words, so a value
 /// with spaces is quoted there and comes back bare here.
@@ -138,10 +173,11 @@ pub fn is_var_name(name: &str) -> bool {
 /// A word that is not an assignment is dropped. Nothing is lost that was not
 /// already being lost: such a word is skipped when the preset is spawned too
 /// (with a line in the log), so it has never been part of the environment.
-pub fn split_env(text: &str) -> Vec<(String, String)> {
+pub fn split_env(text: &str) -> Vec<EnvVar> {
     crate::planner::split_command(text)
         .iter()
-        .filter_map(|word| split_assignment(word))
+        .filter_map(|word| split_env_word(word))
+        .map(|(name, value, split)| EnvVar { name, value, split })
         .collect()
 }
 
@@ -152,11 +188,12 @@ pub fn split_env(text: &str) -> Vec<(String, String)> {
 /// A value is quoted only when it would otherwise come back as several
 /// words, so the common case reads in `state.json` exactly as it was typed
 /// and an unrelated edit does not churn the file.
-pub fn join_env(vars: &[(String, String)]) -> String {
+pub fn join_env(vars: &[EnvVar]) -> String {
     vars.iter()
-        .filter(|(name, _)| !name.trim().is_empty())
-        .map(|(name, value)| {
-            let word = format!("{}={value}", name.trim());
+        .filter(|var| !var.name.trim().is_empty())
+        .map(|EnvVar { name, value, split }| {
+            let marker = if *split { SPLIT_MARKER.to_string() } else { String::new() };
+            let word = format!("{marker}{}={value}", name.trim());
             if value.chars().any(char::is_whitespace) || value.contains(['\'', '"']) {
                 shlex::try_quote(&word)
                     .map(|quoted| quoted.into_owned())
@@ -506,8 +543,16 @@ fn with_git_root_mount(command: &str) -> Option<String> {
 /// `$$` is passed through untouched for the same reason: it is the escape the
 /// later expansion understands, not one this step should consume.
 fn splice_parent_command(command: &str, parent: &str) -> String {
-    let braced = format!("${{{PARENT_COMMAND_VAR}}}");
-    let bare = format!("${PARENT_COMMAND_VAR}");
+    splice_var(command, PARENT_COMMAND_VAR, parent)
+}
+
+/// `command` with every reference to the variable `name` replaced by `value`
+/// as text, before the command is split into words — so a value of several
+/// words stays several words, unlike `$VAR` expansion, which happens word by
+/// word afterwards. `$$` is passed through for that later expansion.
+pub fn splice_var(command: &str, name: &str, value: &str) -> String {
+    let braced = format!("${{{name}}}");
+    let bare = format!("${name}");
     let mut out = String::with_capacity(command.len());
     let mut rest = command;
     while let Some(at) = rest.find('$') {
@@ -526,7 +571,7 @@ fn splice_parent_command(command: &str, parent: &str) -> String {
         });
         match matched {
             Some(tail) => {
-                out.push_str(parent);
+                out.push_str(value);
                 rest = tail;
             }
             None => {
@@ -1743,14 +1788,23 @@ mod tests {
     /// opening settings and pressing Save would quietly rewrite it.
     #[test]
     fn splitting_an_env_field_and_joining_it_back_is_a_round_trip() {
+        let var = |name: &str, value: &str| EnvVar {
+            name: name.into(),
+            value: value.into(),
+            split: false,
+        };
         let vars = vec![
-            ("MODE".to_string(), "sandbox".to_string()),
+            var("MODE", "sandbox"),
             // The ones that need quoting on the way out, and the ones that
             // must *not* be expanded or unescaped on the way through.
-            ("GREETING".to_string(), "hello there".to_string()),
-            ("WORKDIR".to_string(), "$HARMONIUM_TASK_WORKDIR".to_string()),
-            ("EMPTY".to_string(), String::new()),
-            ("CMD".to_string(), "sh -c 'echo hi'".to_string()),
+            var("GREETING", "hello there"),
+            var("WORKDIR", "$HARMONIUM_TASK_WORKDIR"),
+            var("EMPTY", ""),
+            var("CMD", "sh -c 'echo hi'"),
+            EnvVar {
+                split: true,
+                ..var("FLAGS", "--a --b=c")
+            },
         ];
         assert_eq!(split_env(&join_env(&vars)), vars);
 
@@ -1760,8 +1814,9 @@ mod tests {
         assert_eq!(
             join_env(&vars),
             "MODE=sandbox 'GREETING=hello there' WORKDIR=$HARMONIUM_TASK_WORKDIR EMPTY= \
-             \"CMD=sh -c 'echo hi'\""
+             \"CMD=sh -c 'echo hi'\" '@FLAGS=--a --b=c'"
         );
+        assert_eq!(split_vars(&join_env(&vars)), ["FLAGS"]);
     }
 
     #[test]
@@ -1769,15 +1824,24 @@ mod tests {
         // A nameless value and a bare word are not assignments and are
         // skipped when the preset spawns too, so neither survives a visit to
         // the settings panel. A name that merely looks odd is kept.
+        let names: Vec<(String, String)> = split_env("A=1 stray =2 2B=x _C.D=y B_2=ok @ @=x")
+            .into_iter()
+            .map(|var| (var.name, var.value))
+            .collect();
         assert_eq!(
-            split_env("A=1 stray =2 2B=x _C.D=y B_2=ok"),
+            names,
             vec![
                 ("A".to_string(), "1".to_string()),
                 ("B_2".to_string(), "ok".to_string()),
             ]
         );
         // Nor is a pair with nothing to call it written out.
-        assert_eq!(join_env(&[(String::new(), "orphan".to_string())]), "");
+        let orphan = EnvVar {
+            name: String::new(),
+            value: "orphan".into(),
+            split: false,
+        };
+        assert_eq!(join_env(&[orphan]), "");
     }
 
     /// A preset that extends nothing comes out exactly as written — the

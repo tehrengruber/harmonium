@@ -23,6 +23,14 @@ pub trait Extension: 'static {
         Vec::new()
     }
 
+    /// Names of the [`LaunchAdditions::split_vars`] this extension may provide.
+    /// Where one isn't provided — an agent without the environment, the
+    /// planner — it stands for nothing, rather than reaching the program as
+    /// literal text.
+    fn split_vars(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// What the launch of an agent's session — first start and every resume
     /// alike — gets from this extension. Never words on the command line:
     /// only variables, which do nothing unless the user's command or
@@ -54,6 +62,10 @@ pub struct LaunchAdditions {
     /// Variables for the command line's `$VAR`s and the session's process,
     /// ahead of the agent's own environment, which can override them.
     pub vars: Vec<(String, String)>,
+    /// Variables split into arguments, like an Env variable with that
+    /// toggle on: in shell quoting, spliced into the command as text before
+    /// it is split, so `$NAME` there becomes several arguments.
+    pub split_vars: Vec<(String, String)>,
     /// Prompts the session may stop at on its way up, and what to type at
     /// them. Each is answered at most once, and only for a while after the
     /// launch — see [`AUTO_ANSWER_WINDOW`].

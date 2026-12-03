@@ -346,6 +346,17 @@ impl Workspace {
         offered
     }
 
+    /// `command` with every extension split variable still in it gone: one
+    /// that wasn't provided for this launch stands for nothing.
+    fn without_unprovided_split_vars(&self, command: &str) -> String {
+        self.extensions
+            .iter()
+            .flat_map(|extension| extension.split_vars())
+            .fold(command.to_string(), |command, name| {
+                state::splice_var(&command, &name, "")
+            })
+    }
+
     fn extension_tabs(&self, agent: &AgentId, cx: &App) -> Vec<TabContribution> {
         self.extensions
             .iter()
@@ -573,6 +584,21 @@ impl Workspace {
         let own = parse_env(record.env.as_deref().unwrap_or_default(), &env);
         env.extend(own);
         env
+    }
+
+    /// Names of the agent's variables marked to split into arguments, from the
+    /// same places [`Self::agent_task_env`] takes their values from.
+    fn agent_split_vars(&self, id: &str) -> Vec<String> {
+        let Some(record) = self.state.agent(id) else {
+            return Vec::new();
+        };
+        let attached = state::resolve_env_presets(
+            &self.ordered_env_presets(&record.env_presets),
+            &self.state.settings.env_presets,
+        );
+        let mut names = state::split_vars(&attached);
+        names.extend(state::split_vars(record.env.as_deref().unwrap_or_default()));
+        names
     }
 
     /// The agent's environments in the order they are *listed* in
@@ -1688,7 +1714,11 @@ impl Workspace {
 
     fn planner_settings(&self, repo: &Path) -> planner::PlannerSettings {
         let model = self.state.settings.planner_model.clone();
-        let preset = self.planner_preset();
+        // Nothing an extension provides to agents is provided to the planner.
+        let preset = self.planner_preset().map(|mut preset| {
+            preset.command = self.without_unprovided_split_vars(&preset.command);
+            preset
+        });
         // The project's own name, not the directory's, so a renamed project
         // is called the same thing while planning as it is once the agent is
         // running — a preset that names a directory after it would otherwise
@@ -2063,7 +2093,27 @@ impl Workspace {
     ) {
         // Test/debug override: replaces the preset command entirely. Scoped
         // to agent terminals so it can't hijack shell tabs.
-        let command = std::env::var("HARMONIUM_AGENT_BIN").unwrap_or(command);
+        let mut command = std::env::var("HARMONIUM_AGENT_BIN").unwrap_or(command);
+        // Asked before anything is split or expanded, since the command may
+        // name what an extension provides.
+        let mut auto_answers = Vec::new();
+        let mut provided = Vec::new();
+        let mut split_vars = Vec::new();
+        if let Some(agent) = self.agent_infos(cx).into_iter().find(|agent| agent.id == id) {
+            for extension in &self.extensions {
+                let additions = extension.launch(&agent, cx);
+                provided.extend(additions.vars);
+                split_vars.extend(additions.split_vars.iter().map(|(name, _)| name.clone()));
+                provided.extend(additions.split_vars);
+                auto_answers.extend(additions.auto_answers);
+            }
+        }
+        split_vars.extend(self.agent_split_vars(id));
+        // In front, so the agent's own variables still win.
+        let mut task_env = task_env;
+        task_env.splice(0..0, provided);
+        command = splice_split_vars(&command, &split_vars, &task_env);
+        command = self.without_unprovided_split_vars(&command);
         let mut parts = planner::split_command(&command);
         // Leading `KEY=value` words are environment for the child, as in a
         // shell — e.g. `CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1 claude`, which
@@ -2071,20 +2121,6 @@ impl Workspace {
         // and selected. They are appended last, so an explicit assignment
         // overrides a task or preset variable of the same name — and unlike the
         // preset's env field, it reaches only this process, not the shell tabs.
-        // Asked before anything is expanded, since the command may name what
-        // an extension provides.
-        let mut auto_answers = Vec::new();
-        let mut task_env = task_env;
-        if let Some(agent) = self.agent_infos(cx).into_iter().find(|agent| agent.id == id) {
-            let mut provided = Vec::new();
-            for extension in &self.extensions {
-                let additions = extension.launch(&agent, cx);
-                provided.extend(additions.vars);
-                auto_answers.extend(additions.auto_answers);
-            }
-            // In front, so the agent's own variables still win.
-            task_env.splice(0..0, provided);
-        }
         let mut env = task_env.clone();
         while let Some((name, value)) = parts.first().and_then(|word| split_assignment(word)) {
             env.push((name, expand_vars(&value, &task_env)));
@@ -4116,6 +4152,19 @@ impl Workspace {
     }
 }
 
+/// `command` with each variable named in `names` replaced by its value as
+/// text, before the command is split, so the value becomes several
+/// arguments. The
+/// last assignment in `vars` wins, as it does for the process.
+fn splice_split_vars(command: &str, names: &[String], vars: &[(String, String)]) -> String {
+    names.iter().fold(command.to_string(), |command, name| {
+        match vars.iter().rev().find(|(key, _)| key == name) {
+            Some((_, value)) => state::splice_var(&command, name, value),
+            None => command,
+        }
+    })
+}
+
 /// Whether a saved scrollback file is worth replaying into a new shell.
 ///
 /// The file is written whole or not at all, but that only binds the writer:
@@ -4233,8 +4282,8 @@ fn replaying_scrollback(id: &str, spawn: Spawn) -> Spawn {
 fn parse_env(text: &str, vars: &[(String, String)]) -> Vec<(String, String)> {
     let mut parsed: Vec<(String, String)> = Vec::new();
     for word in planner::split_command(text) {
-        match split_assignment(&word) {
-            Some((name, value)) => {
+        match state::split_env_word(&word) {
+            Some((name, value, _)) => {
                 let mut scope = vars.to_vec();
                 scope.extend(parsed.iter().cloned());
                 parsed.push((name, expand_value(&value, &scope)));
@@ -4788,6 +4837,22 @@ mod tests {
         assert!(!torn.exists(), "rubble is cleared, not replayed next time too");
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_variable_marked_to_split_becomes_several_arguments() {
+        let vars = vec![
+            ("FLAGS".to_string(), "--a 'b c'".to_string()),
+            ("FLAGS".to_string(), "--x --y=$HOME_ISH".to_string()),
+            ("PATHY".to_string(), "/some dir".to_string()),
+        ];
+        let command = splice_split_vars("claude $FLAGS -v $PATHY:/p", &["FLAGS".into()], &vars);
+        let words: Vec<String> = planner::split_command(&command)
+            .iter()
+            .map(|word| expand_vars(word, &vars))
+            .collect();
+        // The last FLAGS wins; PATHY, not marked, stays one argument.
+        assert_eq!(words, ["claude", "--x", "--y=$HOME_ISH", "-v", "/some dir:/p"]);
     }
 
     #[test]
@@ -5502,6 +5567,41 @@ mod tests {
     /// reporting is often the last thing to happen for a while — so it can
     /// be put away. Nothing is lost: `set_status` writes every message to
     /// the log before showing it.
+    /// A preset written for an extension's split variable still has to run
+    /// where the extension doesn't provide it — an agent without its
+    /// environment, the planner — and there it must not reach the program
+    /// as a literal `$NAME`, which claude would take for the prompt.
+    #[gpui::test]
+    fn an_unprovided_split_variable_stands_for_nothing(cx: &mut gpui::TestAppContext) {
+        struct Words;
+        impl Extension for Words {
+            fn split_vars(&self) -> Vec<String> {
+                vec!["EXT_FLAGS".into()]
+            }
+        }
+        let (workspace, cx) = test_window(cx);
+        workspace.update(cx, |this, _| {
+            this.register_extension(Box::new(Words));
+            this.state.settings.presets.push(PresetRecord {
+                name: "with-flags".into(),
+                command: "claude $EXT_FLAGS ${EXT_FLAGS}".into(),
+                ..PresetRecord::default()
+            });
+            this.state.settings.planner_preset = Some("with-flags".into());
+        });
+        workspace.read_with(cx, |this, _| {
+            assert_eq!(
+                planner::split_command(&this.without_unprovided_split_vars("claude $EXT_FLAGS --continue")),
+                ["claude", "--continue"]
+            );
+            let argv = this.planner_settings(Path::new("/repo")).preset_argv;
+            assert!(
+                !argv.iter().any(|word| word.contains("EXT_FLAGS")),
+                "the planner was given {argv:?}"
+            );
+        });
+    }
+
     #[gpui::test]
     fn a_status_message_can_be_dismissed(cx: &mut gpui::TestAppContext) {
         let (workspace, cx) = test_window(cx);

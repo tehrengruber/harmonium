@@ -1528,6 +1528,9 @@ pub struct EnvEditor {
     /// Drawn in the label column beside the first row. The settings rows are
     /// a list of fields that each need naming; an agent dialog says it once.
     label: &'static str,
+    /// Shown, selectable, but not changed: an environment harmonium
+    /// provides rather than one the user wrote.
+    read_only: bool,
     subscriptions: Vec<Subscription>,
 }
 
@@ -1540,10 +1543,16 @@ impl EnvEditor {
             vars: Vec::new(),
             instance: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             label,
+            read_only: false,
             subscriptions: Vec::new(),
         };
         editor.set_value(env, window, cx);
         editor
+    }
+
+    pub fn read_only(mut self) -> Self {
+        self.read_only = true;
+        self
     }
 
     /// Replace everything in it with the variables `env` holds.
@@ -1650,7 +1659,26 @@ impl Render for EnvEditor {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let id = |name: &'static str, slot: usize| (name, self.instance * MAX_ENV_ROWS + slot);
         let mut list = div().flex().flex_col().gap_1();
+        let read_only = self.read_only;
+        let field = |input: &Entity<InputState>| {
+            if read_only {
+                ui::readonly_field(input)
+            } else {
+                ui::field(input)
+            }
+        };
         for (slot, var) in self.vars.iter().enumerate() {
+            let toggle = split_toggle(id("env-split", slot), var.split);
+            let toggle = if read_only {
+                toggle.cursor_default()
+            } else {
+                toggle.on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(var) = this.vars.get_mut(slot) {
+                        var.split = !var.split;
+                    }
+                    cx.notify();
+                }))
+            };
             list = list.child(
                 div()
                     .flex()
@@ -1665,23 +1693,19 @@ impl Render for EnvEditor {
                         div()
                             .w(relative(ENV_NAME_SHARE))
                             .flex_none()
-                            .child(ui::field(&var.name)),
+                            .child(field(&var.name)),
                     )
-                    .child(div().flex_1().min_w_0().child(ui::field(&var.value)))
-                    .child(split_toggle(id("env-split", slot), var.split).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            if let Some(var) = this.vars.get_mut(slot) {
-                                var.split = !var.split;
-                            }
-                            cx.notify();
-                        },
-                    )))
-                    .child(
-                        row_button(id("env-remove", slot), "×", true).on_click(cx.listener(
-                            move |this, _, window, cx| this.remove_row(slot, window, cx),
-                        )),
-                    ),
+                    .child(div().flex_1().min_w_0().child(field(&var.value)))
+                    .child(toggle)
+                    .when(!read_only, |row| {
+                        row.child(row_button(id("env-remove", slot), "×", true).on_click(
+                            cx.listener(move |this, _, window, cx| this.remove_row(slot, window, cx)),
+                        ))
+                    }),
             );
+        }
+        if read_only {
+            return list;
         }
         // One `+`, under the last variable rather than on every one of them:
         // a list is written top to bottom, so the end is where the next line
@@ -1756,6 +1780,8 @@ pub struct SettingsDialog {
     env_preset_inputs: Vec<EnvPresetInputs>,
     /// Sections extensions contribute, drawn after harmonium's own.
     pub extra_sections: Vec<gpui::AnyView>,
+    /// Environments harmonium provides, listed after the user's, read-only.
+    provided_environments: Vec<(SharedString, Entity<EnvEditor>)>,
     subscriptions: Vec<Subscription>,
 }
 
@@ -1848,10 +1874,30 @@ impl SettingsDialog {
             planner_preset_row,
             env_preset_inputs,
             extra_sections: Vec::new(),
+            provided_environments: Vec::new(),
             subscriptions,
         };
         this.refresh_parent_options(window, cx);
         this
+    }
+
+    /// List environments harmonium provides beside the user's, to read but
+    /// not change.
+    pub fn show_provided_environments(
+        &mut self,
+        environments: &[EnvPresetRecord],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.provided_environments = environments
+            .iter()
+            .map(|environment| {
+                let editor =
+                    cx.new(|cx| EnvEditor::new("Env", &environment.env, window, cx).read_only());
+                (SharedString::from(environment.name.clone()), editor)
+            })
+            .collect();
+        cx.notify();
     }
 
     /// One text field, wired to the same save-on-enter handling as the
@@ -2537,6 +2583,31 @@ impl Render for SettingsDialog {
                         (0..self.env_preset_inputs.len())
                             .map(|row| self.render_env_preset_row(row, cx)),
                     )
+                    .children(self.provided_environments.iter().map(|(name, env)| {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .p_2()
+                            .rounded(theme::CORNER_RADIUS)
+                            .border_1()
+                            .border_color(theme::border())
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(setting_label("Name"))
+                                    .child(div().flex_1().text_sm().child(name.clone()))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::fg_dim())
+                                            .child("provided by harmonium"),
+                                    ),
+                            )
+                            .child(env.clone())
+                    }))
                     .child(
                         ui::control("env-preset-add")
                             .px_2()
@@ -2748,6 +2819,32 @@ mod tests {
     /// variables, and what it extends — which is stored by *name* but edited
     /// as rows, so the trip out and back is where that conversion can go
     /// wrong.
+    /// An environment harmonium provides is listed with the user's, with
+    /// what it sets — but it is not theirs to change, and saving does not
+    /// make it one of theirs.
+    #[gpui::test]
+    fn a_provided_environment_is_shown_and_never_saved(cx: &mut gpui::TestAppContext) {
+        let (dialog, cx) = settings_over(cx, "");
+        let provided = EnvPresetRecord {
+            name: "provided".into(),
+            env: "A=1 B=two".into(),
+            extends: Vec::new(),
+        };
+        cx.update(|window, cx| {
+            dialog.update(cx, |dialog, cx| {
+                dialog.show_provided_environments(&[provided], window, cx)
+            })
+        });
+        cx.run_until_parked();
+        dialog.read_with(cx, |dialog, cx| {
+            let (name, editor) = &dialog.provided_environments[0];
+            assert_eq!(name.as_ref(), "provided");
+            assert_eq!(editor.read(cx).value(cx), "A=1 B=two");
+            assert!(editor.read(cx).read_only);
+            assert!(dialog.values(cx).env_presets.is_empty());
+        });
+    }
+
     #[gpui::test]
     fn environments_round_trip_through_the_settings_panel(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_component::init);

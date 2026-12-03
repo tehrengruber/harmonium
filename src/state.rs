@@ -528,9 +528,15 @@ impl PresetRecord {
         };
         let mut command = root.command.clone();
         let mut env = root.env.clone();
+        let mut env_presets = root.env_presets.clone();
         for preset in chain {
             command = splice_parent_command(&preset.command, &command);
             env.merge(&preset.env);
+            for name in &preset.env_presets {
+                if !env_presets.contains(name) {
+                    env_presets.push(name.clone());
+                }
+            }
         }
         PresetRecord {
             name: self.name.clone(),
@@ -541,6 +547,7 @@ impl PresetRecord {
             // Flattened to be run: whatever the chain was made of, the result
             // is not a fragment waiting to be extended.
             template: false,
+            env_presets,
         }
     }
 
@@ -875,6 +882,12 @@ pub struct PresetRecord {
     /// that would do the wrong thing on its own.
     #[serde(default, skip_serializing_if = "is_false")]
     pub template: bool,
+    /// Environments this preset extends, by name. Picking the preset ticks
+    /// them in the spawn dialog — where this one agent may still change
+    /// them — so they reach the agent the way any it is given do. A child
+    /// preset adds its own to its parent's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_presets: Vec<String>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -945,6 +958,7 @@ fn seeded_presets(isolation_available: bool) -> Vec<PresetRecord> {
         env: Env::default(),
         parent: None,
         template: false,
+        env_presets: Vec::new(),
     }];
     if isolation_available {
         // The wrapper and the mount, which both sandboxes want and neither
@@ -959,6 +973,7 @@ fn seeded_presets(isolation_available: bool) -> Vec<PresetRecord> {
             env: Env::default(),
             parent: None,
             template: true,
+            env_presets: Vec::new(),
         });
         // What is left of each sandbox once the shared part is inherited:
         // one flag and the separator.
@@ -969,6 +984,7 @@ fn seeded_presets(isolation_available: bool) -> Vec<PresetRecord> {
             env: Env::default(),
             parent: Some(ISOLATION_BASE_PRESET.into()),
             template: false,
+            env_presets: Vec::new(),
         });
         presets.push(PresetRecord {
             name: "claude-code isolated container".into(),
@@ -977,6 +993,7 @@ fn seeded_presets(isolation_available: bool) -> Vec<PresetRecord> {
             env: Env::default(),
             parent: Some(ISOLATION_BASE_PRESET.into()),
             template: false,
+            env_presets: Vec::new(),
         });
     }
     presets
@@ -1590,6 +1607,7 @@ mod tests {
             env: Env::default(),
             parent: None,
             template: false,
+            env_presets: Vec::new(),
         }
     }
 
@@ -1690,6 +1708,7 @@ mod tests {
             env: Env::parse(env),
             parent: parent.map(str::to_string),
             template: false,
+            env_presets: Vec::new(),
         }
     }
 
@@ -1719,6 +1738,23 @@ mod tests {
         assert!(resolved.command.contains("$HARMONIUM_TASK_GIT_ROOT"));
         // Flattened, so nothing downstream has to resolve it a second time.
         assert_eq!(resolved.parent, None);
+    }
+
+    /// The environments a preset extends are inherited too: a child's are
+    /// added to its parent's, each once.
+    #[test]
+    fn a_child_preset_adds_its_environments_to_its_parents() {
+        let presets = vec![
+            PresetRecord {
+                env_presets: vec!["cluster".into(), "gpu".into()],
+                ..extending("base", "run", "", None)
+            },
+            PresetRecord {
+                env_presets: vec!["gpu".into(), "debug".into()],
+                ..extending("child", &format!("${PARENT_COMMAND_VAR}"), "", Some("base"))
+            },
+        ];
+        assert_eq!(presets[1].resolved(&presets).env_presets, ["cluster", "gpu", "debug"]);
     }
 
     /// Environment is inherited, and the child has the last word — including

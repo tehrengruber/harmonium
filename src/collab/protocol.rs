@@ -285,6 +285,10 @@ pub struct ChannelMessage {
     /// The `msg_id` this message answers, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<String>,
+    /// The recipient's own display name — what other agents call it, which
+    /// an agent has no other way of knowing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_name: Option<String>,
 }
 
 #[cfg(test)]

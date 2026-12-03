@@ -422,7 +422,8 @@ fn a_pushed_message_becomes_a_channel_notification() {
 
     app.push(
         json!({"type": "message", "msg_id": "m-4", "from": "agent-2",
-                    "from_name": "fix-login", "text": "can you review?", "reply_to": "m-1"}),
+                    "from_name": "fix-login", "text": "can you review?", "reply_to": "m-1",
+                    "to_name": "api-refactor"}),
     );
     let notification = mcp
         .notification("notifications/claude/channel", WAIT)
@@ -431,7 +432,8 @@ fn a_pushed_message_becomes_a_channel_notification() {
         notification["params"],
         json!({
             "content": "can you review?",
-            "meta": {"from": "agent-2", "from_name": "fix-login", "msg_id": "m-4", "reply_to": "m-1"}
+            "meta": {"from": "agent-2", "from_name": "fix-login", "msg_id": "m-4", "reply_to": "m-1",
+                     "to_name": "api-refactor"}
         })
     );
 

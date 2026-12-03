@@ -39,6 +39,11 @@ jobs:
         # a scratch git repo; the lifecycle test sets its own git identity.
         run: cargo test --locked -- --nocapture
 
+      - name: Test without collaboration
+        # Collaboration reaches harmonium only through `src/extension.rs`;
+        # this is what notices when something else creeps in.
+        run: cargo test --locked --no-default-features
+
       - name: Build (release)
         run: cargo build --locked --release
 

@@ -231,9 +231,6 @@ pub fn bg() -> Hsla {
 pub fn panel_bg() -> Hsla {
     pick(0x1b1f23, 0xe9eaee)
 }
-pub fn terminal_bg() -> Hsla {
-    pick(0x282c33, 0xfafafa)
-}
 pub fn terminal_selection_bg() -> Hsla {
     pick(0x3e4f6f, 0xbfd4ef)
 }

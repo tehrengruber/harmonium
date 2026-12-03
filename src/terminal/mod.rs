@@ -1182,24 +1182,26 @@ fn keystroke_to_bytes(keystroke: &Keystroke, mode: TermMode) -> Option<Vec<u8>> 
     Some(bytes)
 }
 
-// One Dark-ish 16-color palette.
+// GNOME Terminal's palette, which is the GNOME 3.32 icon palette — the same
+// colours a shell here prints into gnome-terminal, so output that was tuned
+// against one does not change meaning in the other.
 const DARK_PALETTE: [u32; 16] = [
-    0x3f4451, // black
-    0xe05561, // red
-    0x8cc265, // green
-    0xd18f52, // yellow
-    0x4aa5f0, // blue
-    0xc162de, // magenta
-    0x42b3c2, // cyan
-    0xd7dae0, // white
-    0x4f5666, // bright black
-    0xff616e, // bright red
-    0xa5e075, // bright green
-    0xf0a45d, // bright yellow
-    0x4dc4ff, // bright blue
-    0xde73ff, // bright magenta
-    0x4cd1e0, // bright cyan
-    0xe6e6e6, // bright white
+    0x171421, // black — blend of Dark 4 and Black
+    0xc01c28, // red — Red 4
+    0x26a269, // green — Green 5
+    0xa2734c, // yellow — blend of Brown 2 and Brown 3
+    0x12488b, // blue — blend of Blue 5 and Dark 4
+    0xa347ba, // magenta — Purple 3
+    0x2aa1b3, // cyan — Blue 5 + Green 5, darkened
+    0xd0cfcc, // white — blend of Light 3 and Light 4
+    0x5e5c64, // bright black — Dark 2
+    0xf66151, // bright red — Red 1
+    0x33d17a, // bright green — Green 3
+    0xe9ad0c, // bright yellow — blend of Yellow 4 and Yellow 5
+    0x2a7bde, // bright blue — blend of Blue 3 and Blue 4
+    0xc061cb, // bright magenta — Purple 2
+    0x33c7de, // bright cyan — Blue 4 + Green 4, darkened
+    0xffffff, // bright white — Light 1
 ];
 
 // One Light-ish 16-color palette.
@@ -1237,11 +1239,23 @@ fn pick(dark: u32, light: u32) -> u32 {
 }
 
 pub fn default_fg_hex() -> u32 {
-    pick(0xabb2bf, 0x383a42)
+    pick(0x00ff00, 0x383a42)
 }
 
 pub fn default_bg_hex() -> u32 {
-    pick(0x282c33, 0xfafafa)
+    pick(0x000000, 0xfafafa)
+}
+
+/// The colour behind the grid.
+///
+/// One source of truth on purpose: the element leaves a cell unpainted when
+/// its background is already the default (there is no point drawing black on
+/// black for every cell of an empty screen), so whatever fills the pane has
+/// to be exactly this. While the fill came from the UI theme and this came
+/// from the palette, the two could disagree — and did, which is why a black
+/// background showed up as the theme's dark grey.
+pub fn default_bg() -> gpui::Hsla {
+    rgb_to_hsla(hex_to_rgb(default_bg_hex()))
 }
 
 pub fn hex_to_rgb(hex: u32) -> AnsiRgb {
@@ -1301,14 +1315,24 @@ pub fn named_color_rgb(color: NamedColor) -> AnsiRgb {
         BrightMagenta => hex_to_rgb(palette[13]),
         BrightCyan => hex_to_rgb(palette[14]),
         BrightWhite | BrightForeground => hex_to_rgb(palette[15]),
-        DimBlack => hex_to_rgb(pick(0x2a2e39, 0x8b8f98)),
-        DimRed => hex_to_rgb(pick(0x99404a, 0xdf9a92)),
-        DimGreen => hex_to_rgb(pick(0x5e8245, 0x9cc59b)),
-        DimYellow => hex_to_rgb(pick(0x8f6238, 0xd9bd7f)),
-        DimBlue => hex_to_rgb(pick(0x3371a3, 0x9cb6ef)),
-        DimMagenta | DimForeground => hex_to_rgb(pick(0x854397, 0xcf9ace)),
-        DimCyan => hex_to_rgb(pick(0x2e7a84, 0x86b9d0)),
-        DimWhite => hex_to_rgb(pick(0x92959c, 0xc9cbd0)),
+        // The dark ones are two thirds of the normal colour above: the same
+        // hue with the light turned down, which is what dim means and what
+        // keeps them in step with the palette rather than with the one they
+        // were hand-picked for. The light ones go the other way, towards the
+        // page, so they stay as they were.
+        DimBlack => hex_to_rgb(pick(0x0f0d16, 0x8b8f98)),
+        DimRed => hex_to_rgb(pick(0x80131b, 0xdf9a92)),
+        DimGreen => hex_to_rgb(pick(0x196c46, 0x9cc59b)),
+        DimYellow => hex_to_rgb(pick(0x6c4d33, 0xd9bd7f)),
+        DimBlue => hex_to_rgb(pick(0x0c305d, 0x9cb6ef)),
+        DimMagenta => hex_to_rgb(pick(0x6d2f7c, 0xcf9ace)),
+        DimCyan => hex_to_rgb(pick(0x1c6b77, 0x86b9d0)),
+        DimWhite => hex_to_rgb(pick(0x8b8a88, 0xc9cbd0)),
+        // The dim form of the default foreground. Ordinary `ESC[2m` text
+        // does not arrive here — the element dims that by alpha instead
+        // (`Flags::DIM`) — so this is what asking for the colour by name
+        // resolves to, and sharing the magenta arm made that purple.
+        DimForeground => hex_to_rgb(pick(0x00aa00, 0x7e8086)),
     }
 }
 

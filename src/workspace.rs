@@ -1473,9 +1473,9 @@ impl Workspace {
             planner_preset,
         } = values;
         self.state.settings.presets = presets;
-        // Agents hold these by name, so a renamed or deleted one has to stop
-        // being referenced rather than silently resolving to nothing on the
-        // next start.
+        // Agents and presets hold these by name, so a renamed or deleted one
+        // has to stop being referenced rather than silently resolving to
+        // nothing on the next start.
         let provided: Vec<String> = self
             .provided_environments(cx)
             .into_iter()
@@ -1490,6 +1490,9 @@ impl Workspace {
             for agent in &mut project.agents {
                 agent.env_presets.retain(|name| kept.contains(&name.as_str()));
             }
+        }
+        for preset in &mut self.state.settings.presets {
+            preset.env_presets.retain(|name| kept.contains(&name.as_str()));
         }
         self.state.settings.env_presets = env_presets;
         self.state.settings.planner_preset = planner_preset;
@@ -1568,6 +1571,7 @@ impl Workspace {
                 env: state::Env::default(),
                 parent: None,
                 template: false,
+                env_presets: Vec::new(),
             });
         let (command, env, env_presets) = overrides;
         apply_overrides(&mut preset, command, env);
@@ -1716,10 +1720,23 @@ impl Workspace {
                 .map(|preset| planner_argv(preset, &model, &name, repo))
                 .unwrap_or_default(),
             // The planner is a one-shot run of the same agent, so it gets the
-            // preset's environment too, expanded against the same variables.
+            // preset's environment too, expanded against the same variables:
+            // the environments it extends — the user's; it is no agent, so
+            // not an extension's — and its own over them.
             env: preset
                 .as_ref()
-                .map(|preset| expand_env(&preset.env, &planner_task_env(&name, repo)))
+                .map(|preset| {
+                    let own = &self.state.settings.env_presets;
+                    let names: Vec<String> = preset
+                        .env_presets
+                        .iter()
+                        .filter(|name| own.iter().any(|env| &env.name == *name))
+                        .cloned()
+                        .collect();
+                    let mut env = state::resolve_env_presets(&names, own);
+                    env.merge(&preset.env);
+                    expand_env(&env, &planner_task_env(&name, repo))
+                })
                 .unwrap_or_default(),
             model,
         }
@@ -4996,6 +5013,7 @@ mod tests {
             env: env.into(),
             parent: parent.map(str::to_string),
             template: false,
+            env_presets: Vec::new(),
         };
         let mut root = preset("root", "ROOT=grandparent MODE=sandbox", None);
         root.command = "wrapper".to_string();
@@ -5033,6 +5051,7 @@ mod tests {
             env: "A=1".into(),
             parent: None,
             template: false,
+            env_presets: Vec::new(),
         };
 
         let mut preset = base();
@@ -5166,6 +5185,7 @@ mod tests {
             env: env.into(),
             parent: parent.map(str::to_string),
             template: false,
+            env_presets: Vec::new(),
         };
         let extends = format!("${}", state::PARENT_COMMAND_VAR);
         let presets = vec![
@@ -6071,6 +6091,7 @@ mod tests {
                     env: state::Env::default(),
                     parent: None,
                     template: false,
+                    env_presets: Vec::new(),
                 })
                 .collect();
             cx.notify();
@@ -6187,6 +6208,7 @@ mod tests {
                     env: state::Env::default(),
                     parent: None,
                     template: false,
+                    env_presets: Vec::new(),
                 }];
                 cx.notify();
             });

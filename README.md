@@ -300,6 +300,12 @@ re-read on every session start, so fixing a mount here reaches every agent
 extending it. That is the point of naming one. A loop or a name nothing
 matches is logged and skipped rather than refusing to start the agent.
 
+An **agent preset can extend environments** too, ticked under its
+Environments. Picking the preset in the spawn dialog ticks them there, where
+this one task can still change them; a preset that extends another adds its own
+to its parent's. The planner gets them as well, except those harmonium
+provides — the planner is no agent.
+
 ### An agent preset's own Env
 
 An agent preset has an **Env** list, edited one variable to a line: a name, and a

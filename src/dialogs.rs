@@ -669,6 +669,7 @@ impl NewAgentDialog {
         subscriptions.push(cx.subscribe(&env, |_, _, _: &EnvSubmit, cx| {
             cx.emit(NewAgentEvent::Spawn);
         }));
+        let attached = picked.map(|preset| preset.env_presets.clone()).unwrap_or_default();
         Self {
             project_path,
             group,
@@ -679,7 +680,7 @@ impl NewAgentDialog {
             command,
             env,
             env_presets: environments,
-            attached: Vec::new(),
+            attached,
             heading: None,
             preset,
             // Always Auto, never the last choice: forcing a workspace is a
@@ -732,6 +733,7 @@ impl NewAgentDialog {
             .update(cx, |state, cx| state.set_value(preset.command, window, cx));
         self.env
             .update(cx, |editor, cx| editor.set_value(&preset.env, window, cx));
+        self.attached = preset.env_presets;
         cx.notify();
     }
 
@@ -1102,6 +1104,7 @@ impl AgentDialog {
             return;
         };
         let (command, env) = (preset.command.clone(), preset.env.clone());
+        self.attached = preset.env_presets.clone();
         self.command
             .update(cx, |state, cx| state.set_value(command, window, cx));
         self.env
@@ -1737,6 +1740,17 @@ struct PresetInputs {
     parent: Entity<ParentSelect>,
     /// Extended but never run; see [`PresetRecord::template`].
     template: bool,
+    /// Environments this preset extends; see [`PresetRecord::env_presets`].
+    environments: Vec<EnvChoice>,
+}
+
+/// An environment a preset row extends: one of the rows below, held as a
+/// row so renaming it in the same visit still points at it, or one
+/// harmonium provides, which has no row and is never renamed.
+#[derive(Clone, Debug, PartialEq)]
+enum EnvChoice {
+    Row(usize),
+    Provided(String),
 }
 
 /// One named-environment row in the settings dialog.
@@ -1846,6 +1860,22 @@ impl SettingsDialog {
             .collect();
         // Names resolved to rows once, here, where the saved list is still
         // what the rows were built from.
+        let env_row = |name: &String| {
+            settings
+                .env_presets
+                .iter()
+                .position(|candidate| &candidate.name == name)
+        };
+        for (row, preset) in settings.presets.iter().enumerate() {
+            preset_inputs[row].environments = preset
+                .env_presets
+                .iter()
+                .map(|name| match env_row(name) {
+                    Some(row) => EnvChoice::Row(row),
+                    None => EnvChoice::Provided(name.clone()),
+                })
+                .collect();
+        }
         for (row, preset) in settings.env_presets.iter().enumerate() {
             env_preset_inputs[row].extends = preset
                 .extends
@@ -1999,6 +2029,8 @@ impl SettingsDialog {
             parent_row: None,
             parent,
             template: preset.template,
+            // Resolved against the rows once those exist; see `new`.
+            environments: Vec::new(),
         }
     }
 
@@ -2080,6 +2112,16 @@ impl SettingsDialog {
                 }
             })
             .collect();
+        // Rows with no name are dropped, as agent preset rows are: a
+        // nameless environment is one nothing could ask for.
+        let env_names: Vec<Option<String>> = self
+            .env_preset_inputs
+            .iter()
+            .map(|inputs| {
+                let name = text(&inputs.name);
+                (!name.is_empty()).then_some(name)
+            })
+            .collect();
         let mut presets: Vec<PresetRecord> = Vec::new();
         let mut planner_preset = None;
         for (row, inputs) in self.preset_inputs.iter().enumerate() {
@@ -2095,6 +2137,15 @@ impl SettingsDialog {
                 resume_command: None,
                 env: inputs.env.read(cx).value(cx),
                 template: inputs.template,
+                // One whose row was left nameless is dropped with it.
+                env_presets: inputs
+                    .environments
+                    .iter()
+                    .filter_map(|choice| match choice {
+                        EnvChoice::Row(row) => env_names.get(*row).cloned().flatten(),
+                        EnvChoice::Provided(name) => Some(name.clone()),
+                    })
+                    .collect(),
                 // A parent whose row was left empty is dropped rather than
                 // kept dangling: there is no preset by that name to extend.
                 parent: inputs
@@ -2102,16 +2153,6 @@ impl SettingsDialog {
                     .and_then(|parent| saved_name.get(parent).cloned().flatten()),
             });
         }
-        // Rows with no name are dropped, as agent preset rows are: a
-        // nameless environment is one nothing could ask for.
-        let env_names: Vec<Option<String>> = self
-            .env_preset_inputs
-            .iter()
-            .map(|inputs| {
-                let name = text(&inputs.name);
-                (!name.is_empty()).then_some(name)
-            })
-            .collect();
         let env_presets: Vec<EnvPresetRecord> = self
             .env_preset_inputs
             .iter()
@@ -2348,6 +2389,16 @@ impl SettingsDialog {
                     return;
                 }
                 this.env_preset_inputs.remove(row);
+                for inputs in &mut this.preset_inputs {
+                    inputs.environments.retain(|choice| *choice != EnvChoice::Row(row));
+                    for choice in &mut inputs.environments {
+                        if let EnvChoice::Row(other) = choice {
+                            if *other > row {
+                                *other -= 1;
+                            }
+                        }
+                    }
+                }
                 for inputs in &mut this.env_preset_inputs {
                     inputs.extends.retain(|other| *other != row);
                     for other in &mut inputs.extends {
@@ -2361,6 +2412,55 @@ impl SettingsDialog {
             window,
             cx,
         );
+    }
+
+    /// The environments preset row `row` extends, as chips that toggle:
+    /// every named environment row, then those harmonium provides. Nothing
+    /// when there are none to offer.
+    fn render_preset_environments(&self, row: usize, cx: &Context<Self>) -> Option<gpui::AnyElement> {
+        let mut offered: Vec<(EnvChoice, String)> = self
+            .env_preset_inputs
+            .iter()
+            .enumerate()
+            .map(|(other, inputs)| {
+                (EnvChoice::Row(other), inputs.name.read(cx).value().trim().to_string())
+            })
+            .filter(|(_, name)| !name.is_empty())
+            .collect();
+        offered.extend(
+            self.provided_environments
+                .iter()
+                .map(|(name, _)| (EnvChoice::Provided(name.to_string()), name.to_string())),
+        );
+        if offered.is_empty() {
+            return None;
+        }
+        let mut chips = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(setting_label("Environments"));
+        for (index, (choice, name)) in offered.into_iter().enumerate() {
+            let on = self.preset_inputs[row].environments.contains(&choice);
+            chips = chips.child(
+                chip(("preset-environment", row * MAX_ENV_ROWS + index), on)
+                    .max_w_full()
+                    .truncate()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let held = &mut this.preset_inputs[row].environments;
+                        match held.iter().position(|other| *other == choice) {
+                            Some(at) => {
+                                held.remove(at);
+                            }
+                            None => held.push(choice.clone()),
+                        }
+                        cx.notify();
+                    }))
+                    .child(ellipsize(&name, CHIP_LABEL_CHARS)),
+            );
+        }
+        Some(chips.into_any_element())
     }
 
     /// Picks which preset row `row` extends, and whether it is a template.
@@ -2501,6 +2601,7 @@ impl Render for SettingsDialog {
                             .child(div().flex_1().min_w_0().child(ui::field(&inputs.command))),
                     )
                     .child(inputs.env.clone())
+                    .children(self.render_preset_environments(index, cx))
                     .child(self.render_preset_parent_row(index, cx)),
             );
         }
@@ -2650,6 +2751,7 @@ mod tests {
                 env: env.into(),
                 parent: None,
                 template: false,
+                env_presets: Vec::new(),
             }],
             ..SettingsRecord::default()
         };
@@ -2705,6 +2807,7 @@ mod tests {
             env: env.into(),
             parent: parent.map(str::to_string),
             template: parent.is_none(),
+            env_presets: Vec::new(),
         };
         let presets = vec![
             preset("cscs base", "slurm-run $CSCS_HOST", "SALLOC_ACCOUNT=csstaff", None),
@@ -2861,6 +2964,13 @@ mod tests {
                     extends: vec!["cluster".into()],
                 },
             ],
+            // A preset extending one of them, and one harmonium provides.
+            presets: vec![PresetRecord {
+                name: "p".into(),
+                command: "claude".into(),
+                env_presets: vec!["cluster".into(), "provided".into()],
+                ..PresetRecord::default()
+            }],
             ..SettingsRecord::default()
         };
         let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
@@ -2878,6 +2988,7 @@ mod tests {
         assert_eq!(values.env_presets[1].name, "gpu");
         assert_eq!(values.env_presets[1].env, "GPUS=4");
         assert_eq!(values.env_presets[1].extends, vec!["cluster".to_string()]);
+        assert_eq!(values.presets[0].env_presets, ["cluster", "provided"]);
 
         // Renaming the parent in this visit follows through, because what a
         // row extends is a row and not the name it had when it opened.
@@ -2890,6 +3001,7 @@ mod tests {
         });
         let values = dialog.read_with(cx, |dialog, cx| dialog.values(cx));
         assert_eq!(values.env_presets[1].extends, vec!["cluster-2".to_string()]);
+        assert_eq!(values.presets[0].env_presets, ["cluster-2", "provided"]);
 
         // Extending a second one is a toggle, and both are kept.
         dialog.update(cx, |dialog, cx| dialog.toggle_env_extends(0, 1, cx));
@@ -2911,11 +3023,15 @@ mod tests {
             env: env.into(),
             parent: None,
             template: false,
+            env_presets: Vec::new(),
         };
         let settings = SettingsRecord {
             presets: vec![
                 preset("plain", "claude", "A=1"),
-                preset("sandboxed", "claude-isol --", "B=2"),
+                PresetRecord {
+                    env_presets: vec!["cluster".into()],
+                    ..preset("sandboxed", "claude-isol --", "B=2")
+                },
             ],
             env_presets: vec![EnvPresetRecord {
                 name: "cluster".into(),
@@ -2943,11 +3059,15 @@ mod tests {
         assert_eq!(env, "A=1");
         assert!(attached.is_empty());
 
-        // Picking another refills both.
+        // Picking another refills both, and ticks the environments it
+        // extends.
         cx.update(|window, cx| dialog.update(cx, |dialog, cx| dialog.pick_preset(1, window, cx)));
-        let (command, env, _) = dialog.read_with(cx, |dialog, cx| dialog.overrides(cx));
+        let (command, env, attached) = dialog.read_with(cx, |dialog, cx| dialog.overrides(cx));
         assert_eq!(command, "claude-isol --");
         assert_eq!(env, "B=2");
+        assert_eq!(attached, vec!["cluster".to_string()]);
+        cx.update(|window, cx| dialog.update(cx, |dialog, cx| dialog.pick_preset(0, window, cx)));
+        cx.update(|window, cx| dialog.update(cx, |dialog, cx| dialog.pick_preset(1, window, cx)));
 
         // Edited afterwards, the edit is what comes out.
         cx.update(|window, cx| {
@@ -2963,11 +3083,11 @@ mod tests {
         assert_eq!(command, "claude-isol -v /x:/x --");
         assert_eq!(env, "B=3 C=4");
 
-        // And a named environment can be ticked before the task is spawned,
-        // rather than only after it has started.
-        dialog.update(cx, |dialog, _| dialog.attached.push("cluster".into()));
+        // And the environments are this task's to change, before it is
+        // spawned rather than only after it has started.
+        dialog.update(cx, |dialog, _| dialog.attached.clear());
         let (_, _, attached) = dialog.read_with(cx, |dialog, cx| dialog.overrides(cx));
-        assert_eq!(attached, vec!["cluster".to_string()]);
+        assert!(attached.is_empty());
     }
 
     /// A view with nothing in it but somewhere to put the answer, so the

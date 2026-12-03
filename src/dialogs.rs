@@ -201,12 +201,21 @@ pub const DIALOG_WIDTH_FRACTION: f32 = 0.9;
 /// the per-dialog widths, so it tracks the font-size setting.
 const MIN_DIALOG_CONTENT_WIDTH: f32 = 32.;
 
+/// What the shell takes off a dialog's *width*: the same 24px padding as
+/// above and below (`Edges::all`), plus its 1px border, and no slack. The
+/// height can afford to guess a little low; this cannot. A floor even two
+/// pixels over the content area is a scrollbar that never goes away, sitting
+/// across the last row at every window size.
+const DIALOG_SHELL_H_CHROME: Pixels = px(50.);
+
 /// The floor for one dialog, whose own width is `rems` — [`full_width`] for a
-/// dialog sized from the window. Capped by that width, because a floor wider
-/// than the dialog was ever meant to be would scroll it at every window size
-/// instead of only the cramped ones.
+/// dialog sized from the window. Capped by what that dialog actually has room
+/// for, because a floor wider than the dialog was ever meant to be would
+/// scroll it at every window size instead of only the cramped ones.
 fn min_content_width(rems: f32, cx: &App) -> Pixels {
-    px(f32::from(theme::rem_size(cx)) * rems.min(MIN_DIALOG_CONTENT_WIDTH))
+    let rem = f32::from(theme::rem_size(cx));
+    let own = rem * rems - f32::from(DIALOG_SHELL_H_CHROME);
+    px(own.min(rem * MIN_DIALOG_CONTENT_WIDTH))
 }
 
 /// What the shell adds around a dialog's own frame: 24px of padding above and

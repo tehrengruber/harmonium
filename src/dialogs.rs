@@ -566,6 +566,8 @@ pub struct NewAgentDialog {
     /// Named environments on offer, and which of them this task takes.
     env_presets: Vec<EnvPresetRecord>,
     attached: Vec<String>,
+    /// Replaces the title, for a form opened on someone else's behalf.
+    heading: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -647,6 +649,7 @@ impl NewAgentDialog {
             env,
             env_presets: settings.env_presets.clone(),
             attached: Vec::new(),
+            heading: None,
             preset,
             // Always Auto, never the last choice: forcing a workspace is a
             // decision about *one* task, and inheriting it silently would put
@@ -655,6 +658,28 @@ impl NewAgentDialog {
             error: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// Open on a task already described and a command already chosen,
+    /// rather than on a preset: no chip is picked, and picking one replaces
+    /// the command as usual.
+    pub fn prefill(
+        &mut self,
+        request: &crate::extension::SpawnRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.preset = None;
+        self.workspace_mode = request.workspace;
+        self.attached = request.env_presets.clone();
+        self.heading = request.heading.clone();
+        self.input
+            .update(cx, |state, cx| state.set_value(request.task.clone(), window, cx));
+        self.command
+            .update(cx, |state, cx| state.set_value(request.command.clone(), window, cx));
+        self.env
+            .update(cx, |editor, cx| editor.set_value(&request.env, window, cx));
+        cx.notify();
     }
 
     /// Choose a preset, and fill the command and environment from it.
@@ -818,7 +843,11 @@ impl Render for NewAgentDialog {
             .child(
                 div()
                     .text_color(theme::fg())
-                    .child("New agent — describe the task"),
+                    .child(SharedString::from(
+                        self.heading
+                            .clone()
+                            .unwrap_or_else(|| "New agent — describe the task".into()),
+                    )),
             )
             .child(panel);
 
@@ -1686,6 +1715,8 @@ pub struct SettingsDialog {
     /// One row per named environment: its name, its variables, and which
     /// other rows it is built on.
     env_preset_inputs: Vec<EnvPresetInputs>,
+    /// Sections extensions contribute, drawn after harmonium's own.
+    pub extra_sections: Vec<gpui::AnyView>,
     subscriptions: Vec<Subscription>,
 }
 
@@ -1777,6 +1808,7 @@ impl SettingsDialog {
             preset_inputs,
             planner_preset_row,
             env_preset_inputs,
+            extra_sections: Vec::new(),
             subscriptions,
         };
         this.refresh_parent_options(window, cx);
@@ -2475,7 +2507,8 @@ impl Render for SettingsDialog {
                                 this.add_env_preset_row(window, cx);
                             }))
                             .child("+ Add environment"),
-                    ),
+                    )
+                    .children(self.extra_sections.iter().cloned()),
             )
             .child(dialog_buttons(
                 "Save",

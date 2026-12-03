@@ -23,6 +23,10 @@ use crate::dialogs::{
     SettingsValues,
 };
 use crate::dialogs;
+use crate::extension::{
+    self, AgentInfo, Extension, ProjectInfo, RowDecoration, SettingsSection, SpawnDone,
+    SpawnOutcome, SpawnRequest, TabContribution,
+};
 use crate::log;
 use crate::planner;
 use crate::state::{
@@ -44,6 +48,10 @@ use crate::ui;
 const LOG_MAX_ROWS: usize = 2000;
 
 const HISTORY_AUTOSAVE: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Marks a tab id as one an extension contributed, so it can never collide
+/// with a shell tab's.
+const EXTENSION_TAB_PREFIX: &str = "ext:";
 
 const MIN_SIDEBAR_WIDTH: f32 = 180.;
 const MAX_SIDEBAR_WIDTH: f32 = 600.;
@@ -226,6 +234,11 @@ pub struct Workspace {
     log_task: Option<Task<()>>,
     /// Timer writing live terminal scrollback out; see [`HISTORY_AUTOSAVE`].
     history_task: Option<Task<()>>,
+    /// See [`crate::extension`].
+    extensions: Vec<Box<dyn Extension>>,
+    /// Prompts an extension asked to have answered, per freshly launched
+    /// agent terminal, with when it was launched.
+    auto_answers: HashMap<String, (std::time::Instant, Vec<extension::AutoAnswer>)>,
     focus_handle: FocusHandle,
 }
 
@@ -289,6 +302,8 @@ impl Workspace {
             log_text,
             log_task: None,
             history_task: None,
+            extensions: Vec::new(),
+            auto_answers: HashMap::new(),
             focus_handle: cx.focus_handle(),
         };
         if workspace.state.settings.log_panel_open {
@@ -302,6 +317,162 @@ impl Workspace {
         })
         .detach();
         workspace
+    }
+
+    pub fn register_extension(&mut self, extension: Box<dyn Extension>) {
+        self.extensions.push(extension);
+    }
+
+    fn emit_agent_event(&self, event: extension::AgentEvent, cx: &mut App) {
+        for extension in &self.extensions {
+            extension.agent_event(&event, cx);
+        }
+    }
+
+    fn extension_tabs(&self, agent: &AgentId, cx: &App) -> Vec<TabContribution> {
+        self.extensions
+            .iter()
+            .flat_map(|extension| extension.agent_tabs(agent, cx))
+            .collect()
+    }
+
+    pub(crate) fn extension_row(&self, agent: &AgentId, cx: &App) -> RowDecoration {
+        let mut row = RowDecoration::default();
+        for extension in &self.extensions {
+            let more = extension.agent_row(agent, cx);
+            row.subtitle = row.subtitle.or(more.subtitle);
+            row.attention |= more.attention;
+        }
+        row
+    }
+
+    fn session_running(&self, id: &str, cx: &App) -> bool {
+        self.terminals
+            .get(id)
+            .is_some_and(|view| !view.read(cx).terminal.read(cx).exited)
+    }
+
+    pub(crate) fn agent_infos(&self, cx: &App) -> Vec<AgentInfo> {
+        self.state
+            .projects
+            .iter()
+            .flat_map(|project| {
+                project.agents.iter().map(move |agent| AgentInfo {
+                    id: agent.id.clone(),
+                    name: agent.name.clone(),
+                    project: project.name.clone(),
+                    project_path: project.path.clone(),
+                    workdir: agent.workdir.clone(),
+                    branch: agent.branch.clone(),
+                    command: agent.start_command(),
+                    env: agent.env.clone().unwrap_or_default(),
+                    env_presets: agent.env_presets.clone(),
+                    running: self.session_running(&agent.id, cx),
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn project_infos(&self) -> Vec<ProjectInfo> {
+        self.state
+            .projects
+            .iter()
+            .map(|project| ProjectInfo {
+                name: project.name.clone(),
+                path: project.path.clone(),
+                default_branch: planner::default_branch(&project.path),
+                agent_count: project.agents.len(),
+            })
+            .collect()
+    }
+
+    /// Bring an agent's session up if it isn't: restored if it was never
+    /// started in this run, resumed if it has exited.
+    pub(crate) fn ensure_running(&mut self, id: &AgentId, cx: &mut Context<Self>) {
+        if self.state.agent(id).is_none() || self.session_running(id, cx) {
+            return;
+        }
+        if self.restored.contains(id) {
+            self.resume_agent(id.clone(), false, cx);
+        } else {
+            self.restore_agent(id, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn spawn_form(
+        &mut self,
+        request: SpawnRequest,
+        done: SpawnDone,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyView {
+        let dialog = cx.new(|cx| {
+            let mut dialog = NewAgentDialog::new(
+                request.project_path.clone(),
+                None,
+                &self.state.settings,
+                window,
+                cx,
+            );
+            dialog.prefill(&request, window, cx);
+            dialog
+        });
+        // Shared by both ways out: a spawn that fails to plan leaves the form
+        // up for another try, so the answer is only taken once it is final.
+        let done = std::rc::Rc::new(std::cell::RefCell::new(Some(done)));
+        cx.subscribe_in(&dialog, window, move |this, dialog, event, window, cx| {
+            let done = done.clone();
+            match event {
+                NewAgentEvent::Spawn => this.spawn_agent(
+                    dialog,
+                    Some(Box::new(move |outcome, cx| {
+                        if let Some(done) = done.borrow_mut().take() {
+                            done(outcome, cx);
+                        }
+                    })),
+                    window,
+                    cx,
+                ),
+                NewAgentEvent::Cancel => {
+                    if let Some(done) = done.borrow_mut().take() {
+                        done(SpawnOutcome::Cancelled, cx);
+                    }
+                }
+            }
+        })
+        .detach();
+        dialog.into()
+    }
+
+    /// Type the answer to any prompt an extension is waiting for on this
+    /// terminal, once it shows.
+    fn answer_prompts(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(terminal) = self.terminals.get(id).map(|view| view.read(cx).terminal.clone())
+        else {
+            return;
+        };
+        let Some((launched, answers)) = self.auto_answers.get_mut(id) else {
+            return;
+        };
+        if launched.elapsed() <= extension::AUTO_ANSWER_WINDOW {
+            let screen = terminal.read(cx).screen_text();
+            answers.retain(|answer| {
+                if !screen.contains(&answer.screen_contains) {
+                    return true;
+                }
+                log::info(format!(
+                    "terminal {id}: answering the prompt showing “{}”",
+                    answer.screen_contains
+                ));
+                terminal.read(cx).write(answer.input.clone().into_bytes());
+                false
+            });
+            if !answers.is_empty() {
+                return;
+            }
+        }
+        self.auto_answers.remove(id);
     }
 
     /// Write scrollback history for every live terminal and persist state.
@@ -994,6 +1165,38 @@ impl Workspace {
             )
     }
 
+    /// An agent's name, with what extensions add to it on the same line, so
+    /// the row keeps its height.
+    fn agent_label(name: String, decoration: RowDecoration) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(theme::fg())
+                    .text_sm()
+                    .whitespace_nowrap()
+                    .child(SharedString::from(name)),
+            )
+            .children(decoration.subtitle.map(|subtitle| {
+                div()
+                    .min_w_0()
+                    .text_color(theme::fg_dim())
+                    .text_xs()
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .child(SharedString::from(format!("↳ {subtitle}")))
+            }))
+            .when(decoration.attention, |label| {
+                label.child(div().flex_none().text_color(theme::accent()).text_xs().child("●"))
+            })
+    }
+
     /// Record (or clear) the row under the pointer. A row's leave arrives
     /// after the next row's enter, so a leave only clears the state when it
     /// still names the row that set it.
@@ -1135,7 +1338,7 @@ impl Workspace {
         // Detached rather than stored: the subscription lives no longer than
         // the dialog entity, which the dialog layer drops on close.
         cx.subscribe_in(&dialog, window, |this, dialog, event, window, cx| match event {
-            NewAgentEvent::Spawn => this.spawn_agent(dialog, window, cx),
+            NewAgentEvent::Spawn => this.spawn_agent(dialog, None, window, cx),
             NewAgentEvent::Cancel => this.close_dialog(window, cx),
         })
         .detach();
@@ -1158,9 +1361,26 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<SettingsDialog> {
-        let dialog = cx.new(|cx| SettingsDialog::new(&self.state.settings, window, cx));
-        cx.subscribe_in(&dialog, window, |this, dialog, event, window, cx| match event {
+        let sections: Vec<SettingsSection> = self
+            .extensions
+            .iter()
+            .filter_map(|extension| extension.settings_section(window, cx))
+            .collect();
+        let (views, saves): (Vec<_>, Vec<_>) = sections
+            .into_iter()
+            .map(|section| (section.view, section.save))
+            .unzip();
+        let saves = std::cell::RefCell::new(saves);
+        let dialog = cx.new(|cx| {
+            let mut dialog = SettingsDialog::new(&self.state.settings, window, cx);
+            dialog.extra_sections = views;
+            dialog
+        });
+        cx.subscribe_in(&dialog, window, move |this, dialog, event, window, cx| match event {
             SettingsEvent::Save => {
+                for save in saves.borrow_mut().drain(..) {
+                    save(cx);
+                }
                 let values = dialog.read(cx).values(cx);
                 this.save_settings(values, window, cx);
             }
@@ -1266,9 +1486,13 @@ impl Workspace {
         }
     }
 
+    /// Plan and spawn what the form describes. `done` is for a form that
+    /// isn't the modal dialog: it hears of the spawn instead of the dialog
+    /// being closed.
     fn spawn_agent(
         &mut self,
         dialog: &Entity<NewAgentDialog>,
+        done: Option<SpawnDone>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1387,10 +1611,15 @@ impl Workspace {
                 };
                 match outcome {
                     Ok(workspace) => {
-                        window.close_dialog(cx);
-                        this.finish_spawn(
+                        if done.is_none() {
+                            window.close_dialog(cx);
+                        }
+                        let spawned = this.finish_spawn(
                             repo, group, task, workspace, preset, env_presets, window, cx,
                         );
+                        if let (Some(done), Some((agent, name))) = (done, spawned) {
+                            done(SpawnOutcome::Spawned { agent, name }, cx);
+                        }
                     }
                     Err(message) => {
                         // Keep the dialog open so the task text isn't lost;
@@ -1479,7 +1708,7 @@ impl Workspace {
         env_presets: Vec<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<(AgentId, String)> {
         let id = uuid::Uuid::new_v4().to_string();
         let command = preset.command.clone();
         let record = AgentRecord {
@@ -1503,7 +1732,7 @@ impl Workspace {
             .find(|p| p.path == project_path)
         else {
             self.set_status("Project disappeared while planning".into(), true, cx);
-            return;
+            return None;
         };
         log::info(format!(
             "agent {}: created on {} in {}",
@@ -1522,6 +1751,9 @@ impl Workspace {
             project.normalize_agent_order();
         }
         self.persist(cx);
+        // Before the session starts, so an extension knows the agent by the
+        // time it hears from it.
+        self.emit_agent_event(extension::AgentEvent::Created(id.clone()), cx);
 
         let task_env = self.agent_task_env(&id);
         self.start_agent_terminal(&id, command, vec![task], workspace.workdir, task_env, cx);
@@ -1529,7 +1761,8 @@ impl Workspace {
         self.restored.insert(id.clone());
         self.active_tabs.insert(id.clone(), id.clone());
         self.status = None;
-        self.select_agent(id, window, cx);
+        self.select_agent(id.clone(), window, cx);
+        Some((id, workspace.agent_name))
     }
 
     /// The `+` in the tab bar, and its ctrl-shift-t binding: append a
@@ -1822,6 +2055,14 @@ impl Workspace {
             self.set_status(format!("Empty agent command: `{command}`"), true, cx);
             return;
         }
+        let mut auto_answers = Vec::new();
+        if let Some(agent) = self.agent_infos(cx).into_iter().find(|agent| agent.id == id) {
+            for extension in &self.extensions {
+                let additions = extension.launch(&agent, cx);
+                add_launch_words(&mut parts, additions.wrapper_args, additions.agent_args);
+                auto_answers.extend(additions.auto_answers);
+            }
+        }
         let program = parts.remove(0);
         parts.extend(extra_args);
         let spawn = replaying_scrollback(
@@ -1833,6 +2074,15 @@ impl Workspace {
             },
         );
         self.start_terminal(id, spawn, workdir, false, cx);
+        if self.terminals.contains_key(id) {
+            if auto_answers.is_empty() {
+                self.auto_answers.remove(id);
+            } else {
+                self.auto_answers
+                    .insert(id.to_string(), (std::time::Instant::now(), auto_answers));
+            }
+            self.emit_agent_event(extension::AgentEvent::SessionStarted(id.to_string()), cx);
+        }
     }
 
     /// Spawn `program args...` — already resolved, never re-split — and wire
@@ -1871,8 +2121,17 @@ impl Workspace {
                         // Plain output already redraws the terminal view
                         // itself; only title/exit change what the workspace
                         // chrome renders.
+                        if matches!(event, TerminalEvent::Output) {
+                            this.answer_prompts(&terminal_id, cx);
+                        }
                         if matches!(event, TerminalEvent::Exited) {
                             log::info(format!("terminal {terminal_id}: process exited"));
+                            if this.state.agent(&terminal_id).is_some() {
+                                this.emit_agent_event(
+                                    extension::AgentEvent::SessionExited(terminal_id.clone()),
+                                    cx,
+                                );
+                            }
                         }
                         if !matches!(event, TerminalEvent::Output) {
                             cx.notify();
@@ -2111,8 +2370,10 @@ impl Workspace {
         for project in &mut self.state.projects {
             project.agents.retain(|a| a.id != id);
         }
+        self.auto_answers.remove(&id);
         self.inline_edit = None;
         self.persist(cx);
+        self.emit_agent_event(extension::AgentEvent::Removed(id), cx);
         cx.notify();
     }
 
@@ -2168,9 +2429,14 @@ impl Workspace {
     ) {
         self.active_tabs.insert(agent_id.clone(), tab_id);
         self.inline_edit = None;
-        if let Some(view) = self.active_terminal(&agent_id) {
-            let handle = view.focus_handle(cx);
-            window.focus(&handle);
+        match self.active_terminal(&agent_id) {
+            Some(view) => {
+                let handle = view.focus_handle(cx);
+                window.focus(&handle);
+            }
+            // A contributed tab: typing must not go on into the terminal
+            // that is no longer on screen.
+            None => window.focus(&self.focus_handle),
         }
         cx.notify();
     }
@@ -2870,7 +3136,10 @@ impl Workspace {
                             // Name only: the branch used to be shown on a
                             // second line, which doubled the row height for
                             // information the agent name already implies.
-                            .child(Self::row_label(agent.name.clone(), theme::fg()))
+                            .child(Self::agent_label(
+                                agent.name.clone(),
+                                self.extension_row(&agent.id, cx),
+                            ))
                             .when(is_hovered, |row| {
                                 row.child(Self::row_action(
                                     ("edit-agent", project_index * 1000 + agent_index),
@@ -3572,6 +3841,23 @@ impl Workspace {
             ));
         }
 
+        for contribution in self.extension_tabs(&agent.id, cx) {
+            let tab_id = format!("{EXTENSION_TAB_PREFIX}{}", contribution.id);
+            let owner_id = agent.id.clone();
+            let select_id = tab_id.clone();
+            row = row.child(tab(
+                &tab_id,
+                contribution.title.to_string(),
+                active_id == tab_id,
+                false,
+                agent.id.clone(),
+                Box::new(move |this, _: &ClickEvent, window, cx| {
+                    this.select_tab(owner_id.clone(), select_id.clone(), window, cx);
+                }),
+                cx,
+            ));
+        }
+
         // Add new terminal tab.
         let add_agent_id = agent.id.clone();
         row = row.child(
@@ -3671,7 +3957,21 @@ impl Workspace {
                     .get(&id)
                     .cloned()
                     .unwrap_or_else(|| id.clone());
-                if let Some(outgoing) = self.outgoing_terminals.get(&active_tab_id) {
+                let contributed = active_tab_id
+                    .strip_prefix(EXTENSION_TAB_PREFIX)
+                    .map(|tab| {
+                        self.extension_tabs(&id, cx)
+                            .into_iter()
+                            .find(|contribution| contribution.id.as_ref() == tab)
+                            .map(|contribution| contribution.view)
+                    });
+                if let Some(contributed) = contributed {
+                    // A tab that has since gone away shows the session.
+                    let view = contributed.or_else(|| {
+                        self.terminals.get(&id).map(|view| view.clone().into())
+                    });
+                    pane = pane.child(div().flex_1().min_h_0().overflow_hidden().children(view));
+                } else if let Some(outgoing) = self.outgoing_terminals.get(&active_tab_id) {
                     // A resume is in progress: show the superseded terminal's
                     // last screen. The live terminal is still laid out (so it
                     // gets a size) but invisible until its first output
@@ -3778,6 +4078,18 @@ impl Workspace {
     ) {
         dialogs::present(view, width, window, cx);
     }
+}
+
+/// An extension's words added to a command line: the wrapper's in front of
+/// its `--` separator (or after everything, when there is none), the agent's
+/// at the end.
+fn add_launch_words(parts: &mut Vec<String>, wrapper: Vec<String>, agent: Vec<String>) {
+    let at = parts
+        .iter()
+        .position(|word| word == "--")
+        .unwrap_or(parts.len());
+    parts.splice(at..at, wrapper);
+    parts.extend(agent);
 }
 
 /// Whether a saved scrollback file is worth replaying into a new shell.
@@ -4452,6 +4764,17 @@ mod tests {
         assert!(!torn.exists(), "rubble is cleared, not replayed next time too");
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn launch_words_go_either_side_of_the_separator() {
+        let words = |text: &str| text.split(' ').map(str::to_string).collect::<Vec<_>>();
+        let mut sandboxed = words("claude-isol --local -- --continue");
+        add_launch_words(&mut sandboxed, words("-v a:a"), words("--x y"));
+        assert_eq!(sandboxed, words("claude-isol --local -v a:a -- --continue --x y"));
+        let mut plain = words("claude --continue");
+        add_launch_words(&mut plain, Vec::new(), words("--x y"));
+        assert_eq!(plain, words("claude --continue --x y"));
     }
 
     #[test]

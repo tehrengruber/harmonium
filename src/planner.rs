@@ -651,22 +651,44 @@ pub fn resolve_workspace(repo: &Path, plan: &TaskPlan, task: &str) -> Result<Wor
                     // Planner said "new" but it already exists; just use it.
                     git(repo, &["worktree", "add", &dir_str, &branch])?;
                 } else {
-                    // Refused rather than silently started behind: a worktree
-                    // cut from a stale base is an agent working on code that
-                    // was replaced, and it finds out at review time. Updating
-                    // the base is not done here — it may be checked out, and
-                    // it may carry commits of its own.
-                    if let Some(behind) = commits_behind_origin(repo, &base) {
-                        if behind > 0 {
-                            bail!(
-                                "`{base}` is {behind} commit{} behind `origin/{base}`. \
-                                 Update it first — a worktree cut from it now would \
-                                 start without those commits.",
-                                if behind == 1 { "" } else { "s" }
-                            );
+                    // What to fork from has to be a ref this repository
+                    // actually has, and the name on its own is not that. It
+                    // reaches here either from the planner, which can ask for
+                    // a branch that is not there, or from `default_branch`,
+                    // which reads `origin/HEAD` — so a clone whose origin
+                    // says `master` while nothing local does would hand
+                    // `master` to git and get `invalid reference: master`
+                    // back, naming a branch the planner never chose.
+                    let start = if branch_exists_locally(repo, &base) {
+                        // Refused rather than silently started behind: a
+                        // worktree cut from a stale base is an agent working
+                        // on code that was replaced, and it finds out at
+                        // review time. Updating the base is not done here —
+                        // it may be checked out, and it may carry commits of
+                        // its own.
+                        if let Some(behind) = commits_behind_origin(repo, &base) {
+                            if behind > 0 {
+                                bail!(
+                                    "`{base}` is {behind} commit{} behind `origin/{base}`. \
+                                     Update it first — a worktree cut from it now would \
+                                     start without those commits.",
+                                    if behind == 1 { "" } else { "s" }
+                                );
+                            }
                         }
-                    }
-                    git(repo, &["worktree", "add", "-b", &branch, &dir_str, &base])?;
+                        base.clone()
+                    } else if let Some(remote_ref) = remote_ref_for_branch(repo, &base) {
+                        // Only on a remote: fork from there, the way checking
+                        // out an existing branch does. Nothing to be behind,
+                        // because this *is* what it would be measured against.
+                        remote_ref
+                    } else {
+                        bail!(
+                            "base branch `{base}` is not in this repository, \
+                             locally or on any remote"
+                        );
+                    };
+                    git(repo, &["worktree", "add", "-b", &branch, &dir_str, &start])?;
                 }
             }
             Ok(Workspace {
@@ -791,6 +813,112 @@ mod tests {
     /// without those commits, and the agent finds out at review time. It is
     /// refused instead — and "no remote to compare with" is not the same
     /// answer as "up to date".
+    /// `invalid reference: master`, which is what git says when the base is
+    /// handed over as a bare name it cannot resolve. Two ways in: the planner
+    /// names a branch that is not there, or `default_branch` reads
+    /// `origin/HEAD` and returns a name no *local* branch has — the usual
+    /// shape being a clone whose origin still says `master`.
+    #[test]
+    fn a_base_branch_is_resolved_before_git_sees_it() {
+        let base_dir = std::env::temp_dir().join(format!(
+            "harmonium-base-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|since| since.as_nanos())
+                .unwrap_or_default()
+        ));
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let (origin, repo) = (base_dir.join("origin.git"), base_dir.join("repo"));
+        std::fs::create_dir_all(&base_dir).unwrap();
+
+        let git_in = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let seed = base_dir.join("seed");
+        std::fs::create_dir_all(&seed).unwrap();
+        git_in(&seed, &["init", "-b", "main"]);
+        git_in(&seed, &["config", "user.email", "t@t"]);
+        git_in(&seed, &["config", "user.name", "t"]);
+        std::fs::write(seed.join("a"), "a").unwrap();
+        git_in(&seed, &["add", "."]);
+        git_in(&seed, &["commit", "-m", "first"]);
+        // A `master` that only ever exists on the remote.
+        git_in(&seed, &["branch", "master"]);
+        let out = Command::new("git")
+            .args(["clone", "--bare", "--quiet"])
+            .arg(&seed)
+            .arg(&origin)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let out = Command::new("git")
+            .args(["clone", "--quiet"])
+            .arg(&origin)
+            .arg(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+        // The clone checked out `main` only: `master` is a remote ref here.
+        assert!(!branch_exists_locally(&repo, "master"));
+        assert_eq!(
+            remote_ref_for_branch(&repo, "master").as_deref(),
+            Some("origin/master")
+        );
+
+        let plan = TaskPlan {
+            mode: "new_branch".into(),
+            branch: Some("harmonium/off-master".into()),
+            base_branch: Some("master".into()),
+            agent_name: Some("off master".into()),
+        };
+        resolve_workspace(&repo, &plan, "off master")
+            .expect("a base that only the remote has is still a base");
+        assert!(branch_exists_locally(&repo, "harmonium/off-master"));
+        let at = |rev: &str| {
+            String::from_utf8(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&repo)
+                    .args(["rev-parse", rev])
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            at("harmonium/off-master"),
+            at("origin/master"),
+            "the worktree has to start where the remote base is"
+        );
+
+        // A base that is nowhere says so, instead of leaving git to report a
+        // branch name the user never typed.
+        let nowhere = TaskPlan {
+            mode: "new_branch".into(),
+            branch: Some("harmonium/nowhere".into()),
+            base_branch: Some("no-such-branch".into()),
+            agent_name: Some("nowhere".into()),
+        };
+        let error = resolve_workspace(&repo, &nowhere, "nowhere")
+            .expect_err("a base that does not exist cannot be forked from")
+            .to_string();
+        assert!(
+            error.contains("no-such-branch") && error.contains("not in this repository"),
+            "the message has to name the base it could not find: {error}"
+        );
+        assert!(!branch_exists_locally(&repo, "harmonium/nowhere"));
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
     #[test]
     fn a_base_branch_behind_origin_refuses_the_worktree() {
         // Unique per run as well as per process: the directory is created

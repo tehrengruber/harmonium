@@ -128,11 +128,26 @@ fn install_binary(to: &Path) -> anyhow::Result<()> {
 /// command: the user's command names the variables it provides.
 const ENVIRONMENT: &str = "collaboration";
 
-/// What a command line needs to say for its session to take part, given the
-/// two variables [`ENVIRONMENT`] provides. Shown in the settings.
-pub const AGENT_FLAGS: &str = "--mcp-config=$HARMONIUM_MCP_CONFIG \
---dangerously-load-development-channels=server:harmonium --allowedTools=mcp__harmonium";
+/// Every claude flag a session needs to take part, as one variable that
+/// stands for all of them.
+const FLAGS_VAR: &str = "HARMONIUM_COLLAB_CLAUDE_FLAGS";
+
+/// What a command line needs to say for its session to take part. Shown in
+/// the settings.
+pub const AGENT_FLAGS: &str = "$HARMONIUM_COLLAB_CLAUDE_FLAGS";
 pub const SANDBOX_MOUNT: &str = "-v $HARMONIUM_CONTROL_DIR:$HARMONIUM_CONTROL_DIR";
+
+/// The flags behind [`FLAGS_VAR`]. Each in `--flag=value` form: claude's
+/// options take any number of values, and spaced out, the task after them
+/// would be read as one more.
+fn claude_flags(config: &Path) -> String {
+    let config = config.to_string_lossy().into_owned();
+    let config = shlex::try_quote(&config).map_or_else(|_| config.clone(), |quoted| quoted.into_owned());
+    format!(
+        "--mcp-config={config} --dangerously-load-development-channels=server:{SERVER_NAME} \
+         --allowedTools=mcp__{SERVER_NAME}"
+    )
+}
 
 fn takes_part(agent: &AgentInfo) -> bool {
     agent.env_presets.iter().any(|name| name == ENVIRONMENT)
@@ -172,6 +187,7 @@ fn launch_additions(config: &Path, paths: &Paths) -> LaunchAdditions {
             ("HARMONIUM_CONTROL_DIR".into(), path(&paths.control)),
             ("HARMONIUM_MCP_CONFIG".into(), path(config)),
         ],
+        split_vars: vec![(FLAGS_VAR.into(), claude_flags(config))],
         auto_answers: vec![AutoAnswer {
             screen_contains: CHANNEL_PROMPT.into(),
             input: "\r".into(),
@@ -188,6 +204,10 @@ struct CollabExtension {
 impl Extension for CollabExtension {
     fn environments(&self) -> Vec<String> {
         vec![ENVIRONMENT.into()]
+    }
+
+    fn split_vars(&self) -> Vec<String> {
+        vec![FLAGS_VAR.into()]
     }
 
     fn launch(&self, agent: &AgentInfo, cx: &App) -> LaunchAdditions {
@@ -1115,10 +1135,21 @@ mod tests {
         let additions = launch_additions(&config, &paths);
         let names: Vec<&str> = additions.vars.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(names, ["HARMONIUM_CONTROL_DIR", "HARMONIUM_MCP_CONFIG"]);
-        // What the settings tell the user to write must name exactly these.
-        for (name, _) in &additions.vars {
-            assert!(AGENT_FLAGS.contains(name.as_str()) || SANDBOX_MOUNT.contains(name.as_str()));
-        }
+        assert!(SANDBOX_MOUNT.contains("$HARMONIUM_CONTROL_DIR"));
+        let (name, flags) = &additions.split_vars[0];
+        assert_eq!(AGENT_FLAGS, format!("${name}"));
+        let spliced = state::splice_var(&format!("claude {AGENT_FLAGS} --continue"), name, flags);
+        let words = crate::planner::split_command(&spliced);
+        assert_eq!(
+            words,
+            [
+                "claude".to_string(),
+                format!("--mcp-config={}", config.display()),
+                "--dangerously-load-development-channels=server:harmonium".into(),
+                "--allowedTools=mcp__harmonium".into(),
+                "--continue".into(),
+            ]
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

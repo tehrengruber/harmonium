@@ -170,7 +170,7 @@ impl Render for SettingsSection {
                 div()
                     .text_color(theme::fg_dim())
                     .text_xs()
-                    .child("Agents with the collaboration environment can message each other and ask for new agents. The environment only provides $HARMONIUM_MCP_CONFIG and $HARMONIUM_CONTROL_DIR; the command has to use them — the claude flags below, and for claude-isol the mount in front of its --. The first message from one agent to another asks you, and asks again once the allowance is this many hours old (0: every time)."),
+                    .child("Agents with the collaboration environment can message each other and ask for new agents. The environment adds nothing to a command by itself: the command has to name what it provides — $HARMONIUM_COLLAB_CLAUDE_FLAGS among claude's arguments, which stands for all of the flags (--mcp-config=$HARMONIUM_MCP_CONFIG, the development channel, the tools allowed), and for claude-isol the mount in front of its --. The first message from one agent to another asks you, and asks again once the allowance is this many hours old (0: every time)."),
             )
             .child(row("Ask again after (hours)", &self.ask_again_hours))
             .child(readonly_row("Claude flags", &self.agent_flags))

@@ -16,16 +16,12 @@ pub struct Settings {
     /// How long allowing one agent to message another lasts. 0 asks every
     /// time.
     pub ask_again_hours: u64,
-    /// Programs whose sessions get the channel. Anything else is left alone:
-    /// it would not understand the flags.
-    pub programs: Vec<String>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             ask_again_hours: 24,
-            programs: vec!["claude".into(), "claude-isol".into()],
         }
     }
 }

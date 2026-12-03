@@ -17,9 +17,17 @@ use crate::state::{AgentId, WorkspaceMode};
 use crate::workspace::Workspace;
 
 pub trait Extension: 'static {
-    /// Extra words for the launch of an agent's session — first start and
-    /// every resume alike. Harmonium places them; the command itself is never
-    /// handed over to be edited.
+    /// Environments this extension offers next to the user's own. An agent
+    /// takes part in what one stands for only by having it ticked.
+    fn environments(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// What the launch of an agent's session — first start and every resume
+    /// alike — gets from this extension. Never words on the command line:
+    /// only variables, which do nothing unless the user's command or
+    /// environment names them, so everything a session runs with is written
+    /// where the user can see it.
     fn launch(&self, _agent: &AgentInfo, _cx: &App) -> LaunchAdditions {
         LaunchAdditions::default()
     }
@@ -41,15 +49,11 @@ pub trait Extension: 'static {
     }
 }
 
-/// Added to an agent's command line, around what the command already says.
 #[derive(Default, Clone, Debug, PartialEq)]
 pub struct LaunchAdditions {
-    /// For the command's wrapper: placed before its `--` separator, or after
-    /// the command's own words when it has none.
-    pub wrapper_args: Vec<String>,
-    /// For the agent itself: after everything the command says, before the
-    /// task text.
-    pub agent_args: Vec<String>,
+    /// Variables for the command line's `$VAR`s and the session's process,
+    /// ahead of the agent's own environment, which can override them.
+    pub vars: Vec<(String, String)>,
     /// Prompts the session may stop at on its way up, and what to type at
     /// them. Each is answered at most once, and only for a while after the
     /// launch — see [`AUTO_ANSWER_WINDOW`].

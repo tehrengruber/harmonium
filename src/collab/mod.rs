@@ -90,6 +90,8 @@ struct Paths {
     binary: PathBuf,
     store: PathBuf,
     messages: PathBuf,
+    /// Each agent's MCP config.
+    configs: PathBuf,
 }
 
 impl Paths {
@@ -99,10 +101,15 @@ impl Paths {
         Self {
             socket: control.join("sock"),
             binary: control.join("harmonium-mcp"),
+            configs: control.join("agents"),
             control,
             store: own.join("state.json"),
             messages: own.join("messages"),
         }
+    }
+
+    fn config(&self, agent: &str) -> PathBuf {
+        self.configs.join(format!("{agent}.json"))
     }
 }
 
@@ -117,21 +124,26 @@ fn install_binary(to: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Whether harmonium adds the channel to sessions started with `command`.
-fn runs_one_of(command: &str, programs: &[String]) -> bool {
-    program(command).is_some_and(|program| programs.iter().any(|name| *name == program))
+/// The environment an agent takes part with. Ticking it does nothing to the
+/// command: the user's command names the variables it provides.
+const ENVIRONMENT: &str = "collaboration";
+
+/// What a command line needs to say for its session to take part, given the
+/// two variables [`ENVIRONMENT`] provides. Shown in the settings.
+pub const AGENT_FLAGS: &str = "--mcp-config=$HARMONIUM_MCP_CONFIG \
+--dangerously-load-development-channels=server:harmonium --allowedTools=mcp__harmonium";
+pub const SANDBOX_MOUNT: &str = "-v $HARMONIUM_CONTROL_DIR:$HARMONIUM_CONTROL_DIR";
+
+fn takes_part(agent: &AgentInfo) -> bool {
+    agent.env_presets.iter().any(|name| name == ENVIRONMENT)
 }
 
-/// The program `command` runs, past any leading `KEY=value` words.
-fn program(command: &str) -> Option<String> {
-    let words = shlex::split(command)?;
-    let word = words
-        .into_iter()
-        .find(|word| state::split_assignment(word).is_none())?;
-    Some(word.rsplit('/').next().unwrap_or(&word).to_string())
-}
-
-fn launch_additions(agent: &AgentInfo, token: &str, paths: &Paths) -> LaunchAdditions {
+/// Write the agent's MCP config, token and all, where `$HARMONIUM_MCP_CONFIG`
+/// will point: in the control directory, which a sandbox mounts anyway, and
+/// readable by the user alone — the token is the agent's identity.
+fn write_config(agent: &AgentInfo, token: &str, paths: &Paths) -> std::io::Result<PathBuf> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
     let path = |path: &Path| path.to_string_lossy().into_owned();
     let config = serde_json::json!({
         "mcpServers": {
@@ -141,24 +153,24 @@ fn launch_additions(agent: &AgentInfo, token: &str, paths: &Paths) -> LaunchAddi
             }
         }
     });
-    let control = path(&paths.control);
-    let wrapper_args = if program(&agent.command).as_deref() == Some("claude-isol") {
-        vec!["-v".to_string(), format!("{control}:{control}")]
-    } else {
-        Vec::new()
-    };
+    std::fs::create_dir_all(&paths.configs)?;
+    let file = paths.config(&agent.id);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&file)?
+        .write_all(config.to_string().as_bytes())?;
+    Ok(file)
+}
+
+fn launch_additions(config: &Path, paths: &Paths) -> LaunchAdditions {
+    let path = |path: &Path| path.to_string_lossy().into_owned();
     LaunchAdditions {
-        wrapper_args,
-        agent_args: vec![
-            "--mcp-config".into(),
-            config.to_string(),
-            "--dangerously-load-development-channels".into(),
-            format!("server:{SERVER_NAME}"),
-            "--allowedTools".into(),
-            format!("mcp__{SERVER_NAME}"),
-            // These flags take any number of values, and would take the task
-            // after them for one more.
-            "--".into(),
+        vars: vec![
+            ("HARMONIUM_CONTROL_DIR".into(), path(&paths.control)),
+            ("HARMONIUM_MCP_CONFIG".into(), path(config)),
         ],
         auto_answers: vec![AutoAnswer {
             screen_contains: CHANNEL_PROMPT.into(),
@@ -174,17 +186,30 @@ struct CollabExtension {
 }
 
 impl Extension for CollabExtension {
+    fn environments(&self) -> Vec<String> {
+        vec![ENVIRONMENT.into()]
+    }
+
     fn launch(&self, agent: &AgentInfo, cx: &App) -> LaunchAdditions {
-        let collab = self.collab.read(cx);
-        if !runs_one_of(&agent.command, &collab.store.settings.programs) {
+        if !takes_part(agent) {
             return LaunchAdditions::default();
         }
+        let paths = &self.collab.read(cx).paths;
         // New with every launch: whatever was running before is gone.
         let token = uuid::Uuid::new_v4().to_string();
-        self.tokens
-            .borrow_mut()
-            .insert(agent.id.clone(), token.clone());
-        launch_additions(agent, &token, &collab.paths)
+        match write_config(agent, &token, paths) {
+            Ok(config) => {
+                self.tokens.borrow_mut().insert(agent.id.clone(), token);
+                launch_additions(&config, paths)
+            }
+            Err(error) => {
+                log::error(format!(
+                    "collaboration: cannot write the config for {}: {error}",
+                    agent.name
+                ));
+                LaunchAdditions::default()
+            }
+        }
     }
 
     fn agent_event(&self, event: &extension::AgentEvent, cx: &mut App) {
@@ -494,10 +519,13 @@ impl Collab {
                 if recipient.id == caller.id {
                     return self.answer::<()>(reply, Err("that is this agent".into()));
                 }
-                if !runs_one_of(&recipient.command, &self.store.settings.programs) {
+                if !takes_part(&recipient) {
                     return self.answer::<()>(
                         reply,
-                        Err(format!("{} cannot receive messages", recipient.name)),
+                        Err(format!(
+                            "{} cannot receive messages: it does not have the {ENVIRONMENT} environment",
+                            recipient.name
+                        )),
                     );
                 }
                 let message = ChannelMessage {
@@ -753,6 +781,7 @@ impl Collab {
             self.answer::<()>(undelivered.reply, Err("the agent was removed".into()));
         }
         self.tokens.borrow_mut().remove(agent);
+        let _ = std::fs::remove_file(self.paths.config(agent));
         self.views.remove(agent);
         self.log.remove(agent);
         self.store.forget(agent);
@@ -799,7 +828,7 @@ mod tests {
             resume_command: None,
             env: None,
             terminals: Vec::new(),
-            env_presets: Vec::new(),
+            env_presets: vec![ENVIRONMENT.into()],
             group: None,
         }
     }
@@ -1037,16 +1066,11 @@ mod tests {
     }
 
     #[test]
-    fn the_program_is_found_past_assignments_and_paths() {
-        assert_eq!(program("claude").as_deref(), Some("claude"));
-        assert_eq!(
-            program("FOO=1 'BAR=a b' /usr/bin/claude-isol --local --").as_deref(),
-            Some("claude-isol")
-        );
-        assert_eq!(program(""), None);
-        let programs = Store::default().settings.programs;
-        assert!(runs_one_of("claude --model haiku", &programs));
-        assert!(!runs_one_of("codex", &programs));
+    fn only_agents_with_the_environment_take_part() {
+        let mut agent = agent("1", "a", "claude");
+        assert!(!takes_part(&agent));
+        agent.env_presets = vec!["gpu".into(), ENVIRONMENT.into()];
+        assert!(takes_part(&agent));
     }
 
     fn agent(id: &str, name: &str, command: &str) -> AgentInfo {
@@ -1074,19 +1098,27 @@ mod tests {
     }
 
     #[test]
-    fn the_mount_is_only_added_for_the_sandbox() {
-        let paths = Paths::new(Path::new("/d"));
-        let plain = launch_additions(&agent("1", "a", "claude"), "t", &paths);
-        assert!(plain.wrapper_args.is_empty());
-        let sandboxed = launch_additions(&agent("1", "a", "claude-isol --local --"), "t", &paths);
-        assert_eq!(sandboxed.wrapper_args, ["-v", "/d/control:/d/control"]);
-        let config: serde_json::Value =
-            serde_json::from_str(&plain.agent_args[1]).unwrap();
+    fn a_launch_gets_variables_and_a_private_config() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = state::data_dir().join(format!("collab-cfg-{}", uuid::Uuid::new_v4().simple()));
+        let paths = Paths::new(&dir);
+        let config = write_config(&agent("1", "a", "claude"), "t", &paths).unwrap();
+        let mode = std::fs::metadata(&config).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "others can read the token");
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        let socket = paths.socket.to_string_lossy().into_owned();
         assert_eq!(
-            config["mcpServers"]["harmonium"]["args"],
-            serde_json::json!(["--agent", "1", "--token", "t", "--socket", "/d/control/sock"])
+            written["mcpServers"]["harmonium"]["args"],
+            serde_json::json!(["--agent", "1", "--token", "t", "--socket", socket])
         );
-        assert_eq!(plain.agent_args[3], "server:harmonium");
-        assert_eq!(plain.agent_args.last().unwrap(), "--", "the task would be read as a flag value");
+        let additions = launch_additions(&config, &paths);
+        let names: Vec<&str> = additions.vars.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["HARMONIUM_CONTROL_DIR", "HARMONIUM_MCP_CONFIG"]);
+        // What the settings tell the user to write must name exactly these.
+        for (name, _) in &additions.vars {
+            assert!(AGENT_FLAGS.contains(name.as_str()) || SANDBOX_MOUNT.contains(name.as_str()));
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

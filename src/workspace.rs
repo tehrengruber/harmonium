@@ -329,6 +329,23 @@ impl Workspace {
         }
     }
 
+    /// The user's environments followed by those extensions offer, as the
+    /// dialogs list them to tick. An extension's has no variables of its own
+    /// here: what it stands for is worked out at launch.
+    fn offered_environments(&self) -> Vec<state::EnvPresetRecord> {
+        let mut offered = self.state.settings.env_presets.clone();
+        for name in self.extensions.iter().flat_map(|extension| extension.environments()) {
+            if !offered.iter().any(|preset| preset.name == name) {
+                offered.push(state::EnvPresetRecord {
+                    name,
+                    env: String::new(),
+                    extends: Vec::new(),
+                });
+            }
+        }
+        offered
+    }
+
     fn extension_tabs(&self, agent: &AgentId, cx: &App) -> Vec<TabContribution> {
         self.extensions
             .iter()
@@ -407,11 +424,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyView {
+        let environments = self.offered_environments();
         let dialog = cx.new(|cx| {
             let mut dialog = NewAgentDialog::new(
                 request.project_path.clone(),
                 None,
                 &self.state.settings,
+                environments,
                 window,
                 cx,
             );
@@ -1333,8 +1352,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let dialog = cx
-            .new(|cx| NewAgentDialog::new(project_path, group, &self.state.settings, window, cx));
+        let environments = self.offered_environments();
+        let dialog = cx.new(|cx| {
+            NewAgentDialog::new(project_path, group, &self.state.settings, environments, window, cx)
+        });
         // Detached rather than stored: the subscription lives no longer than
         // the dialog entity, which the dialog layer drops on close.
         cx.subscribe_in(&dialog, window, |this, dialog, event, window, cx| match event {
@@ -1450,7 +1471,16 @@ impl Workspace {
         // Agents hold these by name, so a renamed or deleted one has to stop
         // being referenced rather than silently resolving to nothing on the
         // next start.
-        let kept: Vec<&str> = env_presets.iter().map(|p| p.name.as_str()).collect();
+        let offered: Vec<String> = self
+            .extensions
+            .iter()
+            .flat_map(|extension| extension.environments())
+            .collect();
+        let kept: Vec<&str> = env_presets
+            .iter()
+            .map(|p| p.name.as_str())
+            .chain(offered.iter().map(String::as_str))
+            .collect();
         for project in &mut self.state.projects {
             for agent in &mut project.agents {
                 agent.env_presets.retain(|name| kept.contains(&name.as_str()));
@@ -2041,6 +2071,20 @@ impl Workspace {
         // and selected. They are appended last, so an explicit assignment
         // overrides a task or preset variable of the same name — and unlike the
         // preset's env field, it reaches only this process, not the shell tabs.
+        // Asked before anything is expanded, since the command may name what
+        // an extension provides.
+        let mut auto_answers = Vec::new();
+        let mut task_env = task_env;
+        if let Some(agent) = self.agent_infos(cx).into_iter().find(|agent| agent.id == id) {
+            let mut provided = Vec::new();
+            for extension in &self.extensions {
+                let additions = extension.launch(&agent, cx);
+                provided.extend(additions.vars);
+                auto_answers.extend(additions.auto_answers);
+            }
+            // In front, so the agent's own variables still win.
+            task_env.splice(0..0, provided);
+        }
         let mut env = task_env.clone();
         while let Some((name, value)) = parts.first().and_then(|word| split_assignment(word)) {
             env.push((name, expand_vars(&value, &task_env)));
@@ -2054,14 +2098,6 @@ impl Workspace {
         if parts.is_empty() {
             self.set_status(format!("Empty agent command: `{command}`"), true, cx);
             return;
-        }
-        let mut auto_answers = Vec::new();
-        if let Some(agent) = self.agent_infos(cx).into_iter().find(|agent| agent.id == id) {
-            for extension in &self.extensions {
-                let additions = extension.launch(&agent, cx);
-                add_launch_words(&mut parts, additions.wrapper_args, additions.agent_args);
-                auto_answers.extend(additions.auto_answers);
-            }
         }
         let program = parts.remove(0);
         parts.extend(extra_args);
@@ -2463,7 +2499,7 @@ impl Workspace {
         // Cloned because the dialog outlives this borrow of state, and a
         // preset edited later must not change what this dialog offers.
         let presets = self.state.settings.presets.clone();
-        let env_presets = self.state.settings.env_presets.clone();
+        let env_presets = self.offered_environments();
         let dialog = cx.new(|cx| AgentDialog::new(&presets, &env_presets, window, cx));
         dialog.update(cx, |dialog, cx| {
             dialog.set_values(&name, &command, &env, &attached, window, cx)
@@ -4080,18 +4116,6 @@ impl Workspace {
     }
 }
 
-/// An extension's words added to a command line: the wrapper's in front of
-/// its `--` separator (or after everything, when there is none), the agent's
-/// at the end.
-fn add_launch_words(parts: &mut Vec<String>, wrapper: Vec<String>, agent: Vec<String>) {
-    let at = parts
-        .iter()
-        .position(|word| word == "--")
-        .unwrap_or(parts.len());
-    parts.splice(at..at, wrapper);
-    parts.extend(agent);
-}
-
 /// Whether a saved scrollback file is worth replaying into a new shell.
 ///
 /// The file is written whole or not at all, but that only binds the writer:
@@ -4764,17 +4788,6 @@ mod tests {
         assert!(!torn.exists(), "rubble is cleared, not replayed next time too");
 
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn launch_words_go_either_side_of_the_separator() {
-        let words = |text: &str| text.split(' ').map(str::to_string).collect::<Vec<_>>();
-        let mut sandboxed = words("claude-isol --local -- --continue");
-        add_launch_words(&mut sandboxed, words("-v a:a"), words("--x y"));
-        assert_eq!(sandboxed, words("claude-isol --local -v a:a -- --continue --x y"));
-        let mut plain = words("claude --continue");
-        add_launch_words(&mut plain, Vec::new(), words("--x y"));
-        assert_eq!(plain, words("claude --continue --x y"));
     }
 
     #[test]

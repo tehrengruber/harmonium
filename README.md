@@ -113,12 +113,33 @@ state file from before the rule above still has two agents sharing a worktree.
 
 ## Agents working together
 
-Agents can message each other and ask for new agents. Harmonium starts each
-`claude` / `claude-isol` session with `harmonium-mcp` as a Claude Code
-[channel](https://code.claude.com/docs/en/channels-reference), which gives the
+Agents can message each other and ask for new agents, through `harmonium-mcp`
+run as a Claude Code
+[channel](https://code.claude.com/docs/en/channels-reference): it gives the
 agent four tools — `list_agents`, `list_projects`, `send_message`,
 `spawn_agent` — and puts messages from other agents in front of it, waking it
 if it is idle.
+
+It is opt-in, and nothing about it is added to a command behind your back. An
+agent takes part when it has the **collaboration** environment ticked (offered
+next to your own under Extends). That environment provides two variables and
+nothing else, so the preset's command has to use them:
+
+```
+claude --mcp-config=$HARMONIUM_MCP_CONFIG --dangerously-load-development-channels=server:harmonium --allowedTools=mcp__harmonium
+```
+
+and a `claude-isol` preset also mounts the directory the socket and the server
+live in, in front of its `--`:
+
+```
+claude-isol … -v $HARMONIUM_CONTROL_DIR:$HARMONIUM_CONTROL_DIR -- --mcp-config=$HARMONIUM_MCP_CONFIG …
+```
+
+Write the flags with `=`: these options take any number of values, and in the
+`--flag value` form the task after them would be read as one more.
+`$HARMONIUM_MCP_CONFIG` is a file written at each launch, readable only by you,
+holding the agent's token. Settings → Collaboration shows these lines to copy.
 
 - **Nothing happens without you.** The first message from one agent to another
   waits in the sender's **Messages** tab until you allow it; allowing covers
@@ -128,9 +149,12 @@ if it is idle.
   agent's row says something is waiting.
 - **A message to a stopped agent starts it**, as selecting it would, and is
   delivered once it is up.
+- A message can only go to an agent with the environment; a spawned agent
+  starts with the asking agent's command and environments.
 - An agent another one asked for shows `↳ <parent>` after its name.
 - Channels are a research preview: Claude asks whether to load the development
-  channel on every start, and harmonium answers it. Agents on Bedrock, Vertex
+  channel on every start, and for an agent with the environment harmonium
+  answers it. Agents on Bedrock, Vertex
   or a Team/Enterprise plan without channels enabled can't receive messages.
 - Built without the `collab` feature (`--no-default-features`), none of this is
   there.

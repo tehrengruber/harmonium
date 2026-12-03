@@ -4751,7 +4751,14 @@ impl Render for WindowRoot {
         div()
             .relative()
             .size_full()
-            .child(self.workspace.clone())
+            // Cached: the dialog layer drawn over it redraws on every frame
+            // a dialog scrolls or a cursor blinks in it, and rebuilding the
+            // whole sidebar and terminal under it each time is what made
+            // dialogs crawl. The workspace still redraws when it notifies.
+            .child(
+                gpui::AnyView::from(self.workspace.clone())
+                    .cached(gpui::StyleRefinement::default().size_full()),
+            )
             .children(gpui_component::Root::render_dialog_layer(window, cx).map(|layer| {
                 // Tagged so a test can assert the layer is actually placed
                 // here. `debug_selector` compiles away outside tests, and the

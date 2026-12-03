@@ -6,8 +6,7 @@
 //! second record anywhere that could fall out of sync with what is on screen.
 //! The workspace hands a view to the layer, subscribes to the events it emits
 //! (spawn / save / search / cancel), and does the work that touches app state
-//! in those handlers; the dialog never reaches back into the workspace, so
-//! drawing the layer (see `WindowRoot`) re-runs nothing of the workspace's.
+//! in those handlers; the dialog never reaches back into the workspace.
 
 use std::path::PathBuf;
 
@@ -545,9 +544,6 @@ pub fn present<V: 'static>(
             .close_button(false)
             .child(view.clone())
     });
-    // The layer is drawn above the workspace (see `WindowRoot`), so whoever
-    // opened this has to wake up for it to appear.
-    cx.notify();
 }
 
 /// Put a yes/no in front of something that cannot be undone, and call

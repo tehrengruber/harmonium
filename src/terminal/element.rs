@@ -144,7 +144,7 @@ impl Element for TerminalElement {
             terminal.sync_selection();
         });
 
-        let default_bg = rgb_to_hsla(super::hex_to_rgb(super::default_bg_hex()));
+        let default_bg = super::default_bg();
         let num_rows = new_size.rows();
 
         // Collect per-row text + style runs and background quads while the
@@ -345,7 +345,7 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        window.paint_quad(fill(bounds, theme::terminal_bg()));
+        window.paint_quad(fill(bounds, super::default_bg()));
 
         for (quad_bounds, color) in &prepaint.bg_quads {
             window.paint_quad(fill(*quad_bounds, *color));

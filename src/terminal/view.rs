@@ -9,7 +9,6 @@ use gpui::{
 
 use super::element::TerminalElement;
 use super::Terminal;
-use crate::theme;
 
 /// Key context of a focused terminal. It sits deeper in the dispatch tree than
 /// the window root, so bindings scoped to it outrank the ones the component
@@ -99,7 +98,7 @@ impl Render for TerminalView {
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus_handle)
             .size_full()
-            .bg(theme::terminal_bg())
+            .bg(super::default_bg())
             .p_2()
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(

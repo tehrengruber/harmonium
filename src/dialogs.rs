@@ -117,6 +117,34 @@ fn row_button(id: impl Into<ElementId>, glyph: &'static str, danger: bool) -> St
         .child(glyph)
 }
 
+/// The switch beside an Env variable between its value being one argument
+/// where the command names it, and being split into several. Lit when it
+/// splits; explained on hover, since an icon alone can't say this.
+fn split_toggle(id: impl Into<ElementId>, split: bool) -> Stateful<Div> {
+    let color = if split { theme::accent() } else { theme::fg_dim() };
+    div()
+        .id(id)
+        .flex_none()
+        .px_1()
+        .py_1()
+        .rounded(theme::CORNER_RADIUS)
+        .cursor_pointer()
+        .hover(|s| s.bg(theme::selected_bg()))
+        .tooltip(move |window, cx| {
+            gpui_component::tooltip::Tooltip::new(if split {
+                "Split into arguments: where the command says $NAME, the value \
+                 becomes several arguments, split at spaces as a shell would. \
+                 Click to pass it as one argument instead."
+            } else {
+                "One argument: where the command says $NAME, the whole value \
+                 is a single argument, spaces and all. Click to split it into \
+                 several arguments instead, e.g. for a set of flags."
+            })
+            .build(window, cx)
+        })
+        .child(gpui::svg().path("icons/split.svg").size_3().text_color(color))
+}
+
 /// One text field, built the same way wherever a dialog needs one: a
 /// placeholder, what it starts out holding, and `rows` to make it a box that
 /// wraps and grows with what is typed instead of a slot that scrolls
@@ -1479,6 +1507,8 @@ type ParentSelect = SelectState<SearchableVec<ParentOption>>;
 struct EnvInputs {
     name: Entity<InputState>,
     value: Entity<InputState>,
+    /// See [`state::EnvVar::split`].
+    split: bool,
 }
 
 /// Raised when enter is pressed in one of the editor's single-line fields.
@@ -1523,8 +1553,8 @@ impl EnvEditor {
     pub fn set_value(&mut self, env: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.vars.clear();
         self.subscriptions.clear();
-        for (name, value) in state::split_env(env) {
-            let var = self.make_var(&name, &value, window, cx);
+        for var in state::split_env(env) {
+            let var = self.make_var(&var.name, &var.value, var.split, window, cx);
             self.vars.push(var);
         }
         cx.notify();
@@ -1537,7 +1567,11 @@ impl EnvEditor {
             &self
                 .vars
                 .iter()
-                .map(|var| (text(&var.name), text(&var.value)))
+                .map(|var| state::EnvVar {
+                    name: text(&var.name),
+                    value: text(&var.value),
+                    split: var.split,
+                })
                 .collect::<Vec<_>>(),
         )
     }
@@ -1549,6 +1583,7 @@ impl EnvEditor {
         &mut self,
         name: &str,
         value: &str,
+        split: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> EnvInputs {
@@ -1565,13 +1600,14 @@ impl EnvEditor {
                 window,
                 cx,
             ),
+            split,
         }
     }
 
     /// Add an empty variable at the end, and put the cursor in it — the
     /// point of pressing this is to type a name.
     fn add_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let var = self.make_var("", "", window, cx);
+        let var = self.make_var("", "", false, window, cx);
         window.focus(&var.name.focus_handle(cx));
         self.vars.push(var);
         cx.notify();
@@ -1640,6 +1676,14 @@ impl Render for EnvEditor {
                             .child(ui::field(&var.name)),
                     )
                     .child(div().flex_1().min_w_0().child(ui::field(&var.value)))
+                    .child(split_toggle(id("env-split", slot), var.split).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            if let Some(var) = this.vars.get_mut(slot) {
+                                var.split = !var.split;
+                            }
+                            cx.notify();
+                        },
+                    )))
                     .child(
                         row_button(id("env-remove", slot), "×", true).on_click(cx.listener(
                             move |this, _, window, cx| this.remove_row(slot, window, cx),

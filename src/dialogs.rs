@@ -574,10 +574,13 @@ pub struct NewAgentDialog {
 impl EventEmitter<NewAgentEvent> for NewAgentDialog {}
 
 impl NewAgentDialog {
+    /// `environments` are those offered to tick, which may be more than the
+    /// settings' own.
     pub fn new(
         project_path: PathBuf,
         group: Option<String>,
         settings: &SettingsRecord,
+        environments: Vec<EnvPresetRecord>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -647,7 +650,7 @@ impl NewAgentDialog {
             selectable_presets,
             command,
             env,
-            env_presets: settings.env_presets.clone(),
+            env_presets: environments,
             attached: Vec::new(),
             heading: None,
             preset,
@@ -2793,7 +2796,8 @@ mod tests {
         let keep = holder.clone();
         let (_root, cx) = cx.add_window_view(move |window, cx| {
             let dialog = cx.new(|cx| {
-                NewAgentDialog::new(PathBuf::from("/repo"), None, &settings, window, cx)
+                let environments = settings.env_presets.clone();
+                NewAgentDialog::new(PathBuf::from("/repo"), None, &settings, environments, window, cx)
             });
             *keep.borrow_mut() = Some(dialog.clone());
             gpui_component::Root::new(gpui::AnyView::from(dialog), window, cx)

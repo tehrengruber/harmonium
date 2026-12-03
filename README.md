@@ -310,10 +310,10 @@ CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN   1
 CLAUDE_CONFIG_DIR                      $HARMONIUM_TASK_WORKDIR/.claude
 ```
 
-In `state.json` it is still one string of shell-style `KEY=value` words, so a
-hand-edited file keeps working; a value is quoted there only when it would
-otherwise come back as several words. Whitespace around a value is dropped —
-the stored form could never carry it unquoted anyway.
+In `state.json` it is an object from name to value, in order:
+`{"CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN": {"value": "1"}}`. A file from before
+that holds one string of `KEY=value` words instead, which still reads.
+Whitespace around a value is dropped.
 
 Those variables reach **every** process harmonium starts for an agent spawned
 from that preset — the agent session, each resume, and the agent's shell tabs.
@@ -321,16 +321,17 @@ Values may reference the task variables below (and harmonium's own
 environment), and an entry may reference one assigned earlier in the same
 field. Like the commands, the field is snapshotted onto the agent at spawn
 time, so editing a preset later doesn't change the environment of agents
-already spawned from it. Words that aren't `KEY=value` are ignored and logged.
+already spawned from it. Where a preset extends another, or an agent extends
+environments, a variable of a name already set replaces it, and `$NAME` in its
+value stands for what it replaces: `PATH=$PATH:/x` adds to the inherited one.
 
 Where a command says `$NAME`, a variable's value is **one argument**, spaces
 and all — a path with a space in it stays one path. The small icon beside each
 variable switches that one to **split into arguments**: its value is put into
 the command before it is split, so `FLAGS=--verbose --model haiku` behind
 `claude $FLAGS` passes three arguments, quoted the way a shell would read them.
-In `state.json` such a variable is stored with an `@` in front, as
-`'@FLAGS=--verbose --model haiku'`. This applies to the agent's command line
-only; its processes are given the value like any other variable.
+It is stored as `"split": true` beside the value. This applies to the agent's
+command line only; its processes are given the value like any other variable.
 
 A preset *command* may also start with `KEY=value` words, as in a shell:
 

@@ -23,7 +23,8 @@ pub trait Extension: 'static {
         Vec::new()
     }
 
-    /// Names of the [`LaunchAdditions::split_vars`] this extension may provide.
+    /// Names of the variables split into arguments this extension may
+    /// provide in [`LaunchAdditions::env`].
     /// Where one isn't provided — an agent without the environment, the
     /// planner — it stands for nothing, rather than reaching the program as
     /// literal text.
@@ -60,12 +61,9 @@ pub trait Extension: 'static {
 #[derive(Default, Clone, Debug, PartialEq)]
 pub struct LaunchAdditions {
     /// Variables for the command line's `$VAR`s and the session's process,
-    /// ahead of the agent's own environment, which can override them.
-    pub vars: Vec<(String, String)>,
-    /// Variables split into arguments, like an Env variable with that
-    /// toggle on: in shell quoting, spliced into the command as text before
-    /// it is split, so `$NAME` there becomes several arguments.
-    pub split_vars: Vec<(String, String)>,
+    /// laid under the agent's own environment, which can override them —
+    /// split into arguments where marked, as a user's can be.
+    pub env: crate::state::Env,
     /// Prompts the session may stop at on its way up, and what to type at
     /// them. Each is answered at most once, and only for a while after the
     /// launch — see [`AUTO_ANSWER_WINDOW`].
@@ -122,7 +120,7 @@ pub struct AgentInfo {
     pub branch: Option<String>,
     /// What a fresh session is started with.
     pub command: String,
-    pub env: String,
+    pub env: crate::state::Env,
     pub env_presets: Vec<String>,
     /// Its session has been started in this run of harmonium and not exited.
     pub running: bool,
@@ -144,7 +142,7 @@ pub struct SpawnRequest {
     pub task: String,
     pub workspace: WorkspaceMode,
     pub command: String,
-    pub env: String,
+    pub env: crate::state::Env,
     pub env_presets: Vec<String>,
     /// Replaces the form's title.
     pub heading: Option<String>,

@@ -338,7 +338,7 @@ impl Workspace {
             if !offered.iter().any(|preset| preset.name == name) {
                 offered.push(state::EnvPresetRecord {
                     name,
-                    env: String::new(),
+                    env: state::Env::default(),
                     extends: Vec::new(),
                 });
             }
@@ -393,7 +393,7 @@ impl Workspace {
                     workdir: agent.workdir.clone(),
                     branch: agent.branch.clone(),
                     command: agent.start_command(),
-                    env: agent.env.clone().unwrap_or_default(),
+                    env: agent.env.clone(),
                     env_presets: agent.env_presets.clone(),
                     running: self.session_running(&agent.id, cx),
                 })
@@ -547,58 +547,56 @@ impl Workspace {
         }));
     }
 
-    /// The environment for a saved agent's processes: the `HARMONIUM_TASK_*`
-    /// variables followed by the preset's own `KEY=value` words. Resolved from
+    /// An agent's environment as its processes get it: the environments it
+    /// extends, with its own laid over them — what was typed into this one
+    /// agent beats the shared floor.
+    ///
+    /// Resolved here rather than read off the record, which is the one
+    /// deliberate difference from the command: editing an environment is
+    /// meant to reach the agents built on it, on their next start.
+    fn agent_env(&self, record: &AgentRecord) -> state::Env {
+        let mut env = state::resolve_env_presets(
+            &self.ordered_env_presets(&record.env_presets),
+            &self.state.settings.env_presets,
+        );
+        env.merge(&record.env);
+        env
+    }
+
+    /// The variables for a saved agent's processes: the `HARMONIUM_TASK_*`
+    /// ones, then [`Self::agent_env`] expanded against them. Resolved from
     /// state at spawn time so resume and lazy restore see the same values as
     /// the first spawn — including the owning project's path, which the agent
     /// record doesn't store.
     fn agent_task_env(&self, id: &AgentId) -> Vec<(String, String)> {
+        self.agent_launch_env(id, state::Env::default()).0
+    }
+
+    /// [`Self::agent_task_env`] with `provided` laid under the agent's own
+    /// environment, and the names of the variables to split into arguments.
+    fn agent_launch_env(
+        &self,
+        id: &str,
+        provided: state::Env,
+    ) -> (Vec<(String, String)>, Vec<String>) {
         let Some(project) = self.state.project_for_agent(id) else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
-        let Some(record) = project.agents.iter().find(|a| &a.id == id) else {
-            return Vec::new();
+        let Some(record) = project.agents.iter().find(|a| a.id == id) else {
+            return (Vec::new(), Vec::new());
         };
-        let mut env = task_env(
-            Some(id),
+        let mut vars = task_env(
+            Some(&record.id),
             &project.name,
             &project.path,
             &record.workdir,
             record.branch.as_deref(),
         );
-        // Appended, so each of these overrides a name set before it — the
-        // same precedence a `KEY=value` command prefix has. The agent's own
-        // environment comes last: the presets it extends are a shared floor,
-        // and what was typed into this one agent beats them.
-        //
-        // Resolved here rather than read off the record, which is the one
-        // deliberate difference from the command: editing an environment
-        // preset is meant to reach the agents built on it, on their next
-        // start.
-        let attached = state::resolve_env_presets(
-            &self.ordered_env_presets(&record.env_presets),
-            &self.state.settings.env_presets,
-        );
-        let attached = parse_env(&attached, &env);
-        env.extend(attached);
-        let own = parse_env(record.env.as_deref().unwrap_or_default(), &env);
-        env.extend(own);
-        env
-    }
-
-    /// Names of the agent's variables marked to split into arguments, from the
-    /// same places [`Self::agent_task_env`] takes their values from.
-    fn agent_split_vars(&self, id: &str) -> Vec<String> {
-        let Some(record) = self.state.agent(id) else {
-            return Vec::new();
-        };
-        let attached = state::resolve_env_presets(
-            &self.ordered_env_presets(&record.env_presets),
-            &self.state.settings.env_presets,
-        );
-        let mut names = state::split_vars(&attached);
-        names.extend(state::split_vars(record.env.as_deref().unwrap_or_default()));
-        names
+        let mut env = provided;
+        env.merge(&self.agent_env(record));
+        let own = expand_env(&env, &vars);
+        vars.extend(own);
+        (vars, env.split_names())
     }
 
     /// The agent's environments in the order they are *listed* in
@@ -629,17 +627,10 @@ impl Workspace {
         };
         self.restored.insert(id.clone());
         let resume = record.resume_command();
-        let task_env = self.agent_task_env(id);
         if !self.terminals.contains_key(id) {
-            self.start_agent_terminal(
-                id,
-                resume,
-                Vec::new(),
-                record.workdir.clone(),
-                task_env.clone(),
-                cx,
-            );
+            self.start_agent_terminal(id, resume, Vec::new(), record.workdir.clone(), cx);
         }
+        let task_env = self.agent_task_env(id);
         for tab in &record.terminals {
             // Guard against restoring a tab that was just spawned by hand.
             if !self.terminals.contains_key(&tab.id) {
@@ -1586,7 +1577,7 @@ impl Workspace {
                 name: "claude".into(),
                 command: "claude".into(),
                 resume_command: None,
-                env: String::new(),
+                env: state::Env::default(),
                 parent: None,
                 template: false,
             });
@@ -1740,7 +1731,7 @@ impl Workspace {
             // preset's environment too, expanded against the same variables.
             env: preset
                 .as_ref()
-                .map(|preset| parse_env(&preset.env, &planner_task_env(&name, repo)))
+                .map(|preset| expand_env(&preset.env, &planner_task_env(&name, repo)))
                 .unwrap_or_default(),
             model,
         }
@@ -1780,7 +1771,7 @@ impl Workspace {
             command: Some(preset.command.clone()),
             // Never written: derived from `command` by `resume_command()`.
             resume_command: None,
-            env: Some(preset.env.clone()),
+            env: preset.env.clone(),
             env_presets,
             terminals: Vec::new(),
             group: None,
@@ -1815,8 +1806,7 @@ impl Workspace {
         // time it hears from it.
         self.emit_agent_event(extension::AgentEvent::Created(id.clone()), cx);
 
-        let task_env = self.agent_task_env(&id);
-        self.start_agent_terminal(&id, command, vec![task], workspace.workdir, task_env, cx);
+        self.start_agent_terminal(&id, command, vec![task], workspace.workdir, cx);
         // A brand-new agent has nothing saved to restore.
         self.restored.insert(id.clone());
         self.active_tabs.insert(id.clone(), id.clone());
@@ -2088,7 +2078,6 @@ impl Workspace {
         command: String,
         extra_args: Vec<String>,
         workdir: PathBuf,
-        task_env: Vec<(String, String)>,
         cx: &mut Context<Self>,
     ) {
         // Test/debug override: replaces the preset command entirely. Scoped
@@ -2097,21 +2086,15 @@ impl Workspace {
         // Asked before anything is split or expanded, since the command may
         // name what an extension provides.
         let mut auto_answers = Vec::new();
-        let mut provided = Vec::new();
-        let mut split_vars = Vec::new();
+        let mut provided = state::Env::default();
         if let Some(agent) = self.agent_infos(cx).into_iter().find(|agent| agent.id == id) {
             for extension in &self.extensions {
                 let additions = extension.launch(&agent, cx);
-                provided.extend(additions.vars);
-                split_vars.extend(additions.split_vars.iter().map(|(name, _)| name.clone()));
-                provided.extend(additions.split_vars);
+                provided.merge(&additions.env);
                 auto_answers.extend(additions.auto_answers);
             }
         }
-        split_vars.extend(self.agent_split_vars(id));
-        // In front, so the agent's own variables still win.
-        let mut task_env = task_env;
-        task_env.splice(0..0, provided);
+        let (task_env, split_vars) = self.agent_launch_env(id, provided);
         command = splice_split_vars(&command, &split_vars, &task_env);
         command = self.without_unprovided_split_vars(&command);
         let mut parts = planner::split_command(&command);
@@ -2306,8 +2289,7 @@ impl Workspace {
             (record.resume_command(), "resuming with")
         };
         log::info(format!("agent {}: {how} `{resume}`", record.name));
-        let task_env = self.agent_task_env(&id);
-        self.start_agent_terminal(&id, resume, Vec::new(), workdir.clone(), task_env.clone(), cx);
+        self.start_agent_terminal(&id, resume, Vec::new(), workdir.clone(), cx);
         if !self.terminals.contains_key(&id) {
             // The respawn failed; without the snapshot dropped, the "No live
             // session / Resume" UI would be unreachable for a retry.
@@ -2529,7 +2511,7 @@ impl Workspace {
         let (name, command, env, attached) = (
             record.name.clone(),
             record.command.clone().unwrap_or_default(),
-            record.env.clone().unwrap_or_default(),
+            record.env.clone(),
             record.env_presets.clone(),
         );
         // Cloned because the dialog outlives this borrow of state, and a
@@ -2555,7 +2537,7 @@ impl Workspace {
                         record.command = (!values.command.is_empty()).then_some(values.command);
                         // Emptied the same way the command is: no variables
                         // is the absence of an environment, not a blank one.
-                        record.env = (!values.env.is_empty()).then_some(values.env);
+                        record.env = values.env;
                         record.env_presets = values.env_presets;
                     }
                     this.close_dialog(window, cx);
@@ -4271,29 +4253,16 @@ fn replaying_scrollback(id: &str, spawn: Spawn) -> Spawn {
     }
 }
 
-/// Parse a preset's environment field — shell-style `KEY=value` words, quoted
-/// like a command line so a value may contain spaces. Values are expanded
-/// against `vars` and against everything assigned earlier in the same field,
-/// so one entry can build on another.
-///
-/// Words that aren't assignments are dropped with a log line: the field has no
-/// other meaning, and silently exec'ing something because of a stray word would
-/// be worse than ignoring it.
-fn parse_env(text: &str, vars: &[(String, String)]) -> Vec<(String, String)> {
-    let mut parsed: Vec<(String, String)> = Vec::new();
-    for word in planner::split_command(text) {
-        match state::split_env_word(&word) {
-            Some((name, value, _)) => {
-                let mut scope = vars.to_vec();
-                scope.extend(parsed.iter().cloned());
-                parsed.push((name, expand_value(&value, &scope)));
-            }
-            None => log::error(format!(
-                "preset environment: ignoring `{word}`, expected KEY=value"
-            )),
-        }
+/// `env`'s values expanded against `vars` and against every variable before
+/// them in `env`, so one entry can build on another.
+fn expand_env(env: &state::Env, vars: &[(String, String)]) -> Vec<(String, String)> {
+    let mut scope = vars.to_vec();
+    let start = scope.len();
+    for var in env.vars() {
+        let value = expand_value(&var.value, &scope);
+        scope.push((var.name.clone(), value));
     }
-    parsed
+    scope.split_off(start)
 }
 
 /// Environment harmonium provides for one agent's processes: the agent
@@ -4422,7 +4391,7 @@ pub fn planner_argv(
 /// emptied command falls back to the preset's, because clearing a field is
 /// not a way to ask for an agent that runs nothing — an emptied environment
 /// *is* meaningful, though, so that one is taken as given.
-fn apply_overrides(preset: &mut PresetRecord, command: String, env: String) {
+fn apply_overrides(preset: &mut PresetRecord, command: String, env: state::Env) {
     if !command.is_empty() {
         preset.command = command;
     }
@@ -4940,8 +4909,7 @@ mod tests {
     fn preset_env_is_parsed_and_expanded() {
         let vars = vars();
         assert_eq!(
-            parse_env(
-                "FOO=bar CLAUDE_CONFIG_DIR=$HARMONIUM_TASK_WORKDIR/.claude",
+            expand_env(&state::Env::parse("FOO=bar CLAUDE_CONFIG_DIR=$HARMONIUM_TASK_WORKDIR/.claude"),
                 &vars
             ),
             vec![
@@ -4954,15 +4922,15 @@ mod tests {
         );
         // Quoted values keep their spaces, and later entries see earlier ones.
         assert_eq!(
-            parse_env("GREETING=\"hello there\" LOUD=$GREETING!", &vars),
+            expand_env(&state::Env::parse("GREETING=\"hello there\" LOUD=$GREETING!"), &vars),
             vec![
                 ("GREETING".to_string(), "hello there".to_string()),
                 ("LOUD".to_string(), "hello there!".to_string()),
             ]
         );
         // Non-assignments are dropped rather than silently becoming something.
-        assert_eq!(parse_env("claude --continue", &vars), Vec::new());
-        assert_eq!(parse_env("", &vars), Vec::new());
+        assert_eq!(expand_env(&state::Env::parse("claude --continue"), &vars), Vec::new());
+        assert_eq!(expand_env(&state::Env::parse(""), &vars), Vec::new());
     }
 
     /// The other half of preset inheritance: `PresetRecord::resolved` puts the
@@ -4972,7 +4940,7 @@ mod tests {
     #[test]
     fn an_inherited_environment_lets_the_child_win() {
         let inherited = "HOST=localhost MODE=sandbox HOST=builder MODE=$MODE-remote";
-        let env = parse_env(inherited, &[]);
+        let env = expand_env(&state::Env::parse(inherited), &[]);
         let value = |name: &str| {
             env.iter()
                 .rev()
@@ -5005,7 +4973,7 @@ mod tests {
             ];
             let mut project = ProjectRecord::new(PathBuf::from("/repo"));
             let mut record = agent("a1", None);
-            record.env = Some("MODE=mine".to_string());
+            record.env = "MODE=$MODE-mine".into();
             // Attached back to front, to show the order comes from settings.
             record.env_presets = vec!["debug".into(), "gpu".into()];
             project.agents.push(record);
@@ -5024,18 +4992,9 @@ mod tests {
         assert_eq!(value("ACCOUNT"), Some("proj01"));
         assert_eq!(value("GPUS"), Some("4"));
         // `gpu` is listed before `debug`, so `debug` overrides it whichever
-        // order they were ticked in — and the agent's own beats both.
-        assert_eq!(value("MODE"), Some("mine"));
-        let modes: Vec<&str> = env
-            .iter()
-            .filter(|(key, _)| key == "MODE")
-            .map(|(_, value)| value.as_str())
-            .collect();
-        assert_eq!(
-            modes,
-            ["batch", "debug", "mine"],
-            "applied in the order settings lists them, with the agent's own last"
-        );
+        // order they were ticked in — and the agent's own, building on what
+        // it overrides, beats both.
+        assert_eq!(value("MODE"), Some("debug-mine"));
     }
 
     /// The same thing three levels deep, and resolved rather than written
@@ -5049,7 +5008,7 @@ mod tests {
             name: name.to_string(),
             command: format!("${} --{name}", state::PARENT_COMMAND_VAR),
             resume_command: None,
-            env: env.to_string(),
+            env: env.into(),
             parent: parent.map(str::to_string),
             template: false,
         };
@@ -5062,7 +5021,7 @@ mod tests {
         ];
 
         let resolved = presets[2].resolved(&presets);
-        let env = parse_env(&resolved.env, &[]);
+        let env = expand_env(&resolved.env, &[]);
         let value = |name: &str| {
             env.iter()
                 .rev()
@@ -5105,7 +5064,7 @@ mod tests {
         // An emptied environment is meaningful — it means this task wants
         // none of what the preset sets.
         let mut preset = base();
-        apply_overrides(&mut preset, "claude".into(), String::new());
+        apply_overrides(&mut preset, "claude".into(), state::Env::default());
         assert_eq!(preset.env, "");
     }
 
@@ -5116,7 +5075,7 @@ mod tests {
     fn a_command_in_an_environment_value_is_run() {
         let vars = vec![("HARMONIUM_TASK_WORKDIR".to_string(), "/".to_string())];
         let value = |text: &str| {
-            parse_env(text, &vars)
+            expand_env(&state::Env::parse(text), &vars)
                 .into_iter()
                 .find(|(name, _)| name == "V")
                 .map(|(_, value)| value)
@@ -5158,7 +5117,7 @@ mod tests {
     fn a_substitution_that_cannot_run_is_left_as_written() {
         let vars: Vec<(String, String)> = Vec::new();
         let value = |text: &str| {
-            parse_env(text, &vars)
+            expand_env(&state::Env::parse(text), &vars)
                 .into_iter()
                 .find(|(name, _)| name == "V")
                 .map(|(_, value)| value)
@@ -5194,7 +5153,7 @@ mod tests {
             Path::new("/data/worktrees/fix-login"),
             None,
         );
-        let preset = parse_env("HARMONIUM_TASK_WORKDIR=/elsewhere", &vars);
+        let preset = expand_env(&state::Env::parse("HARMONIUM_TASK_WORKDIR=/elsewhere"), &vars);
         vars.extend(preset);
         assert_eq!(
             expand_vars("-v $HARMONIUM_TASK_WORKDIR:/w", &vars),
@@ -5219,7 +5178,7 @@ mod tests {
             name: name.to_string(),
             command: command.to_string(),
             resume_command: None,
-            env: env.to_string(),
+            env: env.into(),
             parent: parent.map(str::to_string),
             template: false,
         };
@@ -5234,7 +5193,7 @@ mod tests {
         // Still unexpanded here: the command keeps its `$A` until it is spawned.
         assert_eq!(resolved.command, "wrapper --mode=$A --middle --leaf");
 
-        let vars = parse_env(&resolved.env, &[]);
+        let vars = expand_env(&resolved.env, &[]);
         let argv: Vec<String> = planner::split_command(&resolved.command)
             .iter()
             .map(|word| expand_vars(word, &vars))
@@ -5303,7 +5262,7 @@ mod tests {
             branch: None,
             command: None,
             resume_command: None,
-            env: None,
+            env: state::Env::default(),
             terminals,
             env_presets: Vec::new(),
             group: None,
@@ -5395,7 +5354,7 @@ mod tests {
                 branch: None,
                 command: Some("claude".to_string()),
                 resume_command: None,
-                env: None,
+                env: state::Env::default(),
                 terminals: Vec::new(),
                 env_presets: Vec::new(),
                 group: None,
@@ -5413,7 +5372,7 @@ mod tests {
 
         cx.update(|window, cx| {
             dialog.update(cx, |dialog, cx| {
-                dialog.set_values("after", "claude --x", "MODE=sandbox", &[], window, cx)
+                dialog.set_values("after", "claude --x", &"MODE=sandbox".into(), &[], window, cx)
             })
         });
         cx.update(|_, cx| dialog.update(cx, |_, cx| cx.emit(crate::dialogs::AgentEvent::Save)));
@@ -5423,7 +5382,7 @@ mod tests {
         assert_eq!(agent.name, "after");
         assert_eq!(agent.command.as_deref(), Some("claude --x"));
         // The environment is edited here too, and saved with the rest.
-        assert_eq!(agent.env.as_deref(), Some("MODE=sandbox"));
+        assert_eq!(agent.env, "MODE=sandbox");
         // And the resume line follows the command it was just given.
         assert_eq!(agent.resume_command(), "claude --x --continue");
     }
@@ -6069,7 +6028,7 @@ mod tests {
                     name: format!("preset-{i}"),
                     command: "claude".into(),
                     resume_command: None,
-                    env: String::new(),
+                    env: state::Env::default(),
                     parent: None,
                     template: false,
                 })
@@ -6185,7 +6144,7 @@ mod tests {
                     name: "preset".into(),
                     command: command.into(),
                     resume_command: None,
-                    env: String::new(),
+                    env: state::Env::default(),
                     parent: None,
                     template: false,
                 }];
@@ -6469,7 +6428,7 @@ mod tests {
             branch: None,
             command: None,
             resume_command: None,
-            env: None,
+            env: state::Env::default(),
             terminals: Vec::new(),
             env_presets: Vec::new(),
             group: group.map(str::to_string),

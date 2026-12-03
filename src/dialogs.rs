@@ -27,7 +27,7 @@ use gpui_component::WindowExt as _;
 
 use crate::planner;
 use crate::state;
-use crate::state::{EnvPresetRecord, PresetRecord, SettingsRecord, WorkspaceMode};
+use crate::state::{Env, EnvPresetRecord, PresetRecord, SettingsRecord, WorkspaceMode};
 use crate::theme;
 use crate::ui;
 
@@ -661,7 +661,7 @@ impl NewAgentDialog {
         let env = cx.new(|cx| {
             EnvEditor::new(
                 "Env",
-                picked.map(|preset| preset.env.as_str()).unwrap_or_default(),
+                &picked.map(|preset| preset.env.clone()).unwrap_or_default(),
                 window,
                 cx,
             )
@@ -770,9 +770,8 @@ impl NewAgentDialog {
     }
 
     /// What the command and environment fields hold, for the task about to
-    /// be spawned. Empty strings mean "nothing", the way the records read
-    /// them.
-    pub fn overrides(&self, cx: &App) -> (String, String, Vec<String>) {
+    /// be spawned. Empty means "nothing", the way the records read them.
+    pub fn overrides(&self, cx: &App) -> (String, Env, Vec<String>) {
         (
             self.command.read(cx).value().trim().to_string(),
             self.env.read(cx).value(cx),
@@ -911,9 +910,8 @@ pub enum AgentEvent {
 pub struct AgentValues {
     pub name: String,
     pub command: String,
-    /// The agent's environment as the dialog leaves it. Empty means the
-    /// agent has none, which is what a record with no environment says.
-    pub env: String,
+    /// The agent's environment as the dialog leaves it.
+    pub env: Env,
     /// Names of the environments it is given.
     pub env_presets: Vec<String>,
 }
@@ -1017,7 +1015,7 @@ impl AgentDialog {
             })
             .collect();
         let preset = cx.new(|cx| PresetSelect::new(SearchableVec::from(options), None, window, cx));
-        let env = cx.new(|cx| EnvEditor::new("Env", "", window, cx));
+        let env = cx.new(|cx| EnvEditor::new("Env", &Env::default(), window, cx));
         subscriptions.push(cx.subscribe(&env, |_, _, _: &EnvSubmit, cx| {
             cx.emit(AgentEvent::Save);
         }));
@@ -1120,7 +1118,7 @@ impl AgentDialog {
         &mut self,
         name: &str,
         command: &str,
-        env: &str,
+        env: &Env,
         attached: &[String],
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1536,7 +1534,7 @@ pub struct EnvEditor {
 impl EventEmitter<EnvSubmit> for EnvEditor {}
 
 impl EnvEditor {
-    pub fn new(label: &'static str, env: &str, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(label: &'static str, env: &Env, window: &mut Window, cx: &mut Context<Self>) -> Self {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let mut editor = Self {
             vars: Vec::new(),
@@ -1548,32 +1546,26 @@ impl EnvEditor {
         editor
     }
 
-    /// Replace everything in it with the variables `env` holds — the stored
-    /// `NAME=value ...` form, as a preset or an agent record keeps it.
-    pub fn set_value(&mut self, env: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// Replace everything in it with the variables `env` holds.
+    pub fn set_value(&mut self, env: &Env, window: &mut Window, cx: &mut Context<Self>) {
         self.vars.clear();
         self.subscriptions.clear();
-        for var in state::split_env(env) {
+        for var in env.vars() {
             let var = self.make_var(&var.name, &var.value, var.split, window, cx);
             self.vars.push(var);
         }
         cx.notify();
     }
 
-    /// What is in it, back in the one string a record holds.
-    pub fn value(&self, cx: &App) -> String {
+    /// What is in it, as a record holds it. Whitespace around a value is
+    /// dropped: it is never what was meant.
+    pub fn value(&self, cx: &App) -> Env {
         let text = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
-        state::join_env(
-            &self
-                .vars
-                .iter()
-                .map(|var| state::EnvVar {
-                    name: text(&var.name),
-                    value: text(&var.value),
-                    split: var.split,
-                })
-                .collect::<Vec<_>>(),
-        )
+        Env::from_vars(self.vars.iter().map(|var| state::EnvVar {
+            name: text(&var.name),
+            value: text(&var.value),
+            split: var.split,
+        }))
     }
 
     /// The pair of fields for one variable. The value is a box that wraps,
@@ -1891,7 +1883,7 @@ impl SettingsDialog {
     /// An environment editor whose enter key saves this dialog, like every
     /// other single-line field in it.
     fn make_env_editor(
-        env: &str,
+        env: &Env,
         subscriptions: &mut Vec<Subscription>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2278,7 +2270,7 @@ impl SettingsDialog {
         let mut subscriptions = Vec::new();
         let inputs = EnvPresetInputs {
             name: Self::make_input("Name", "", None, &mut subscriptions, window, cx),
-            env: Self::make_env_editor("", &mut subscriptions, window, cx),
+            env: Self::make_env_editor(&Env::default(), &mut subscriptions, window, cx),
             extends: Vec::new(),
         };
         window.focus(&inputs.name.focus_handle(cx));
@@ -2515,7 +2507,7 @@ impl Render for SettingsDialog {
                         div()
                             .text_color(theme::fg_dim())
                             .text_xs()
-                            .child("The task description is appended to the command. Env holds KEY=value words given to the agent, its resumes and its shell tabs. Use claude-isol for sandboxed runs (github.com/tehrengruber/claude-container-isolation)."),
+                            .child("The task description is appended to the command. Env holds variables given to the agent, its resumes and its shell tabs. Use claude-isol for sandboxed runs (github.com/tehrengruber/claude-container-isolation)."),
                     )
                     .child(preset_list)
                     .child(
@@ -2655,7 +2647,7 @@ mod tests {
         let (dialog, cx) = agent_over(cx, presets);
         cx.update(|window, cx| {
             dialog.update(cx, |dialog, cx| {
-                dialog.set_values("agent", "claude", "KEEP=me", &[], window, cx)
+                dialog.set_values("agent", "claude", &"KEEP=me".into(), &[], window, cx)
             })
         });
 
@@ -2867,7 +2859,7 @@ mod tests {
                     state.set_value("claude-isol -v /x:/x --".to_string(), window, cx)
                 });
                 let env = dialog.env.clone();
-                env.update(cx, |editor, cx| editor.set_value("B=3 C=4", window, cx));
+                env.update(cx, |editor, cx| editor.set_value(&"B=3 C=4".into(), window, cx));
             })
         });
         let (command, env, _) = dialog.read_with(cx, |dialog, cx| dialog.overrides(cx));
@@ -2957,7 +2949,7 @@ mod tests {
         let (dialog, cx) = agent_over(cx, Vec::new());
         cx.update(|window, cx| {
             dialog.update(cx, |dialog, cx| {
-                dialog.set_values("agent", "claude", "NAME=value", &[], window, cx)
+                dialog.set_values("agent", "claude", &"NAME=value".into(), &[], window, cx)
             })
         });
         let editor = dialog.read_with(cx, |dialog, _| dialog.env.clone());
@@ -3004,7 +2996,7 @@ mod tests {
         let (dialog, cx) = agent_over(cx, Vec::new());
         cx.update(|window, cx| {
             dialog.update(cx, |dialog, cx| {
-                dialog.set_values("agent", "claude", "MODE=sandbox HOST=beverin", &[], window, cx)
+                dialog.set_values("agent", "claude", &"MODE=sandbox HOST=beverin".into(), &[], window, cx)
             })
         });
         let editor = dialog.read_with(cx, |dialog, _| dialog.env.clone());

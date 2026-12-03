@@ -182,12 +182,17 @@ fn write_config(agent: &AgentInfo, token: &str, paths: &Paths) -> std::io::Resul
 
 fn launch_additions(config: &Path, paths: &Paths) -> LaunchAdditions {
     let path = |path: &Path| path.to_string_lossy().into_owned();
+    let var = |name: &str, value: String, split: bool| state::EnvVar {
+        name: name.into(),
+        value,
+        split,
+    };
     LaunchAdditions {
-        vars: vec![
-            ("HARMONIUM_CONTROL_DIR".into(), path(&paths.control)),
-            ("HARMONIUM_MCP_CONFIG".into(), path(config)),
-        ],
-        split_vars: vec![(FLAGS_VAR.into(), claude_flags(config))],
+        env: state::Env::from_vars([
+            var("HARMONIUM_CONTROL_DIR", path(&paths.control), false),
+            var("HARMONIUM_MCP_CONFIG", path(config), false),
+            var(FLAGS_VAR, claude_flags(config), true),
+        ]),
         auto_answers: vec![AutoAnswer {
             screen_contains: CHANNEL_PROMPT.into(),
             input: "\r".into(),
@@ -846,7 +851,7 @@ mod tests {
             branch: None,
             command: Some("claude".into()),
             resume_command: None,
-            env: None,
+            env: state::Env::default(),
             terminals: Vec::new(),
             env_presets: vec![ENVIRONMENT.into()],
             group: None,
@@ -1102,7 +1107,7 @@ mod tests {
             workdir: "/p".into(),
             branch: None,
             command: command.into(),
-            env: String::new(),
+            env: state::Env::default(),
             env_presets: Vec::new(),
             running: false,
         }
@@ -1133,12 +1138,14 @@ mod tests {
             serde_json::json!(["--agent", "1", "--token", "t", "--socket", socket])
         );
         let additions = launch_additions(&config, &paths);
-        let names: Vec<&str> = additions.vars.iter().map(|(name, _)| name.as_str()).collect();
-        assert_eq!(names, ["HARMONIUM_CONTROL_DIR", "HARMONIUM_MCP_CONFIG"]);
+        let names: Vec<&str> = additions.env.vars().iter().map(|var| var.name.as_str()).collect();
+        assert_eq!(names, ["HARMONIUM_CONTROL_DIR", "HARMONIUM_MCP_CONFIG", FLAGS_VAR]);
         assert!(SANDBOX_MOUNT.contains("$HARMONIUM_CONTROL_DIR"));
-        let (name, flags) = &additions.split_vars[0];
-        assert_eq!(AGENT_FLAGS, format!("${name}"));
-        let spliced = state::splice_var(&format!("claude {AGENT_FLAGS} --continue"), name, flags);
+        assert_eq!(additions.env.split_names(), [FLAGS_VAR]);
+        assert_eq!(AGENT_FLAGS, format!("${FLAGS_VAR}"));
+        let flags = &additions.env.vars()[2].value;
+        let spliced =
+            state::splice_var(&format!("claude {AGENT_FLAGS} --continue"), FLAGS_VAR, flags);
         let words = crate::planner::split_command(&spliced);
         assert_eq!(
             words,

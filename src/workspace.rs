@@ -1399,7 +1399,7 @@ impl Workspace {
         let focus = dialog.read(cx).first_focus(cx);
         self.present_dialog(
             dialog,
-            dialogs::DialogWidth::Rems(dialogs::NEW_AGENT_WIDTH),
+            dialogs::NEW_AGENT_WIDTH,
             window,
             cx,
         );
@@ -1459,7 +1459,7 @@ impl Workspace {
         let focus = dialog.read(cx).first_focus(cx);
         self.present_dialog(
             dialog.clone(),
-            dialogs::DialogWidth::Full,
+            dialogs::SETTINGS_WIDTH,
             window,
             cx,
         );
@@ -2014,7 +2014,7 @@ impl Workspace {
         let focus = dialog.read(cx).first_focus(cx);
         self.present_dialog(
             dialog,
-            dialogs::DialogWidth::Rems(dialogs::SEARCH_WIDTH),
+            dialogs::SEARCH_WIDTH,
             window,
             cx,
         );
@@ -2589,7 +2589,7 @@ impl Workspace {
         let focus = dialog.read(cx).first_focus(cx);
         self.present_dialog(
             dialog.clone(),
-            dialogs::DialogWidth::Rems(dialogs::AGENT_WIDTH),
+            dialogs::AGENT_WIDTH,
             window,
             cx,
         );

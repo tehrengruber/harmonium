@@ -270,11 +270,15 @@ const MIN_DIALOG_CONTENT_WIDTH: f32 = 32.;
 /// across the last row at every window size.
 const DIALOG_SHELL_H_CHROME: Pixels = px(50.);
 
-/// The floor for one dialog, whose own width is `rems` — [`full_width`] for a
-/// dialog sized from the window. Capped by what that dialog actually has room
-/// for, because a floor wider than the dialog was ever meant to be would
-/// scroll it at every window size instead of only the cramped ones.
-fn min_content_width(rems: f32, cx: &App) -> Pixels {
+/// The floor for one dialog's rows. For a dialog asking for rems, capped by
+/// what that dialog actually has room for, because a floor wider than the
+/// dialog was ever meant to be would scroll it at every window size instead
+/// of only the cramped ones.
+fn min_content_width(width: DialogWidth, cx: &App) -> Pixels {
+    let rems = match width {
+        DialogWidth::Rems(rems) => rems,
+        DialogWidth::Full => MIN_DIALOG_CONTENT_WIDTH,
+    };
     let rem = f32::from(theme::rem_size(cx));
     let own = rem * rems - f32::from(DIALOG_SHELL_H_CHROME);
     px(own.min(rem * MIN_DIALOG_CONTENT_WIDTH))
@@ -304,16 +308,18 @@ pub fn max_shell_height(window: &Window) -> Pixels {
     (window.viewport_size().height * DIALOG_HEIGHT_FRACTION).max(MIN_DIALOG_HEIGHT)
 }
 
-/// How wide each dialog wants to be, in rems — so it grows with the text it
-/// holds, the way its height is a fraction of the window rather than a count
-/// of pixels. Fixed pixel widths looked right only at the scale and font size
-/// they were drawn at: the same 620px is 58 rems of text at font size 8 and
-/// 33 at size 14, which is the difference between roomy and cramped.
-/// At the default font size these are the 560/460px they replace. Settings is
-/// not among them: it follows the window, see [`full_width`].
-pub const CONFIRM_WIDTH: f32 = 26.;
-pub const NEW_AGENT_WIDTH: f32 = 35.;
-pub const SEARCH_WIDTH: f32 = 28.75;
+/// How wide each dialog asks to be. One constant per dialog, read both where
+/// it is presented and by its [`dialog_body`], so the two cannot disagree.
+///
+/// The forms — settings and spawn — follow the window: their rows are a label
+/// and a field that is better the longer it is, and a count of rems is a
+/// different share of every window, about a fifth of a full-screen one. The
+/// small ones ask for rems, so they grow with the text they hold rather than
+/// with a window that has nothing more to put in them.
+pub const CONFIRM_WIDTH: DialogWidth = DialogWidth::Rems(26.);
+pub const NEW_AGENT_WIDTH: DialogWidth = DialogWidth::Full;
+pub const SEARCH_WIDTH: DialogWidth = DialogWidth::Rems(28.75);
+pub const SETTINGS_WIDTH: DialogWidth = DialogWidth::Full;
 
 /// A dialog's width: what it asks for, capped so it never outgrows the
 /// window — the same fraction its height is held to.
@@ -324,8 +330,7 @@ fn shell_width(rems: f32, window: &Window, cx: &App) -> Pixels {
 }
 
 /// The width for a dialog that should follow the window rather than sit in the
-/// middle of it — settings, whose rows are a label and a field with nowhere to
-/// grow.
+/// middle of it — the forms, see [`NEW_AGENT_WIDTH`].
 ///
 /// A fraction, not a count of rems: a fixed width is a different share of the
 /// window at every size, and on a full-screen window the 38.75 rems settings
@@ -389,14 +394,14 @@ struct DialogBody {
     /// of per-dialog state, so they must not share one id.
     id: &'static str,
     /// The width the dialog asked for, which caps the rows' minimum.
-    rems: f32,
+    width: DialogWidth,
     children: Vec<AnyElement>,
 }
 
-fn dialog_body(id: &'static str, rems: f32) -> DialogBody {
+fn dialog_body(id: &'static str, width: DialogWidth) -> DialogBody {
     DialogBody {
         id,
-        rems,
+        width,
         children: Vec::new(),
     }
 }
@@ -433,7 +438,7 @@ impl RenderOnce for DialogBody {
                             .flex()
                             .flex_col()
                             .gap_2()
-                            .min_w(min_content_width(self.rems, cx))
+                            .min_w(min_content_width(self.width, cx))
                             .children(self.children)
                             .debug_selector(|| "dialog-body".into()),
                     ),
@@ -588,7 +593,7 @@ pub fn confirm<V: 'static>(
     })
     .detach();
     let focus = dialog.read(cx).first_focus(cx);
-    present(dialog.clone(), DialogWidth::Rems(CONFIRM_WIDTH), window, cx);
+    present(dialog.clone(), CONFIRM_WIDTH, window, cx);
     window.focus(&focus, cx);
     dialog
 }
@@ -1300,7 +1305,7 @@ impl Render for AgentDialog {
     }
 }
 
-pub const AGENT_WIDTH: f32 = 35.;
+pub const AGENT_WIDTH: DialogWidth = DialogWidth::Rems(35.);
 
 pub enum ConfirmEvent {
     Confirm,
@@ -2759,7 +2764,7 @@ impl Render for SettingsDialog {
             .track_focus(&self.focus_handle)
             .child(div().text_color(theme::fg()).child("Settings"))
             .child(
-                dialog_body("settings-body", MIN_DIALOG_CONTENT_WIDTH)
+                dialog_body("settings-body", SETTINGS_WIDTH)
                     .child(self.render_font_size_row(cx))
                     .child(self.render_theme_row(cx))
                     .child(section("Fonts"))

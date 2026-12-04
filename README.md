@@ -475,6 +475,14 @@ Details worth knowing:
   fetched this way is never written to `state.json`. It does reach the
   environment of the agent and its shell tabs, where anything running as you
   can read it from `/proc`.
+- **"Show resolved" runs the substitutions and shows what they returned.**
+  The panel in the agent dialog resolves the launch the same way starting it
+  does, so a `$(secret-tool lookup …)` runs when the panel opens — prompting
+  if your keyring is locked — and the secret it fetched is then on screen in
+  plain text until the panel is closed. Nothing is written to disk, and the
+  setup scripts are listed rather than run, but a resolved Env is as
+  sensitive as the values in it: do not open it while sharing a screen or
+  recording, and remember a screenshot keeps what the panel only displays.
 - **In an Env value, unknown names are left literal**, and `$$` is a literal
   `$`. In a command, `$$` is bash's.
 - Expansion happens per spawn against current values, so `state.json` keeps

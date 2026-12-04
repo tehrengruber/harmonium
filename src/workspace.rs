@@ -668,7 +668,11 @@ impl Workspace {
     /// of it that could drift. The setup scripts are listed, never run.
     ///
     /// Note that resolving runs any `$(…)` in an environment value, exactly
-    /// as a start does: a value that asks a password manager will ask it.
+    /// as a start does: a value that asks a password manager will ask it,
+    /// and the secret it returns is then displayed. Opening this panel is a
+    /// deliberate act with that consequence — see
+    /// [`dialogs::ResolvedLaunch`] — which is why nothing opens it but the
+    /// button.
     fn show_resolved(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(name) = self.state.agent(id).map(|record| record.name.clone()) else {
             return;
@@ -717,6 +721,14 @@ impl Workspace {
     ///
     /// Separate from [`Self::show_resolved`] so the answer can be checked
     /// without a dialog: what this returns is what that shows.
+    ///
+    /// **Resolving runs the `$(…)` substitutions and returns what they
+    /// produced**, so calling this executes commands — a value defined as
+    /// `$(secret-tool lookup …)` prompts the keyring and the secret is in
+    /// the result. See [`dialogs::ResolvedLaunch`] for what may be done
+    /// with it; the short version is that it is for the screen and nothing
+    /// else. Call it when the user asked to see this, not to answer some
+    /// other question about an agent.
     fn resolved_launch(&self, id: &str, cx: &App) -> Option<dialogs::ResolvedLaunch> {
         let record = self.state.agent(id)?.clone();
         // The command the *next* start uses: a session that has run before

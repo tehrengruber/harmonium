@@ -90,6 +90,10 @@ impl ProvidedEnvironment {
             env,
             extends: Vec::new(),
             agents_only: false,
+            // An extension prepares its own side in `install` and `launch`,
+            // where it can do what a script cannot: mint a token, open a
+            // socket, register the agent with the app.
+            setup: String::new(),
         }
     }
 }
@@ -299,7 +303,9 @@ mod tests {
     #[test]
     fn nothing_names_an_extension_it_is_not_built_on() {
         fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let listing = std::fs::read_dir(dir)
+                .unwrap_or_else(|error| panic!("reading {}: {error}", dir.display()));
+            for entry in listing.flatten() {
                 let path = entry.path();
                 if path.is_dir() {
                     sources(&path, out);
@@ -323,7 +329,8 @@ mod tests {
                 relative.starts_with(name)
                     || relative == std::path::Path::new(&format!("{name}.rs"))
             });
-            let text = std::fs::read_to_string(&file).unwrap();
+            let text = std::fs::read_to_string(&file)
+                .unwrap_or_else(|error| panic!("reading {}: {error}", file.display()));
             for (name, _) in EXTENSIONS {
                 let allowed =
                     own.is_some_and(|(own, built_on)| own == name || built_on.contains(name));

@@ -647,6 +647,31 @@ impl Workspace {
         (vars, env.bash_names())
     }
 
+    /// Run the setup scripts of the environments this agent holds, in the
+    /// order [`state::resolve_env_setups`] gives, before anything is
+    /// launched.
+    ///
+    /// A failure stops the start and is returned for the status line: the
+    /// scripts exist to make what the variables point at real, so launching
+    /// into a half-made setup only moves the error somewhere less obvious.
+    fn run_env_setups(
+        &self,
+        id: &str,
+        task_env: &[(String, String)],
+        cx: &App,
+    ) -> Result<(), String> {
+        let Some(record) = self.state.agent(id) else {
+            return Ok(());
+        };
+        let scripts = state::resolve_env_setups(&record.env_presets, &self.offered_environments(cx));
+        let workdir = record.workdir.clone();
+        for (name, script) in scripts {
+            crate::log::info(format!("environment `{name}`: running its setup"));
+            run_setup(&name, &script, task_env, &workdir)?;
+        }
+        Ok(())
+    }
+
     /// Respawn the live processes for a saved agent: the agent session with
     /// its stored resume command, plus one shell per saved tab replaying that
     /// tab's history. Done lazily on first selection rather than for every
@@ -2204,6 +2229,10 @@ impl Workspace {
             }
         }
         let (task_env, bash_vars) = self.agent_launch_env(id, cx);
+        if let Err(error) = self.run_env_setups(id, &task_env, cx) {
+            self.set_status(error, true, cx);
+            return;
+        }
         // An empty command would run the task as one.
         if command.trim().is_empty() {
             self.set_status("Empty agent command".into(), true, cx);
@@ -4611,6 +4640,87 @@ fn apply_overrides(preset: &mut PresetRecord, command: String, env: state::Env) 
     preset.env = env;
 }
 
+/// How long one environment's setup script gets. Longer than a `$(…)`:
+/// a setup may well copy or create something, where a substitution is
+/// expected to answer a question. It is the window's thread either way, so
+/// there is still a cap.
+const SETUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Run one environment's setup script with bash, in `workdir`, with the
+/// agent's resolved environment. `Err` carries what to put in the status
+/// line; the script's own stderr is in it, since that is what says why.
+fn run_setup(
+    name: &str,
+    script: &str,
+    vars: &[(String, String)],
+    workdir: &Path,
+) -> Result<(), String> {
+    use std::io::Read as _;
+
+    let mut child = std::process::Command::new("bash");
+    child
+        .arg("-c")
+        .arg(script)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    for (key, value) in vars {
+        child.env(key, value);
+    }
+    if workdir.is_dir() {
+        child.current_dir(workdir);
+    }
+    let mut child = child
+        .spawn()
+        .map_err(|error| format!("environment `{name}`: cannot run its setup: {error}"))?;
+
+    // Polled, not waited on: this is the thread that draws the window.
+    let deadline = std::time::Instant::now() + SETUP_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "environment `{name}`: its setup ran longer than {}s",
+                    SETUP_TIMEOUT.as_secs()
+                ));
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Err(error) => {
+                return Err(format!("environment `{name}`: its setup failed: {error}"))
+            }
+        }
+    };
+    if status.success() {
+        return Ok(());
+    }
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        let _ = pipe.read_to_string(&mut stderr);
+    }
+    Err(format!(
+        "environment `{name}`: its setup exited {}{}",
+        status.code().unwrap_or(-1),
+        if stderr.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" — {}", snippet_line(stderr.trim()))
+        }
+    ))
+}
+
+/// The first line of `text`, shortened: a status line is one line.
+fn snippet_line(text: &str) -> String {
+    let line = text.lines().next().unwrap_or_default();
+    if line.chars().count() > 120 {
+        format!("{}…", line.chars().take(120).collect::<String>())
+    } else {
+        line.to_string()
+    }
+}
+
 /// How long a `$(…)` in an environment value gets before it is abandoned.
 /// It runs on the thread that is drawing the window, so a command that never
 /// returns would take the whole app with it; five seconds is long enough for
@@ -5332,6 +5442,7 @@ mod tests {
                 env: env.into(),
                 extends: extends.iter().map(|name| name.to_string()).collect(),
                 agents_only: false,
+                setup: String::new(),
             };
             this.state.settings.env_presets = vec![
                 env_preset("cluster", "ACCOUNT=csstaff MODE=batch", &[]),
@@ -5965,6 +6076,41 @@ mod tests {
     fn start(workspace: &Entity<Workspace>, command: &str, cx: &mut gpui::VisualTestContext) {
         workspace.update(cx, |this, cx| {
             this.start_agent_terminal("a1", command.into(), Vec::new(), std::env::temp_dir(), cx)
+        });
+    }
+
+    /// A setup script that fails stops the start and says which
+    /// environment. The scripts exist to make what the variables point at
+    /// real, so launching anyway only moves the failure somewhere less
+    /// obvious — and no PTY is spawned, which is what lets this test run
+    /// without the `RealPtys` guard.
+    #[gpui::test]
+    fn a_failing_setup_stops_the_start(cx: &mut gpui::TestAppContext) {
+        let (workspace, cx) = one_agent(cx);
+        workspace.update(cx, |this, _| {
+            this.state.settings.env_presets = vec![state::EnvPresetRecord {
+                name: "needs a mount".into(),
+                env: state::Env::default(),
+                extends: Vec::new(),
+                agents_only: false,
+                setup: "echo 'no such directory' >&2; exit 3".into(),
+            }];
+            let agent = &mut this.state.projects[0].agents[0];
+            agent.env_presets = vec!["needs a mount".into()];
+        });
+
+        start(&workspace, "/bin/true", cx);
+
+        workspace.read_with(cx, |this, _| {
+            let (message, is_error) = this.status.clone().expect("the refusal is shown");
+            assert!(is_error, "{message}");
+            assert!(message.contains("needs a mount"), "names the environment: {message}");
+            assert!(message.contains("exited 3"), "says how it failed: {message}");
+            assert!(
+                message.contains("no such directory"),
+                "carries the script's own stderr, which is what says why: {message}"
+            );
+            assert!(this.terminals.is_empty(), "nothing was started");
         });
     }
 

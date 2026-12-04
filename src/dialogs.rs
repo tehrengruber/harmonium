@@ -2883,6 +2883,39 @@ impl Render for SettingsDialog {
 
 #[cfg(test)]
 mod tests {
+    /// The floor for a dialog's rows has to fit *inside* the dialog. The
+    /// shell pads 24px a side, so one asking for 26 rems has 26 rems minus
+    /// fifty to put rows in, and a floor above that overflows by the
+    /// difference — a scrollbar drawn across the last row at every window
+    /// size, which is what the spawn dialog looked like when the floor was
+    /// measured against the panel instead of its inside.
+    ///
+    /// Checked here rather than through a rendered dialog because the
+    /// margin is pixels: at the default rem the two expressions agree to
+    /// within one for a 35-rem dialog, so a laid-out agent dialog cannot
+    /// tell them apart. The narrow ones can, and so can this.
+    #[gpui::test]
+    fn a_dialogs_floor_fits_inside_it(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            for (name, width) in [
+                ("confirm", CONFIRM_WIDTH),
+                ("search", SEARCH_WIDTH),
+                ("agent", AGENT_WIDTH),
+            ] {
+                let DialogWidth::Rems(rems) = width else {
+                    continue;
+                };
+                let rem = f32::from(theme::rem_size(cx));
+                let room = rem * rems - f32::from(DIALOG_SHELL_H_CHROME);
+                let floor = f32::from(min_content_width(width, cx));
+                assert!(
+                    floor <= room,
+                    "the {name} dialog asks its rows for {floor}px inside {room}px of room"
+                );
+            }
+        });
+    }
+
     use super::*;
     use crate::state::SettingsRecord;
 

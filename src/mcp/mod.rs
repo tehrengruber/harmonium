@@ -227,25 +227,20 @@ fn install_binary(to: &Path) -> anyhow::Result<()> {
 /// The environment, the same for every agent: what differs between them is
 /// filled in from their own `$HARMONIUM_TASK_AGENT_ID` when it is applied.
 fn environment(paths: &Paths) -> ProvidedEnvironment {
-    let var = |name: &str, value: String, bash: bool| state::EnvVar {
+    let var = |name: &str, value: String| state::EnvVar {
         name: name.into(),
         value,
-        bash,
     };
     ProvidedEnvironment {
         name: ENVIRONMENT.into(),
         fixed: state::Env::from_vars([
             var(
                 "HARMONIUM_CONTROL_DIR",
-                paths.control.to_string_lossy().into_owned(),
-                false,
-            ),
+                paths.control.to_string_lossy().into_owned()),
             // Where `launch` writes it.
             var(
                 "HARMONIUM_MCP_CONFIG",
-                "$HARMONIUM_CONTROL_DIR/agents/$HARMONIUM_TASK_AGENT_ID.json".into(),
-                false,
-            ),
+                "$HARMONIUM_CONTROL_DIR/agents/$HARMONIUM_TASK_AGENT_ID.json".into()),
             // Each flag in `--flag=value` form: claude's options take any
             // number of values, and spaced out, the task after them would be
             // read as one more.
@@ -255,17 +250,15 @@ fn environment(paths: &Paths) -> ProvidedEnvironment {
                     "--mcp-config=$HARMONIUM_MCP_CONFIG \
                      --dangerously-load-development-channels=server:{SERVER_NAME} \
                      --allowedTools=mcp__{SERVER_NAME}"
-                ),
-                true,
-            ),
+                )),
         ]),
         // An addition rather than fixed: it is claude-isol's, and someone
         // sandboxing another way says something else.
         default_additions: state::Env::from_vars([var(
             SANDBOX_VAR,
-            "-v $HARMONIUM_CONTROL_DIR:$HARMONIUM_CONTROL_DIR".into(),
-            true,
-        )]),
+            "-v $HARMONIUM_CONTROL_DIR:$HARMONIUM_CONTROL_DIR".into())]),
+        // The config and the flags naming it are one agent's.
+        agent_only: vec!["HARMONIUM_MCP_CONFIG".into(), FLAGS_VAR.into()],
     }
 }
 
@@ -916,8 +909,6 @@ pub(crate) mod tests {
             names,
             ["HARMONIUM_CONTROL_DIR", "HARMONIUM_MCP_CONFIG", FLAGS_VAR, SANDBOX_VAR]
         );
-        assert_eq!(provided.fixed.bash_names(), [FLAGS_VAR]);
-        assert_eq!(provided.default_additions.bash_names(), [SANDBOX_VAR]);
         assert_eq!(AGENT_FLAGS, format!("${FLAGS_VAR}"));
         assert_eq!(SANDBOX_FLAGS, format!("${SANDBOX_VAR}"));
         assert_eq!(
@@ -934,16 +925,15 @@ pub(crate) mod tests {
             .replace("$HARMONIUM_CONTROL_DIR", &control)
             .replace("$HARMONIUM_TASK_AGENT_ID", "1");
         assert_eq!(Path::new(&config_path), config, "the environment names another file");
-        let vars: Vec<(String, String)> = vec![
-            ("HARMONIUM_CONTROL_DIR".into(), control),
-            ("HARMONIUM_MCP_CONFIG".into(), config_path),
-            (FLAGS_VAR.into(), env.vars()[2].value.clone()),
-        ];
-        let (program, args) = crate::workspace::bash_command(
-            &format!("printf '%s\\n' {AGENT_FLAGS}"),
-            &[FLAGS_VAR.to_string()],
-            &vars,
+        // Resolved as a launch resolves them: each value evaluated with the
+        // ones before it, so the flags carry the config path rather than a
+        // reference to it.
+        let vars = crate::workspace::Workspace::resolve_env(
+            std::slice::from_ref(&env),
+            &[("HARMONIUM_TASK_AGENT_ID".to_string(), "1".to_string())],
         );
+        let (program, args) =
+            crate::workspace::bash_command(&format!("printf '%s\\n' {AGENT_FLAGS}"));
         let output = std::process::Command::new(program)
             .args(args)
             .arg("--continue")

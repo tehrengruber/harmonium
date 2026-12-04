@@ -134,35 +134,6 @@ fn env_field<S: ui::TextState>(state: &Entity<S>, read_only: bool) -> gpui::AnyE
     }
 }
 
-/// The switch beside an Env variable between its value being one argument
-/// where the command names it, and being written into the command for bash
-/// to read. Lit for bash; explained on hover, since an icon alone can't say
-/// this.
-fn bash_toggle(id: impl Into<ElementId>, bash: bool) -> Stateful<Div> {
-    let color = if bash { theme::accent() } else { theme::fg_dim() };
-    div()
-        .id(id)
-        .flex_none()
-        .px_1()
-        .py_1()
-        .rounded(theme::CORNER_RADIUS)
-        .cursor_pointer()
-        .hover(|s| s.bg(theme::selected_bg()))
-        .tooltip(move |window, cx| {
-            gpui_component::tooltip::Tooltip::new(if bash {
-                "Read by bash: where the command says $NAME, the value is \
-                 written in as it stands, as if typed there — quotes group, \
-                 spaces part arguments, e.g. for a set of flags. Click to pass \
-                 it as one argument instead."
-            } else {
-                "One argument: where the command says $NAME, the whole value \
-                 is a single argument, spaces and all. Click to have it written \
-                 into the command for bash to read instead."
-            })
-            .build(window, cx)
-        })
-        .child(gpui::svg().path("icons/split.svg").size_3().text_color(color))
-}
 
 /// One text field, built the same way wherever a dialog needs one: a
 /// placeholder, what it starts out holding, and `rows` to make it a box that
@@ -651,7 +622,7 @@ pub struct NewAgentDialog {
     /// settings list and already flattened. Snapshotted at open: presets
     /// only change through the settings dialog, which can't be open at the
     /// same time as this one.
-    selectable_presets: Vec<(usize, PresetRecord)>,
+    selectable_presets: Vec<(usize, state::Resolved)>,
     /// Whether this task gets a command and environment of its own instead
     /// of running the picked preset. Off while a preset is picked: the form
     /// then shows only the preset and the environments to tick, and the
@@ -698,7 +669,7 @@ impl NewAgentDialog {
             window,
             cx,
         );
-        let selectable_presets: Vec<(usize, PresetRecord)> = settings
+        let selectable_presets: Vec<(usize, state::Resolved)> = settings
             .presets
             .iter()
             .enumerate()
@@ -742,7 +713,7 @@ impl NewAgentDialog {
         let env = cx.new(|cx| {
             EnvEditor::new(
                 "Env",
-                &picked.map(|preset| preset.env.clone()).unwrap_or_default(),
+                &picked.map(|preset| state::chain_vars(&preset.env)).unwrap_or_default(),
                 window,
                 cx,
             )
@@ -811,7 +782,7 @@ impl NewAgentDialog {
         self.command
             .update(cx, |state, cx| state.set_value(request.command.clone(), window, cx));
         self.env
-            .update(cx, |editor, cx| editor.set_value(&request.env, window, cx));
+            .update(cx, |editor, cx| editor.set_value(request.env.vars(), window, cx));
         cx.notify();
     }
 
@@ -835,7 +806,7 @@ impl NewAgentDialog {
         self.command
             .update(cx, |state, cx| state.set_value(preset.command, window, cx));
         self.env
-            .update(cx, |editor, cx| editor.set_value(&preset.env, window, cx));
+            .update(cx, |editor, cx| editor.set_value(&state::chain_vars(&preset.env), window, cx));
         self.attached = preset.env_presets;
         cx.notify();
     }
@@ -1145,7 +1116,7 @@ pub struct AgentDialog {
     /// The presets the dropdown offers, already flattened — what running
     /// each would start. Templates are left out: a fragment is not something
     /// to run. Indexed by a `PresetOption`'s row.
-    presets: Vec<PresetRecord>,
+    presets: Vec<state::Resolved>,
     picked: Option<usize>,
     /// The preset the agent follows, by name; `None` while it has its own
     /// command. May name one that no longer exists, which is shown as such
@@ -1193,7 +1164,7 @@ impl AgentDialog {
             window,
             cx,
         );
-        let offered: Vec<PresetRecord> = presets
+        let offered: Vec<state::Resolved> = presets
             .iter()
             .filter(|preset| !preset.template)
             .map(|preset| preset.resolved(presets))
@@ -1207,7 +1178,7 @@ impl AgentDialog {
             })
             .collect();
         let preset = cx.new(|cx| PresetSelect::new(SearchableVec::from(options), None, window, cx));
-        let env = cx.new(|cx| EnvEditor::new("Env", &Env::default(), window, cx));
+        let env = cx.new(|cx| EnvEditor::new("Env", &[], window, cx));
         subscriptions.push(cx.subscribe(&env, |_, _, _: &EnvSubmit, cx| {
             cx.emit(AgentEvent::Save);
         }));
@@ -1311,13 +1282,13 @@ impl AgentDialog {
         self.command
             .update(cx, |state, cx| state.set_value(preset.command, window, cx));
         self.env
-            .update(cx, |editor, cx| editor.set_value(&preset.env, window, cx));
+            .update(cx, |editor, cx| editor.set_value(&state::chain_vars(&preset.env), window, cx));
         cx.notify();
     }
 
     /// The preset the agent follows, flattened, if it follows one that is
     /// still there.
-    fn linked_preset(&self) -> Option<&PresetRecord> {
+    fn linked_preset(&self) -> Option<&state::Resolved> {
         let name = self.linked.as_deref()?;
         self.presets.iter().find(|preset| preset.name == name)
     }
@@ -1352,7 +1323,7 @@ impl AgentDialog {
                 self.command
                     .update(cx, |state, cx| state.set_value(command.clone(), window, cx));
                 self.env
-                    .update(cx, |editor, cx| editor.set_value(env, window, cx));
+                    .update(cx, |editor, cx| editor.set_value(env.vars(), window, cx));
             }
         }
     }
@@ -1592,7 +1563,13 @@ impl Render for ResolvedDialog {
             }
         }
         if !self.launch.env.is_empty() {
-            body = body.child(heading("Environment, resolved"));
+            // In resolution order, duplicates and all: an environment may
+            // set a name another already did, and seeing only the winner
+            // would hide where the value it was built from came from.
+            body = body.child(heading(
+                "Environment, resolved in the order it is applied — where a name \
+                 appears twice, the last is what the process gets.",
+            ));
             for (name, value) in &self.launch.env {
                 body = body.child(line(next(), format!("{name}={value}")));
             }
@@ -1909,8 +1886,6 @@ type ParentSelect = SelectState<SearchableVec<ParentOption>>;
 struct EnvInputs {
     name: Entity<InputState>,
     value: Entity<TextareaState>,
-    /// See [`state::EnvVar::bash`].
-    bash: bool,
 }
 
 /// Raised when enter is pressed in one of the editor's single-line fields.
@@ -1941,7 +1916,12 @@ pub struct EnvEditor {
 impl EventEmitter<EnvSubmit> for EnvEditor {}
 
 impl EnvEditor {
-    pub fn new(label: &'static str, env: &Env, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        label: &'static str,
+        vars: &[state::EnvVar],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let mut editor = Self {
             vars: Vec::new(),
@@ -1950,7 +1930,7 @@ impl EnvEditor {
             read_only: false,
             subscriptions: Vec::new(),
         };
-        editor.set_value(env, window, cx);
+        editor.set_value(vars, window, cx);
         editor
     }
 
@@ -1959,12 +1939,12 @@ impl EnvEditor {
         self
     }
 
-    /// Replace everything in it with the variables `env` holds.
-    pub fn set_value(&mut self, env: &Env, window: &mut Window, cx: &mut Context<Self>) {
+    /// Replace everything in it with `vars`, one row each, in order.
+    pub fn set_value(&mut self, vars: &[state::EnvVar], window: &mut Window, cx: &mut Context<Self>) {
         self.vars.clear();
         self.subscriptions.clear();
-        for var in env.vars() {
-            let var = self.make_var(&var.name, &var.value, var.bash, window, cx);
+        for var in vars {
+            let var = self.make_var(&var.name, &var.value, window, cx);
             self.vars.push(var);
         }
         cx.notify();
@@ -1972,11 +1952,14 @@ impl EnvEditor {
 
     /// What is in it, as a record holds it. Whitespace around a value is
     /// dropped: it is never what was meant.
+    ///
+    /// Two rows under one name are two assignments, in the order they are
+    /// shown: the second is resolved with the first in scope, the way a
+    /// shell reads two of them.
     pub fn value(&self, cx: &App) -> Env {
         Env::from_vars(self.vars.iter().map(|var| state::EnvVar {
             name: ui::text(&var.name, cx),
             value: ui::text(&var.value, cx),
-            bash: var.bash,
         }))
     }
 
@@ -1987,7 +1970,6 @@ impl EnvEditor {
         &mut self,
         name: &str,
         value: &str,
-        bash: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> EnvInputs {
@@ -2004,14 +1986,13 @@ impl EnvEditor {
                 window,
                 cx,
             ),
-            bash,
         }
     }
 
     /// Add an empty variable at the end, and put the cursor in it — the
     /// point of pressing this is to type a name.
     fn add_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let var = self.make_var("", "", false, window, cx);
+        let var = self.make_var("", "", window, cx);
         window.focus(&var.name.focus_handle(cx), cx);
         self.vars.push(var);
         cx.notify();
@@ -2064,17 +2045,6 @@ impl Render for EnvEditor {
         let mut list = div().flex().flex_col().gap_1();
         let read_only = self.read_only;
         for (slot, var) in self.vars.iter().enumerate() {
-            let toggle = bash_toggle(id("env-split", slot), var.bash);
-            let toggle = if read_only {
-                toggle.cursor_default()
-            } else {
-                toggle.on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(var) = this.vars.get_mut(slot) {
-                        var.bash = !var.bash;
-                    }
-                    cx.notify();
-                }))
-            };
             list = list.child(
                 div()
                     .flex()
@@ -2092,7 +2062,6 @@ impl Render for EnvEditor {
                             .child(env_field(&var.name, read_only)),
                     )
                     .child(div().flex_1().min_w_0().child(env_field(&var.value, read_only)))
-                    .child(toggle)
                     .when(!read_only, |row| {
                         row.child(row_button(id("env-remove", slot), "×", true).on_click(
                             cx.listener(move |this, _, window, cx| this.remove_row(slot, window, cx)),
@@ -2280,7 +2249,7 @@ impl SettingsDialog {
             .iter()
             .map(|preset| EnvPresetInputs {
                 name: Self::make_input("Name", &preset.name, &mut subscriptions, window, cx),
-                env: Self::make_env_editor("Env", &preset.env, &mut subscriptions, window, cx),
+                env: Self::make_env_editor("Env", preset.env.vars(), &mut subscriptions, window, cx),
                 extends: Vec::new(),
                 agents_only: preset.agents_only,
                 setup: Self::make_area(
@@ -2369,11 +2338,11 @@ impl SettingsDialog {
                 ProvidedInputs {
                     name: SharedString::from(environment.name.clone()),
                     fixed: cx.new(|cx| {
-                        EnvEditor::new("Env", &environment.fixed, window, cx).read_only()
+                        EnvEditor::new("Env", environment.fixed.vars(), window, cx).read_only()
                     }),
                     additions: Self::make_env_editor(
                         "Added",
-                        added,
+                        added.vars(),
                         &mut self.subscriptions,
                         window,
                         cx,
@@ -2436,12 +2405,12 @@ impl SettingsDialog {
     /// other single-line field in it.
     fn make_env_editor(
         label: &'static str,
-        env: &Env,
+        vars: &[state::EnvVar],
         subscriptions: &mut Vec<Subscription>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<EnvEditor> {
-        let editor = cx.new(|cx| EnvEditor::new(label, env, window, cx));
+        let editor = cx.new(|cx| EnvEditor::new(label, vars, window, cx));
         subscriptions.push(cx.subscribe(&editor, |_, _, _: &EnvSubmit, cx| {
             cx.emit(SettingsEvent::Save);
         }));
@@ -2503,7 +2472,7 @@ impl SettingsDialog {
             saved_as: (!preset.name.is_empty()).then(|| preset.name.clone()),
             name,
             command,
-            env: Self::make_env_editor("Env", &preset.env, subscriptions, window, cx),
+            env: Self::make_env_editor("Env", preset.env.vars(), subscriptions, window, cx),
             parent_row: None,
             parent,
             template: preset.template,
@@ -2617,11 +2586,12 @@ impl SettingsDialog {
             if self.planner_preset_row == Some(row) && !inputs.template {
                 planner_preset = Some(name.clone());
             }
+            let env = inputs.env.read(cx).value(cx);
             presets.push(PresetRecord {
                 name,
                 command: ui::text(&inputs.command, cx),
                 resume_command: None,
-                env: inputs.env.read(cx).value(cx),
+                env,
                 template: inputs.template,
                 env_presets: inputs.environments.iter().filter_map(env_name).collect(),
                 // A parent whose row was left empty is dropped rather than
@@ -2931,7 +2901,7 @@ impl SettingsDialog {
         let mut subscriptions = Vec::new();
         let inputs = EnvPresetInputs {
             name: Self::make_input("Name", "", &mut subscriptions, window, cx),
-            env: Self::make_env_editor("Env", &Env::default(), &mut subscriptions, window, cx),
+            env: Self::make_env_editor("Env", &[], &mut subscriptions, window, cx),
             extends: Vec::new(),
             agents_only: false,
             setup: Self::make_area(
@@ -3391,17 +3361,17 @@ mod tests {
     /// A settings dialog over one preset with `env`, in a window shaped like
     /// the real one: gpui-component's `Root` owns "a dialog is open", so the
     /// confirmation raised from inside this one has somewhere to go.
-    fn settings_over<'a>(
-        cx: &'a mut gpui::TestAppContext,
-        env: &'static str,
-    ) -> (Entity<SettingsDialog>, &'a mut gpui::VisualTestContext) {
+    fn settings_over(
+        cx: &mut gpui::TestAppContext,
+        env: state::Env,
+    ) -> (Entity<SettingsDialog>, &mut gpui::VisualTestContext) {
         cx.update(gpui_component::init);
         let settings = SettingsRecord {
             presets: vec![PresetRecord {
                 name: "preset".into(),
                 command: "claude".into(),
                 resume_command: None,
-                env: env.into(),
+                env,
                 parent: None,
                 template: false,
                 env_presets: Vec::new(),
@@ -3421,7 +3391,7 @@ mod tests {
 
     /// What an agent with a command of its own runs.
     fn own(command: &str, env: &str) -> Runs {
-        Runs::Own { command: command.into(), env: env.into() }
+        Runs::Own { command: command.into(), env: state::test_env(env) }
     }
 
     /// An agent dialog over `presets`, in a window shaped like the real one.
@@ -3455,7 +3425,7 @@ mod tests {
             name: name.into(),
             command: command.into(),
             resume_command: None,
-            env: env.into(),
+            env: state::test_env(env),
             parent: parent.map(str::to_string),
             template: parent.is_none(),
             env_presets: if parent.is_some() { vec!["cluster".into()] } else { Vec::new() },
@@ -3575,7 +3545,7 @@ mod tests {
     fn renaming_a_preset_row_is_reported_and_removing_one_is_not(
         cx: &mut gpui::TestAppContext,
     ) {
-        let (dialog, cx) = settings_over(cx, "");
+        let (dialog, cx) = settings_over(cx, state::Env::default());
         let unchanged = dialog.read_with(cx, |dialog, cx| dialog.values(cx));
         assert!(unchanged.preset_renames.is_empty());
 
@@ -3603,7 +3573,8 @@ mod tests {
     /// as: two rows, and the quoting of a value with spaces undone.
     #[gpui::test]
     fn a_presets_environment_opens_as_one_row_per_variable(cx: &mut gpui::TestAppContext) {
-        let (dialog, cx) = settings_over(cx, "MODE=sandbox 'GREETING=hello there'");
+        let (dialog, cx) =
+            settings_over(cx, state::env_of([("MODE", "sandbox"), ("GREETING", "hello there")]));
         let editor = dialog.read_with(cx, |dialog, _| dialog.preset_inputs[0].env.clone());
         editor.update(cx, |editor, cx| {
             assert_eq!(editor.vars.len(), 2, "one row per variable");
@@ -3611,7 +3582,7 @@ mod tests {
             assert_eq!(
                 editor.vars[1].value.read(cx).value(),
                 "hello there",
-                "the quotes belong to the stored form, not to the value"
+                "a value is what was typed into it, spaces and all"
             );
         });
     }
@@ -3621,7 +3592,7 @@ mod tests {
     /// was there before.
     #[gpui::test]
     fn adding_a_variable_appends_it_and_saves_nothing_until_named(cx: &mut gpui::TestAppContext) {
-        let (dialog, cx) = settings_over(cx, "A=1 B=2");
+        let (dialog, cx) = settings_over(cx, state::test_env("A=1 B=2"));
         let editor = dialog.read_with(cx, |dialog, _| dialog.preset_inputs[0].env.clone());
         cx.update(|window, cx| editor.update(cx, |editor, cx| editor.add_row(window, cx)));
         editor.update(cx, |editor, cx| {
@@ -3631,7 +3602,7 @@ mod tests {
             assert_eq!(editor.vars[2].name.read(cx).value(), "", "the new row is last");
         });
         let values = dialog.read_with(cx, |dialog, cx| dialog.values(cx));
-        assert_eq!(values.presets[0].env, "A=1 B=2");
+        assert_eq!(state::env_text(values.presets[0].env.vars()), "A=1 B=2");
     }
 
     /// Nothing is dropped on the press alone: the question goes up and the
@@ -3639,7 +3610,7 @@ mod tests {
     /// settings panel with everything else typed into it — stays open.
     #[gpui::test]
     fn removing_a_variable_asks_before_it_drops_anything(cx: &mut gpui::TestAppContext) {
-        let (dialog, cx) = settings_over(cx, "A=1 B=2");
+        let (dialog, cx) = settings_over(cx, state::test_env("A=1 B=2"));
         let editor = dialog.read_with(cx, |dialog, _| dialog.preset_inputs[0].env.clone());
         cx.update(|window, cx| editor.update(cx, |editor, cx| editor.remove_row(0, window, cx)));
         cx.run_until_parked();
@@ -3670,11 +3641,12 @@ mod tests {
     /// default still reaches someone who never touched it.
     #[gpui::test]
     fn a_provided_environment_keeps_only_what_the_user_changed(cx: &mut gpui::TestAppContext) {
-        let (dialog, cx) = settings_over(cx, "");
+        let (dialog, cx) = settings_over(cx, state::Env::default());
         let provided = ProvidedEnvironment {
             name: "provided".into(),
-            fixed: "A=1 B=two".into(),
-            default_additions: "C=3".into(),
+            fixed: state::test_env("A=1 B=two"),
+            default_additions: state::test_env("C=3"),
+            agent_only: Vec::new(),
         };
         cx.update(|window, cx| {
             dialog.update(cx, |dialog, cx| {
@@ -3685,9 +3657,9 @@ mod tests {
         let additions = dialog.read_with(cx, |dialog, cx| {
             let provided = &dialog.provided_environments[0];
             assert_eq!(provided.name.as_ref(), "provided");
-            assert_eq!(provided.fixed.read(cx).value(cx), "A=1 B=two");
+            assert_eq!(state::env_text(provided.fixed.read(cx).value(cx).vars()), "A=1 B=two");
             assert!(provided.fixed.read(cx).read_only);
-            assert_eq!(provided.additions.read(cx).value(cx), "C=3");
+            assert_eq!(state::env_text(provided.additions.read(cx).value(cx).vars()), "C=3");
             assert!(!provided.additions.read(cx).read_only);
             let values = dialog.values(cx);
             assert!(values.env_presets.is_empty(), "it became one of the user's");
@@ -3695,12 +3667,12 @@ mod tests {
             provided.additions.clone()
         });
         cx.update(|window, cx| {
-            additions.update(cx, |editor, cx| editor.set_value(&"C=4 D=5".into(), window, cx))
+            additions.update(cx, |editor, cx| editor.set_value(state::test_env("C=4 D=5").vars(), window, cx))
         });
         let values = dialog.read_with(cx, |dialog, cx| dialog.values(cx));
         assert_eq!(
             values.env_additions,
-            [("provided".to_string(), Some(Env::from("C=4 D=5")))]
+            [("provided".to_string(), Some(state::test_env("C=4 D=5")))]
         );
     }
 
@@ -3711,14 +3683,14 @@ mod tests {
             env_presets: vec![
                 EnvPresetRecord {
                     name: "cluster".into(),
-                    env: "ACCOUNT=proj01".into(),
+                    env: state::test_env("ACCOUNT=proj01"),
                     extends: Vec::new(),
                     agents_only: false,
                 setup: String::new(),
                 },
                 EnvPresetRecord {
                     name: "gpu".into(),
-                    env: "GPUS=4".into(),
+                    env: state::test_env("GPUS=4"),
                     extends: vec!["cluster".into()],
                     agents_only: false,
                 setup: String::new(),
@@ -3747,7 +3719,7 @@ mod tests {
         let values = dialog.read_with(cx, |dialog, cx| dialog.values(cx));
         assert_eq!(values.env_presets.len(), 2);
         assert_eq!(values.env_presets[1].name, "gpu");
-        assert_eq!(values.env_presets[1].env, "GPUS=4");
+        assert_eq!(state::env_text(values.env_presets[1].env.vars()), "GPUS=4");
         assert_eq!(values.env_presets[1].extends, vec!["cluster".to_string()]);
         assert_eq!(values.presets[0].env_presets, ["cluster", "provided"]);
         assert_eq!(values.planner_env_presets, ["gpu", "provided"]);
@@ -3873,7 +3845,7 @@ mod tests {
             name: name.into(),
             command: command.into(),
             resume_command: None,
-            env: env.into(),
+            env: state::test_env(env),
             parent: None,
             template: false,
             env_presets: Vec::new(),
@@ -3888,7 +3860,7 @@ mod tests {
             ],
             env_presets: vec![EnvPresetRecord {
                 name: "cluster".into(),
-                env: "ACCOUNT=proj01".into(),
+                env: state::test_env("ACCOUNT=proj01"),
                 extends: Vec::new(),
                 agents_only: false,
                 setup: String::new(),
@@ -3944,7 +3916,7 @@ mod tests {
                     state.set_value("claude-isol -v /x:/x --".to_string(), window, cx)
                 });
                 let env = dialog.env.clone();
-                env.update(cx, |editor, cx| editor.set_value(&"B=3 C=4".into(), window, cx));
+                env.update(cx, |editor, cx| editor.set_value(state::test_env("B=3 C=4").vars(), window, cx));
             })
         });
         assert_eq!(runs(&dialog, cx).0, own("claude-isol -v /x:/x --", "B=3 C=4"));
@@ -3994,7 +3966,7 @@ mod tests {
             task: "t".into(),
             preset: preset.map(str::to_string),
             command: "requester --own".into(),
-            env: "MODE=own".into(),
+            env: state::test_env("MODE=own"),
             env_presets: vec!["cluster".into()],
             ..Default::default()
         };

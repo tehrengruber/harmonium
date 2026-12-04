@@ -69,6 +69,12 @@ pub struct ProvidedEnvironment {
     pub fixed: Env,
     /// The additions until the user changes them.
     pub default_additions: Env,
+    /// Variables of this environment that only an agent should get: flags
+    /// naming one agent's config or socket, which the planner has no
+    /// session for. Named rather than inferred — it used to be read off
+    /// the per-variable bash flag, which said nothing about who the value
+    /// was for.
+    pub agent_only: Vec<String>,
 }
 
 impl ProvidedEnvironment {
@@ -77,14 +83,17 @@ impl ProvidedEnvironment {
     /// replace part of it.
     pub fn with_additions(&self, additions: Option<&Env>) -> EnvPresetRecord {
         let additions = additions.unwrap_or(&self.default_additions);
-        let mut env = self.fixed.clone();
-        env.merge(&Env::from_vars(
-            additions
-                .vars()
-                .iter()
-                .filter(|var| !self.fixed.vars().iter().any(|fixed| fixed.name == var.name))
-                .cloned(),
-        ));
+        // Nothing is overwritten here: an addition under a name this
+        // environment fixes is dropped, so the two halves never share one.
+        let env = Env::from_vars(
+            self.fixed.vars().iter().cloned().chain(
+                additions
+                    .vars()
+                    .iter()
+                    .filter(|var| !self.fixed.vars().iter().any(|fixed| fixed.name == var.name))
+                    .cloned(),
+            ),
+        );
         EnvPresetRecord {
             name: self.name.clone(),
             env,
@@ -160,12 +169,15 @@ pub struct AgentInfo {
     pub project: String,
     pub project_path: PathBuf,
     pub branch: Option<String>,
-    /// The preset it runs, by name, if it runs one; `command` and `env` are
-    /// then that preset's, resolved as of now.
+    /// The preset it runs, by name, if it runs one; `command` is then that
+    /// preset's, resolved as of now.
     pub preset: Option<String>,
     /// What a fresh session is started with. Empty for an agent whose preset
     /// no longer exists, which cannot be started.
     pub command: String,
+    /// Its own variables — empty while it follows a preset, which carries
+    /// them instead. Not the environments it is given: those are composed
+    /// at every start, and composing is where values are resolved.
     pub env: crate::state::Env,
     pub env_presets: Vec<String>,
     /// Its session has been started in this run of harmonium and not exited.

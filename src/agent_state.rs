@@ -129,32 +129,27 @@ const FLAGS_VAR: &str = "HARMONIUM_AGENT_STATE_CLAUDE_FLAGS";
 const SANDBOX_VAR: &str = "HARMONIUM_AGENT_STATE_CLAUDE_ISOL_FLAGS";
 
 fn environment(dir: &Path) -> ProvidedEnvironment {
-    let var = |name: &str, value: String, bash: bool| state::EnvVar {
+    let var = |name: &str, value: String| state::EnvVar {
         name: name.into(),
         value,
-        bash,
     };
     ProvidedEnvironment {
         name: ENVIRONMENT.into(),
         fixed: state::Env::from_vars([
             var(
                 "HARMONIUM_AGENT_STATE_DIR",
-                dir.to_string_lossy().into_owned(),
-                false,
-            ),
+                dir.to_string_lossy().into_owned()),
             // Where `launch` writes it.
             var(
                 FLAGS_VAR,
-                "--settings=$HARMONIUM_AGENT_STATE_DIR/$HARMONIUM_TASK_AGENT_ID.json".into(),
-                true,
-            ),
+                "--settings=$HARMONIUM_AGENT_STATE_DIR/$HARMONIUM_TASK_AGENT_ID.json".into()),
         ]),
         // claude-isol's, so up to the user, as collaboration's mount is.
         default_additions: state::Env::from_vars([var(
             SANDBOX_VAR,
-            "-v $HARMONIUM_AGENT_STATE_DIR:$HARMONIUM_AGENT_STATE_DIR".into(),
-            true,
-        )]),
+            "-v $HARMONIUM_AGENT_STATE_DIR:$HARMONIUM_AGENT_STATE_DIR".into())]),
+        // The settings file is written per agent; the planner has none.
+        agent_only: vec![FLAGS_VAR.into()],
     }
 }
 

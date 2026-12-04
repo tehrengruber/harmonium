@@ -237,6 +237,12 @@ pub struct Workspace {
     history_task: Option<Task<()>>,
     /// See [`crate::extension`].
     extensions: Vec<Box<dyn Extension>>,
+    /// What each agent's session is doing, as extensions set it. An entry
+    /// means the session is running *now*: [`Self::set_activity`] refuses
+    /// one for any other, and it is dropped whenever the session starts,
+    /// exits or is torn down. Never saved — a session's activity does not
+    /// outlive it.
+    activities: HashMap<AgentId, Activity>,
     /// Prompts an extension asked to have answered, per freshly launched
     /// agent terminal, with when it was launched.
     auto_answers: HashMap<String, (std::time::Instant, Vec<extension::AutoAnswer>)>,
@@ -306,6 +312,7 @@ impl Workspace {
             log_task: None,
             history_task: None,
             extensions: Vec::new(),
+            activities: HashMap::new(),
             auto_answers: HashMap::new(),
             focus_handle: cx.focus_handle(),
             #[cfg(test)]
@@ -387,12 +394,23 @@ impl Workspace {
         row
     }
 
-    /// What the agent's session is doing, from the first extension that
-    /// can tell — whether or not it runs; callers decide what that means.
-    fn extension_activity(&self, agent: &AgentId, cx: &App) -> Option<Activity> {
-        self.extensions
-            .iter()
-            .find_map(|extension| extension.activity(agent, cx))
+    /// See [`Host::set_activity`].
+    pub(crate) fn set_activity(
+        &mut self,
+        agent: &AgentId,
+        activity: Option<Activity>,
+        cx: &mut Context<Self>,
+    ) {
+        // Late word from a session that has already gone — a hook that
+        // fired on its way out — is not what anything is doing.
+        let activity = activity.filter(|_| self.session_running(agent, cx));
+        let before = match activity {
+            Some(activity) => self.activities.insert(agent.clone(), activity),
+            None => self.activities.remove(agent),
+        };
+        if before != activity {
+            cx.notify();
+        }
     }
 
     fn session_running(&self, id: &str, cx: &App) -> bool {
@@ -406,10 +424,8 @@ impl Workspace {
             .projects
             .iter()
             .flat_map(|project| {
-                project.agents.iter().map(move |agent| {
-                    let running = self.session_running(&agent.id, cx);
-                    AgentInfo {
-                        id: agent.id.clone(),
+                project.agents.iter().map(move |agent| AgentInfo {
+                    id: agent.id.clone(),
                         name: agent.name.clone(),
                         project: project.name.clone(),
                         project_path: project.path.clone(),
@@ -417,12 +433,8 @@ impl Workspace {
                         command: agent.start_command(),
                         env: agent.env.clone(),
                         env_presets: agent.env_presets.clone(),
-                        running,
-                        // A stopped session's last word is not what it is doing.
-                        activity: running
-                            .then(|| self.extension_activity(&agent.id, cx))
-                            .flatten(),
-                    }
+                    running: self.session_running(&agent.id, cx),
+                    activity: self.activities.get(&agent.id).copied(),
                 })
             })
             .collect()
@@ -2177,6 +2189,8 @@ impl Workspace {
         // Test/debug override: replaces the preset command entirely. Scoped
         // to agent terminals so it can't hijack shell tabs.
         let command = std::env::var("HARMONIUM_AGENT_BIN").unwrap_or(command);
+        // Whatever the last session was doing, this one has not started on.
+        self.activities.remove(id);
         let mut auto_answers = Vec::new();
         if let Some(agent) = self.agent_infos(cx).into_iter().find(|agent| agent.id == id) {
             for extension in &self.extensions {
@@ -2251,6 +2265,8 @@ impl Workspace {
                         }
                         if matches!(event, TerminalEvent::Exited) {
                             log::info(format!("terminal {terminal_id}: process exited"));
+                            // An agent's session terminal has the agent's id.
+                            this.activities.remove(&terminal_id);
                         }
                         if !matches!(event, TerminalEvent::Output) {
                             cx.notify();
@@ -2394,6 +2410,7 @@ impl Workspace {
         }
         self.active_tabs.remove(id);
         self.restored.remove(id);
+        self.activities.remove(id);
         if self.selected.as_ref() == Some(id) {
             self.selected = None;
         }
@@ -3128,7 +3145,7 @@ impl Workspace {
                     let indicator = Self::session_indicator(
                         self.terminals.contains_key(&agent.id),
                         exited,
-                        self.extension_activity(&agent.id, cx),
+                        self.activities.get(&agent.id).copied(),
                     );
                     let resume_id = agent.id.clone();
                     let remove_id = agent.id.clone();
@@ -5909,35 +5926,85 @@ mod tests {
         );
     }
 
-    /// What an extension says a session is doing reaches other extensions
-    /// only while that session runs: a stopped one's last word is stale.
-    #[gpui::test]
-    fn an_agents_activity_is_reported_only_while_it_runs(cx: &mut gpui::TestAppContext) {
-        struct AlwaysDone;
-        impl Extension for AlwaysDone {
-            fn activity(&self, _: &AgentId, _: &App) -> Option<Activity> {
-                Some(Activity::Done)
-            }
-        }
+    /// One agent, `a1`, with no session yet.
+    fn one_agent(cx: &mut gpui::TestAppContext) -> (Entity<Workspace>, &mut gpui::VisualTestContext) {
         let (workspace, cx) = test_window(cx);
         workspace.update(cx, |this, _| {
-            this.register_extension(Box::new(AlwaysDone));
             let mut project = ProjectRecord::new(PathBuf::from("/repo"));
             project.agents.push(agent("a1", None));
             this.state.projects.push(project);
         });
-        let info = |cx: &mut gpui::VisualTestContext| {
-            workspace.read_with(cx, |this, cx| this.agent_infos(cx).remove(0))
-        };
-        let stopped = info(cx);
-        assert!(!stopped.running);
-        assert_eq!(stopped.activity, None);
+        (workspace, cx)
+    }
+
+    fn reported(workspace: &Entity<Workspace>, cx: &mut gpui::VisualTestContext) -> AgentInfo {
+        workspace.read_with(cx, |this, cx| this.agent_infos(cx).remove(0))
+    }
+
+    fn set(
+        workspace: &Entity<Workspace>,
+        activity: Option<Activity>,
+        cx: &mut gpui::VisualTestContext,
+    ) {
+        // As an extension does: through the host, from outside any update.
+        let host = crate::extension::Host::new(workspace.downgrade());
+        cx.update(|_, cx| host.set_activity(&"a1".into(), activity, cx));
+    }
+
+    fn start(workspace: &Entity<Workspace>, command: &str, cx: &mut gpui::VisualTestContext) {
         workspace.update(cx, |this, cx| {
-            this.start_agent_terminal("a1", "sleep 30".into(), Vec::new(), std::env::temp_dir(), cx)
+            this.start_agent_terminal("a1", command.into(), Vec::new(), std::env::temp_dir(), cx)
         });
-        let running = info(cx);
-        assert!(running.running);
-        assert_eq!(running.activity, Some(Activity::Done));
+    }
+
+    /// A stored activity means a running session: one set for an agent
+    /// with none is dropped, and a session started again starts with none,
+    /// rather than showing the last one's "done" until its first hook.
+    #[gpui::test]
+    fn a_stored_activity_means_a_running_session(cx: &mut gpui::TestAppContext) {
+        // A real PTY reports from a thread of its own, which the test
+        // scheduler otherwise takes for a nondeterministic test.
+        cx.executor().allow_parking();
+        let (workspace, cx) = one_agent(cx);
+        set(&workspace, Some(Activity::Done), cx);
+        assert_eq!(reported(&workspace, cx).activity, None, "not running");
+
+        start(&workspace, "sleep 30", cx);
+        set(&workspace, Some(Activity::Working), cx);
+        assert_eq!(reported(&workspace, cx).activity, Some(Activity::Working));
+        set(&workspace, Some(Activity::Done), cx);
+        assert_eq!(reported(&workspace, cx).activity, Some(Activity::Done), "last one wins");
+        set(&workspace, None, cx);
+        assert_eq!(reported(&workspace, cx).activity, None, "unset");
+
+        set(&workspace, Some(Activity::Done), cx);
+        start(&workspace, "sleep 30", cx);
+        assert_eq!(reported(&workspace, cx).activity, None, "started again");
+
+        set(&workspace, Some(Activity::Done), cx);
+        workspace.update(cx, |this, cx| this.teardown_agent(&"a1".into(), &[], cx));
+        assert_eq!(reported(&workspace, cx).activity, None, "torn down");
+    }
+
+    /// A session that exits takes its activity with it.
+    #[gpui::test]
+    fn an_exited_session_has_no_activity(cx: &mut gpui::TestAppContext) {
+        // A real PTY reports from a thread of its own, which the test
+        // scheduler otherwise takes for a nondeterministic test.
+        cx.executor().allow_parking();
+        let (workspace, cx) = one_agent(cx);
+        start(&workspace, "sleep 1", cx);
+        set(&workspace, Some(Activity::Done), cx);
+        assert_eq!(reported(&workspace, cx).activity, Some(Activity::Done));
+        // A real process on a real clock.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while reported(&workspace, cx).running {
+            assert!(std::time::Instant::now() < deadline, "the session never exited");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            cx.run_until_parked();
+        }
+        cx.run_until_parked();
+        assert_eq!(reported(&workspace, cx).activity, None);
     }
 
     /// An extension whose environment, `provided`, sets a directory, a

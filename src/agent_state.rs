@@ -111,8 +111,13 @@ pub fn install(workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App)
             if workspace.upgrade().is_none() {
                 return;
             }
-            if shared.borrow_mut().poll(&dir) {
-                let _ = cx.update(|_, cx| host.notify(cx));
+            let changed = shared.borrow_mut().poll(&dir);
+            if !changed.is_empty() {
+                let _ = cx.update(|_, cx| {
+                    for (agent, activity) in changed {
+                        host.set_activity(&agent, activity, cx);
+                    }
+                });
             }
         })
         .detach();
@@ -189,18 +194,10 @@ struct Shared {
 }
 
 impl Shared {
-    /// What the agent's file last said, as an [`Activity`].
-    fn activity(&self, agent: &AgentId) -> Option<Activity> {
-        self.words
-            .get(agent)
-            .copied()
-            .flatten()
-            .and_then(Word::activity)
-    }
-
-    /// Read every watched agent's file; whether anything changed.
-    fn poll(&mut self, dir: &Path) -> bool {
-        let mut changed = false;
+    /// Read every watched agent's file: the agents whose word changed, and
+    /// what each is doing now.
+    fn poll(&mut self, dir: &Path) -> Vec<(AgentId, Option<Activity>)> {
+        let mut changed = Vec::new();
         for (agent, word) in &mut self.words {
             // An empty or half-written file says nothing new.
             let Some(read) = std::fs::read_to_string(state_path(dir, agent))
@@ -211,7 +208,7 @@ impl Shared {
             };
             if *word != Some(read) {
                 *word = Some(read);
-                changed = true;
+                changed.push((agent.clone(), read.activity()));
             }
         }
         changed
@@ -257,10 +254,6 @@ impl Extension for AgentStateExtension {
         let _ = std::fs::remove_file(state_path(&self.dir, agent));
         let _ = std::fs::remove_file(settings_path(&self.dir, agent));
     }
-
-    fn activity(&self, agent: &AgentId, _cx: &App) -> Option<Activity> {
-        self.shared.borrow().activity(agent)
-    }
 }
 
 #[cfg(test)]
@@ -288,17 +281,22 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut shared = Shared::default();
         shared.words.insert("a1".into(), None);
-        assert!(!shared.poll(&dir), "no file yet");
+        shared.words.insert("a2".into(), None);
+        let a1 = |activity| vec![(AgentId::from("a1"), activity)];
+        assert_eq!(shared.poll(&dir), [], "no file yet");
         std::fs::write(state_path(&dir, "a1"), "working").unwrap();
-        assert!(shared.poll(&dir));
-        assert!(!shared.poll(&dir), "nothing new");
+        assert_eq!(shared.poll(&dir), a1(Some(Activity::Working)));
+        assert_eq!(shared.poll(&dir), [], "nothing new");
         std::fs::write(state_path(&dir, "a1"), "").unwrap();
-        assert!(!shared.poll(&dir), "an empty file keeps the last word");
+        assert_eq!(shared.poll(&dir), [], "an empty file keeps the last word");
         assert_eq!(shared.words["a1"], Some(Word::Working));
         std::fs::write(state_path(&dir, "a1"), "waiting").unwrap();
-        assert!(shared.poll(&dir));
-        assert_eq!(shared.activity(&"a1".into()), Some(Activity::Waiting));
-        assert_eq!(shared.activity(&"a2".into()), None, "not watched");
+        assert_eq!(shared.poll(&dir), a1(Some(Activity::Waiting)));
+        // A word that is no activity still changes what was said.
+        std::fs::write(state_path(&dir, "a1"), "idle").unwrap();
+        assert_eq!(shared.poll(&dir), a1(None));
+        std::fs::write(state_path(&dir, "a3"), "done").unwrap();
+        assert_eq!(shared.poll(&dir), [], "a3 is not watched");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

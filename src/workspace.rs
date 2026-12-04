@@ -4139,14 +4139,14 @@ impl Workspace {
 /// The program and the arguments up to there.
 ///
 /// What bash reads is the command as written, but for what keeps it saying
-/// what it said before bash read it:
+/// what it said before bash read it, all outside quotes — inside them a
+/// reference is bash's:
 /// - a variable in `bash_vars` is written in as its value stands, each
 ///   value with those before it written in the same way;
-/// - any other variable that is set, named outside quotes, is quoted, so it
-///   is one argument wherever it is named, as if given to the program
-///   directly;
-/// - a line break outside quotes is a space, so a command written over
-///   several lines is still one command.
+/// - any other variable that is set is quoted, so it is one argument
+///   wherever it is named, as if given to the program directly;
+/// - a line break is a space, so a command written over several lines is
+///   still one command.
 ///
 /// `-u` makes a variable nobody set an error naming it, where it would
 /// otherwise quietly be nothing — `${NAME:-}` says nothing is fine. `-f`
@@ -4163,93 +4163,110 @@ pub fn bash_command(
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.as_str())
     };
-    let mut written: Vec<(&str, String)> = Vec::new();
-    for name in bash_vars {
-        let Some(value) = lookup(name) else { continue };
-        let value = written
-            .iter()
-            .fold(value.to_string(), |value, (before, text)| {
-                state::splice_var(&value, before, text)
-            });
-        written.push((name, value));
-    }
-    // Last first: what is written in for one is already complete, and must
-    // not have a later one written into it.
-    let command = written
+    let written: Vec<(&str, &str)> = bash_vars
         .iter()
-        .rev()
-        .fold(command.to_string(), |command, (name, text)| {
-            state::splice_var(&command, name, text)
-        });
+        .filter_map(|name| Some((name.as_str(), lookup(name)?)))
+        .collect();
     let is_set = |name: &str| lookup(name).is_some() || std::env::var_os(name).is_some();
-    let script = format!("{} \"$@\"", quote_references(&command, is_set));
+    let script = format!("{} \"$@\"", for_bash(command, &written, &is_set));
     (
         "bash".to_string(),
         vec!["-euf".into(), "-c".into(), script, "bash".into()],
     )
 }
 
-/// `command` with each reference to a variable `is_set` knows, outside
-/// quotes, put in double quotes, and each line break outside quotes made a
-/// space. What a `$(…)` holds is left to bash's rules: it is a command of
-/// its own.
-fn quote_references(command: &str, is_set: impl Fn(&str) -> bool) -> String {
+/// `text` as [`bash_command`] hands it to bash, with `written` the variables
+/// bash reads, in order, and their values.
+fn for_bash(text: &str, written: &[(&str, &str)], is_set: &dyn Fn(&str) -> bool) -> String {
     let name_length = |text: &str| {
         text.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
             .unwrap_or(text.len())
     };
-    let mut out = String::with_capacity(command.len());
-    let mut quote: Option<char> = None;
-    let mut rest = command;
+    // A value sees only the variables before it.
+    let write_in = |name: &str| {
+        let at = written.iter().position(|(written, _)| *written == name)?;
+        Some(for_bash(written[at].1, &written[..at], is_set))
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut quote: Option<&str> = None;
+    let mut rest = text;
     while let Some(c) = rest.chars().next() {
-        match (quote, c) {
-            (Some('\''), '\'') => quote = None,
-            (Some('\''), _) => {}
-            (_, '\\') => {
-                let escaped = rest[1..].chars().next().map_or(0, char::len_utf8);
-                out.push_str(&rest[..1 + escaped]);
-                rest = &rest[1 + escaped..];
-                continue;
+        let escaped = |rest: &str| 1 + rest[1..].chars().next().map_or(0, char::len_utf8);
+        let taken = match (quote, c) {
+            (Some("'"), '\'') | (Some("$'"), '\'') | (Some("\""), '"') => {
+                quote = None;
+                1
             }
-            (None, '\'') | (None, '"') => quote = Some(c),
-            (Some('"'), '"') => quote = None,
+            (Some("'"), _) => c.len_utf8(),
+            (Some("$'"), '\\') | (Some("\""), '\\') | (None, '\\') => escaped(rest),
+            (None, '\'') => {
+                quote = Some("'");
+                1
+            }
+            (None, '"') => {
+                quote = Some("\"");
+                1
+            }
             (None, '\n') => {
                 out.push(' ');
                 rest = &rest[1..];
                 continue;
             }
-            (_, '$') => {
+            (None, '$') => {
                 let after = &rest[1..];
-                let whole = if after.starts_with('$') {
-                    Some((2, None))
+                if after.starts_with('\'') {
+                    quote = Some("$'");
+                    2
+                } else if after.starts_with('$') {
+                    2
                 } else if let Some(inner) = after.strip_prefix('(') {
-                    planner::substitution_end(inner).map(|end| (end + 3, None))
-                } else if let Some(inner) = after.strip_prefix('{') {
-                    state::braces_end(inner)
-                        .map(|end| (end + 3, Some(&inner[..name_length(&inner[..end])])))
+                    // A command of its own: bash's rules inside.
+                    planner::substitution_end(inner).map_or(1, |end| end + 3)
                 } else {
-                    let length = name_length(after);
-                    (length > 0).then(|| (length + 1, Some(&after[..length])))
-                };
-                if let Some((length, name)) = whole {
-                    let reference = &rest[..length];
-                    let quoted = quote.is_none()
-                        && name.is_some_and(|name| is_var_name(name) && is_set(name));
-                    if quoted {
-                        out.push('"');
-                        out.push_str(reference);
-                        out.push('"');
-                    } else {
-                        out.push_str(reference);
+                    let (length, name, default) = match after.strip_prefix('{') {
+                        Some(inner) => match state::braces_end(inner) {
+                            Some(end) => {
+                                let reference = &inner[..end];
+                                match state::with_default(reference) {
+                                    Some((name, empty, default)) => {
+                                        (end + 3, name, Some((empty, default)))
+                                    }
+                                    None => (end + 3, reference, None),
+                                }
+                            }
+                            None => (1, "", None),
+                        },
+                        None => {
+                            let length = name_length(after);
+                            (length + 1, &after[..length], None)
+                        }
+                    };
+                    if is_var_name(name) {
+                        if let Some(value) = write_in(name) {
+                            match default {
+                                Some((true, default)) if value.is_empty() => {
+                                    out.push_str(&for_bash(default, written, is_set))
+                                }
+                                _ => out.push_str(&value),
+                            }
+                            rest = &rest[length..];
+                            continue;
+                        }
+                        if is_set(name) {
+                            out.push('"');
+                            out.push_str(&rest[..length]);
+                            out.push('"');
+                            rest = &rest[length..];
+                            continue;
+                        }
                     }
-                    rest = &rest[length..];
-                    continue;
+                    length
                 }
             }
-            _ => {}
-        }
-        out.push(c);
-        rest = &rest[c.len_utf8()..];
+            _ => c.len_utf8(),
+        };
+        out.push_str(&rest[..taken]);
+        rest = &rest[taken..];
     }
     out
 }
@@ -4976,6 +4993,43 @@ mod tests {
             ["claude", "--x", "--y=/some dir", "one arg", "-v", "/some dir:/p", "the task"],
             "PATHY, which bash doesn't read, is one argument wherever it is named"
         );
+    }
+
+    /// Quotes mean what bash makes of them: in the command, in a value bash
+    /// reads, and around a reference — and in any other value they are
+    /// just characters.
+    #[test]
+    fn quotes_are_bashs_wherever_they_are_written() {
+        let vars = [
+            ("A", "it's \"x\""),
+            ("F", "--a 'b c' \"d e\" $A"),
+            ("G", "$F --g"),
+            ("EMPTY", ""),
+        ];
+        let run = |command: &str| launched(command, &["F", "G", "EMPTY"], &vars).unwrap();
+        let a = "it's \"x\"";
+        assert_eq!(
+            run(r#"claude "--x=$A" '--y=$A' --z="$A" $A"#),
+            ["claude", &format!("--x={a}"), "--y=$A", &format!("--z={a}"), a, "the task"]
+        );
+        assert_eq!(
+            run(r#"claude "it's" 'say "hi"' don\'t $'it\'s $A'"#),
+            ["claude", "it's", "say \"hi\"", "don't", "it's $A", "the task"]
+        );
+        // Written in where it stands outside quotes, each value with the
+        // ones before it written in too.
+        assert_eq!(
+            run("claude $G"),
+            ["claude", "--a", "b c", "d e", a, "--g", "the task"]
+        );
+        // Inside quotes the reference is bash's, and bash has the value as
+        // written: one argument in double quotes, none in single.
+        assert_eq!(
+            run(r#"claude "$F" '$F'"#),
+            ["claude", "--a 'b c' \"d e\" $A", "$F", "the task"]
+        );
+        // And empty, a default stands in.
+        assert_eq!(run("claude ${EMPTY:-'x y'}"), ["claude", "x y", "the task"]);
     }
 
     #[test]

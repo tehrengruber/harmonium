@@ -311,13 +311,14 @@ pub fn max_shell_height(window: &Window) -> Pixels {
 /// How wide each dialog asks to be. One constant per dialog, read both where
 /// it is presented and by its [`dialog_body`], so the two cannot disagree.
 ///
-/// The forms — settings and spawn — follow the window: their rows are a label
+/// The forms — settings, spawn and agent — follow the window: their rows are a label
 /// and a field that is better the longer it is, and a count of rems is a
 /// different share of every window, about a fifth of a full-screen one. The
 /// small ones ask for rems, so they grow with the text they hold rather than
 /// with a window that has nothing more to put in them.
 pub const CONFIRM_WIDTH: DialogWidth = DialogWidth::Rems(26.);
 pub const NEW_AGENT_WIDTH: DialogWidth = DialogWidth::Full;
+pub const AGENT_WIDTH: DialogWidth = DialogWidth::Full;
 pub const SEARCH_WIDTH: DialogWidth = DialogWidth::Rems(28.75);
 pub const SETTINGS_WIDTH: DialogWidth = DialogWidth::Full;
 
@@ -1304,8 +1305,6 @@ impl Render for AgentDialog {
             ))
     }
 }
-
-pub const AGENT_WIDTH: DialogWidth = DialogWidth::Rems(35.);
 
 pub enum ConfirmEvent {
     Confirm,
@@ -2891,16 +2890,14 @@ mod tests {
     /// measured against the panel instead of its inside.
     ///
     /// Checked here rather than through a rendered dialog because the
-    /// margin is pixels: at the default rem the two expressions agree to
-    /// within one for a 35-rem dialog, so a laid-out agent dialog cannot
-    /// tell them apart. The narrow ones can, and so can this.
+    /// margin is pixels, and only the narrow dialogs show it: a dialog that
+    /// follows the window has so much room that the floor never binds.
     #[gpui::test]
     fn a_dialogs_floor_fits_inside_it(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             for (name, width) in [
                 ("confirm", CONFIRM_WIDTH),
                 ("search", SEARCH_WIDTH),
-                ("agent", AGENT_WIDTH),
             ] {
                 let DialogWidth::Rems(rems) = width else {
                     continue;

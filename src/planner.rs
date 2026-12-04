@@ -161,52 +161,13 @@ pub struct PlannerSettings {
 ///    variables is an error.
 /// 3. `settings.command`, the planner command from the settings dialog.
 /// 4. `settings.model`, falling back to [`DEFAULT_MODEL`].
-pub fn plan_task(repo: &Path, task: &str, settings: &PlannerSettings) -> Result<TaskPlan> {
-    let locals = local_branches(repo);
-    let remotes = remote_branches(repo);
-    let default = default_branch(repo);
-    let prs = open_prs(repo);
-
-    let prompt = format!(
-        r##"You are a planning assistant for an agent orchestrator. A coding agent will be \
-spawned to work on a task inside a git repository. Decide how its workspace should be set up.
-
-Repository default branch: {default}
-Local branches:
-{locals}
-Remote branches:
-{remotes}
-Open pull requests (JSON: number, title, headRefName):
-{prs}
-
-Task description:
-{task}
-
-Reply with ONLY a JSON object (no prose, no code fences) of this shape:
-{{
-  "mode": "existing_branch" | "new_branch" | "base",
-  "branch": string | null,
-  "base_branch": string | null,
-  "agent_name": string
-}}
-
-Rules:
-- "existing_branch": ONLY if the task refers to work on an existing branch or PR AND that \
-branch literally appears in the lists above (match remote branches without the remote \
-prefix; for a PR, use its headRefName). Set "branch" to it exactly as listed. Never \
-invent a branch name for this mode; if no listed branch matches, use "new_branch".
-- "new_branch": normal case for a fresh task. Set "branch" to a new kebab-case branch name \
-derived from the task, and "base_branch" to the branch to fork from ({default} unless the \
-task says otherwise).
-- "base": only if the task explicitly asks to work directly on the current checkout \
-without a worktree.
-- "agent_name": a 2-4 word human-readable summary of the task. EXCEPTION: if the task is \
-about an existing pull request, it MUST have the form "#<PR number> <2-4 word summary>" \
-(e.g. "#42 login crash fix"); take the number from the PR list above or from the task text."##,
-        locals = if locals.is_empty() { "(none)".into() } else { locals.join("\n") },
-        remotes = if remotes.is_empty() { "(none)".into() } else { remotes.join("\n") },
-        prs = prs.unwrap_or_else(|| "(none or unavailable)".into()),
-    );
+pub fn plan_task(
+    repo: &Path,
+    task: &str,
+    base: Option<&str>,
+    settings: &PlannerSettings,
+) -> Result<TaskPlan> {
+    let prompt = planner_prompt(repo, task, base);
 
     // An exported-but-empty override counts as unset: otherwise an empty
     // _MODEL turns into a bare `--model` that swallows the prompt, and an
@@ -275,9 +236,112 @@ about an existing pull request, it MUST have the form "#<PR number> <2-4 word su
     }
     let text = String::from_utf8_lossy(&out.stdout);
     crate::log::info(format!("planner replied: {}", snippet(text.trim())));
-    let plan = parse_plan_json(&text)?;
+    let plan = parse_reply(&text, base, task)?;
     crate::log::info(format!("planner plan: {plan:?}"));
     Ok(plan)
+}
+
+/// What the planner is asked. With a `base` the workspace is already
+/// decided — a new branch forked from it — so the model is told the base
+/// and asked only to name the branch and the agent: offering it the other
+/// modes would invite it to second-guess a choice that is not its to make.
+fn planner_prompt(repo: &Path, task: &str, base: Option<&str>) -> String {
+    const NAME_RULE: &str = r##"- "agent_name": a 2-4 word human-readable summary of the task. EXCEPTION: if the task is \
+about an existing pull request, it MUST have the form "#<PR number> <2-4 word summary>" \
+(e.g. "#42 login crash fix"); take the number from the PR list above or from the task text."##;
+    let locals = local_branches(repo);
+    let prs = open_prs(repo).unwrap_or_else(|| "(none or unavailable)".into());
+    if let Some(base) = base {
+        return format!(
+            r##"You are a planning assistant for an agent orchestrator. A coding agent will be \
+spawned to work on a task inside a git repository, in a worktree on a new branch forked from \
+`{base}`. The base branch is fixed; your job is only to name things.
+
+Existing local branches (the new name must not be one of them):
+{locals}
+Open pull requests (JSON: number, title, headRefName):
+{prs}
+
+Task description:
+{task}
+
+Reply with ONLY a JSON object (no prose, no code fences) of this shape:
+{{
+  "branch": string,
+  "agent_name": string
+}}
+
+Rules:
+- "branch": a new kebab-case branch name derived from the task.
+{NAME_RULE}"##,
+            locals = if locals.is_empty() { "(none)".into() } else { locals.join("\n") },
+        );
+    }
+    let remotes = remote_branches(repo);
+    let default = default_branch(repo);
+    format!(
+        r##"You are a planning assistant for an agent orchestrator. A coding agent will be \
+spawned to work on a task inside a git repository. Decide how its workspace should be set up.
+
+Repository default branch: {default}
+Local branches:
+{locals}
+Remote branches:
+{remotes}
+Open pull requests (JSON: number, title, headRefName):
+{prs}
+
+Task description:
+{task}
+
+Reply with ONLY a JSON object (no prose, no code fences) of this shape:
+{{
+  "mode": "existing_branch" | "new_branch" | "base",
+  "branch": string | null,
+  "base_branch": string | null,
+  "agent_name": string
+}}
+
+Rules:
+- "existing_branch": ONLY if the task refers to work on an existing branch or PR AND that \
+branch literally appears in the lists above (match remote branches without the remote \
+prefix; for a PR, use its headRefName). Set "branch" to it exactly as listed. Never \
+invent a branch name for this mode; if no listed branch matches, use "new_branch".
+- "new_branch": normal case for a fresh task. Set "branch" to a new kebab-case branch name \
+derived from the task, and "base_branch" to the branch to fork from ({default} unless the \
+task says otherwise).
+- "base": only if the task explicitly asks to work directly on the current checkout \
+without a worktree.
+{NAME_RULE}"##,
+        locals = if locals.is_empty() { "(none)".into() } else { locals.join("\n") },
+        remotes = if remotes.is_empty() { "(none)".into() } else { remotes.join("\n") },
+    )
+}
+
+/// The plan in the planner's reply. With a given `base` only the names are
+/// taken from it: whatever mode or base the model returned anyway is
+/// overwritten, and a missing branch name is derived like a forced worktree's.
+fn parse_reply(text: &str, base: Option<&str>, task: &str) -> Result<TaskPlan> {
+    let mut plan = parse_plan_json(text)?;
+    if let Some(base) = base {
+        plan.mode = "new_branch".into();
+        plan.base_branch = Some(base.to_string());
+        if plan.branch.as_deref().unwrap_or("").trim().is_empty() {
+            plan.branch = Some(derived_branch(&plan, task));
+        }
+    }
+    Ok(plan)
+}
+
+/// A branch name for a worktree the planner named none for, from the agent
+/// name it gave or else the task.
+fn derived_branch(plan: &TaskPlan, task: &str) -> String {
+    let source = plan
+        .agent_name
+        .as_deref()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or(task);
+    format!("harmonium/{}", slugify(source, 4))
 }
 
 /// The default planner command for a model name. A multi-word name would
@@ -355,15 +419,10 @@ pub fn apply_workspace_mode(plan: &mut TaskPlan, mode: WorkspaceMode, task: &str
                 plan.mode = "new_branch".into();
             }
             if plan.branch.as_deref().unwrap_or("").trim().is_empty() {
-                let source = plan
-                    .agent_name
-                    .as_deref()
-                    .filter(|name| !name.trim().is_empty())
-                    .unwrap_or(task);
-                plan.branch = Some(format!("harmonium/{}", slugify(source, 4)));
+                plan.branch = Some(derived_branch(plan, task));
             }
         }
-        WorkspaceMode::MainBranch => {
+        WorkspaceMode::RepoRoot => {
             plan.mode = "base".into();
             plan.branch = None;
             plan.base_branch = None;
@@ -596,6 +655,21 @@ pub fn commits_behind_origin(repo: &Path, branch: &str) -> Option<usize> {
         .ok()
 }
 
+/// What a new branch off `base` starts from: the local branch, or else the
+/// remote one of that name (`origin/x`, or `x` found on a remote), which a
+/// fetch has just brought up to date.
+pub fn base_start_point(repo: &Path, base: &str) -> Result<String> {
+    if branch_exists_locally(repo, base) {
+        return Ok(base.to_string());
+    }
+    let remotes = remote_branches(repo);
+    if remotes.iter().any(|remote| remote == base) {
+        return Ok(base.to_string());
+    }
+    remote_ref_for_branch(repo, base)
+        .ok_or_else(|| anyhow!("base branch `{base}` not found locally or on any remote"))
+}
+
 /// Resolve a plan into an actual directory, creating a worktree if necessary.
 pub fn resolve_workspace(repo: &Path, plan: &TaskPlan, task: &str) -> Result<Workspace> {
     let agent_name = plan
@@ -652,6 +726,7 @@ pub fn resolve_workspace(repo: &Path, plan: &TaskPlan, task: &str) -> Result<Wor
                     // Planner said "new" but it already exists; just use it.
                     git(repo, &["worktree", "add", &dir_str, &branch])?;
                 } else {
+                    let start = base_start_point(repo, &base)?;
                     // Refused rather than silently started behind: a worktree
                     // cut from a stale base is an agent working on code that
                     // was replaced, and it finds out at review time. Updating
@@ -667,7 +742,7 @@ pub fn resolve_workspace(repo: &Path, plan: &TaskPlan, task: &str) -> Result<Wor
                             );
                         }
                     }
-                    git(repo, &["worktree", "add", "-b", &branch, &dir_str, &base])?;
+                    git(repo, &["worktree", "add", "-b", &branch, &dir_str, &start])?;
                 }
             }
             Ok(Workspace {
@@ -776,6 +851,60 @@ mod tests {
         .unwrap();
         assert_eq!(plan.mode, "new_branch");
         assert_eq!(plan.branch.as_deref(), Some("fix-login"));
+    }
+
+    /// A directory that is no repository: the prompt's branch lists come out
+    /// empty, which is all these tests need from it.
+    fn no_repo() -> PathBuf {
+        std::env::temp_dir()
+    }
+
+    #[test]
+    fn without_a_base_the_planner_chooses_the_workspace() {
+        let prompt = planner_prompt(&no_repo(), "fix the login crash", None);
+        assert!(prompt.contains("fix the login crash"));
+        assert!(prompt.contains(r#""mode": "existing_branch" | "new_branch" | "base""#));
+        assert!(prompt.contains(r#""base_branch""#));
+    }
+
+    /// A given base is the workspace decided: the model is told it and asked
+    /// for names only, with no mode or base it could pick instead.
+    #[test]
+    fn with_a_base_the_planner_only_names() {
+        let prompt = planner_prompt(&no_repo(), "fix the login crash", Some("release-2"));
+        assert!(prompt.contains("fix the login crash"));
+        assert!(prompt.contains("`release-2`"));
+        assert!(prompt.contains(r#""branch": string"#));
+        assert!(prompt.contains(r#""agent_name": string"#));
+        for offered in ["existing_branch", "new_branch", r#""base_branch""#, r#""mode""#] {
+            assert!(!prompt.contains(offered), "{offered} offered in:\n{prompt}");
+        }
+    }
+
+    #[test]
+    fn a_reply_without_a_base_is_taken_as_it_is() {
+        let reply = r#"{"mode":"existing_branch","branch":"feature/login","base_branch":null,"agent_name":"login"}"#;
+        let plan = parse_reply(reply, None, "continue the login work").unwrap();
+        assert_eq!(plan.mode, "existing_branch");
+        assert_eq!(plan.branch.as_deref(), Some("feature/login"));
+        assert_eq!(plan.base_branch, None);
+    }
+
+    /// Whatever mode or base the model returns anyway, the given base wins.
+    #[test]
+    fn a_reply_with_a_base_keeps_only_the_names() {
+        let reply = r#"{"mode":"existing_branch","branch":"fix-login","base_branch":"main","agent_name":"fix login"}"#;
+        let plan = parse_reply(reply, Some("release-2"), "fix the login crash").unwrap();
+        assert_eq!(plan.mode, "new_branch");
+        assert_eq!(plan.base_branch.as_deref(), Some("release-2"));
+        assert_eq!(plan.branch.as_deref(), Some("fix-login"));
+        assert_eq!(plan.agent_name.as_deref(), Some("fix login"));
+
+        let reply = r#"{"mode":"base","agent_name":"fix login"}"#;
+        let plan = parse_reply(reply, Some("release-2"), "fix the login crash").unwrap();
+        assert_eq!(plan.mode, "new_branch");
+        assert_eq!(plan.base_branch.as_deref(), Some("release-2"));
+        assert_eq!(plan.branch.as_deref(), Some("harmonium/fix-login"));
     }
 
     #[test]
@@ -941,6 +1070,28 @@ mod tests {
         assert!(ws3.workdir.join("a.txt").exists());
         assert_ne!(ws3.workdir, ws.workdir);
 
+        // A given base: the new branch forks from it, not from main.
+        let git_out = |dir: &Path, args: &[&str]| git(dir, args).unwrap().trim().to_string();
+        std::fs::write(ws3.workdir.join("feature.txt"), "feature").unwrap();
+        git_out(&ws3.workdir, &["add", "."]);
+        git_out(&ws3.workdir, &["commit", "-m", "feature work"]);
+        let reply = r#"{"mode":"existing_branch","branch":"on-feature","base_branch":"main","agent_name":"on feature"}"#;
+        let plan = parse_reply(reply, Some("feature/existing"), "build on the feature").unwrap();
+        let ws5 = resolve_workspace(&repo, &plan, "build on the feature").unwrap();
+        assert_eq!(ws5.branch.as_deref(), Some("on-feature"));
+        assert_eq!(
+            git_out(&ws5.workdir, &["rev-parse", "HEAD"]),
+            git_out(&repo, &["rev-parse", "feature/existing"])
+        );
+
+        // An unknown base is refused by name, and creates nothing.
+        let error = base_start_point(&repo, "no-such-base").unwrap_err().to_string();
+        assert!(error.contains("`no-such-base`"), "{error}");
+        let plan = parse_reply(reply.replace("on-feature", "orphan").as_str(), Some("no-such-base"), "x")
+            .unwrap();
+        assert!(resolve_workspace(&repo, &plan, "x").is_err());
+        assert!(!branch_exists_locally(&repo, "orphan"));
+
         // Base mode: work directly in the repo.
         let plan = TaskPlan {
             mode: "base".into(),
@@ -1028,9 +1179,9 @@ mod tests {
     }
 
     #[test]
-    fn workspace_mode_forces_the_base_checkout() {
+    fn workspace_mode_forces_the_repo_root() {
         let mut p = plan("new_branch", Some("harmonium/whatever"));
-        apply_workspace_mode(&mut p, WorkspaceMode::MainBranch, "fix the login crash");
+        apply_workspace_mode(&mut p, WorkspaceMode::RepoRoot, "fix the login crash");
         assert_eq!(p.mode, "base");
         assert_eq!(p.branch, None);
         assert_eq!(p.base_branch, None);

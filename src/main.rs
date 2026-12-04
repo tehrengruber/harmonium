@@ -89,7 +89,7 @@ fn main() {
             env: vars.clone(),
             model: settings.planner_model,
         };
-        match planner::plan_task(&repo, &task, &planner_settings) {
+        match planner::plan_task(&repo, &task, None, &planner_settings) {
             Ok(plan) => println!("{plan:#?}"),
             Err(error) => {
                 eprintln!("planner failed ({error}), fallback:");

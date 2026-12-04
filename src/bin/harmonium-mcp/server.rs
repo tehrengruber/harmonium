@@ -162,8 +162,12 @@ fn tools() -> Vec<Tool> {
                     "task": { "type": "string", "description": "Plain-language description of the task for the new agent." },
                     "workspace": {
                         "type": "string",
-                        "enum": ["auto", "new_worktree", "main_branch"],
-                        "description": "\"auto\" (default): derived from the task; \"new_worktree\": a worktree on its own branch; \"main_branch\": the project's own checkout."
+                        "enum": ["auto", "new_worktree", "repo_root"],
+                        "description": "\"auto\" (default): derived from the task; \"new_worktree\": a worktree on its own branch; \"repo_root\": directly in the repository's own checkout, no worktree."
+                    },
+                    "base_branch": {
+                        "type": "string",
+                        "description": "Branch to fork the new agent's branch from. Omit to let harmonium pick one from the task. Implies a new worktree, so it cannot be combined with \"repo_root\"."
                     }
                 },
                 "required": ["project", "task"]

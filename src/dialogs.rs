@@ -1847,6 +1847,8 @@ struct EnvPresetInputs {
     /// visit still points at it — the same reason an agent preset's parent
     /// is a row and not a name.
     extends: Vec<usize>,
+    /// See [`EnvPresetRecord::agents_only`].
+    agents_only: bool,
 }
 
 /// Everything the settings dialog edits, read out of its fields on save.
@@ -1943,6 +1945,7 @@ impl SettingsDialog {
                 name: Self::make_input("Name", &preset.name, &mut subscriptions, window, cx),
                 env: Self::make_env_editor("Env", &preset.env, &mut subscriptions, window, cx),
                 extends: Vec::new(),
+                agents_only: preset.agents_only,
             })
             .collect();
         // Names resolved to rows once, here, where the saved list is still
@@ -2292,6 +2295,7 @@ impl SettingsDialog {
                         .iter()
                         .filter_map(|row| env_names.get(*row).cloned().flatten())
                         .collect(),
+                    agents_only: inputs.agents_only,
                 })
             })
             .collect();
@@ -2425,15 +2429,9 @@ impl SettingsDialog {
             .items_center()
             .gap_2()
             .child(setting_label("Extends"));
-        let mut offered = 0;
-        for (other, candidate) in self.env_preset_inputs.iter().enumerate() {
-            // Not itself, and not a row with nothing to call it — that one
-            // is dropped on save, so extending it would extend nothing.
-            let name = candidate.name.read(cx).value().trim().to_string();
-            if other == row || name.is_empty() {
-                continue;
-            }
-            offered += 1;
+        let candidates = self.env_extends_options(row, cx);
+        let offered = candidates.len();
+        for (other, name) in candidates {
             let on = inputs.extends.contains(&other);
             extends = extends.child(
                 chip(("env-extends", row * MAX_ENV_ROWS + other), on)
@@ -2462,6 +2460,17 @@ impl SettingsDialog {
                     .child(setting_label("Name"))
                     .child(div().flex_1().min_w_0().child(ui::field(&inputs.name)))
                     .child(
+                        Checkbox::new(("env-preset-agents-only", row))
+                            .small()
+                            .checked(inputs.agents_only)
+                            .label("Agents only")
+                            .tooltip("Offered when starting or editing an agent, not to presets or the planner")
+                            .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                                this.env_preset_inputs[row].agents_only = *checked;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
                         row_button(("env-preset-remove", row), "×", true).on_click(
                             cx.listener(move |this, _, window, cx| {
                                 this.remove_env_preset_row(row, window, cx);
@@ -2473,6 +2482,30 @@ impl SettingsDialog {
             .when(offered > 0, |card| card.child(extends))
             .child(inputs.env.clone())
             .into_any_element()
+    }
+
+    /// The rows `row` could extend, with their names: not itself, and not a
+    /// row with nothing to call it — that one is dropped on save, so
+    /// extending it would extend nothing.
+    ///
+    /// An agents-only row is offered only to another agents-only one: built
+    /// into one that is not, it would reach the presets through that one.
+    /// What `row` already extends stays, for the reason
+    /// [`Self::environment_options`] keeps it.
+    fn env_extends_options(&self, row: usize, cx: &App) -> Vec<(usize, String)> {
+        let inputs = &self.env_preset_inputs[row];
+        self.env_preset_inputs
+            .iter()
+            .enumerate()
+            .filter(|(other, candidate)| {
+                *other != row
+                    && (!candidate.agents_only
+                        || inputs.agents_only
+                        || inputs.extends.contains(other))
+            })
+            .map(|(other, candidate)| (other, candidate.name.read(cx).value().trim().to_string()))
+            .filter(|(_, name)| !name.is_empty())
+            .collect()
     }
 
     fn toggle_env_extends(&mut self, row: usize, other: usize, cx: &mut Context<Self>) {
@@ -2493,6 +2526,7 @@ impl SettingsDialog {
             name: Self::make_input("Name", "", &mut subscriptions, window, cx),
             env: Self::make_env_editor("Env", &Env::default(), &mut subscriptions, window, cx),
             extends: Vec::new(),
+            agents_only: false,
         };
         window.focus(&inputs.name.focus_handle(cx), cx);
         self.env_preset_inputs.push(inputs);
@@ -2560,14 +2594,21 @@ impl SettingsDialog {
         }
     }
 
-    /// The environments `holder` extends, as chips that toggle: every named
-    /// environment row, then those harmonium provides. Nothing when there
-    /// are none to offer.
-    fn render_environments(&self, holder: EnvHolder, cx: &Context<Self>) -> Option<gpui::AnyElement> {
+    /// The environments `holder` could extend, with their names: every
+    /// named environment row, then those harmonium provides.
+    ///
+    /// An agents-only row is left out unless `holder` already extends it:
+    /// then it stays, so what the preset carries is still in sight and taken
+    /// off by hand, never dropped behind the user's back.
+    fn environment_options(&self, holder: EnvHolder, cx: &App) -> Vec<(EnvChoice, String)> {
+        let held = self.held_environments(holder);
         let mut offered: Vec<(EnvChoice, String)> = self
             .env_preset_inputs
             .iter()
             .enumerate()
+            .filter(|(other, inputs)| {
+                !inputs.agents_only || held.contains(&EnvChoice::Row(*other))
+            })
             .map(|(other, inputs)| {
                 (EnvChoice::Row(other), inputs.name.read(cx).value().trim().to_string())
             })
@@ -2576,6 +2617,20 @@ impl SettingsDialog {
         offered.extend(self.provided_environments.iter().map(|provided| {
             (EnvChoice::Provided(provided.name.to_string()), provided.name.to_string())
         }));
+        offered
+    }
+
+    fn held_environments(&self, holder: EnvHolder) -> &Vec<EnvChoice> {
+        match holder {
+            EnvHolder::Preset(row) => &self.preset_inputs[row].environments,
+            EnvHolder::Planner => &self.planner_environments,
+        }
+    }
+
+    /// The environments `holder` extends, as chips that toggle; see
+    /// [`Self::environment_options`]. Nothing when there are none to offer.
+    fn render_environments(&self, holder: EnvHolder, cx: &Context<Self>) -> Option<gpui::AnyElement> {
+        let offered = self.environment_options(holder, cx);
         if offered.is_empty() {
             return None;
         }
@@ -2585,9 +2640,10 @@ impl SettingsDialog {
             .items_center()
             .gap_2()
             .child(setting_label("Environments"));
-        let (held, id) = match holder {
-            EnvHolder::Preset(row) => (&self.preset_inputs[row].environments, row + 1),
-            EnvHolder::Planner => (&self.planner_environments, 0),
+        let held = self.held_environments(holder);
+        let id = match holder {
+            EnvHolder::Preset(row) => row + 1,
+            EnvHolder::Planner => 0,
         };
         for (index, (choice, name)) in offered.into_iter().enumerate() {
             let on = held.contains(&choice);
@@ -3152,11 +3208,13 @@ mod tests {
                     name: "cluster".into(),
                     env: "ACCOUNT=proj01".into(),
                     extends: Vec::new(),
+                    agents_only: false,
                 },
                 EnvPresetRecord {
                     name: "gpu".into(),
                     env: "GPUS=4".into(),
                     extends: vec!["cluster".into()],
+                    agents_only: false,
                 },
             ],
             planner_env_presets: vec!["gpu".into(), "provided".into()],
@@ -3206,6 +3264,96 @@ mod tests {
         assert_eq!(values.env_presets[0].extends, vec!["gpu".to_string()]);
     }
 
+    /// An agents-only environment is not offered to a preset, the planner,
+    /// or an environment that is not agents-only itself — except where one
+    /// already extends it, which keeps it, shown, until it is taken off.
+    #[gpui::test]
+    fn an_agents_only_environment_is_offered_only_where_already_held(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let env = |name: &str, agents_only: bool| EnvPresetRecord {
+            name: name.into(),
+            agents_only,
+            ..EnvPresetRecord::default()
+        };
+        let settings = SettingsRecord {
+            env_presets: vec![
+                env("shared", false),
+                env("mine", true),
+                env("also-mine", true),
+                // Built on it before it was marked.
+                EnvPresetRecord { extends: vec!["mine".into()], ..env("legacy", false) },
+            ],
+            presets: vec![
+                PresetRecord {
+                    name: "fresh".into(),
+                    command: "claude".into(),
+                    ..PresetRecord::default()
+                },
+                PresetRecord {
+                    name: "old".into(),
+                    command: "claude".into(),
+                    env_presets: vec!["mine".into()],
+                    ..PresetRecord::default()
+                },
+            ],
+            ..SettingsRecord::default()
+        };
+        let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let keep = holder.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let dialog = cx.new(|cx| SettingsDialog::new(&settings, window, cx));
+            *keep.borrow_mut() = Some(dialog.clone());
+            gpui_component::Root::new(gpui::AnyView::from(dialog), window, cx)
+        });
+        let dialog = holder.borrow().clone().expect("the dialog was built");
+
+        let names = |options: Vec<(EnvChoice, String)>| -> Vec<String> {
+            options.into_iter().map(|(_, name)| name).collect()
+        };
+        dialog.read_with(cx, |dialog, cx| {
+            assert_eq!(
+                names(dialog.environment_options(EnvHolder::Preset(0), cx)),
+                ["shared", "legacy"]
+            );
+            assert_eq!(
+                names(dialog.environment_options(EnvHolder::Planner, cx)),
+                ["shared", "legacy"]
+            );
+            // Already extended: still listed, and still saved.
+            assert_eq!(
+                names(dialog.environment_options(EnvHolder::Preset(1), cx)),
+                ["shared", "mine", "legacy"]
+            );
+            let values = dialog.values(cx);
+            assert_eq!(values.presets[1].env_presets, ["mine"]);
+            assert!(values.env_presets[1].agents_only);
+            assert!(!values.env_presets[0].agents_only);
+
+            // An environment that is not agents-only cannot be built on one;
+            // one that is can.
+            let rows = |row| -> Vec<usize> {
+                dialog.env_extends_options(row, cx).into_iter().map(|(row, _)| row).collect()
+            };
+            assert_eq!(rows(0), [3]);
+            assert_eq!(rows(1), [0, 2, 3]);
+            // ...and one already built on it keeps it.
+            assert_eq!(rows(3), [0, 1]);
+            assert_eq!(values.env_presets[3].extends, ["mine"]);
+        });
+
+        // Unticking the box offers it everywhere again, and is saved.
+        dialog.update(cx, |dialog, _| dialog.env_preset_inputs[1].agents_only = false);
+        dialog.read_with(cx, |dialog, cx| {
+            assert_eq!(
+                names(dialog.environment_options(EnvHolder::Preset(0), cx)),
+                ["shared", "mine", "legacy"]
+            );
+            assert!(!dialog.values(cx).env_presets[1].agents_only);
+        });
+    }
+
     /// The spawn dialog fills its command and environment from the picked
     /// preset, and picking a different one refills them — the chips are the
     /// choice of what to start from, so they have to show what that one
@@ -3234,6 +3382,7 @@ mod tests {
                 name: "cluster".into(),
                 env: "ACCOUNT=proj01".into(),
                 extends: Vec::new(),
+                agents_only: false,
             }],
             last_preset: 0,
             ..SettingsRecord::default()

@@ -5272,6 +5272,7 @@ mod tests {
                 name: name.into(),
                 env: env.into(),
                 extends: extends.iter().map(|name| name.to_string()).collect(),
+                agents_only: false,
             };
             this.state.settings.env_presets = vec![
                 env_preset("cluster", "ACCOUNT=proj01 MODE=batch", &[]),

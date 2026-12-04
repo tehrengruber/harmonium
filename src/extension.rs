@@ -81,6 +81,7 @@ impl ProvidedEnvironment {
             name: self.name.clone(),
             env,
             extends: Vec::new(),
+            agents_only: false,
         }
     }
 }

@@ -346,6 +346,7 @@ impl Collab {
                     ),
                     workspace,
                     base_branch,
+                    preset: caller.preset.clone(),
                     command: caller.command.clone(),
                     env: caller.env.clone(),
                     env_presets: caller.env_presets.clone(),
@@ -651,7 +652,14 @@ mod tests {
 
     /// Agents `a` and `b` in one project, collaboration on the server.
     fn fixture(cx: &mut TestAppContext) -> (Fixture, &mut VisualTestContext) {
-        let (server, cx) = Server::new(vec![record("a"), record("b")], cx);
+        fixture_with(vec![record("a"), record("b")], cx)
+    }
+
+    fn fixture_with(
+        agents: Vec<state::AgentRecord>,
+        cx: &mut TestAppContext,
+    ) -> (Fixture, &mut VisualTestContext) {
+        let (server, cx) = Server::new(agents, cx);
         let dir = state::data_dir().join(format!("collab-{}", uuid::Uuid::new_v4().simple()));
         let collab = cx.update(|_, cx| {
             let collab = new(&server.workspace, &server.mcp, Paths::new(&dir), cx);
@@ -793,7 +801,10 @@ mod tests {
         form.read_with(cx, |form, cx| {
             assert!(form.task(cx).starts_with("write the tests"));
             assert!(form.task(cx).contains("agent-a"), "the task does not say who asked");
-            assert_eq!(form.overrides(cx).0, "claude");
+            assert_eq!(
+                form.overrides(cx).0,
+                crate::dialogs::Runs::Own { command: "claude".into(), env: state::Env::default() }
+            );
             assert_eq!(form.workspace_mode, state::WorkspaceMode::NewWorktree);
             assert_eq!(form.base_branch(cx).as_deref(), Some("session-collaboration"));
             assert_eq!(form.preset, None);
@@ -812,6 +823,30 @@ mod tests {
             assert_eq!(log[0].to_project, "p");
             assert_eq!(collab.log.read("a"), log.clone(), "and it outlasts the run");
         });
+    }
+
+    /// An agent that follows a preset asks for one that follows it too —
+    /// not for a copy of what the preset says today, which an edit to the
+    /// preset would then leave behind.
+    #[gpui::test]
+    fn a_spawn_request_follows_the_callers_preset(cx: &mut TestAppContext) {
+        // A fresh state is seeded with this one whatever is installed.
+        let mut caller = record("a");
+        caller.preset = Some("claude-code".into());
+        caller.command = None;
+        let (fixture, cx) = fixture_with(vec![caller, record("b")], cx);
+        let a = fixture.server.connect(1, "a", "t-a", cx);
+        fixture.server.call(1, 3, "spawn_agent", json!({"project": "p", "task": "t"}), cx);
+        let form = waiting(&fixture, "a", cx)
+            .expect("the form in a's tab")
+            .downcast::<NewAgentDialog>()
+            .expect("the spawn form");
+        form.read_with(cx, |form, cx| {
+            assert_eq!(form.overrides(cx).0, crate::dialogs::Runs::Preset("claude-code".into()));
+        });
+        form.update(cx, |_, cx| cx.emit(NewAgentEvent::Cancel));
+        cx.run_until_parked();
+        assert_eq!(response(&a), (3, Err(DECLINED.to_string())));
     }
 
     #[gpui::test]
@@ -849,6 +884,7 @@ mod tests {
             project: "p".into(),
             project_path: "/p".into(),
             branch: None,
+            preset: None,
             command: "claude".into(),
             env: state::Env::default(),
             env_presets: Vec::new(),

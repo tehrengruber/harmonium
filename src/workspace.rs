@@ -426,21 +426,28 @@ impl Workspace {
     }
 
     pub(crate) fn agent_infos(&self, cx: &App) -> Vec<AgentInfo> {
+        let presets = &self.state.settings.presets;
         self.state
             .projects
             .iter()
             .flat_map(|project| {
-                project.agents.iter().map(move |agent| AgentInfo {
-                    id: agent.id.clone(),
+                project.agents.iter().map(move |agent| {
+                    // One whose preset has gone has no command to report;
+                    // it will not start until it is given one.
+                    let launch = agent.launch(presets).ok();
+                    AgentInfo {
+                        id: agent.id.clone(),
                         name: agent.name.clone(),
                         project: project.name.clone(),
                         project_path: project.path.clone(),
                         branch: agent.branch.clone(),
-                        command: agent.start_command(),
-                        env: agent.env.clone(),
+                        preset: agent.preset.clone(),
+                        command: launch.as_ref().map(|l| l.start.clone()).unwrap_or_default(),
+                        env: launch.map(|l| l.env).unwrap_or_default(),
                         env_presets: agent.env_presets.clone(),
-                    running: self.session_running(&agent.id, cx),
-                    activity: self.activities.get(&agent.id).copied(),
+                        running: self.session_running(&agent.id, cx),
+                        activity: self.activities.get(&agent.id).copied(),
+                    }
                 })
             })
             .collect()
@@ -596,11 +603,17 @@ impl Workspace {
     /// extends, with its own laid over them — what was typed into this one
     /// agent beats the shared floor.
     ///
-    /// Resolved here rather than read off the record, which is the one
-    /// deliberate difference from the command: editing an environment is
-    /// meant to reach the agents built on it, on their next start.
+    /// Resolved here rather than read off the record: editing an
+    /// environment is meant to reach the agents built on it on their next
+    /// start, and so is editing the preset an agent runs. One whose preset
+    /// has gone gets only the environments it extends — it is never
+    /// started, but its shell tabs are, and they are no worse off for it.
     fn agent_env(&self, record: &AgentRecord, cx: &App) -> state::Env {
-        self.environment_with(&record.env_presets, &record.env, cx)
+        let own = record
+            .launch(&self.state.settings.presets)
+            .map(|launch| launch.env)
+            .unwrap_or_default();
+        self.environment_with(&record.env_presets, &own, cx)
     }
 
     /// The environments named in `ticked`, the user's and extensions' alike,
@@ -685,9 +698,20 @@ impl Workspace {
             return;
         };
         self.restored.insert(id.clone());
-        let resume = record.resume_command();
         if !self.terminals.contains_key(id) {
-            self.start_agent_terminal(id, resume, Vec::new(), record.workdir.clone(), cx);
+            match record.launch(&self.state.settings.presets) {
+                Ok(launch) => self.start_agent_terminal(
+                    id,
+                    launch.resume,
+                    Vec::new(),
+                    record.workdir.clone(),
+                    cx,
+                ),
+                Err(message) => {
+                    log::error(message.clone());
+                    self.set_status(message, true, cx);
+                }
+            }
         }
         let task_env = self.agent_task_env(id, cx);
         for tab in &record.terminals {
@@ -1578,8 +1602,14 @@ impl Workspace {
             env_additions,
             planner_preset,
             planner_env_presets,
+            preset_renames,
         } = values;
         self.state.settings.presets = presets;
+        // Agents follow presets by name, so a renamed one takes its agents
+        // with it. A removed one does not hand them to anything: they keep
+        // its name and refuse to start, saying so, until they are given
+        // another — not quietly run a different command than yesterday.
+        self.state.rename_presets(&preset_renames);
         for (name, additions) in env_additions {
             match additions {
                 Some(additions) => self.state.settings.env_additions.insert(name, additions),
@@ -1674,24 +1704,30 @@ impl Workspace {
             dialog.error = None;
             cx.notify();
         });
-        // Flattened here, at the one point a preset turns into an agent: the
-        // record below snapshots a command and an environment, and nothing
-        // downstream knows which preset — let alone which chain of them — it
-        // came from.
-        let mut preset = preset_index
-            .and_then(|index| self.state.settings.presets.get(index))
-            .map(|preset| preset.resolved(&self.state.settings.presets))
-            .unwrap_or_else(|| PresetRecord {
-                name: "claude".into(),
-                command: "claude".into(),
-                resume_command: None,
-                env: state::Env::default(),
-                parent: None,
-                template: false,
-                env_presets: Vec::new(),
-            });
-        let (command, env, env_presets) = overrides;
-        apply_overrides(&mut preset, command, env);
+        let (runs, env_presets) = overrides;
+        let runs = match runs {
+            // Followed by name, and resolved at every start from then on.
+            dialogs::Runs::Preset(name) => AgentRuns::Preset(name),
+            // A command of its own: flattened here, once, from the preset it
+            // was customized from, and nothing downstream knows which preset
+            // — let alone which chain of them — that was.
+            dialogs::Runs::Own { command, env } => {
+                let mut preset = preset_index
+                    .and_then(|index| self.state.settings.presets.get(index))
+                    .map(|preset| preset.resolved(&self.state.settings.presets))
+                    .unwrap_or_else(|| PresetRecord {
+                        name: "claude".into(),
+                        command: "claude".into(),
+                        resume_command: None,
+                        env: state::Env::default(),
+                        parent: None,
+                        template: false,
+                        env_presets: Vec::new(),
+                    });
+                apply_overrides(&mut preset, command, env);
+                AgentRuns::Own { command: preset.command, env: preset.env }
+            }
+        };
         if let Some(index) = preset_index {
             self.state.settings.last_preset = index;
         }
@@ -1780,7 +1816,7 @@ impl Workspace {
                             window.close_dialog(cx);
                         }
                         let spawned = this.finish_spawn(
-                            repo, group, task, workspace, preset, env_presets, window, cx,
+                            repo, group, task, workspace, runs, env_presets, window, cx,
                         );
                         if let (Some(done), Some((agent, name))) = (done, spawned) {
                             done(SpawnOutcome::Spawned { agent, name }, cx);
@@ -1894,27 +1930,16 @@ impl Workspace {
         group: Option<String>,
         task: String,
         workspace: planner::Workspace,
-        preset: PresetRecord,
+        runs: AgentRuns,
         env_presets: Vec<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<(AgentId, String)> {
         let id = uuid::Uuid::new_v4().to_string();
-        let command = preset.command.clone();
-        let record = AgentRecord {
-            id: id.clone(),
-            name: workspace.agent_name.clone(),
-            description: task.clone(),
-            workdir: workspace.workdir.clone(),
-            branch: workspace.branch.clone(),
-            command: Some(preset.command.clone()),
-            // Never written: derived from `command` by `resume_command()`.
-            resume_command: None,
-            env: preset.env.clone(),
-            env_presets,
-            terminals: Vec::new(),
-            group: None,
-        };
+        let record = new_agent_record(id.clone(), &task, &workspace, runs, env_presets);
+        // Resolved the way every later start resolves it, so the first one
+        // is not the odd one out.
+        let launch = record.launch(&self.state.settings.presets);
         let Some(project) = self
             .state
             .projects
@@ -1942,11 +1967,23 @@ impl Workspace {
         }
         self.persist(cx);
 
-        self.start_agent_terminal(&id, command, vec![task], workspace.workdir, cx);
+        match launch {
+            Ok(launch) => {
+                self.start_agent_terminal(&id, launch.start, vec![task], workspace.workdir, cx)
+            }
+            // The preset was removed while the planner ran. The agent is
+            // there, with its worktree; it starts once it is given another.
+            Err(message) => {
+                log::error(message.clone());
+                self.set_status(message, true, cx);
+            }
+        }
         // A brand-new agent has nothing saved to restore.
         self.restored.insert(id.clone());
         self.active_tabs.insert(id.clone(), id.clone());
-        self.status = None;
+        if self.terminals.contains_key(&id) {
+            self.status = None;
+        }
         self.select_agent(id.clone(), window, cx);
         Some((id, workspace.agent_name))
     }
@@ -2375,6 +2412,17 @@ impl Workspace {
         let Some(record) = self.state.agent(&id).cloned() else {
             return;
         };
+        let launch = match record.launch(&self.state.settings.presets) {
+            Ok(launch) => launch,
+            Err(message) => {
+                // Refused before the old session is touched: one that is
+                // still running is left running, and a dead one stays on
+                // screen with its Resume button for after the fix.
+                log::error(message.clone());
+                self.set_status(message, true, cx);
+                return;
+            }
+        };
 
         // Keep the agent terminal around as a snapshot so the previous output
         // stays visible until the resumed process draws its first frame — but
@@ -2404,9 +2452,9 @@ impl Workspace {
 
         let workdir = record.workdir.clone();
         let (resume, how) = if fresh {
-            (record.start_command(), "starting over with")
+            (launch.start, "starting over with")
         } else {
-            (record.resume_command(), "resuming with")
+            (launch.resume, "resuming with")
         };
         log::info(format!("agent {}: {how} `{resume}`", record.name));
         self.start_agent_terminal(&id, resume, Vec::new(), workdir.clone(), cx);
@@ -2635,19 +2683,21 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<Entity<AgentDialog>> {
         let record = self.state.agent(&id)?;
-        let (name, command, env, attached) = (
-            record.name.clone(),
-            record.command.clone().unwrap_or_default(),
-            record.env.clone(),
-            record.env_presets.clone(),
-        );
+        let runs = match &record.preset {
+            Some(preset) => dialogs::Runs::Preset(preset.clone()),
+            None => dialogs::Runs::Own {
+                command: record.command.clone().unwrap_or_default(),
+                env: record.env.clone(),
+            },
+        };
+        let (name, attached) = (record.name.clone(), record.env_presets.clone());
         // Cloned because the dialog outlives this borrow of state, and a
         // preset edited later must not change what this dialog offers.
         let presets = self.state.settings.presets.clone();
         let env_presets = self.offered_environments(cx);
         let dialog = cx.new(|cx| AgentDialog::new(&presets, &env_presets, window, cx));
         dialog.update(cx, |dialog, cx| {
-            dialog.set_values(&name, &command, &env, &attached, window, cx)
+            dialog.set_values(&name, &runs, &attached, window, cx)
         });
         cx.subscribe_in(&dialog, window, move |this, dialog, event, window, cx| {
             match event {
@@ -2658,13 +2708,26 @@ impl Workspace {
                         if !values.name.is_empty() {
                             record.name = values.name;
                         }
-                        // An emptied command is a removed one, not a blank:
-                        // the agent falls back to the built-in on its next
-                        // start rather than trying to run nothing.
-                        record.command = (!values.command.is_empty()).then_some(values.command);
-                        // Emptied the same way the command is: no variables
-                        // is the absence of an environment, not a blank one.
-                        record.env = values.env;
+                        match values.runs {
+                            // Following a preset holds nothing of its own:
+                            // a stale command left beside the name would only
+                            // be something to mistake for what runs.
+                            dialogs::Runs::Preset(preset) => {
+                                record.preset = Some(preset);
+                                record.command = None;
+                                record.env = state::Env::default();
+                            }
+                            dialogs::Runs::Own { command, env } => {
+                                record.preset = None;
+                                // An emptied command is a removed one, not a
+                                // blank: the agent falls back to the built-in
+                                // on its next start rather than running nothing.
+                                record.command = (!command.is_empty()).then_some(command);
+                                // Emptied the same way: no variables is the
+                                // absence of an environment, not a blank one.
+                                record.env = env;
+                            }
+                        }
                         record.env_presets = values.env_presets;
                     }
                     this.close_dialog(window, cx);
@@ -4625,8 +4688,47 @@ pub fn planner_argv(
     std::iter::once(program).chain(args).collect()
 }
 
+/// The record a spawn creates. A preset it follows is held by name and
+/// nothing of the preset's own is copied beside it — there would only be a
+/// copy to drift from it; a command of its own is held as given.
+fn new_agent_record(
+    id: AgentId,
+    task: &str,
+    workspace: &planner::Workspace,
+    runs: AgentRuns,
+    env_presets: Vec<String>,
+) -> AgentRecord {
+    let (preset, command, env) = match runs {
+        AgentRuns::Preset(name) => (Some(name), None, state::Env::default()),
+        AgentRuns::Own { command, env } => (None, Some(command), env),
+    };
+    AgentRecord {
+        id,
+        name: workspace.agent_name.clone(),
+        description: task.to_string(),
+        workdir: workspace.workdir.clone(),
+        branch: workspace.branch.clone(),
+        preset,
+        command,
+        // Never written: derived from `command` by `resume_command()`.
+        resume_command: None,
+        env,
+        env_presets,
+        terminals: Vec::new(),
+        group: None,
+    }
+}
+
+/// What a new agent runs, as the spawn form decided it.
+enum AgentRuns {
+    /// Follow this preset, by name.
+    Preset(String),
+    /// Run this, flattened from the form.
+    Own { command: String, env: state::Env },
+}
+
 /// Fold the spawn dialog's command and environment into the preset the task
-/// is starting from.
+/// is starting from, for a task customized away from it.
 ///
 /// What the dialog holds wins: both fields were filled from the preset when
 /// it was picked and may since have been changed for this one task. An
@@ -5741,6 +5843,7 @@ mod tests {
             description: String::new(),
             workdir: PathBuf::from("/repo"),
             branch: None,
+            preset: None,
             command: None,
             resume_command: None,
             env: state::Env::default(),
@@ -5833,6 +5936,7 @@ mod tests {
                 description: String::new(),
                 workdir: PathBuf::from("/repo"),
                 branch: None,
+                preset: None,
                 command: Some("claude".to_string()),
                 resume_command: None,
                 env: state::Env::default(),
@@ -5853,7 +5957,16 @@ mod tests {
 
         cx.update(|window, cx| {
             dialog.update(cx, |dialog, cx| {
-                dialog.set_values("after", "claude --x", &"MODE=sandbox".into(), &[], window, cx)
+                dialog.set_values(
+                    "after",
+                    &crate::dialogs::Runs::Own {
+                        command: "claude --x".into(),
+                        env: "MODE=sandbox".into(),
+                    },
+                    &[],
+                    window,
+                    cx,
+                )
             })
         });
         cx.update(|_, cx| dialog.update(cx, |_, cx| cx.emit(crate::dialogs::AgentEvent::Save)));
@@ -6684,6 +6797,229 @@ mod tests {
         }
     }
 
+    /// An agent following a preset starts on what the preset says at that
+    /// start — the command extensions are told it starts with, and the
+    /// environment its processes get — so an edit between two starts reaches
+    /// the second. Its neighbour with a command of its own, spawned from the
+    /// same preset before agents followed presets, is untouched. Read off
+    /// the workspace rather than by starting sessions: that every start goes
+    /// through the same resolution is what the removed-preset test pins.
+    #[gpui::test]
+    fn a_preset_edit_reaches_the_agent_following_it_on_its_next_start(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (workspace, cx) = test_window(cx);
+        workspace.update(cx, |this, _| {
+            this.state.settings.presets = vec![PresetRecord {
+                name: "probe".into(),
+                command: "claude --before".into(),
+                env: "MODE=before".into(),
+                ..PresetRecord::default()
+            }];
+            let mut project = ProjectRecord::new(PathBuf::from("/repo"));
+            let mut record = agent("following", None);
+            record.preset = Some("probe".into());
+            project.agents.push(record);
+            let mut record = agent("own", None);
+            record.command = Some("claude --before".into());
+            record.env = "MODE=before".into();
+            project.agents.push(record);
+            this.state.projects.push(project);
+        });
+        let started = |id: &str, cx: &mut gpui::VisualTestContext| {
+            workspace.read_with(cx, |this, cx| {
+                let command = this
+                    .agent_infos(cx)
+                    .into_iter()
+                    .find(|agent| agent.id == id)
+                    .unwrap()
+                    .command;
+                let mode = this
+                    .agent_task_env(id, cx)
+                    .into_iter()
+                    .rfind(|(name, _)| name == "MODE")
+                    .map(|(_, value)| value)
+                    .unwrap_or_default();
+                (command, mode)
+            })
+        };
+        let before = ("claude --before".to_string(), "before".to_string());
+        assert_eq!(started("following", cx), before);
+        assert_eq!(started("own", cx), before);
+
+        workspace.update(cx, |this, _| {
+            this.state.settings.presets[0].command = "claude --after".into();
+            this.state.settings.presets[0].env = "MODE=after".into();
+        });
+        assert_eq!(
+            started("following", cx),
+            ("claude --after".to_string(), "after".to_string())
+        );
+        assert_eq!(started("own", cx), before, "an agent's own command is its own");
+    }
+
+    /// An agent whose preset has been removed is not started on anything
+    /// else — not the built-in, not a preset that happens to be first — and
+    /// says why, on restore and on resume alike.
+    #[gpui::test]
+    fn an_agent_whose_preset_is_gone_is_not_started(cx: &mut gpui::TestAppContext) {
+        let (workspace, cx) = test_window(cx);
+        workspace.update(cx, |this, _| {
+            this.state.settings.presets = vec![PresetRecord {
+                name: "still here".into(),
+                command: "/bin/sh -c 'sleep 30'".into(),
+                ..PresetRecord::default()
+            }];
+            let mut project = ProjectRecord::new(PathBuf::from("/repo"));
+            let mut record = agent("orphan", None);
+            record.preset = Some("removed".into());
+            record.workdir = std::env::temp_dir();
+            project.agents.push(record);
+            this.state.projects.push(project);
+        });
+        type Start = fn(&mut Workspace, &mut Context<Workspace>);
+        let starts: [(&str, Start); 2] = [
+            ("restore", |this, cx| this.restore_agent(&"orphan".to_string(), cx)),
+            ("resume", |this, cx| this.resume_agent("orphan".to_string(), false, cx)),
+        ];
+        for (how, start) in starts {
+            workspace.update(cx, |this, cx| {
+                this.status = None;
+                start(this, cx);
+            });
+            cx.run_until_parked();
+            workspace.read_with(cx, |this, _| {
+                assert!(!this.terminals.contains_key("orphan"), "{how} started it anyway");
+                let (message, error) = this.status.clone().expect("nothing said why");
+                assert!(error, "{how}: {message}");
+                assert!(message.contains("`removed`"), "{how}: {message}");
+            });
+        }
+    }
+
+    /// A spawn that follows its preset records the preset's name and nothing
+    /// of the preset's own, so there is no copy to drift from it; one that
+    /// was customized records the command and environment it was given, as
+    /// every spawn did before.
+    #[test]
+    fn a_spawn_records_the_preset_it_follows_or_its_own_command() {
+        let plan = planner::Workspace {
+            workdir: PathBuf::from("/w"),
+            branch: None,
+            agent_name: "a".into(),
+        };
+        let spawn = |runs| new_agent_record("a".into(), "the task", &plan, runs, Vec::new());
+        let followed = spawn(AgentRuns::Preset("probe".into()));
+        assert_eq!(followed.preset.as_deref(), Some("probe"));
+        assert_eq!(followed.command, None);
+        assert_eq!(followed.env, "");
+        let customized = spawn(AgentRuns::Own { command: "claude --x".into(), env: "MODE=own".into() });
+        assert_eq!(customized.preset, None);
+        assert_eq!(customized.command.as_deref(), Some("claude --x"));
+        assert_eq!(customized.env, "MODE=own");
+    }
+
+    /// Saved from the agent dialog, following a preset drops the agent's
+    /// own command and environment rather than keeping a stale copy beside
+    /// the name; customized again, it gets them back from the dialog.
+    #[gpui::test]
+    fn the_agent_dialog_saves_following_a_preset_and_customizing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (workspace, cx) = test_window(cx);
+        workspace.update(cx, |this, _| {
+            this.state.settings.presets = vec![PresetRecord {
+                name: "probe".into(),
+                command: "claude --probe".into(),
+                env: "MODE=preset".into(),
+                ..PresetRecord::default()
+            }];
+            let mut project = ProjectRecord::new(PathBuf::from("/repo"));
+            let mut record = agent("a1", None);
+            record.command = Some("claude --own".into());
+            record.env = "MODE=own".into();
+            project.agents.push(record);
+            this.state.projects.push(project);
+        });
+        let save = |runs: crate::dialogs::Runs, cx: &mut gpui::VisualTestContext| {
+            let dialog = cx
+                .update(|window, cx| {
+                    workspace.update(cx, |this, cx| this.open_agent_dialog("a1".into(), window, cx))
+                })
+                .expect("the dialog opens");
+            cx.update(|window, cx| {
+                dialog.update(cx, |dialog, cx| dialog.set_values("a1", &runs, &[], window, cx))
+            });
+            cx.update(|_, cx| {
+                dialog.update(cx, |_, cx| cx.emit(crate::dialogs::AgentEvent::Save))
+            });
+            cx.run_until_parked();
+            workspace.read_with(cx, |this, _| this.state.agent("a1").cloned().unwrap())
+        };
+        let linked = save(crate::dialogs::Runs::Preset("probe".into()), cx);
+        assert_eq!(linked.preset.as_deref(), Some("probe"));
+        assert_eq!(linked.command, None);
+        assert_eq!(linked.env, "");
+        let own = save(
+            crate::dialogs::Runs::Own { command: "claude --probe".into(), env: "MODE=x".into() },
+            cx,
+        );
+        assert_eq!(own.preset, None);
+        assert_eq!(own.command.as_deref(), Some("claude --probe"));
+        assert_eq!(own.env, "MODE=x");
+    }
+
+    /// Renaming a preset in settings takes the agents following it along;
+    /// removing one leaves them naming it, to be refused and fixed, rather
+    /// than quietly following something else.
+    #[gpui::test]
+    fn saving_settings_follows_a_renamed_preset_and_keeps_a_removed_one(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (workspace, cx) = test_window(cx);
+        workspace.update(cx, |this, _| {
+            let preset = |name: &str| PresetRecord {
+                name: name.into(),
+                command: "claude".into(),
+                ..PresetRecord::default()
+            };
+            this.state.settings.presets = vec![preset("old"), preset("doomed")];
+            let mut project = ProjectRecord::new(PathBuf::from("/repo"));
+            for (id, preset) in [("renamed", "old"), ("orphaned", "doomed")] {
+                let mut record = agent(id, None);
+                record.preset = Some(preset.into());
+                project.agents.push(record);
+            }
+            this.state.projects.push(project);
+        });
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                let values = SettingsValues {
+                    planner_command: String::new(),
+                    planner_model: String::new(),
+                    terminal_font: this.state.settings.terminal_font.clone(),
+                    ui_font: this.state.settings.ui_font.clone(),
+                    presets: vec![PresetRecord {
+                        name: "new".into(),
+                        command: "claude".into(),
+                        ..PresetRecord::default()
+                    }],
+                    env_presets: Vec::new(),
+                    planner_preset: None,
+                    planner_env_presets: Vec::new(),
+                    preset_renames: vec![("old".into(), "new".into())],
+                    env_additions: Vec::new(),
+                };
+                this.save_settings(values, window, cx);
+            })
+        });
+        workspace.read_with(cx, |this, _| {
+            let preset = |id: &str| this.state.agent(id).unwrap().preset.clone();
+            assert_eq!(preset("renamed").as_deref(), Some("new"));
+            assert_eq!(preset("orphaned").as_deref(), Some("doomed"));
+        });
+    }
+
     /// Opening a dialog has to reach the dialog layer — the layer is the
     /// only owner of "open", and a dialog it never shows does not exist.
     #[gpui::test]
@@ -7156,6 +7492,7 @@ mod tests {
             description: String::new(),
             workdir: PathBuf::from("/repo"),
             branch: None,
+            preset: None,
             command: None,
             resume_command: None,
             env: state::Env::default(),

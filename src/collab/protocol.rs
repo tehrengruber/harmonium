@@ -218,12 +218,28 @@ pub struct AgentInfo {
     /// Branch the agent works on, if it has one of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
-    /// Free-form state, e.g. `"working"`, `"idle"`, `"exited"`.
+    /// Whether the agent's session is up: `"running"` or `"stopped"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
+    /// What a running session is doing, when the app can tell. Absent when
+    /// it cannot — the session is stopped, or does not report it — which
+    /// says nothing either way, and is not [`Activity::Done`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<Activity>,
     /// True for the agent making the request.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_self: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Activity {
+    /// In the middle of a turn.
+    Working,
+    /// Stopped on a question to the user or a permission prompt.
+    Waiting,
+    /// Finished its turn; waiting for the next prompt or message.
+    Done,
 }
 
 /// Result of `list_projects`.
@@ -390,6 +406,44 @@ mod tests {
                 serde_json::from_value(serde_json::to_value(&parsed).unwrap()).unwrap();
             assert_eq!(parsed, again, "{line}");
         }
+    }
+
+    #[test]
+    fn list_agents_results_have_the_documented_shape() {
+        let agent = |activity| AgentInfo {
+            id: "a1".into(),
+            name: "fix-login".into(),
+            project: "p".into(),
+            branch: None,
+            status: Some("running".into()),
+            activity,
+            is_self: false,
+        };
+        let result = ListAgentsResult {
+            agents: vec![
+                agent(Some(Activity::Working)),
+                agent(Some(Activity::Waiting)),
+                agent(Some(Activity::Done)),
+                agent(None),
+            ],
+        };
+        let shape = |activity: Option<&str>| {
+            let mut agent = json!({"id": "a1", "name": "fix-login", "project": "p",
+                                   "status": "running"});
+            if let Some(activity) = activity {
+                agent["activity"] = activity.into();
+            }
+            agent
+        };
+        assert_eq!(
+            wire(&result),
+            json!({"agents": [shape(Some("working")), shape(Some("waiting")),
+                              shape(Some("done")), shape(None)]})
+        );
+        // From a peer that predates the field.
+        let older: ListAgentsResult =
+            serde_json::from_value(json!({"agents": [shape(None)]})).unwrap();
+        assert_eq!(older.agents[0].activity, None);
     }
 
     #[test]

@@ -16,7 +16,7 @@ use std::time::Duration;
 use gpui::{App, Entity, Window};
 
 use crate::extension::{
-    Activity, AgentInfo, Extension, Host, LaunchAdditions, ProvidedEnvironment, RowDecoration,
+    Activity, AgentInfo, Extension, Host, LaunchAdditions, ProvidedEnvironment,
 };
 use crate::log;
 use crate::state::{self, AgentId};
@@ -189,6 +189,15 @@ struct Shared {
 }
 
 impl Shared {
+    /// What the agent's file last said, as an [`Activity`].
+    fn activity(&self, agent: &AgentId) -> Option<Activity> {
+        self.words
+            .get(agent)
+            .copied()
+            .flatten()
+            .and_then(Word::activity)
+    }
+
     /// Read every watched agent's file; whether anything changed.
     fn poll(&mut self, dir: &Path) -> bool {
         let mut changed = false;
@@ -249,18 +258,8 @@ impl Extension for AgentStateExtension {
         let _ = std::fs::remove_file(settings_path(&self.dir, agent));
     }
 
-    fn agent_row(&self, agent: &AgentId, _cx: &App) -> RowDecoration {
-        RowDecoration {
-            activity: self
-                .shared
-                .borrow()
-                .words
-                .get(agent)
-                .copied()
-                .flatten()
-                .and_then(Word::activity),
-            ..RowDecoration::default()
-        }
+    fn activity(&self, agent: &AgentId, _cx: &App) -> Option<Activity> {
+        self.shared.borrow().activity(agent)
     }
 }
 
@@ -298,10 +297,8 @@ mod tests {
         assert_eq!(shared.words["a1"], Some(Word::Working));
         std::fs::write(state_path(&dir, "a1"), "waiting").unwrap();
         assert!(shared.poll(&dir));
-        assert_eq!(
-            shared.words["a1"].and_then(Word::activity),
-            Some(Activity::Waiting)
-        );
+        assert_eq!(shared.activity(&"a1".into()), Some(Activity::Waiting));
+        assert_eq!(shared.activity(&"a2".into()), None, "not watched");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

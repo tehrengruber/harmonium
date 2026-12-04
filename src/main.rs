@@ -1,5 +1,11 @@
+// Without an extension registered, the API extensions use goes unused.
+#![cfg_attr(not(feature = "collab"), allow(dead_code))]
+
 mod assets;
+#[cfg(feature = "collab")]
+mod collab;
 mod dialogs;
+mod extension;
 mod fatal;
 mod log;
 mod planner;
@@ -10,7 +16,7 @@ mod ui;
 mod workspace;
 
 use gpui::{
-    actions, px, size, App, AppContext as _, Application, Bounds, KeyBinding, TitlebarOptions,
+    actions, px, size, App, AppContext as _, Bounds, KeyBinding, TitlebarOptions,
     WindowBounds, WindowOptions,
 };
 
@@ -74,15 +80,13 @@ fn main() {
             .planner_preset
             .as_deref()
             .and_then(|name| settings.presets.iter().find(|p| p.name == name));
+        let vars = workspace::planner_task_env(&state::project_name_from_path(&repo), &repo);
         let planner_settings = planner::PlannerSettings {
             command: settings.planner_command,
             preset_argv: preset
-                .map(|p| {
-                    let name = state::project_name_from_path(&repo);
-                    workspace::planner_argv(p, &settings.planner_model, &name, &repo)
-                })
+                .map(|p| workspace::planner_argv(p, &settings.planner_model, &[], &vars))
                 .unwrap_or_default(),
-            env: Vec::new(),
+            env: vars.clone(),
             model: settings.planner_model,
         };
         match planner::plan_task(&repo, &task, &planner_settings) {
@@ -104,7 +108,7 @@ fn main() {
     // that runs while the platform client's RefCell is borrowed for the
     // event being handled, and `App::quit` re-enters it ("RefCell already
     // borrowed"). Hence the deferred quit one tick later, below.
-    let app = Application::new().with_assets(assets::Assets);
+    let app = gpui_platform::application().with_assets(assets::Assets);
 
     app.run(|cx: &mut App| {
         // Component library: must be initialised before any of its widgets
@@ -115,10 +119,10 @@ fn main() {
         terminal::view::init(cx);
         theme::sync_component_theme(cx);
 
-        cx.on_window_closed(|cx| {
+        cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.spawn(async move |cx| {
-                    cx.update(|cx| cx.quit()).ok();
+                    cx.update(|cx| cx.quit());
                 })
                 .detach();
             }
@@ -160,6 +164,8 @@ fn main() {
             |window, cx| {
                 let workspace =
                     cx.new(|cx| workspace::Workspace::new(state, state_file, window, cx));
+                #[cfg(feature = "collab")]
+                collab::install(&workspace, window, cx);
                 // A window-manager close (e.g. i3 `kill` sending
                 // WM_DELETE_WINDOW) only reaches us through this hook; gpui
                 // removes the window — and drops the workspace — before any
@@ -172,9 +178,9 @@ fn main() {
                     }
                 });
                 // gpui-component keeps dialog state on `Root`, so it has to be
-                // the window's root element — but it draws only the view it is
-                // given, so `WindowRoot` sits in between and places the dialog
-                // layer over the workspace.
+                // the window's root element; it draws the dialogs over the view
+                // it is given, `WindowRoot`, which keeps the workspace cached
+                // under them.
                 let root = cx.new(|_| workspace::WindowRoot::new(workspace));
                 cx.new(|cx| gpui_component::Root::new(gpui::AnyView::from(root), window, cx))
             },

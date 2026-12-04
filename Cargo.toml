@@ -2,8 +2,14 @@
 name = "harmonium"
 version = "0.1.0"
 edition = "2021"
+# gpui-pre uses `std::mem::DropGuard`, stable since 1.100. It declares no
+# minimum itself, so without this an older compiler fails deep inside it
+# rather than saying it is too old.
+rust-version = "1.100"
 description = "A GPUI-based agent orchestrator: projects, agents, and embedded terminals"
 license = "MIT"
+# Two binaries: `cargo run` means the app, not the MCP bridge.
+default-run = "harmonium"
 
 [package.metadata.deb]
 maintainer = "Till Ehrengruber <tehrengruber@users.noreply.github.com>"
@@ -23,13 +29,18 @@ plain-language task description, and drive each agent through an embedded \
 PTY terminal."""
 assets = [
     ["target/release/harmonium", "usr/bin/", "755"],
+    ["target/release/harmonium-mcp", "usr/bin/", "755"],
     ["packaging/harmonium.desktop", "usr/share/applications/harmonium.desktop", "644"],
     ["README.md", "usr/share/doc/harmonium/README.md", "644"],
 ]
 
 [dependencies]
-gpui = "0.2.2"
-gpui-component = "0.5.1"
+# gpui-component builds on a prerelease of gpui published as `gpui-pre`, pinned
+# exactly; ours has to be that same one, or there are two incompatible gpuis.
+gpui = { package = "gpui-pre", version = "=0.3.15" }
+# The platform layer — windows, Wayland/X11, rendering — is a crate of its own.
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15", features = ["font-kit", "wayland", "x11"] }
+gpui-component = "0.12.0"
 alacritty_terminal = "0.25"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -39,11 +50,31 @@ uuid = { version = "1", features = ["v4"] }
 env_logger = "0.11"
 unicode-segmentation = "1"
 shlex = "1"
+# Only `harmonium-mcp` uses these: the MCP server an agent's claude spawns to
+# reach the app. Kept to the stdio server; no client, no macros, no HTTP.
+rmcp = { version = "3.11.0", default-features = false, features = ["server", "transport-io"], optional = true }
+tokio = { version = "1", features = ["rt", "macros", "net", "io-util", "io-std", "time", "sync"], optional = true }
+
+[features]
+default = ["collab"]
+# Agents messaging each other and spawning agents, through harmonium-mcp.
+# Everything it needs from the rest of harmonium goes through
+# `src/extension.rs`, which is what building without it checks.
+collab = ["dep:rmcp", "dep:tokio"]
+
+[[bin]]
+name = "harmonium-mcp"
+path = "src/bin/harmonium-mcp/main.rs"
+required-features = ["collab"]
+
+[[test]]
+name = "harmonium_mcp"
+required-features = ["collab"]
 
 [dev-dependencies]
 # Drives windows and views without a compositor, which is the only way to
 # test dialog and focus behaviour in this sandbox.
-gpui = { version = "0.2.2", features = ["test-support"] }
+gpui = { package = "gpui-pre", version = "=0.3.15", features = ["test-support"] }
 
 [profile.dev]
 debug = "line-tables-only"

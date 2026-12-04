@@ -103,8 +103,8 @@ impl Render for TerminalView {
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |_, _, window, _| {
-                    window.focus(&focus_handle);
+                cx.listener(move |_, _, window, cx| {
+                    window.focus(&focus_handle, cx);
                 }),
             )
             .child(TerminalElement::new(self.terminal.clone(), focused))
@@ -167,7 +167,7 @@ mod tests {
             gpui_component::Root::new(view, window, cx)
         });
         let focus_handle = holder.borrow().clone().expect("the probe was built");
-        cx.update(|window, _| window.focus(&focus_handle));
+        cx.update(|window, cx| window.focus(&focus_handle, cx));
         cx.run_until_parked();
         cx.simulate_keystrokes("tab");
         seen.get()

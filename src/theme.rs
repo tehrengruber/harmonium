@@ -98,7 +98,7 @@ pub fn sync_component_theme(cx: &mut App) {
     // fraction is the one our own chrome rounds by, so a library widget and
     // the chip beside it match.
     //
-    // TODO(upstream): report to gpui-component (0.5.1,
+    // TODO(upstream): report to gpui-component (still so in 0.12.0,
     // github.com/longbridge/gpui-component) — the theme owns metrics an app
     // has no supported way to set.
     //
@@ -114,11 +114,16 @@ pub fn sync_component_theme(cx: &mut App) {
     // chrome beside the library's widgets has to guess at them to line
     // anything up. Until they are settable, this override stands.
     let radius = corner_radius(cx);
+    let rem = rem_size(cx);
     let ring = accent();
     let on_accent = panel_bg();
     let theme = gpui_component::Theme::global_mut(cx);
     theme.radius = radius;
     theme.radius_lg = radius;
+    // The library sets the window's rem from this before drawing its own
+    // layers — dialogs among them — so it has to be ours for those widgets
+    // to scale with the font-size setting like everything else.
+    theme.font_size = rem;
     // Focus reads as our accent, the way a selected chip or the spawn button
     // does, rather than the library's near-black `ring` (`#0a0a0a` in its
     // light theme). And no drop shadow under a field: `shadow_xs` puts a soft

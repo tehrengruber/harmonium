@@ -1,0 +1,268 @@
+//! What an extension can see and do in harmonium, and nothing more.
+//!
+//! An extension is registered once at startup and is then only ever called
+//! through [`Extension`]; it reaches back through a [`Host`]. Neither side
+//! names anything the other implements, so a feature built this way can be
+//! compiled out without the rest of harmonium noticing.
+//!
+//! Hooks are called while harmonium is in the middle of updating itself. An
+//! extension must not call back into the [`Host`] from inside one: defer it
+//! (`cx.defer`) or do it from its own task.
+
+use std::path::PathBuf;
+
+use gpui::{AnyView, App, SharedString, WeakEntity, Window};
+
+use crate::state::{AgentId, Env, EnvPresetRecord, WorkspaceMode};
+use crate::workspace::Workspace;
+
+pub trait Extension: 'static {
+    /// Environments offered beside the user's own: listed with them in the
+    /// settings, and ticked onto an agent the same way. They are the only
+    /// way an extension reaches a session's command line, so what a session
+    /// runs with is always written where the user can see it.
+    ///
+    /// Where an agent may lack one — it lacks the environment, or it is
+    /// the planner, which gets none of what the extension has bash read —
+    /// the command says so the way bash does, `${NAME:-}`.
+    fn environments(&self, _cx: &App) -> Vec<ProvidedEnvironment> {
+        Vec::new()
+    }
+
+    /// Called as an agent's session is launched, first start and every
+    /// resume alike.
+    fn launch(&self, _agent: &AgentInfo, _cx: &App) -> LaunchAdditions {
+        LaunchAdditions::default()
+    }
+
+    /// The agent is gone for good: forget whatever is kept about it.
+    fn agent_removed(&self, _agent: &AgentId, _cx: &mut App) {}
+
+    /// Tabs to show after an agent's shell tabs.
+    fn agent_tabs(&self, _agent: &AgentId, _cx: &App) -> Vec<TabContribution> {
+        Vec::new()
+    }
+
+    fn agent_row(&self, _agent: &AgentId, _cx: &App) -> RowDecoration {
+        RowDecoration::default()
+    }
+
+    /// A section for the settings dialog, built each time it opens.
+    fn settings_section(&self, _window: &mut Window, _cx: &mut App) -> Option<SettingsSection> {
+        None
+    }
+}
+
+/// An environment an extension offers: what it needs, which the user sees
+/// but cannot change, and what the user may add to it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProvidedEnvironment {
+    pub name: String,
+    pub fixed: Env,
+    /// The additions until the user changes them.
+    pub default_additions: Env,
+}
+
+impl ProvidedEnvironment {
+    /// The environment as agents get it: `additions`, or the defaults
+    /// without any, laid over what is fixed — except where they would
+    /// replace part of it.
+    pub fn with_additions(&self, additions: Option<&Env>) -> EnvPresetRecord {
+        let additions = additions.unwrap_or(&self.default_additions);
+        let mut env = self.fixed.clone();
+        env.merge(&Env::from_vars(
+            additions
+                .vars()
+                .iter()
+                .filter(|var| !self.fixed.vars().iter().any(|fixed| fixed.name == var.name))
+                .cloned(),
+        ));
+        EnvPresetRecord {
+            name: self.name.clone(),
+            env,
+            extends: Vec::new(),
+        }
+    }
+}
+
+#[derive(Default, Clone, Debug, PartialEq)]
+pub struct LaunchAdditions {
+    /// Prompts the session may stop at on its way up, and what to type at
+    /// them. Each is answered at most once, and only for a while after the
+    /// launch — see [`AUTO_ANSWER_WINDOW`].
+    pub auto_answers: Vec<AutoAnswer>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AutoAnswer {
+    /// Text that appears on screen when the prompt is showing.
+    pub screen_contains: String,
+    pub input: String,
+}
+
+/// How long after a launch an [`AutoAnswer`] is still looked for.
+pub const AUTO_ANSWER_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+
+pub struct TabContribution {
+    /// Unique among one agent's contributed tabs.
+    pub id: SharedString,
+    pub title: SharedString,
+    pub view: AnyView,
+}
+
+#[derive(Default, Clone, Debug, PartialEq)]
+pub struct RowDecoration {
+    /// Shown after the name, smaller and dimmer.
+    pub subtitle: Option<SharedString>,
+    /// Something here wants the user.
+    pub attention: bool,
+}
+
+pub struct SettingsSection {
+    pub view: AnyView,
+    /// Called when the dialog is saved, never when it is cancelled.
+    pub save: Box<dyn FnOnce(&mut App)>,
+}
+
+/// An agent as an extension sees it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgentInfo {
+    pub id: AgentId,
+    pub name: String,
+    pub project: String,
+    pub project_path: PathBuf,
+    pub branch: Option<String>,
+    /// What a fresh session is started with.
+    pub command: String,
+    pub env: crate::state::Env,
+    pub env_presets: Vec<String>,
+    /// Its session has been started in this run of harmonium and not exited.
+    pub running: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProjectInfo {
+    pub name: String,
+    pub path: PathBuf,
+    /// What new worktrees branch off.
+    pub default_branch: String,
+    pub agent_count: usize,
+}
+
+/// What the spawn form opens with.
+#[derive(Clone, Debug, Default)]
+pub struct SpawnRequest {
+    pub project_path: PathBuf,
+    pub task: String,
+    pub workspace: WorkspaceMode,
+    pub command: String,
+    pub env: crate::state::Env,
+    pub env_presets: Vec<String>,
+    /// Replaces the form's title.
+    pub heading: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SpawnOutcome {
+    Spawned { agent: AgentId, name: String },
+    Cancelled,
+}
+
+pub type SpawnDone = Box<dyn FnOnce(SpawnOutcome, &mut App)>;
+
+/// The extension's handle on harmonium.
+#[derive(Clone)]
+pub struct Host {
+    workspace: WeakEntity<Workspace>,
+}
+
+impl Host {
+    pub(crate) fn new(workspace: WeakEntity<Workspace>) -> Self {
+        Self { workspace }
+    }
+
+    pub fn agents(&self, cx: &App) -> Vec<AgentInfo> {
+        self.workspace
+            .upgrade()
+            .map(|workspace| workspace.read(cx).agent_infos(cx))
+            .unwrap_or_default()
+    }
+
+    /// Asks git for each project's default branch, so not for every frame.
+    pub fn projects(&self, cx: &App) -> Vec<ProjectInfo> {
+        self.workspace
+            .upgrade()
+            .map(|workspace| workspace.read(cx).project_infos())
+            .unwrap_or_default()
+    }
+
+    /// Start the agent's session if it isn't running — resuming it, as
+    /// selecting it would.
+    pub fn start_agent(&self, agent: &AgentId, cx: &mut App) {
+        if let Some(workspace) = self.workspace.upgrade() {
+            workspace.update(cx, |workspace, cx| workspace.ensure_running(agent, cx));
+        }
+    }
+
+    /// The spawn dialog's form as a view to place anywhere. Submitting it
+    /// plans and spawns exactly as the dialog does; `done` hears how it
+    /// ended, once.
+    pub fn spawn_form(
+        &self,
+        request: SpawnRequest,
+        done: SpawnDone,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyView> {
+        let workspace = self.workspace.upgrade()?;
+        Some(workspace.update(cx, |workspace, cx| {
+            workspace.spawn_form(request, done, window, cx)
+        }))
+    }
+
+    /// Redraw: something an extension contributes has changed.
+    pub fn notify(&self, cx: &mut App) {
+        if let Some(workspace) = self.workspace.upgrade() {
+            workspace.update(cx, |_, cx| cx.notify());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Extensions are compiled out by feature, so nothing in harmonium may
+    /// name one — except the line in `main.rs` that registers it.
+    #[test]
+    fn harmonium_does_not_name_its_extensions() {
+        fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    sources(&path, out);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        sources(&src, &mut files);
+        for file in files {
+            let relative = file.strip_prefix(&src).unwrap();
+            if relative.starts_with("collab")
+                || relative.starts_with("bin")
+                || relative == std::path::Path::new("main.rs")
+            {
+                continue;
+            }
+            let text = std::fs::read_to_string(&file).unwrap();
+            // Split so this file does not trip over its own test.
+            let path = concat!("col", "lab::");
+            assert!(
+                !text.contains(path),
+                "{} uses collaboration directly; go through src/extension.rs",
+                relative.display()
+            );
+        }
+    }
+}

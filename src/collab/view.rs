@@ -70,10 +70,18 @@ impl Render for MessagesView {
             } else {
                 ("←", &message.from_name)
             };
+            // Each in a box of its own, so where one ends and the next
+            // begins is never a question.
             column = column.child(
                 div()
                     .flex()
                     .flex_col()
+                    .gap_1()
+                    .p_2()
+                    .rounded(theme::CORNER_RADIUS)
+                    .border_1()
+                    .border_color(theme::border())
+                    .bg(theme::panel_bg())
                     .child(
                         div()
                             .text_xs()

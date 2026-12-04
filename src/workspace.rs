@@ -31,8 +31,8 @@ use crate::extension::{
 use crate::log;
 use crate::planner;
 use crate::state::{
-    AgentGroup, AgentId, AgentRecord, AppState, PendingAgentMove, PresetRecord, ProjectRecord,
-    SaveError, StateFile, TerminalTabRecord, is_var_name,
+    AgentGroup, AgentId, AgentRecord, AppState, PendingAgentMove, ProjectRecord,
+    SaveError, StateFile, TerminalTabRecord,
 };
 use crate::state;
 use crate::terminal::view::TerminalView;
@@ -250,6 +250,10 @@ pub struct Workspace {
     /// How many times it has rendered, for the test that keeps it cached.
     #[cfg(test)]
     renders: usize,
+    /// Set by tests that only need a terminal *asked for*: its id is
+    /// recorded here and no process is started.
+    #[cfg(test)]
+    pub(crate) unspawned_terminals: Option<Vec<String>>,
 }
 
 impl Workspace {
@@ -317,6 +321,8 @@ impl Workspace {
             focus_handle: cx.focus_handle(),
             #[cfg(test)]
             renders: 0,
+            #[cfg(test)]
+            unspawned_terminals: None,
         };
         if workspace.state.settings.log_panel_open {
             workspace.sync_log_text(window, cx);
@@ -433,22 +439,29 @@ impl Workspace {
     }
 
     pub(crate) fn agent_infos(&self, cx: &App) -> Vec<AgentInfo> {
+        let presets = &self.state.settings.presets;
         self.state
             .projects
             .iter()
             .flat_map(|project| {
-                project.agents.iter().map(move |agent| AgentInfo {
-                    id: agent.id.clone(),
+                project.agents.iter().map(move |agent| {
+                    // One whose preset has gone has no command to report;
+                    // it will not start until it is given one.
+                    let launch = agent.launch(presets).ok();
+                    AgentInfo {
+                        id: agent.id.clone(),
                         name: agent.name.clone(),
                         project: project.name.clone(),
                         project_path: project.path.clone(),
                         branch: agent.branch.clone(),
                         workdir: agent.workdir.clone(),
-                        command: agent.start_command(),
+                        preset: agent.preset.clone(),
+                        command: launch.as_ref().map(|l| l.start.clone()).unwrap_or_default(),
                         env: agent.env.clone(),
                         env_presets: agent.env_presets.clone(),
-                    running: self.session_running(&agent.id, cx),
-                    activity: self.activities.get(&agent.id).copied(),
+                        running: self.session_running(&agent.id, cx),
+                        activity: self.activities.get(&agent.id).copied(),
+                    }
                 })
             })
             .collect()
@@ -604,43 +617,91 @@ impl Workspace {
     /// extends, with its own laid over them — what was typed into this one
     /// agent beats the shared floor.
     ///
-    /// Resolved here rather than read off the record, which is the one
-    /// deliberate difference from the command: editing an environment is
-    /// meant to reach the agents built on it, on their next start.
-    fn agent_env(&self, record: &AgentRecord, cx: &App) -> state::Env {
-        self.environment_with(&record.env_presets, &record.env, cx)
+    /// Resolved here rather than read off the record: editing an
+    /// environment is meant to reach the agents built on it on their next
+    /// start, and so is editing the preset an agent runs. One whose preset
+    /// has gone gets only the environments it extends — it is never
+    /// started, but its shell tabs are, and they are no worse off for it.
+    fn agent_env(&self, record: &AgentRecord, cx: &App) -> state::EnvChain {
+        let own = record
+            .launch(&self.state.settings.presets)
+            .map(|launch| launch.env)
+            .unwrap_or_default();
+        self.environment_with(&record.env_presets, &own, cx)
     }
 
     /// The environments named in `ticked`, the user's and extensions' alike,
     /// in the order they are offered, with `own` laid over them.
-    fn environment_with(&self, ticked: &[String], own: &state::Env, cx: &App) -> state::Env {
+    fn environment_with(
+        &self,
+        ticked: &[String],
+        own: &state::EnvChain,
+        cx: &App,
+    ) -> state::EnvChain {
         let offered = self.offered_environments(cx);
         let ordered: Vec<String> = offered
             .iter()
             .map(|preset| preset.name.clone())
             .filter(|name| ticked.contains(name))
             .collect();
-        let mut env = state::resolve_env_presets(&ordered, &offered);
-        env.merge(own);
-        env
+        let mut chain = state::resolve_env_presets(&ordered, &offered);
+        chain.extend(own.iter().cloned());
+        chain
+    }
+
+    /// The chain resolved: environment by environment, variable by
+    /// variable, each value evaluated by bash with everything resolved
+    /// before it as its environment.
+    ///
+    /// One rule for the whole of it: a value is bash source. `$NAME`,
+    /// `${NAME:-default}`, `$(command)` and quoting are bash's own, which
+    /// is why none of them are implemented here — and why a value may
+    /// extend what it overrides by naming it: the environment that set it
+    /// earlier in the chain has already been resolved into the scope bash
+    /// is given. This is the only place values are resolved and the only
+    /// place environments are joined; nothing anywhere substitutes a value
+    /// into a reference by hand.
+    ///
+    /// A value that cannot be evaluated is logged and left out rather than
+    /// guessed at. The result keeps the order it was resolved in, so where
+    /// two environments set one name the later entry comes last, which is
+    /// the value a process is given.
+    ///
+    /// `printf %s` is how bash hands the result back: exactly those bytes,
+    /// no trailing newline, nothing re-interpreted.
+    pub(crate) fn resolve_env(
+        chain: &[state::Env],
+        base: &[(String, String)],
+    ) -> Vec<(String, String)> {
+        let mut scope = base.to_vec();
+        let start = scope.len();
+        for env in chain {
+            for var in env.vars() {
+                let script = format!("printf %s \"{}\"", escape_for_double_quotes(&var.value));
+                match run_bash(&script, &scope, None) {
+                    Ok(value) => scope.push((var.name.clone(), value)),
+                    Err(error) => log::error(format!(
+                        "environment: `{}` could not be resolved: {error}",
+                        var.name
+                    )),
+                }
+            }
+        }
+        scope.split_off(start)
     }
 
     /// The variables for a saved agent's processes: the `HARMONIUM_TASK_*`
-    /// ones, then [`Self::agent_env`] expanded against them. Resolved from
-    /// state at spawn time so resume and lazy restore see the same values as
-    /// the first spawn — including the owning project's path, which the agent
-    /// record doesn't store.
+    /// ones, then [`Self::agent_env`] resolved against them.
+    ///
+    /// Resolved from state at spawn time so resume and lazy restore see the
+    /// same values as the first spawn — including the owning project's path,
+    /// which the agent record doesn't store.
     fn agent_task_env(&self, id: &str, cx: &App) -> Vec<(String, String)> {
-        self.agent_launch_env(id, cx).0
-    }
-
-    /// [`Self::agent_task_env`], and the names of the variables bash reads.
-    fn agent_launch_env(&self, id: &str, cx: &App) -> (Vec<(String, String)>, Vec<String>) {
         let Some(project) = self.state.project_for_agent(id) else {
-            return (Vec::new(), Vec::new());
+            return Vec::new();
         };
         let Some(record) = project.agents.iter().find(|a| a.id == id) else {
-            return (Vec::new(), Vec::new());
+            return Vec::new();
         };
         let mut vars = task_env(
             Some(&record.id),
@@ -650,9 +711,124 @@ impl Workspace {
             record.branch.as_deref(),
         );
         let env = self.agent_env(record, cx);
-        let own = expand_env(&env, &vars);
+        let own = Self::resolve_env(&env, &vars);
         vars.extend(own);
-        (vars, env.bash_names())
+        vars
+    }
+
+    /// What this agent would start, as a dialog over the one that asked.
+    ///
+    /// Everything here is resolved the way a launch resolves it — the same
+    /// `launch`, `agent_launch_env` and `bash_command` the spawn goes
+    /// through — so what is shown is what would run, not a second rendering
+    /// of it that could drift. The setup scripts are listed, never run.
+    ///
+    /// Note that resolving runs any `$(…)` in an environment value, exactly
+    /// as a start does: a value that asks a password manager will ask it,
+    /// and the secret it returns is then displayed. Opening this panel is a
+    /// deliberate act with that consequence — see
+    /// [`dialogs::ResolvedLaunch`] — which is why nothing opens it but the
+    /// button.
+    fn show_resolved(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(name) = self.state.agent(id).map(|record| record.name.clone()) else {
+            return;
+        };
+        let Some(launch) = self.resolved_launch(id, cx) else {
+            return;
+        };
+        let dialog = cx.new(|cx| dialogs::ResolvedDialog::new(name, launch, cx));
+        cx.subscribe_in(&dialog, window, |this, _, event, window, cx| match event {
+            dialogs::ConfirmEvent::Confirm | dialogs::ConfirmEvent::Cancel => {
+                this.close_dialog(window, cx)
+            }
+        })
+        .detach();
+        self.present_dialog(dialog, dialogs::AGENT_WIDTH, window, cx);
+    }
+
+    /// The argv an agent is spawned with, and the environment it is given.
+    ///
+    /// The single place that decides either, so "Show resolved" cannot
+    /// drift from what runs: both the launch and the panel call this, and a
+    /// change to the override, the quoting or the appended arguments moves
+    /// them together. Empty argv means there is no command to run.
+    fn agent_argv(
+        &self,
+        id: &str,
+        command: &str,
+        extra_args: &[String],
+        cx: &App,
+    ) -> (Vec<String>, Vec<(String, String)>) {
+        // Test/debug override: replaces the preset command entirely. Scoped
+        // to agent terminals so it can't hijack shell tabs.
+        let command = std::env::var("HARMONIUM_AGENT_BIN").unwrap_or_else(|_| command.to_string());
+        let task_env = self.agent_task_env(id, cx);
+        if command.trim().is_empty() {
+            return (Vec::new(), task_env);
+        }
+        let (program, mut args) = bash_command(&command);
+        args.extend(extra_args.iter().cloned());
+        let mut argv = vec![program];
+        argv.append(&mut args);
+        (argv, task_env)
+    }
+
+    /// What an agent would start, resolved exactly as a launch resolves it.
+    ///
+    /// Separate from [`Self::show_resolved`] so the answer can be checked
+    /// without a dialog: what this returns is what that shows.
+    ///
+    /// **Resolving runs the `$(…)` substitutions and returns what they
+    /// produced**, so calling this executes commands — a value defined as
+    /// `$(secret-tool lookup …)` prompts the keyring and the secret is in
+    /// the result. See [`dialogs::ResolvedLaunch`] for what may be done
+    /// with it; the short version is that it is for the screen and nothing
+    /// else. Call it when the user asked to see this, not to answer some
+    /// other question about an agent.
+    fn resolved_launch(&self, id: &str, cx: &App) -> Option<dialogs::ResolvedLaunch> {
+        let record = self.state.agent(id)?.clone();
+        // The command the *next* start uses: a session that has run before
+        // resumes, which is every saved agent and the common case for this
+        // panel. A first spawn also appends the task, which cannot be known
+        // here and is the one difference the heading names.
+        let (argv, env, problem) = match record.launch(&self.state.settings.presets) {
+            Ok(launch) => {
+                let (argv, env) = self.agent_argv(id, &launch.resume, &[], cx);
+                (argv, env, None)
+            }
+            Err(problem) => (Vec::new(), self.agent_task_env(id, cx), Some(problem)),
+        };
+        Some(dialogs::ResolvedLaunch {
+            argv,
+            env,
+            setups: state::resolve_env_setups(&record.env_presets, &self.offered_environments(cx)),
+            problem,
+        })
+    }
+
+    /// Run the setup scripts of the environments this agent holds, in the
+    /// order [`state::resolve_env_setups`] gives, before anything is
+    /// launched.
+    ///
+    /// A failure stops the start and is returned for the status line: the
+    /// scripts exist to make what the variables point at real, so launching
+    /// into a half-made setup only moves the error somewhere less obvious.
+    fn run_env_setups(
+        &self,
+        id: &str,
+        task_env: &[(String, String)],
+        cx: &App,
+    ) -> Result<(), String> {
+        let Some(record) = self.state.agent(id) else {
+            return Ok(());
+        };
+        let scripts = state::resolve_env_setups(&record.env_presets, &self.offered_environments(cx));
+        let workdir = record.workdir.clone();
+        for (name, script) in scripts {
+            crate::log::info(format!("environment `{name}`: running its setup"));
+            run_setup(&name, &script, task_env, &workdir)?;
+        }
+        Ok(())
     }
 
     /// Respawn the live processes for a saved agent: the agent session with
@@ -668,9 +844,20 @@ impl Workspace {
             return;
         };
         self.restored.insert(id.clone());
-        let resume = record.resume_command();
         if !self.terminals.contains_key(id) {
-            self.start_agent_terminal(id, resume, Vec::new(), record.workdir.clone(), cx);
+            match record.launch(&self.state.settings.presets) {
+                Ok(launch) => self.start_agent_terminal(
+                    id,
+                    launch.resume,
+                    Vec::new(),
+                    record.workdir.clone(),
+                    cx,
+                ),
+                Err(message) => {
+                    log::error(message.clone());
+                    self.set_status(message, true, cx);
+                }
+            }
         }
         let task_env = self.agent_task_env(id, cx);
         for tab in &record.terminals {
@@ -1561,8 +1748,14 @@ impl Workspace {
             env_additions,
             planner_preset,
             planner_env_presets,
+            preset_renames,
         } = values;
         self.state.settings.presets = presets;
+        // Agents follow presets by name, so a renamed one takes its agents
+        // with it. A removed one does not hand them to anything: they keep
+        // its name and refuse to start, saying so, until they are given
+        // another — not quietly run a different command than yesterday.
+        self.state.rename_presets(&preset_renames);
         for (name, additions) in env_additions {
             match additions {
                 Some(additions) => self.state.settings.env_additions.insert(name, additions),
@@ -1652,29 +1845,33 @@ impl Workspace {
         if task.is_empty() {
             return;
         }
+        let (runs, env_presets) = overrides;
         dialog.update(cx, |dialog, cx| {
             dialog.planning = true;
             dialog.error = None;
             cx.notify();
         });
-        // Flattened here, at the one point a preset turns into an agent: the
-        // record below snapshots a command and an environment, and nothing
-        // downstream knows which preset — let alone which chain of them — it
-        // came from.
-        let mut preset = preset_index
-            .and_then(|index| self.state.settings.presets.get(index))
-            .map(|preset| preset.resolved(&self.state.settings.presets))
-            .unwrap_or_else(|| PresetRecord {
-                name: "claude".into(),
-                command: "claude".into(),
-                resume_command: None,
-                env: state::Env::default(),
-                parent: None,
-                template: false,
-                env_presets: Vec::new(),
-            });
-        let (command, env, env_presets) = overrides;
-        apply_overrides(&mut preset, command, env);
+        let runs = match runs {
+            // Followed by name, and resolved at every start from then on.
+            dialogs::Runs::Preset(name) => AgentRuns::Preset(name),
+            // A command of its own, held by the agent from here on, so
+            // nothing downstream knows which preset — let alone which chain
+            // of them — it was customized from. The environment is the
+            // dialog's own fields; only an empty command falls back to the
+            // preset's.
+            dialogs::Runs::Own { command, env } => {
+                let followed = || {
+                    preset_index
+                        .and_then(|index| self.state.settings.presets.get(index))
+                        .map(|preset| preset.resolved(&self.state.settings.presets).command)
+                        .unwrap_or_else(|| "claude".to_string())
+                };
+                AgentRuns::Own {
+                    command: if command.is_empty() { followed() } else { command },
+                    env,
+                }
+            }
+        };
         if let Some(index) = preset_index {
             self.state.settings.last_preset = index;
         }
@@ -1763,7 +1960,7 @@ impl Workspace {
                             window.close_dialog(cx);
                         }
                         let spawned = this.finish_spawn(
-                            repo, group, task, workspace, preset, env_presets, window, cx,
+                            repo, group, task, workspace, runs, env_presets, window, cx,
                         );
                         if let (Some(done), Some((agent, name))) = (done, spawned) {
                             done(SpawnOutcome::Spawned { agent, name }, cx);
@@ -1793,7 +1990,7 @@ impl Workspace {
     /// The preset the planner runs through, if one is selected and still
     /// exists. Matched by name rather than index so reordering or editing the
     /// list around it doesn't silently repoint the planner at another agent.
-    fn planner_preset(&self) -> Option<PresetRecord> {
+    fn planner_preset(&self) -> Option<state::Resolved> {
         let name = self.state.settings.planner_preset.as_deref()?;
         let presets = &self.state.settings.presets;
         presets
@@ -1838,16 +2035,17 @@ impl Workspace {
                 let agents_only: Vec<String> = self
                     .extension_environments(cx)
                     .iter()
-                    .flat_map(|provided| provided.fixed.bash_names())
+                    .flat_map(|provided| provided.agent_only.clone())
                     .collect();
-                let env = self
-                    .environment_with(&ticked, &preset.env, cx)
-                    .without(&agents_only);
+                let env = state::chain_without(
+                    self.environment_with(&ticked, &preset.env, cx),
+                    &agents_only,
+                );
                 let mut vars = task_vars.clone();
-                vars.extend(expand_env(&env, &task_vars));
+                vars.extend(Self::resolve_env(&env, &task_vars));
                 // All of them, the task variables too: bash fills in what the
                 // command names from the planner's environment.
-                (planner_argv(&preset, &model, &env.bash_names(), &vars), vars)
+                (planner_argv(&preset, &model), vars)
             }
             None => (Vec::new(), Vec::new()),
         };
@@ -1877,27 +2075,16 @@ impl Workspace {
         group: Option<String>,
         task: String,
         workspace: planner::Workspace,
-        preset: PresetRecord,
+        runs: AgentRuns,
         env_presets: Vec<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<(AgentId, String)> {
         let id = uuid::Uuid::new_v4().to_string();
-        let command = preset.command.clone();
-        let record = AgentRecord {
-            id: id.clone(),
-            name: workspace.agent_name.clone(),
-            description: task.clone(),
-            workdir: workspace.workdir.clone(),
-            branch: workspace.branch.clone(),
-            command: Some(preset.command.clone()),
-            // Never written: derived from `command` by `resume_command()`.
-            resume_command: None,
-            env: preset.env.clone(),
-            env_presets,
-            terminals: Vec::new(),
-            group: None,
-        };
+        let record = new_agent_record(id.clone(), &task, &workspace, runs, env_presets);
+        // Resolved the way every later start resolves it, so the first one
+        // is not the odd one out.
+        let launch = record.launch(&self.state.settings.presets);
         let Some(project) = self
             .state
             .projects
@@ -1925,11 +2112,23 @@ impl Workspace {
         }
         self.persist(cx);
 
-        self.start_agent_terminal(&id, command, vec![task], workspace.workdir, cx);
+        match launch {
+            Ok(launch) => {
+                self.start_agent_terminal(&id, launch.start, vec![task], workspace.workdir, cx)
+            }
+            // The preset was removed while the planner ran. The agent is
+            // there, with its worktree; it starts once it is given another.
+            Err(message) => {
+                log::error(message.clone());
+                self.set_status(message, true, cx);
+            }
+        }
         // A brand-new agent has nothing saved to restore.
         self.restored.insert(id.clone());
         self.active_tabs.insert(id.clone(), id.clone());
-        self.status = None;
+        if self.terminals.contains_key(&id) {
+            self.status = None;
+        }
         self.select_agent(id.clone(), window, cx);
         Some((id, workspace.agent_name))
     }
@@ -2200,9 +2399,6 @@ impl Workspace {
         workdir: PathBuf,
         cx: &mut Context<Self>,
     ) {
-        // Test/debug override: replaces the preset command entirely. Scoped
-        // to agent terminals so it can't hijack shell tabs.
-        let command = std::env::var("HARMONIUM_AGENT_BIN").unwrap_or(command);
         // Whatever the last session was doing, this one has not started on.
         self.store_activity(&id.to_string(), None, cx);
         let mut auto_answers = Vec::new();
@@ -2211,19 +2407,22 @@ impl Workspace {
                 auto_answers.extend(extension.launch(&agent, cx).auto_answers);
             }
         }
-        let (task_env, bash_vars) = self.agent_launch_env(id, cx);
+        let (mut argv, task_env) = self.agent_argv(id, &command, &extra_args, cx);
+        if let Err(error) = self.run_env_setups(id, &task_env, cx) {
+            self.set_status(error, true, cx);
+            return;
+        }
         // An empty command would run the task as one.
-        if command.trim().is_empty() {
+        if argv.is_empty() {
             self.set_status("Empty agent command".into(), true, cx);
             return;
         }
-        let (program, mut args) = bash_command(&command, &bash_vars, &task_env);
-        args.extend(extra_args);
+        let program = argv.remove(0);
         let spawn = replaying_scrollback(
             id,
             Spawn {
                 program,
-                args,
+                args: argv,
                 env: task_env,
             },
         );
@@ -2248,6 +2447,11 @@ impl Workspace {
         persist_history: bool,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(test)]
+        if let Some(unspawned) = &mut self.unspawned_terminals {
+            unspawned.push(id.to_string());
+            return;
+        }
         log::info(format!(
             "terminal {id}: spawning `{} {}` in {}",
             spawn.program,
@@ -2349,6 +2553,17 @@ impl Workspace {
         let Some(record) = self.state.agent(&id).cloned() else {
             return;
         };
+        let launch = match record.launch(&self.state.settings.presets) {
+            Ok(launch) => launch,
+            Err(message) => {
+                // Refused before the old session is touched: one that is
+                // still running is left running, and a dead one stays on
+                // screen with its Resume button for after the fix.
+                log::error(message.clone());
+                self.set_status(message, true, cx);
+                return;
+            }
+        };
 
         // Keep the agent terminal around as a snapshot so the previous output
         // stays visible until the resumed process draws its first frame — but
@@ -2378,9 +2593,9 @@ impl Workspace {
 
         let workdir = record.workdir.clone();
         let (resume, how) = if fresh {
-            (record.start_command(), "starting over with")
+            (launch.start, "starting over with")
         } else {
-            (record.resume_command(), "resuming with")
+            (launch.resume, "resuming with")
         };
         log::info(format!("agent {}: {how} `{resume}`", record.name));
         self.start_agent_terminal(&id, resume, Vec::new(), workdir.clone(), cx);
@@ -2609,36 +2824,52 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<Entity<AgentDialog>> {
         let record = self.state.agent(&id)?;
-        let (name, command, env, attached) = (
-            record.name.clone(),
-            record.command.clone().unwrap_or_default(),
-            record.env.clone(),
-            record.env_presets.clone(),
-        );
+        let runs = match &record.preset {
+            Some(preset) => dialogs::Runs::Preset(preset.clone()),
+            None => dialogs::Runs::Own {
+                command: record.command.clone().unwrap_or_default(),
+                env: record.env.clone(),
+            },
+        };
+        let (name, attached) = (record.name.clone(), record.env_presets.clone());
         // Cloned because the dialog outlives this borrow of state, and a
         // preset edited later must not change what this dialog offers.
         let presets = self.state.settings.presets.clone();
         let env_presets = self.offered_environments(cx);
         let dialog = cx.new(|cx| AgentDialog::new(&presets, &env_presets, window, cx));
         dialog.update(cx, |dialog, cx| {
-            dialog.set_values(&name, &command, &env, &attached, window, cx)
+            dialog.set_values(&name, &runs, &attached, window, cx)
         });
         cx.subscribe_in(&dialog, window, move |this, dialog, event, window, cx| {
             match event {
                 AgentEvent::Cancel => this.close_dialog(window, cx),
+                AgentEvent::ShowResolved => this.show_resolved(&id, window, cx),
                 AgentEvent::Save => {
                     let values = dialog.read(cx).values(cx);
                     if let Some(record) = this.state.agent_mut(&id) {
                         if !values.name.is_empty() {
                             record.name = values.name;
                         }
-                        // An emptied command is a removed one, not a blank:
-                        // the agent falls back to the built-in on its next
-                        // start rather than trying to run nothing.
-                        record.command = (!values.command.is_empty()).then_some(values.command);
-                        // Emptied the same way the command is: no variables
-                        // is the absence of an environment, not a blank one.
-                        record.env = values.env;
+                        match values.runs {
+                            // Following a preset holds nothing of its own:
+                            // a stale command left beside the name would only
+                            // be something to mistake for what runs.
+                            dialogs::Runs::Preset(preset) => {
+                                record.preset = Some(preset);
+                                record.command = None;
+                                record.env = state::Env::default();
+                            }
+                            dialogs::Runs::Own { command, env } => {
+                                record.preset = None;
+                                // An emptied command is a removed one, not a
+                                // blank: the agent falls back to the built-in
+                                // on its next start rather than running nothing.
+                                record.command = (!command.is_empty()).then_some(command);
+                                // Emptied the same way: no variables is the
+                                // absence of an environment, not a blank one.
+                                record.env = env;
+                            }
+                        }
                         record.env_presets = values.env_presets;
                     }
                     this.close_dialog(window, cx);
@@ -4233,142 +4464,32 @@ impl Workspace {
     }
 }
 
-/// How `command` — a command line as the user wrote it — is run: by bash,
-/// with `vars` in its environment and whatever is passed after it as `"$@"`.
-/// The program and the arguments up to there.
+/// How `command` — a command line as the user wrote it — is run: the
+/// program and the arguments up to where the caller's own are appended as
+/// `"$@"`. Bash reads it, with the agent's resolved environment already in
+/// place.
 ///
-/// What bash reads is the command as written, but for what keeps it saying
-/// what it said before bash read it, all outside quotes — inside them a
-/// reference is bash's:
-/// - a variable in `bash_vars` is written in as its value stands, each
-///   value with those before it written in the same way;
-/// - any other variable that is set is quoted, so it is one argument
-///   wherever it is named, as if given to the program directly;
-/// - a line break is a space, so a command written over several lines is
-///   still one command.
+/// Nothing is rewritten on the way. Whether `$NAME` becomes one argument or
+/// several is bash's business, decided by the quoting where the command
+/// names it — `"$MODEL"` for one, `$FLAGS` for a set of them. `"$@"` carries
+/// what the caller appends, the task on a first spawn.
 ///
-/// `-u` makes a variable nobody set an error naming it, where it would
-/// otherwise quietly be nothing — `${NAME:-}` says nothing is fine. `-f`
-/// keeps a value from being taken for a pattern of file names.
-pub fn bash_command(
-    command: &str,
-    bash_vars: &[String],
-    vars: &[(String, String)],
-) -> (String, Vec<String>) {
-    // The last assignment wins, as it does for the process.
-    let lookup = |name: &str| {
-        vars.iter()
-            .rev()
-            .find(|(key, _)| key == name)
-            .map(|(_, value)| value.as_str())
-    };
-    let written: Vec<(&str, &str)> = bash_vars
-        .iter()
-        .filter_map(|name| Some((name.as_str(), lookup(name)?)))
-        .collect();
-    let is_set = |name: &str| lookup(name).is_some() || std::env::var_os(name).is_some();
-    let script = format!("{} \"$@\"", for_bash(command, &written, &is_set));
+/// `-euf`: stop at the first failure, no unset names — which is why a
+/// command written against a variable that may not be there says
+/// `${NAME:-}`, bash's own syntax — and no globbing, so an unquoted value
+/// splits into words without a `*` in it reaching the filesystem.
+pub fn bash_command(command: &str) -> (String, Vec<String>) {
     (
-        "bash".to_string(),
-        vec!["-euf".into(), "-c".into(), script, "bash".into()],
+        bash_path().to_string(),
+        vec![
+            "-euf".into(),
+            "-c".into(),
+            format!("{command} \"$@\""),
+            "bash".into(),
+        ],
     )
 }
 
-/// `text` as [`bash_command`] hands it to bash, with `written` the variables
-/// bash reads, in order, and their values.
-fn for_bash(text: &str, written: &[(&str, &str)], is_set: &dyn Fn(&str) -> bool) -> String {
-    let name_length = |text: &str| {
-        text.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .unwrap_or(text.len())
-    };
-    // A value sees only the variables before it.
-    let write_in = |name: &str| {
-        let at = written.iter().position(|(written, _)| *written == name)?;
-        Some(for_bash(written[at].1, &written[..at], is_set))
-    };
-    let mut out = String::with_capacity(text.len());
-    let mut quote: Option<&str> = None;
-    let mut rest = text;
-    while let Some(c) = rest.chars().next() {
-        let escaped = |rest: &str| 1 + rest[1..].chars().next().map_or(0, char::len_utf8);
-        let taken = match (quote, c) {
-            (Some("'"), '\'') | (Some("$'"), '\'') | (Some("\""), '"') => {
-                quote = None;
-                1
-            }
-            (Some("'"), _) => c.len_utf8(),
-            (Some("$'"), '\\') | (Some("\""), '\\') | (None, '\\') => escaped(rest),
-            (None, '\'') => {
-                quote = Some("'");
-                1
-            }
-            (None, '"') => {
-                quote = Some("\"");
-                1
-            }
-            (None, '\n') => {
-                out.push(' ');
-                rest = &rest[1..];
-                continue;
-            }
-            (None, '$') => {
-                let after = &rest[1..];
-                if after.starts_with('\'') {
-                    quote = Some("$'");
-                    2
-                } else if after.starts_with('$') {
-                    2
-                } else if let Some(inner) = after.strip_prefix('(') {
-                    // A command of its own: bash's rules inside.
-                    planner::substitution_end(inner).map_or(1, |end| end + 3)
-                } else {
-                    let (length, name, default) = match after.strip_prefix('{') {
-                        Some(inner) => match state::braces_end(inner) {
-                            Some(end) => {
-                                let reference = &inner[..end];
-                                match state::with_default(reference) {
-                                    Some((name, empty, default)) => {
-                                        (end + 3, name, Some((empty, default)))
-                                    }
-                                    None => (end + 3, reference, None),
-                                }
-                            }
-                            None => (1, "", None),
-                        },
-                        None => {
-                            let length = name_length(after);
-                            (length + 1, &after[..length], None)
-                        }
-                    };
-                    if is_var_name(name) {
-                        if let Some(value) = write_in(name) {
-                            match default {
-                                Some((true, default)) if value.is_empty() => {
-                                    out.push_str(&for_bash(default, written, is_set))
-                                }
-                                _ => out.push_str(&value),
-                            }
-                            rest = &rest[length..];
-                            continue;
-                        }
-                        if is_set(name) {
-                            out.push('"');
-                            out.push_str(&rest[..length]);
-                            out.push('"');
-                            rest = &rest[length..];
-                            continue;
-                        }
-                    }
-                    length
-                }
-            }
-            _ => c.len_utf8(),
-        };
-        out.push_str(&rest[..taken]);
-        rest = &rest[taken..];
-    }
-    out
-}
 
 /// Whether a saved scrollback file is worth replaying into a new shell.
 ///
@@ -4476,24 +4597,6 @@ fn replaying_scrollback(id: &str, spawn: Spawn) -> Spawn {
     }
 }
 
-/// `env`'s values expanded against `vars` and against every variable before
-/// them in `env`, so one entry can build on another.
-fn expand_env(env: &state::Env, vars: &[(String, String)]) -> Vec<(String, String)> {
-    let mut scope = vars.to_vec();
-    let start = scope.len();
-    for var in env.vars() {
-        // One bash reads is passed on as written: bash fills it in where the
-        // command names it.
-        let value = if var.bash {
-            var.value.clone()
-        } else {
-            expand_value(&var.value, &scope)
-        };
-        scope.push((var.name.clone(), value));
-    }
-    scope.split_off(start)
-}
-
 /// Environment harmonium provides for one agent's processes: the agent
 /// session, its resumes, and its shell tabs. Preset commands can reference
 /// these with `$VAR` (see [`bash_command`]), which is how an isolation preset
@@ -4589,276 +4692,274 @@ pub fn planner_task_env(project_name: &str, repo: &Path) -> Vec<(String, String)
 
 /// A planner preset's command, run the way an agent's is: see
 /// [`bash_command`]. The prompt goes after it.
-pub fn planner_argv(
-    preset: &PresetRecord,
-    model: &str,
-    bash_vars: &[String],
-    vars: &[(String, String)],
-) -> Vec<String> {
-    let (program, args) = bash_command(&preset.planner_command(model), bash_vars, vars);
+pub fn planner_argv(preset: &state::Resolved, model: &str) -> Vec<String> {
+    let (program, args) = bash_command(&preset.planner_command(model));
     std::iter::once(program).chain(args).collect()
 }
 
-/// Fold the spawn dialog's command and environment into the preset the task
-/// is starting from.
-///
-/// What the dialog holds wins: both fields were filled from the preset when
-/// it was picked and may since have been changed for this one task. An
-/// emptied command falls back to the preset's, because clearing a field is
-/// not a way to ask for an agent that runs nothing — an emptied environment
-/// *is* meaningful, though, so that one is taken as given.
-fn apply_overrides(preset: &mut PresetRecord, command: String, env: state::Env) {
-    if !command.is_empty() {
-        preset.command = command;
+/// The record a spawn creates. A preset it follows is held by name and
+/// nothing of the preset's own is copied beside it — there would only be a
+/// copy to drift from it; a command of its own is held as given.
+fn new_agent_record(
+    id: AgentId,
+    task: &str,
+    workspace: &planner::Workspace,
+    runs: AgentRuns,
+    env_presets: Vec<String>,
+) -> AgentRecord {
+    let (preset, command, env) = match runs {
+        AgentRuns::Preset(name) => (Some(name), None, state::Env::default()),
+        AgentRuns::Own { command, env } => (None, Some(command), env),
+    };
+    AgentRecord {
+        id,
+        name: workspace.agent_name.clone(),
+        description: task.to_string(),
+        workdir: workspace.workdir.clone(),
+        branch: workspace.branch.clone(),
+        preset,
+        command,
+        // Never written: derived from `command` by `resume_command()`.
+        resume_command: None,
+        env,
+        env_presets,
+        terminals: Vec::new(),
+        group: None,
     }
-    preset.env = env;
 }
 
-/// How long a `$(…)` in an environment value gets before it is abandoned.
-/// It runs on the thread that is drawing the window, so a command that never
-/// returns would take the whole app with it; five seconds is long enough for
-/// `git rev-parse` on a cold cache and short enough to notice.
-const SUBSTITUTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// What a new agent runs, as the spawn form decided it.
+enum AgentRuns {
+    /// Follow this preset, by name.
+    Preset(String),
+    /// Run this, flattened from the form.
+    Own { command: String, env: state::Env },
+}
 
-/// Resolve one environment value: `$VAR` and `$$` in the text, `$(command)`
-/// by running it through bash.
-///
-/// Both in a single left-to-right pass, because the order matters and the
-/// obvious two passes get it wrong: what a command *prints* is data, and
-/// expanding it again would rewrite a `$` that came out of the command. A
-/// password holding `$HOME` is the case that shows it — the output is
-/// inserted exactly as the command gave it, which is what a shell does too.
-///
-/// Run with `vars` as the environment and the agent's workdir as the
-/// working directory, so the usual things work: `$(git rev-parse
-/// --abbrev-ref HEAD)`, `$(nproc)`, `$(secret-tool lookup …)`.
-///
-/// `$$(` is the literal-dollar escape, so it yields the text rather than
-/// running anything. A command that fails, cannot be started, or runs past
-/// [`SUBSTITUTION_TIMEOUT`] leaves its `$(…)` as written and says so in the
-/// log — visible in what the agent is handed, where an empty string would
-/// look like a value somebody meant.
-fn expand_value(text: &str, vars: &[(String, String)]) -> String {
-    let mut out = String::with_capacity(text.len());
-    let bytes = text.as_bytes();
-    // Start of the run of ordinary text waiting to be expanded.
-    let mut literal = 0;
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != b'$' {
-            i += 1;
+
+/// Escape a value so it can be embedded in a bash double-quoted string:
+/// the three characters double quotes still interpret. Everything else —
+/// `$NAME`, `$(command)`, spaces, single quotes — is left for bash, which
+/// is the point.
+fn escape_for_double_quotes(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    // Inside `$( )` the text is the inner command's own source, where its
+    // quotes are syntax — `$(echo "[$W]")` prints what is between the
+    // brackets, and escaping those quotes would make it print the quotes
+    // too. Only the text around a substitution is ours to escape.
+    let mut depth = 0usize;
+    // And a paren inside the inner command's quotes is text, not the end of
+    // the substitution: without this, `$(echo 'a)b' "c")` ends at the first
+    // `)` and the quotes after it are escaped into the inner command.
+    let mut quote: Option<char> = None;
+    let mut chars = value.chars().peekable();
+    while let Some(c) = chars.next() {
+        if depth == 0 {
+            if c == '$' && chars.peek() == Some(&'(') {
+                chars.next();
+                out.push_str("$(");
+                depth = 1;
+                continue;
+            }
+            if matches!(c, '"' | '\\' | '`') {
+                out.push('\\');
+            }
+            out.push(c);
             continue;
         }
-        match bytes.get(i + 1) {
-            // An escaped dollar stays in the literal run, so the `(` after
-            // `$$(` is text and `$$$(…)` still runs.
-            Some(b'$') => i += 2,
-            Some(b'(') => {
-                out.push_str(&expand_vars(&text[literal..i], vars));
-                let Some(end) = planner::substitution_end(&text[i + 2..]) else {
-                    crate::log::error(format!(
-                        "environment: `{}` has no closing `)` — left as written",
-                        &text[i..]
-                    ));
-                    out.push_str(&text[i..]);
-                    return out;
-                };
-                let close = i + 2 + end;
-                match run_substitution(&text[i + 2..close], vars) {
-                    // Verbatim. Expanding it again would reach into a value
-                    // the command produced.
-                    Some(output) => out.push_str(&output),
-                    None => out.push_str(&text[i..=close]),
+        out.push(c);
+        match quote {
+            // In single quotes nothing is an escape; in double quotes a
+            // backslash takes the next character with it.
+            Some(q) => {
+                if c == '\\' && q == '"' {
+                    if let Some(next) = chars.next() {
+                        out.push(next);
+                    }
+                } else if c == q {
+                    quote = None;
                 }
-                i = close + 1;
-                literal = i;
             }
-            _ => i += 1,
+            None => match c {
+                '\'' | '"' => quote = Some(c),
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        out.push(next);
+                    }
+                }
+                _ => {}
+            },
         }
     }
-    out.push_str(&expand_vars(&text[literal..], vars));
     out
 }
 
-/// Run one substitution through bash. `None` when it could not be run, said
-/// it failed, or took too long — the caller then keeps the text as written.
-fn run_substitution(command: &str, vars: &[(String, String)]) -> Option<String> {
+/// Run `script` with bash, with `vars` as its environment and `workdir` as
+/// its working directory, and return what it printed.
+///
+/// The one place harmonium runs bash for a value or a setup script. `-euf`
+/// as everywhere else: stop at the first failure, no unset names, no
+/// globbing.
+/// Where bash is, found once through harmonium's own `PATH`.
+///
+/// Not the name `bash`, because the environment being resolved is handed to
+/// the process that runs it: a value that sets `PATH` — a perfectly
+/// reasonable thing to set — would otherwise leave every value after it
+/// unable to find the shell that resolves it.
+pub fn bash_path() -> &'static str {
+    static PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        std::env::var_os("PATH")
+            .iter()
+            .flat_map(|paths| std::env::split_paths(paths).collect::<Vec<_>>())
+            .map(|dir| dir.join("bash"))
+            .find(|candidate| candidate.is_file())
+            .map(|candidate| candidate.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "/bin/bash".to_string())
+    })
+}
+
+fn run_bash(
+    script: &str,
+    vars: &[(String, String)],
+    workdir: Option<&Path>,
+) -> Result<String, String> {
     use std::io::Read as _;
 
-    let workdir = vars
-        .iter()
-        .rev()
-        .find(|(key, _)| key == "HARMONIUM_TASK_WORKDIR")
-        .map(|(_, value)| PathBuf::from(value))
-        .filter(|path| path.is_dir());
-    let mut child = std::process::Command::new("bash");
+    let mut child = std::process::Command::new(bash_path());
     child
+        .arg("-euf")
         .arg("-c")
-        .arg(command)
+        .arg(script)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    // Everything resolved so far, so a substitution can build on the task
-    // variables and on the entries above it.
     for (name, value) in vars {
         child.env(name, value);
     }
-    if let Some(workdir) = &workdir {
+    if let Some(workdir) = workdir.filter(|path| path.is_dir()) {
         child.current_dir(workdir);
     }
-    let mut child = match child.spawn() {
-        Ok(child) => child,
-        Err(error) => {
-            crate::log::error(format!("environment: cannot run `{command}`: {error}"));
-            return None;
-        }
-    };
+    let mut child = child.spawn().map_err(|error| error.to_string())?;
 
-    // Polled rather than waited on: this is the window's thread.
-    let deadline = std::time::Instant::now() + SUBSTITUTION_TIMEOUT;
+    // Polled, not waited on: this is the thread that draws the window.
+    let deadline = std::time::Instant::now() + SETUP_TIMEOUT;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if std::time::Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
-                crate::log::error(format!(
-                    "environment: `{command}` ran longer than {}s — left as written",
-                    SUBSTITUTION_TIMEOUT.as_secs()
-                ));
-                return None;
+                return Err(format!("ran longer than {}s", SETUP_TIMEOUT.as_secs()));
             }
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
-            Err(error) => {
-                crate::log::error(format!("environment: `{command}` failed: {error}"));
-                return None;
-            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(5)),
+            Err(error) => return Err(error.to_string()),
         }
     };
-
     let mut stdout = String::new();
     if let Some(mut pipe) = child.stdout.take() {
         let _ = pipe.read_to_string(&mut stdout);
     }
-    if !status.success() {
-        let mut stderr = String::new();
-        if let Some(mut pipe) = child.stderr.take() {
-            let _ = pipe.read_to_string(&mut stderr);
-        }
-        crate::log::error(format!(
-            "environment: `{command}` exited {} — left as written{}",
-            status.code().unwrap_or(-1),
-            if stderr.trim().is_empty() {
-                String::new()
-            } else {
-                format!(": {}", stderr.trim())
-            }
-        ));
-        return None;
+    if status.success() {
+        return Ok(stdout);
     }
-    // Trailing newlines go, as a shell drops them; anything else is the value.
-    Some(stdout.trim_end_matches('\n').to_string())
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        let _ = pipe.read_to_string(&mut stderr);
+    }
+    Err(if stderr.trim().is_empty() {
+        format!("exited {}", status.code().unwrap_or(-1))
+    } else {
+        format!("exited {} — {}", status.code().unwrap_or(-1), snippet_line(stderr.trim()))
+    })
 }
 
-/// Expand `$NAME` and `${NAME}` in one command word against `vars`, falling
-/// back to the process environment. Commands are exec'd without a shell, so
-/// without this a preset's `-v $HARMONIUM_TASK_GIT_ROOT:/repo` would reach
-/// the program literally.
-///
-/// Unknown names are left as written rather than expanded to nothing: an
-/// empty expansion would turn a typo into a plausible-looking `-v :/repo`,
-/// whereas the literal text points straight at the mistake. `$$` is a
-/// literal `$`. Asking for nothing is said the way bash says it:
-/// `${NAME:-default}` is the default where `NAME` is unset or empty, and
-/// `${NAME-default}` where it is unset.
-fn expand_vars(word: &str, vars: &[(String, String)]) -> String {
-    let lookup = |name: &str| -> Option<String> {
-        if !is_var_name(name) {
-            return None;
-        }
-        // From the end: the list is ordered oldest first and a name may be
-        // assigned more than once — a preset overriding a task variable, or
-        // each link of an inheritance chain having its say. The last entry is
-        // the one the process is given, so it has to be the one a reference
-        // sees too, or a value could be overridden for the agent and not for
-        // the assignment on the next line.
-        vars.iter()
-            .rev()
-            .find(|(key, _)| key == name)
-            .map(|(_, value)| value.clone())
-            .or_else(|| std::env::var(name).ok())
-    };
-    let mut out = String::with_capacity(word.len());
-    let mut chars = word.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '$' {
-            out.push(c);
-            continue;
-        }
-        match chars.peek() {
-            Some('$') => {
-                chars.next();
-                out.push('$');
-            }
-            Some('{') => {
-                chars.next();
-                let rest: String = chars.clone().collect();
-                if let Some(end) = state::braces_end(&rest) {
-                    if let Some((name, unset_if_empty, default)) =
-                        state::with_default(&rest[..end])
-                    {
-                        match lookup(name).filter(|value| !(unset_if_empty && value.is_empty())) {
-                            Some(value) => out.push_str(&value),
-                            None => out.push_str(&expand_vars(default, vars)),
-                        }
-                        for _ in rest[..=end].chars() {
-                            chars.next();
-                        }
-                        continue;
-                    }
-                }
-                let mut name = String::new();
-                let mut closed = false;
-                for c in chars.by_ref() {
-                    if c == '}' {
-                        closed = true;
-                        break;
-                    }
-                    name.push(c);
-                }
-                match lookup(&name).filter(|_| closed) {
-                    Some(value) => out.push_str(&value),
-                    None => {
-                        out.push_str("${");
-                        out.push_str(&name);
-                        if closed {
-                            out.push('}');
-                        }
-                    }
-                }
-            }
-            _ => {
-                let mut name = String::new();
-                while let Some(&c) = chars.peek() {
-                    if c.is_ascii_alphanumeric() || c == '_' {
-                        name.push(c);
-                        chars.next();
-                    } else {
-                        break;
-                    }
-                }
-                match lookup(&name) {
-                    Some(value) => out.push_str(&value),
-                    None => {
-                        out.push('$');
-                        out.push_str(&name);
-                    }
-                }
-            }
-        }
+/// How long one environment's setup script gets. Longer than a `$(…)`:
+/// a setup may well copy or create something, where a substitution is
+/// expected to answer a question. It is the window's thread either way, so
+/// there is still a cap.
+const SETUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Run one environment's setup script with bash, in `workdir`, with the
+/// agent's resolved environment. `Err` carries what to put in the status
+/// line; the script's own stderr is in it, since that is what says why.
+fn run_setup(
+    name: &str,
+    script: &str,
+    vars: &[(String, String)],
+    workdir: &Path,
+) -> Result<(), String> {
+    use std::io::Read as _;
+
+    let mut child = std::process::Command::new(bash_path());
+    child
+        .arg("-c")
+        .arg(script)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    for (key, value) in vars {
+        child.env(key, value);
     }
-    out
+    if workdir.is_dir() {
+        child.current_dir(workdir);
+    }
+    let mut child = child
+        .spawn()
+        .map_err(|error| format!("environment `{name}`: cannot run its setup: {error}"))?;
+
+    // Polled, not waited on: this is the thread that draws the window.
+    let deadline = std::time::Instant::now() + SETUP_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "environment `{name}`: its setup ran longer than {}s",
+                    SETUP_TIMEOUT.as_secs()
+                ));
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Err(error) => {
+                return Err(format!("environment `{name}`: its setup failed: {error}"))
+            }
+        }
+    };
+    if status.success() {
+        return Ok(());
+    }
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        let _ = pipe.read_to_string(&mut stderr);
+    }
+    Err(format!(
+        "environment `{name}`: its setup exited {}{}",
+        status.code().unwrap_or(-1),
+        if stderr.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" — {}", snippet_line(stderr.trim()))
+        }
+    ))
 }
+
+/// The first line of `text`, shortened: a status line is one line.
+fn snippet_line(text: &str) -> String {
+    let line = text.lines().next().unwrap_or_default();
+    if line.chars().count() > 120 {
+        format!("{}…", line.chars().take(120).collect::<String>())
+    } else {
+        line.to_string()
+    }
+}
+
+
+
+
 
 fn shellexpand_home(path: &str) -> String {
     if let Some(rest) = path.strip_prefix("~/") {
@@ -4991,6 +5092,7 @@ impl Render for WindowRoot {
 
 #[cfg(test)]
 mod tests {
+    use crate::state::PresetRecord;
     use super::*;
 
     fn vars() -> Vec<(String, String)> {
@@ -5049,8 +5151,7 @@ mod tests {
     ) -> Result<Vec<String>, String> {
         let mut argv = argv.to_vec();
         argv[3] = format!("command_not_found_handle() {{ printf '%s\n' \"$@\"; }}; {}", argv[3]);
-        // By path: the PATH below would hide it too.
-        assert_eq!(argv[0], "bash");
+        assert_eq!(argv[0], bash_path(), "spawned by path, not found through PATH");
         let output = std::process::Command::new("/bin/bash")
             .args(&argv[1..])
             .args(extra)
@@ -5066,69 +5167,56 @@ mod tests {
         }
     }
 
-    fn launched(
-        command: &str,
-        bash_vars: &[&str],
-        vars: &[(&str, &str)],
-    ) -> Result<Vec<String>, String> {
-        let bash_vars: Vec<String> = bash_vars.iter().map(|name| name.to_string()).collect();
+    fn launched(command: &str, vars: &[(&str, &str)]) -> Result<Vec<String>, String> {
         let vars: Vec<(String, String)> =
             vars.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect();
-        let (program, args) = bash_command(command, &bash_vars, &vars);
+        let (program, args) = bash_command(command);
         let argv: Vec<String> = std::iter::once(program).chain(args).collect();
         received(&argv, &vars, &["the task"])
     }
 
-    #[test]
-    fn a_variable_bash_reads_is_written_into_the_command() {
-        let vars = [
-            ("FLAGS", "--a 'b c'"),
-            // The last one wins, as it does for the process.
-            ("FLAGS", "--x --y=$PATHY 'one arg'"),
-            ("PATHY", "/some dir"),
-        ];
-        assert_eq!(
-            launched("claude $FLAGS -v $PATHY:/p", &["FLAGS"], &vars).unwrap(),
-            ["claude", "--x", "--y=/some dir", "one arg", "-v", "/some dir:/p", "the task"],
-            "PATHY, which bash doesn't read, is one argument wherever it is named"
-        );
-    }
 
-    /// Quotes mean what bash makes of them: in the command, in a value bash
-    /// reads, and around a reference — and in any other value they are
-    /// just characters.
-    #[test]
-    fn quotes_are_bashs_wherever_they_are_written() {
-        let vars = [
-            ("A", "it's \"x\""),
-            ("F", "--a 'b c' \"d e\" $A"),
-            ("G", "$F --g"),
-            ("EMPTY", ""),
-        ];
-        let run = |command: &str| launched(command, &["F", "G", "EMPTY"], &vars).unwrap();
-        let a = "it's \"x\"";
+
+    /// What became of the variables bash reads, now that nothing is
+    /// written into the command.
+    ///
+    /// A value is resolved where it is defined, so what reaches the command
+    /// is a finished string; whether it is one argument or several is
+    /// decided by the quoting where the command names it. The thing that
+    /// goes with the old inlining is a second parse: quotes *inside* a
+    /// value are characters now, because nothing re-reads them.
+    #[gpui::test]
+    fn a_value_is_words_or_one_argument_by_how_the_command_quotes_it(
+        _cx: &mut gpui::TestAppContext,
+    ) {
+        let base = vec![("PATHY".to_string(), "/some dir".to_string())];
+        let env = state::env_of([("FLAGS", "--x --y=$PATHY")]);
+        let resolved = Workspace::resolve_env(std::slice::from_ref(&env), &base);
         assert_eq!(
-            run(r#"claude "--x=$A" '--y=$A' --z="$A" $A"#),
-            ["claude", &format!("--x={a}"), "--y=$A", &format!("--z={a}"), a, "the task"]
+            resolved,
+            vec![("FLAGS".to_string(), "--x --y=/some dir".to_string())],
+            "a reference inside a value is resolved when the value is"
+        );
+
+        let vars: Vec<(&str, &str)> = vec![("PATHY", "/some dir"), ("FLAGS", "--x --y=/some dir")];
+        assert_eq!(
+            launched("claude $FLAGS", &vars).unwrap(),
+            ["claude", "--x", "--y=/some", "dir", "the task"],
+            "named bare, the value is split on whitespace by bash"
         );
         assert_eq!(
-            run(r#"claude "it's" 'say "hi"' don\'t $'it\'s $A'"#),
-            ["claude", "it's", "say \"hi\"", "don't", "it's $A", "the task"]
+            launched("claude \"$FLAGS\"", &vars).unwrap(),
+            ["claude", "--x --y=/some dir", "the task"],
+            "named in quotes, it is one argument"
         );
-        // Written in where it stands outside quotes, each value with the
-        // ones before it written in too.
+
+        // No second parse: quotes in a value are characters, not grouping.
+        let quoted: Vec<(&str, &str)> = vec![("Q", "--a 'b c'")];
         assert_eq!(
-            run("claude $G"),
-            ["claude", "--a", "b c", "d e", a, "--g", "the task"]
+            launched("claude $Q", &quoted).unwrap(),
+            ["claude", "--a", "'b", "c'", "the task"],
+            "the old inlining re-read these; bash does not"
         );
-        // Inside quotes the reference is bash's, and bash has the value as
-        // written: one argument in double quotes, none in single.
-        assert_eq!(
-            run(r#"claude "$F" '$F'"#),
-            ["claude", "--a 'b c' \"d e\" $A", "$F", "the task"]
-        );
-        // And empty, a default stands in.
-        assert_eq!(run("claude ${EMPTY:-'x y'}"), ["claude", "x y", "the task"]);
     }
 
     #[test]
@@ -5136,37 +5224,43 @@ mod tests {
         let vars = [("PATHY", "/some dir"), ("EMPTY", "")];
         // Quoting is bash's: single quotes keep `$` as it is.
         assert_eq!(
-            launched("claude '$PATHY' \"$PATHY\" a\\ b", &[], &vars).unwrap(),
+            launched("claude '$PATHY' \"$PATHY\" a\\ b", &vars).unwrap(),
             ["claude", "$PATHY", "/some dir", "a b", "the task"]
         );
         // A line break is a space, as it was before bash read commands.
         assert_eq!(
-            launched("claude\n  --x \\\n  --y", &[], &vars).unwrap(),
+            launched("claude\n  --x \\\n  --y", &vars).unwrap(),
             ["claude", "--x", "--y", "the task"]
         );
-        // A variable that is set but empty is still an argument.
-        assert_eq!(launched("claude $EMPTY", &[], &vars).unwrap(), ["claude", "", "the task"]);
+        // An empty value disappears where it is named bare, and is an
+        // empty argument where it is quoted — bash's rule, now that
+        // nothing quotes a reference on the way past.
+        assert_eq!(launched("claude $EMPTY", &vars).unwrap(), ["claude", "the task"]);
+        assert_eq!(
+            launched("claude \"$EMPTY\"", &vars).unwrap(),
+            ["claude", "", "the task"]
+        );
         // Leading assignments reach only this process.
         assert_eq!(
-            launched("A=1 printf '%s\\n' \"$PATHY\"", &[], &vars).unwrap(),
+            launched("A=1 printf '%s\\n' \"$PATHY\"", &vars).unwrap(),
             ["/some dir", "the task"]
         );
         // One nobody set is an error naming it; where nothing is fine, the
         // command says so.
-        let error = launched("claude $HARMONIUM_NOT_SET", &[], &vars).unwrap_err();
+        let error = launched("claude $HARMONIUM_NOT_SET", &vars).unwrap_err();
         assert!(error.contains("HARMONIUM_NOT_SET"), "{error}");
         assert_eq!(
-            launched("claude ${HARMONIUM_NOT_SET:-} ${HARMONIUM_NOT_SET:---x}", &[], &vars)
+            launched("claude ${HARMONIUM_NOT_SET:-} ${HARMONIUM_NOT_SET:---x}", &vars)
                 .unwrap(),
             ["claude", "--x", "the task"]
         );
         // A substitution is a command of its own, by bash's rules.
         assert_eq!(
-            launched("claude $(printf '%s' \"$PATHY\")", &[], &vars).unwrap(),
+            launched("claude $(printf '%s' \"$PATHY\")", &vars).unwrap(),
             ["claude", "/some", "dir", "the task"]
         );
         // And a value is never taken for a pattern of file names.
-        assert_eq!(launched("claude *", &[], &vars).unwrap(), ["claude", "*", "the task"]);
+        assert_eq!(launched("claude *", &vars).unwrap(), ["claude", "*", "the task"]);
     }
 
     #[test]
@@ -5201,84 +5295,93 @@ mod tests {
         assert!(base.iter().any(|(k, v)| k == "HARMONIUM_PROJECT_NAME" && v == "harmonium"));
     }
 
-    #[test]
-    fn expands_task_vars() {
-        let vars = vars();
+    /// A name set twice in *one* environment is two assignments, and
+    /// resolves exactly as two environments setting it would: nothing
+    /// distinguishes the two cases, because resolution walks entries and
+    /// neither the entries nor the walk know which environment they came
+    /// from. That is why nothing has to rule a repeated name out.
+    #[gpui::test]
+    fn a_name_set_twice_in_one_environment_resolves_like_two(_cx: &mut gpui::TestAppContext) {
+        let twice = state::Env::from_vars([
+            state::EnvVar { name: "MOUNTS".into(), value: "-v /a:/a".into() },
+            state::EnvVar { name: "MOUNTS".into(), value: "$MOUNTS -v /b:/b".into() },
+        ]);
+        let apart = [
+            state::env_of([("MOUNTS", "-v /a:/a")]),
+            state::env_of([("MOUNTS", "$MOUNTS -v /b:/b")]),
+        ];
+        let expected = vec![
+            ("MOUNTS".to_string(), "-v /a:/a".to_string()),
+            ("MOUNTS".to_string(), "-v /a:/a -v /b:/b".to_string()),
+        ];
+        assert_eq!(Workspace::resolve_env(&[twice], &[]), expected);
+        assert_eq!(Workspace::resolve_env(&apart, &[]), expected);
+
+        // Including `PATH`, which the shell doing the resolving is not
+        // found through — see `bash_path`.
         assert_eq!(
-            expand_vars("$HARMONIUM_TASK_GIT_ROOT:/repo", &vars),
-            "/repos/harmonium:/repo"
+            Workspace::resolve_env(
+                &[state::env_of([("PATH", "/nowhere"), ("KEEP", "$PATH/x")])],
+                &[]
+            ),
+            vec![
+                ("PATH".to_string(), "/nowhere".to_string()),
+                ("KEEP".to_string(), "/nowhere/x".to_string()),
+            ]
         );
-        assert_eq!(
-            expand_vars("${HARMONIUM_TASK_WORKDIR}/sub", &vars),
-            "/data/worktrees/fix-login/sub"
-        );
-        assert_eq!(expand_vars("no-vars-here", &vars), "no-vars-here");
     }
 
-    #[test]
-    fn expansion_falls_back_to_process_env() {
-        // SAFETY: single-threaded test process; no other thread reads the env.
-        unsafe { std::env::set_var("HARMONIUM_TEST_EXPAND", "from-process") };
+    /// A value is bash source, evaluated with everything before it. That one
+    /// rule replaced three expanders: `$NAME`, `${NAME:-default}`, quoting
+    /// and `$(command)` are bash's, so they are tested here only as far as
+    /// harmonium's part in them — that the environment is handed over, in
+    /// order, and the result taken back byte for byte.
+    #[gpui::test]
+    fn a_value_is_bash_source_evaluated_in_order(_cx: &mut gpui::TestAppContext) {
+        let resolve = |entries: &[(&str, &str)]| {
+            let env = state::Env::from_vars(entries.iter().map(|(name, value)| state::EnvVar {
+                name: name.to_string(),
+                value: value.to_string(),
+            }));
+            Workspace::resolve_env(&[env], &vars())
+        };
+
+        // Task variables reach it, and the result is exactly what bash
+        // printed — no trailing newline, nothing re-read.
         assert_eq!(
-            expand_vars("$HARMONIUM_TEST_EXPAND", &vars()),
-            "from-process"
+            resolve(&[("ROOT", "$HARMONIUM_TASK_GIT_ROOT/sub")]),
+            vec![("ROOT".into(), "/repos/harmonium/sub".to_string())]
         );
-        // Task vars win over the process environment.
-        unsafe { std::env::set_var("HARMONIUM_TASK_GIT_ROOT", "/wrong") };
+
+        // An entry sees the ones before it, so a later value may extend what
+        // it overrides by naming it — which is what the splice used to do.
         assert_eq!(
-            expand_vars("$HARMONIUM_TASK_GIT_ROOT", &vars()),
-            "/repos/harmonium"
+            resolve(&[("A", "one"), ("B", "$A-two")]),
+            vec![("A".into(), "one".to_string()), ("B".into(), "one-two".to_string())]
         );
-        unsafe { std::env::remove_var("HARMONIUM_TASK_GIT_ROOT") };
-        unsafe { std::env::remove_var("HARMONIUM_TEST_EXPAND") };
+
+        // Bash's own syntax, not ours: a default, and a command.
+        assert_eq!(
+            resolve(&[("D", "${NOPE_UNSET:-fallback}")]),
+            vec![("D".into(), "fallback".to_string())]
+        );
+        assert_eq!(
+            resolve(&[("E", "$(printf hello)")]),
+            vec![("E".into(), "hello".to_string())]
+        );
+
+        // A value that cannot be evaluated is left out rather than guessed
+        // at — `-u` makes an unknown name an error, where the old expander
+        // kept the text and passed `$NOPE` to the process.
+        assert_eq!(resolve(&[("F", "$NOPE_UNSET")]), Vec::new());
     }
 
-    #[test]
-    fn unknown_vars_stay_literal() {
-        let vars = vars();
-        assert_eq!(
-            expand_vars("$HARMONIUM_TASK_NOPE:/repo", &vars),
-            "$HARMONIUM_TASK_NOPE:/repo"
-        );
-        assert_eq!(expand_vars("${NOPE_UNSET}", &vars), "${NOPE_UNSET}");
-        // Unterminated brace and a bare `$` are left alone too.
-        assert_eq!(
-            expand_vars("${HARMONIUM_TASK_BRANCH", &vars),
-            "${HARMONIUM_TASK_BRANCH"
-        );
-        assert_eq!(expand_vars("cost: 5$", &vars), "cost: 5$");
-        assert_eq!(expand_vars("$$HOME", &vars), "$HOME");
-    }
-
-    #[test]
-    fn a_default_is_taken_where_bash_takes_it() {
-        let mut vars = vars();
-        vars.push(("EMPTY".into(), String::new()));
-        assert_eq!(expand_vars("${NOPE_UNSET:-}", &vars), "");
-        assert_eq!(expand_vars("${NOPE_UNSET:-x}/y", &vars), "x/y");
-        assert_eq!(
-            expand_vars("${NOPE_UNSET:-${HARMONIUM_TASK_GIT_ROOT}}/y", &vars),
-            "/repos/harmonium/y"
-        );
-        assert_eq!(expand_vars("${HARMONIUM_TASK_GIT_ROOT:-x}", &vars), "/repos/harmonium");
-        assert_eq!(expand_vars("${EMPTY:-x}", &vars), "x");
-        assert_eq!(expand_vars("${EMPTY-x}", &vars), "");
-        assert_eq!(expand_vars("${NOPE_UNSET-x}", &vars), "x");
-        // A variable bash reads is written in before bash reads the command,
-        // so its default can be several arguments too.
-        assert_eq!(
-            state::splice_var("isol ${F:--v /a:/a} -- c", "F", ""),
-            "isol -v /a:/a -- c"
-        );
-        assert_eq!(state::splice_var("isol ${F:-} -- c", "F", "-v /b:/b"), "isol -v /b:/b -- c");
-        assert_eq!(state::splice_var("${G:-x} ${F}", "F", "1"), "${G:-x} 1", "another name");
-    }
 
     #[test]
     fn preset_env_is_parsed_and_expanded() {
         let vars = vars();
         assert_eq!(
-            expand_env(&state::Env::parse("FOO=bar CLAUDE_CONFIG_DIR=$HARMONIUM_TASK_WORKDIR/.claude"),
+            Workspace::resolve_env(&[state::test_env("FOO=bar CLAUDE_CONFIG_DIR=$HARMONIUM_TASK_WORKDIR/.claude")],
                 &vars
             ),
             vec![
@@ -5291,15 +5394,17 @@ mod tests {
         );
         // Quoted values keep their spaces, and later entries see earlier ones.
         assert_eq!(
-            expand_env(&state::Env::parse("GREETING=\"hello there\" LOUD=$GREETING!"), &vars),
+            Workspace::resolve_env(
+                &[state::env_of([("GREETING", "hello there"), ("LOUD", "$GREETING!")])],
+                &vars
+            ),
             vec![
                 ("GREETING".to_string(), "hello there".to_string()),
                 ("LOUD".to_string(), "hello there!".to_string()),
             ]
         );
         // Non-assignments are dropped rather than silently becoming something.
-        assert_eq!(expand_env(&state::Env::parse("claude --continue"), &vars), Vec::new());
-        assert_eq!(expand_env(&state::Env::parse(""), &vars), Vec::new());
+        assert_eq!(Workspace::resolve_env(&[state::test_env("")], &vars), Vec::new());
     }
 
     /// The other half of preset inheritance: `PresetRecord::resolved` puts the
@@ -5308,8 +5413,15 @@ mod tests {
     /// build a new value out of one.
     #[test]
     fn an_inherited_environment_lets_the_child_win() {
-        let inherited = "HOST=localhost MODE=sandbox HOST=builder MODE=$MODE-remote";
-        let env = expand_env(&state::Env::parse(inherited), &[]);
+        // Two environments, the second extending the first: the chain keeps
+        // them apart, so the child's value can read the parent's.
+        let env = Workspace::resolve_env(
+            &[
+                state::test_env("HOST=localhost MODE=sandbox"),
+                state::test_env("HOST=builder MODE=$MODE-remote"),
+            ],
+            &[],
+        );
         let value = |name: &str| {
             env.iter()
                 .rev()
@@ -5332,9 +5444,10 @@ mod tests {
         workspace.update(cx, |this, _| {
             let env_preset = |name: &str, env: &str, extends: &[&str]| state::EnvPresetRecord {
                 name: name.into(),
-                env: env.into(),
+                env: state::test_env(env),
                 extends: extends.iter().map(|name| name.to_string()).collect(),
                 agents_only: false,
+                setup: String::new(),
             };
             this.state.settings.env_presets = vec![
                 env_preset("cluster", "ACCOUNT=proj01 MODE=batch", &[]),
@@ -5343,7 +5456,7 @@ mod tests {
             ];
             let mut project = ProjectRecord::new(PathBuf::from("/repo"));
             let mut record = agent("a1", None);
-            record.env = "MODE=$MODE-mine".into();
+            record.env = state::test_env("MODE=$MODE-mine");
             // Attached back to front, to show the order comes from settings.
             record.env_presets = vec!["debug".into(), "gpu".into()];
             project.agents.push(record);
@@ -5378,7 +5491,7 @@ mod tests {
             name: name.to_string(),
             command: format!("${} --{name}", state::PARENT_COMMAND_VAR),
             resume_command: None,
-            env: env.into(),
+            env: state::test_env(env),
             parent: parent.map(str::to_string),
             template: false,
             env_presets: Vec::new(),
@@ -5392,7 +5505,7 @@ mod tests {
         ];
 
         let resolved = presets[2].resolved(&presets);
-        let env = expand_env(&resolved.env, &[]);
+        let env = Workspace::resolve_env(&resolved.env, &[]);
         let value = |name: &str| {
             env.iter()
                 .rev()
@@ -5407,38 +5520,6 @@ mod tests {
         assert_eq!(resolved.command, "wrapper --middle --leaf");
     }
 
-    /// The spawn dialog's fields are what the new agent gets, not the
-    /// preset's — they were filled from the preset and then possibly
-    /// changed for this one task.
-    #[test]
-    fn the_spawn_dialogs_fields_override_the_preset() {
-        let base = || PresetRecord {
-            name: "p".into(),
-            command: "claude".into(),
-            resume_command: None,
-            env: "A=1".into(),
-            parent: None,
-            template: false,
-            env_presets: Vec::new(),
-        };
-
-        let mut preset = base();
-        apply_overrides(&mut preset, "claude-isol --".into(), "B=2".into());
-        assert_eq!(preset.command, "claude-isol --");
-        assert_eq!(preset.env, "B=2");
-
-        // An emptied command falls back: clearing the field is not a way to
-        // ask for an agent that runs nothing.
-        let mut preset = base();
-        apply_overrides(&mut preset, String::new(), "B=2".into());
-        assert_eq!(preset.command, "claude");
-
-        // An emptied environment is meaningful — it means this task wants
-        // none of what the preset sets.
-        let mut preset = base();
-        apply_overrides(&mut preset, "claude".into(), state::Env::default());
-        assert_eq!(preset.env, "");
-    }
 
     /// `$(…)` in an environment value is run by bash and replaced with what
     /// it printed — the point being to get a shell and everything a shell
@@ -5446,71 +5527,50 @@ mod tests {
     #[test]
     fn a_command_in_an_environment_value_is_run() {
         let vars = vec![("HARMONIUM_TASK_WORKDIR".to_string(), "/".to_string())];
-        let value = |text: &str| {
-            expand_env(&state::Env::parse(text), &vars)
+        let value = |entries: &[(&str, &str)]| {
+            let env = state::Env::from_vars(entries.iter().map(|(name, value)| state::EnvVar {
+                name: name.to_string(),
+                value: value.to_string(),
+            }));
+            Workspace::resolve_env(&[env], &vars)
                 .into_iter()
                 .find(|(name, _)| name == "V")
                 .map(|(_, value)| value)
                 .unwrap_or_default()
         };
 
-        assert_eq!(value("V=$(echo hello)"), "hello");
+        assert_eq!(value(&[("V", "$(echo hello)")]), "hello");
         // Trailing newlines go, as a shell drops them.
-        assert_eq!(value("V=$(printf 'a\n\n')"), "a");
+        assert_eq!(value(&[("V", "$(printf 'a\n\n')")]), "a");
         // Around other text, and more than once.
-        assert_eq!(value("V=pre-$(echo mid)-post"), "pre-mid-post");
-        assert_eq!(value("V=$(echo a)$(echo b)"), "ab");
+        assert_eq!(value(&[("V", "pre-$(echo mid)-post")]), "pre-mid-post");
+        assert_eq!(value(&[("V", "$(echo a)$(echo b)")]), "ab");
         // Nested, which is why the closing paren is matched rather than
         // found with `find`.
-        assert_eq!(value("V=$(echo $(echo inner))"), "inner");
-        // A paren inside quotes is text, not the end of the substitution.
-        assert_eq!(value("V=$(echo 'a)b')"), "a)b");
+        assert_eq!(value(&[("V", "$(echo $(echo inner))")]), "inner");
+        // A paren inside quotes is text, not the end of the substitution —
+        // including when something quoted follows it, which is what tells
+        // the escaping where the inner command really ends.
+        assert_eq!(value(&[("V", "$(echo 'a)b')")]), "a)b");
+        assert_eq!(value(&[("V", "$(echo 'a)b' \"c\")")]), "a)b c");
+        assert_eq!(value(&[("V", "$(echo \"a)b\" 'c')")]), "a)b c");
         // What a command prints is data. A `$` in it is a character the
         // command produced, not something to expand — a secret holding one
         // is the case that matters, and a shell does not re-expand either.
-        assert_eq!(value("V=$(printf 'pw-a$HOME-b')"), "pw-a$HOME-b");
-        assert_eq!(value("V=$(printf '%s' '$(echo nested)')"), "$(echo nested)");
+        assert_eq!(value(&[("V", "$(printf 'pw-a$HOME-b')")]), "pw-a$HOME-b");
+        assert_eq!(value(&[("V", "$(printf '%s' '$(echo nested)')")]), "$(echo nested)");
         // The text *around* a substitution is still expanded as always.
-        assert_eq!(value("W=w V=$W-$(echo s)-$W"), "w-s-w");
+        assert_eq!(value(&[("W", "w"), ("V", "$W-$(echo s)-$W")]), "w-s-w");
         // The shell gets the variables resolved so far, so it can use them.
         assert_eq!(
-            value("W=from-w V=$(echo \"[$W]\")"),
+            value(&[("W", "from-w"), ("V", "$(echo \"[$W]\")")]),
             "[from-w]",
             "a substitution has to see the entries above it"
         );
         // And the task variables.
-        assert_eq!(value("V=$(echo $HARMONIUM_TASK_WORKDIR)"), "/");
+        assert_eq!(value(&[("V", "$(echo $HARMONIUM_TASK_WORKDIR)")]), "/");
     }
 
-    /// Escaped and broken substitutions are left as written rather than
-    /// turning into an empty string, which would look like a value somebody
-    /// meant. The same rule `$VAR` follows.
-    #[test]
-    fn a_substitution_that_cannot_run_is_left_as_written() {
-        let vars: Vec<(String, String)> = Vec::new();
-        let value = |text: &str| {
-            expand_env(&state::Env::parse(text), &vars)
-                .into_iter()
-                .find(|(name, _)| name == "V")
-                .map(|(_, value)| value)
-                .unwrap_or_default()
-        };
-
-        // `$$(` is the same escape `$$VAR` uses: the substitution is
-        // skipped, and the `$$` then collapses to one `$` like any other
-        // escaped dollar — so what comes out is the text, not the output.
-        assert_eq!(value("V=$$(echo no)"), "$(echo no)");
-        // A command that fails keeps its text.
-        assert_eq!(value("V=$(exit 3)"), "$(exit 3)");
-        assert_eq!(
-            value("V=$(this-command-does-not-exist-anywhere)"),
-            "$(this-command-does-not-exist-anywhere)"
-        );
-        // So does one with no closing paren.
-        assert_eq!(value("V=$(echo unterminated"), "$(echo unterminated");
-        // A plain value is untouched, and so is a `$VAR` with no parens.
-        assert_eq!(value("V=plain"), "plain");
-    }
 
     /// The other half of the same ordering: a preset's Env entry overrides a
     /// task variable of the same name, and that has to hold for what reads it
@@ -5525,66 +5585,15 @@ mod tests {
             Path::new("/data/worktrees/fix-login"),
             None,
         );
-        let preset = expand_env(&state::Env::parse("HARMONIUM_TASK_WORKDIR=/elsewhere"), &vars);
+        let preset = Workspace::resolve_env(&[state::test_env("HARMONIUM_TASK_WORKDIR=/elsewhere")], &vars);
         vars.extend(preset);
         assert_eq!(
-            expand_vars("-v $HARMONIUM_TASK_WORKDIR:/w", &vars),
-            "-v /elsewhere:/w"
+            Workspace::resolve_env(&[state::test_env("MOUNT=-v$HARMONIUM_TASK_WORKDIR:/w")], &vars),
+            vec![("MOUNT".to_string(), "-v/elsewhere:/w".to_string())],
+            "a later reference sees the override, not the task variable"
         );
     }
 
-    /// An inheritance chain resolves to one command line run as one process,
-    /// so there is one environment and the whole command sees it — including
-    /// the part the grandparent contributed, which expands `$A` to whatever
-    /// the leaf last set it to rather than to its own value. That is the
-    /// point of the feature: the ancestor's command evaluated in the
-    /// descendant's environment.
-    ///
-    /// `$HARMONIUM_PARENT_PRESET_CMD` is the one name that does not work this
-    /// way, and it is not really an environment variable: it is spliced out
-    /// at resolve time, means the link directly above rather than the last
-    /// value of a name, and never reaches the process at all.
-    #[test]
-    fn an_ancestors_command_runs_in_the_descendants_environment() {
-        let preset = |name: &str, command: &str, env: &str, parent: Option<&str>| PresetRecord {
-            name: name.to_string(),
-            command: command.to_string(),
-            resume_command: None,
-            env: env.into(),
-            parent: parent.map(str::to_string),
-            template: false,
-            env_presets: Vec::new(),
-        };
-        let extends = format!("${}", state::PARENT_COMMAND_VAR);
-        let presets = vec![
-            preset("root", "wrapper --mode=$A", "A=grandparent", None),
-            preset("middle", &format!("{extends} --middle"), "A=parent", Some("root")),
-            preset("leaf", &format!("{extends} --leaf"), "A=leaf", Some("middle")),
-        ];
-
-        let resolved = presets[2].resolved(&presets);
-        // Still unexpanded here: the command keeps its `$A` until it is spawned.
-        assert_eq!(resolved.command, "wrapper --mode=$A --middle --leaf");
-
-        let vars = expand_env(&resolved.env, &[]);
-        let (program, args) = bash_command(&resolved.command, &[], &vars);
-        let argv: Vec<String> = std::iter::once(program).chain(args).collect();
-        assert_eq!(
-            received(&argv, &vars, &[]).unwrap(),
-            ["wrapper", "--mode=leaf", "--middle", "--leaf"]
-        );
-    }
-
-    #[test]
-    fn assignments_are_env_names_only() {
-        assert_eq!(
-            state::split_assignment("FOO=bar"),
-            Some(("FOO".to_string(), "bar".to_string()))
-        );
-        assert_eq!(state::split_assignment("/usr/bin/a=b"), None);
-        assert_eq!(state::split_assignment("2FOO=bar"), None);
-        assert_eq!(state::split_assignment("claude"), None);
-    }
 
     /// A window shaped like the real one: our workspace inside the `Root`
     /// that owns the dialog layer. The tests below only open and close
@@ -5633,6 +5642,7 @@ mod tests {
             description: String::new(),
             workdir: PathBuf::from("/repo"),
             branch: None,
+            preset: None,
             command: None,
             resume_command: None,
             env: state::Env::default(),
@@ -5725,6 +5735,7 @@ mod tests {
                 description: String::new(),
                 workdir: PathBuf::from("/repo"),
                 branch: None,
+                preset: None,
                 command: Some("claude".to_string()),
                 resume_command: None,
                 env: state::Env::default(),
@@ -5745,7 +5756,16 @@ mod tests {
 
         cx.update(|window, cx| {
             dialog.update(cx, |dialog, cx| {
-                dialog.set_values("after", "claude --x", &"MODE=sandbox".into(), &[], window, cx)
+                dialog.set_values(
+                    "after",
+                    &crate::dialogs::Runs::Own {
+                        command: "claude --x".into(),
+                        env: state::test_env("MODE=sandbox"),
+                    },
+                    &[],
+                    window,
+                    cx,
+                )
             })
         });
         cx.update(|_, cx| dialog.update(cx, |_, cx| cx.emit(crate::dialogs::AgentEvent::Save)));
@@ -5755,7 +5775,7 @@ mod tests {
         assert_eq!(agent.name, "after");
         assert_eq!(agent.command.as_deref(), Some("claude --x"));
         // The environment is edited here too, and saved with the rest.
-        assert_eq!(agent.env, "MODE=sandbox");
+        assert_eq!(state::env_text(agent.env.vars()), "MODE=sandbox");
         // And the resume line follows the command it was just given.
         assert_eq!(agent.resume_command(), "claude --x --continue");
     }
@@ -5971,14 +5991,107 @@ mod tests {
         });
     }
 
+    /// What "Show resolved" shows is what would run: the argv after every
+    /// variable is filled in, the environment it is given, and the setup
+    /// scripts that go first. The fields in the dialogs show what was
+    /// typed, and the two differ by every variable in them — which is the
+    /// whole reason to have this.
+    #[gpui::test]
+    fn the_resolved_launch_is_what_would_run(cx: &mut gpui::TestAppContext) {
+        let (workspace, cx) = one_agent(cx);
+        workspace.update(cx, |this, _| {
+            this.state.settings.env_presets = vec![state::EnvPresetRecord {
+                name: "sandbox".into(),
+                env: state::env_of([("MOUNT", "-v $HARMONIUM_TASK_WORKDIR:/w")]),
+                extends: Vec::new(),
+                agents_only: false,
+                setup: "mkdir -p $HARMONIUM_TASK_WORKDIR/private".into(),
+            }];
+            let agent = &mut this.state.projects[0].agents[0];
+            agent.env_presets = vec!["sandbox".into()];
+            agent.command = Some("claude --where $MOUNT".into());
+        });
+
+        let resolved = workspace
+            .read_with(cx, |this, cx| this.resolved_launch("a1", cx))
+            .expect("the agent exists");
+
+        assert_eq!(resolved.problem, None);
+        // A bash-read variable is left for bash: harmonium hands it the
+        // command as a template and the value in the environment, so the
+        // quoting is bash's own. That is why the panel shows both halves —
+        // the argv here, the values below — rather than one line that would
+        // be a second rendering of the quoting and could differ from it.
+        assert_eq!(
+            resolved.argv,
+            vec![bash_path(), "-euf", "-c", "claude --where $MOUNT --continue \"$@\"", "bash"],
+            "the argv is what the next start spawns — a resume — command and all"
+        );
+        // The same function the launch calls, so the two cannot disagree.
+        let (spawned, _) = workspace.read_with(cx, |this, cx| {
+            this.agent_argv("a1", "claude --where $MOUNT --continue", &[], cx)
+        });
+        assert_eq!(resolved.argv, spawned, "shown is what runs");
+        assert!(
+            resolved.env.iter().any(|(k, v)| k == "MOUNT" && v == "-v /repo:/w"),
+            "the environment is shown resolved too: {:?}",
+            resolved.env
+        );
+        assert!(
+            resolved.env.iter().any(|(k, _)| k == "HARMONIUM_TASK_WORKDIR"),
+            "including the task variables the rest is written in terms of"
+        );
+        assert_eq!(
+            resolved.setups,
+            vec![(
+                "sandbox".to_string(),
+                "mkdir -p $HARMONIUM_TASK_WORKDIR/private".to_string()
+            )],
+            "setup is listed as written — this shows what runs, it does not run it"
+        );
+    }
+
+    /// A setup script that fails stops the start and says which
+    /// environment. The scripts exist to make what the variables point at
+    /// real, so launching anyway only moves the failure somewhere less
+    /// obvious — and no PTY is spawned, which is what lets this test run
+    /// without the `RealPtys` guard.
+    #[gpui::test]
+    fn a_failing_setup_stops_the_start(cx: &mut gpui::TestAppContext) {
+        let (workspace, cx) = one_agent(cx);
+        workspace.update(cx, |this, _| {
+            this.state.settings.env_presets = vec![state::EnvPresetRecord {
+                name: "needs a mount".into(),
+                env: state::Env::default(),
+                extends: Vec::new(),
+                agents_only: false,
+                setup: "echo 'no such directory' >&2; exit 3".into(),
+            }];
+            let agent = &mut this.state.projects[0].agents[0];
+            agent.env_presets = vec!["needs a mount".into()];
+        });
+
+        start(&workspace, "/bin/true", cx);
+
+        workspace.read_with(cx, |this, _| {
+            let (message, is_error) = this.status.clone().expect("the refusal is shown");
+            assert!(is_error, "{message}");
+            assert!(message.contains("needs a mount"), "names the environment: {message}");
+            assert!(message.contains("exited 3"), "says how it failed: {message}");
+            assert!(
+                message.contains("no such directory"),
+                "carries the script's own stderr, which is what says why: {message}"
+            );
+            assert!(this.terminals.is_empty(), "nothing was started");
+        });
+    }
+
     /// A stored activity means a running session: one set for an agent
     /// with none is dropped, and a session started again starts with none,
     /// rather than showing the last one's "done" until its first hook.
     #[gpui::test]
     fn a_stored_activity_means_a_running_session(cx: &mut gpui::TestAppContext) {
-        // A real PTY reports from a thread of its own, which the test
-        // scheduler otherwise takes for a nondeterministic test.
-        cx.executor().allow_parking();
+        let _ptys = crate::terminal::tests::RealPtys::allow(&cx.executor());
         let (workspace, cx) = one_agent(cx);
         set(&workspace, Some(Activity::Done), cx);
         assert_eq!(reported(&workspace, cx).activity, None, "not running");
@@ -6013,7 +6126,7 @@ mod tests {
     /// extension, or the session starting — and nothing that changes nothing.
     #[gpui::test]
     fn extensions_hear_every_change_of_activity(cx: &mut gpui::TestAppContext) {
-        cx.executor().allow_parking();
+        let _ptys = crate::terminal::tests::RealPtys::allow(&cx.executor());
         let (workspace, cx) = one_agent(cx);
         let heard = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         workspace.update(cx, |this, _| this.register_extension(Box::new(Hears(heard.clone()))));
@@ -6033,9 +6146,7 @@ mod tests {
     /// A session that exits takes its activity with it.
     #[gpui::test]
     fn an_exited_session_has_no_activity(cx: &mut gpui::TestAppContext) {
-        // A real PTY reports from a thread of its own, which the test
-        // scheduler otherwise takes for a nondeterministic test.
-        cx.executor().allow_parking();
+        let _ptys = crate::terminal::tests::RealPtys::allow(&cx.executor());
         let (workspace, cx) = one_agent(cx);
         start(&workspace, "sleep 1", cx);
         set(&workspace, Some(Activity::Done), cx);
@@ -6063,32 +6174,36 @@ mod tests {
                     state::EnvVar {
                         name: "EXT_DIR".into(),
                         value: "/x".into(),
-                        bash: false,
                     },
                     state::EnvVar {
                         name: "EXT_FILE".into(),
                         value: "/x/$HARMONIUM_TASK_AGENT_ID.json".into(),
-                        bash: false,
                     },
                     state::EnvVar {
                         name: "EXT_FLAGS".into(),
                         value: "--file=$EXT_FILE --on".into(),
-                        bash: true,
                     },
                 ]),
                 default_additions: state::Env::from_vars([state::EnvVar {
                     name: "EXT_MOUNT".into(),
                     value: "-v $EXT_DIR:$EXT_DIR".into(),
-                    bash: true,
                 }]),
+                agent_only: Vec::new(),
             }]
         }
     }
 
     /// Ticked on an agent, an extension's environment is applied like one
-    /// of the user's: offered beside them, its values filled in for that
-    /// agent, its split variable as several arguments — and the agent's own
-    /// still wins.
+    /// of the user's: offered beside them, its values resolved for that
+    /// agent, and the agent's own entry winning where it sets the same name.
+    ///
+    /// It also shows what resolving in order means for an extension that
+    /// builds flags out of its own variables: `EXT_FLAGS` is resolved where
+    /// it is written, so it carries the `EXT_FILE` of that moment. An
+    /// agent overriding `EXT_FILE` afterwards changes what names it later —
+    /// the command, a setup script — and not what was already resolved.
+    /// An extension that wants the agent's value in its flags composes them
+    /// so the agent's entry comes first, or has the command name both.
     #[gpui::test]
     fn a_provided_environment_is_applied_like_the_users(cx: &mut gpui::TestAppContext) {
         let (workspace, cx) = test_window(cx);
@@ -6097,7 +6212,7 @@ mod tests {
             let mut project = ProjectRecord::new(PathBuf::from("/repo"));
             let mut record = agent("a1", None);
             record.env_presets = vec!["provided".into()];
-            record.env = "EXT_FILE=$EXT_FILE.bak".into();
+            record.env = state::test_env("EXT_FILE=$EXT_FILE.bak");
             project.agents.push(record);
             this.state.projects.push(project);
         });
@@ -6105,24 +6220,28 @@ mod tests {
             let offered: Vec<String> =
                 this.offered_environments(cx).into_iter().map(|env| env.name).collect();
             assert!(offered.contains(&"provided".to_string()));
-            let (vars, split) = this.agent_launch_env("a1", cx);
+            let vars = this.agent_task_env("a1", cx);
             let value = |name: &str| {
                 vars.iter().rev().find(|(key, _)| key == name).map(|(_, v)| v.clone())
             };
-            assert_eq!(value("EXT_FILE").as_deref(), Some("/x/a1.json.bak"));
-            assert_eq!(split, ["EXT_FLAGS", "EXT_MOUNT"]);
-            let (program, args) = bash_command("claude $EXT_FLAGS $EXT_MOUNT", &split, &vars);
+            assert_eq!(
+                value("EXT_FILE").as_deref(),
+                Some("/x/a1.json.bak"),
+                "the agent's entry comes last, so it is the value a process gets"
+            );
+            let (program, args) = bash_command("claude $EXT_FLAGS $EXT_MOUNT");
             let argv: Vec<String> = std::iter::once(program).chain(args).collect();
             assert_eq!(
                 received(&argv, &vars, &[]).unwrap(),
-                ["claude", "--file=/x/a1.json.bak", "--on", "-v", "/x:/x"],
-                "the agent's override reaches what refers to it"
+                ["claude", "--file=/x/a1.json", "--on", "-v", "/x:/x"],
+                "EXT_FLAGS was resolved where it was written, before the override"
             );
-            // Bash reads it where the command names it, so it is passed on
-            // as written.
+            // Resolved like every other value now: bash evaluated it with
+            // the entries before it, so the process gets the mount itself
+            // rather than the text of one.
             assert_eq!(
                 value("EXT_MOUNT").as_deref(),
-                Some("-v $EXT_DIR:$EXT_DIR"),
+                Some("-v /x:/x"),
                 "the default addition"
             );
         });
@@ -6132,17 +6251,16 @@ mod tests {
             this.state
                 .settings
                 .env_additions
-                .insert("provided".into(), "EXT_DIR=/elsewhere OTHER=1".into());
+                .insert("provided".into(), state::test_env("EXT_DIR=/elsewhere OTHER=1"));
         });
         workspace.read_with(cx, |this, cx| {
-            let (vars, split) = this.agent_launch_env("a1", cx);
+            let vars = this.agent_task_env("a1", cx);
             let value = |name: &str| {
                 vars.iter().rev().find(|(key, _)| key == name).map(|(_, v)| v.clone())
             };
             assert_eq!(value("EXT_DIR").as_deref(), Some("/x"));
             assert_eq!(value("OTHER").as_deref(), Some("1"));
             assert_eq!(value("EXT_MOUNT"), None);
-            assert_eq!(split, ["EXT_FLAGS"]);
         });
     }
 
@@ -6529,6 +6647,8 @@ mod tests {
             // whole process and the tests run in parallel, so the line to
             // look for has to be one only this agent could have written.
             let name = format!("restart-probe-{ticked}");
+            // Per iteration, so no `sleep` is left for the next one.
+            let _ptys = crate::terminal::tests::RealPtys::allow(&cx.executor());
             let (workspace, cx) = test_window(cx);
             workspace.update(cx, |this, _| {
                 let mut project = ProjectRecord::new(PathBuf::from("/repo"));
@@ -6570,14 +6690,230 @@ mod tests {
                 "with the box {}ticked the session came back on `{used}`",
                 if ticked { "" } else { "un" }
             );
-            // Leave no `sleep` behind for the next iteration or the next
-            // test to inherit.
+        }
+    }
+
+    /// An agent following a preset starts on what the preset says at that
+    /// start — the command extensions are told it starts with, and the
+    /// environment its processes get — so an edit between two starts reaches
+    /// the second. Its neighbour with a command of its own, spawned from the
+    /// same preset before agents followed presets, is untouched. Read off
+    /// the workspace rather than by starting sessions: that every start goes
+    /// through the same resolution is what the removed-preset test pins.
+    #[gpui::test]
+    fn a_preset_edit_reaches_the_agent_following_it_on_its_next_start(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (workspace, cx) = test_window(cx);
+        workspace.update(cx, |this, _| {
+            this.state.settings.presets = vec![PresetRecord {
+                name: "probe".into(),
+                command: "claude --before".into(),
+                env: state::test_env("MODE=before"),
+                ..PresetRecord::default()
+            }];
+            let mut project = ProjectRecord::new(PathBuf::from("/repo"));
+            let mut record = agent("following", None);
+            record.preset = Some("probe".into());
+            project.agents.push(record);
+            let mut record = agent("own", None);
+            record.command = Some("claude --before".into());
+            record.env = state::test_env("MODE=before");
+            project.agents.push(record);
+            this.state.projects.push(project);
+        });
+        let started = |id: &str, cx: &mut gpui::VisualTestContext| {
+            workspace.read_with(cx, |this, cx| {
+                let command = this
+                    .agent_infos(cx)
+                    .into_iter()
+                    .find(|agent| agent.id == id)
+                    .unwrap()
+                    .command;
+                let mode = this
+                    .agent_task_env(id, cx)
+                    .into_iter()
+                    .rfind(|(name, _)| name == "MODE")
+                    .map(|(_, value)| value)
+                    .unwrap_or_default();
+                (command, mode)
+            })
+        };
+        let before = ("claude --before".to_string(), "before".to_string());
+        assert_eq!(started("following", cx), before);
+        assert_eq!(started("own", cx), before);
+
+        workspace.update(cx, |this, _| {
+            this.state.settings.presets[0].command = "claude --after".into();
+            this.state.settings.presets[0].env = state::test_env("MODE=after");
+        });
+        assert_eq!(
+            started("following", cx),
+            ("claude --after".to_string(), "after".to_string())
+        );
+        assert_eq!(started("own", cx), before, "an agent's own command is its own");
+    }
+
+    /// An agent whose preset has been removed is not started on anything
+    /// else — not the built-in, not a preset that happens to be first — and
+    /// says why, on restore and on resume alike.
+    #[gpui::test]
+    fn an_agent_whose_preset_is_gone_is_not_started(cx: &mut gpui::TestAppContext) {
+        let (workspace, cx) = test_window(cx);
+        workspace.update(cx, |this, _| {
+            this.state.settings.presets = vec![PresetRecord {
+                name: "still here".into(),
+                command: "/bin/sh -c 'sleep 30'".into(),
+                ..PresetRecord::default()
+            }];
+            let mut project = ProjectRecord::new(PathBuf::from("/repo"));
+            let mut record = agent("orphan", None);
+            record.preset = Some("removed".into());
+            record.workdir = std::env::temp_dir();
+            project.agents.push(record);
+            this.state.projects.push(project);
+        });
+        type Start = fn(&mut Workspace, &mut Context<Workspace>);
+        let starts: [(&str, Start); 2] = [
+            ("restore", |this, cx| this.restore_agent(&"orphan".to_string(), cx)),
+            ("resume", |this, cx| this.resume_agent("orphan".to_string(), false, cx)),
+        ];
+        for (how, start) in starts {
             workspace.update(cx, |this, cx| {
-                for terminal in this.live_terminals(cx) {
-                    terminal.update(cx, |terminal, _| terminal.shutdown());
-                }
+                this.status = None;
+                start(this, cx);
+            });
+            cx.run_until_parked();
+            workspace.read_with(cx, |this, _| {
+                assert!(!this.terminals.contains_key("orphan"), "{how} started it anyway");
+                let (message, error) = this.status.clone().expect("nothing said why");
+                assert!(error, "{how}: {message}");
+                assert!(message.contains("`removed`"), "{how}: {message}");
             });
         }
+    }
+
+    /// A spawn that follows its preset records the preset's name and nothing
+    /// of the preset's own, so there is no copy to drift from it; one that
+    /// was customized records the command and environment it was given, as
+    /// every spawn did before.
+    #[test]
+    fn a_spawn_records_the_preset_it_follows_or_its_own_command() {
+        let plan = planner::Workspace {
+            workdir: PathBuf::from("/w"),
+            branch: None,
+            agent_name: "a".into(),
+        };
+        let spawn = |runs| new_agent_record("a".into(), "the task", &plan, runs, Vec::new());
+        let followed = spawn(AgentRuns::Preset("probe".into()));
+        assert_eq!(followed.preset.as_deref(), Some("probe"));
+        assert_eq!(followed.command, None);
+        assert_eq!(state::env_text(followed.env.vars()), "");
+        let customized = spawn(AgentRuns::Own { command: "claude --x".into(), env: state::test_env("MODE=own") });
+        assert_eq!(customized.preset, None);
+        assert_eq!(customized.command.as_deref(), Some("claude --x"));
+        assert_eq!(state::env_text(customized.env.vars()), "MODE=own");
+    }
+
+    /// Saved from the agent dialog, following a preset drops the agent's
+    /// own command and environment rather than keeping a stale copy beside
+    /// the name; customized again, it gets them back from the dialog.
+    #[gpui::test]
+    fn the_agent_dialog_saves_following_a_preset_and_customizing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (workspace, cx) = test_window(cx);
+        workspace.update(cx, |this, _| {
+            this.state.settings.presets = vec![PresetRecord {
+                name: "probe".into(),
+                command: "claude --probe".into(),
+                env: state::test_env("MODE=preset"),
+                ..PresetRecord::default()
+            }];
+            let mut project = ProjectRecord::new(PathBuf::from("/repo"));
+            let mut record = agent("a1", None);
+            record.command = Some("claude --own".into());
+            record.env = state::test_env("MODE=own");
+            project.agents.push(record);
+            this.state.projects.push(project);
+        });
+        let save = |runs: crate::dialogs::Runs, cx: &mut gpui::VisualTestContext| {
+            let dialog = cx
+                .update(|window, cx| {
+                    workspace.update(cx, |this, cx| this.open_agent_dialog("a1".into(), window, cx))
+                })
+                .expect("the dialog opens");
+            cx.update(|window, cx| {
+                dialog.update(cx, |dialog, cx| dialog.set_values("a1", &runs, &[], window, cx))
+            });
+            cx.update(|_, cx| {
+                dialog.update(cx, |_, cx| cx.emit(crate::dialogs::AgentEvent::Save))
+            });
+            cx.run_until_parked();
+            workspace.read_with(cx, |this, _| this.state.agent("a1").cloned().unwrap())
+        };
+        let linked = save(crate::dialogs::Runs::Preset("probe".into()), cx);
+        assert_eq!(linked.preset.as_deref(), Some("probe"));
+        assert_eq!(linked.command, None);
+        assert_eq!(state::env_text(linked.env.vars()), "");
+        let own = save(
+            crate::dialogs::Runs::Own { command: "claude --probe".into(), env: state::test_env("MODE=x") },
+            cx,
+        );
+        assert_eq!(own.preset, None);
+        assert_eq!(own.command.as_deref(), Some("claude --probe"));
+        assert_eq!(state::env_text(own.env.vars()), "MODE=x");
+    }
+
+    /// Renaming a preset in settings takes the agents following it along;
+    /// removing one leaves them naming it, to be refused and fixed, rather
+    /// than quietly following something else.
+    #[gpui::test]
+    fn saving_settings_follows_a_renamed_preset_and_keeps_a_removed_one(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (workspace, cx) = test_window(cx);
+        workspace.update(cx, |this, _| {
+            let preset = |name: &str| PresetRecord {
+                name: name.into(),
+                command: "claude".into(),
+                ..PresetRecord::default()
+            };
+            this.state.settings.presets = vec![preset("old"), preset("doomed")];
+            let mut project = ProjectRecord::new(PathBuf::from("/repo"));
+            for (id, preset) in [("renamed", "old"), ("orphaned", "doomed")] {
+                let mut record = agent(id, None);
+                record.preset = Some(preset.into());
+                project.agents.push(record);
+            }
+            this.state.projects.push(project);
+        });
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                let values = SettingsValues {
+                    planner_command: String::new(),
+                    planner_model: String::new(),
+                    terminal_font: this.state.settings.terminal_font.clone(),
+                    ui_font: this.state.settings.ui_font.clone(),
+                    presets: vec![PresetRecord {
+                        name: "new".into(),
+                        command: "claude".into(),
+                        ..PresetRecord::default()
+                    }],
+                    env_presets: Vec::new(),
+                    planner_preset: None,
+                    planner_env_presets: Vec::new(),
+                    preset_renames: vec![("old".into(), "new".into())],
+                    env_additions: Vec::new(),
+                };
+                this.save_settings(values, window, cx);
+            })
+        });
+        workspace.read_with(cx, |this, _| {
+            let preset = |id: &str| this.state.agent(id).unwrap().preset.clone();
+            assert_eq!(preset("renamed").as_deref(), Some("new"));
+            assert_eq!(preset("orphaned").as_deref(), Some("doomed"));
+        });
     }
 
     /// Opening a dialog has to reach the dialog layer — the layer is the
@@ -6877,9 +7213,7 @@ mod tests {
     /// the new one draws.
     #[gpui::test]
     fn a_restarted_agent_replays_what_was_on_its_screen(cx: &mut gpui::TestAppContext) {
-        // A real PTY reports from a thread of its own, which the test
-        // scheduler otherwise takes for a nondeterministic test.
-        cx.executor().allow_parking();
+        let _ptys = crate::terminal::tests::RealPtys::allow(&cx.executor());
         let id = "replay-agent";
         let path = state::terminal_history_path(id);
         std::fs::create_dir_all(path.parent().expect("a parent directory"))
@@ -6921,7 +7255,6 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         };
-        cx.update(|cx| terminal.read(cx).shutdown());
 
         assert!(
             screen.contains("an earlier session"),
@@ -6969,9 +7302,7 @@ mod tests {
     /// restart happened before it did.
     #[gpui::test]
     fn the_hand_off_ends_with_the_restart_rule(cx: &mut gpui::TestAppContext) {
-        // A real PTY reports from a thread of its own, which the test
-        // scheduler otherwise takes for a nondeterministic test.
-        cx.executor().allow_parking();
+        let _ptys = crate::terminal::tests::RealPtys::allow(&cx.executor());
         let id = "rule-agent";
         let path = state::terminal_history_path(id);
         std::fs::create_dir_all(path.parent().expect("a parent directory"))
@@ -7057,6 +7388,7 @@ mod tests {
             description: String::new(),
             workdir: PathBuf::from("/repo"),
             branch: None,
+            preset: None,
             command: None,
             resume_command: None,
             env: state::Env::default(),

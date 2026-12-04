@@ -45,6 +45,14 @@ const MIN_GROWTH_ROWS: usize = 2;
 /// take the whole window would push every other preset out of view.
 const MAX_PRESET_COMMAND_ROWS: usize = 6;
 
+/// How much of an environment's setup script is shown before it is folded
+/// away: enough to recognise a `mkdir -p` at a glance, not enough for a long
+/// one to push everything else off the card.
+const SETUP_PREVIEW_LINES: usize = 3;
+
+/// How far an unfolded setup script grows before it scrolls instead.
+const MAX_SETUP_ROWS: usize = 16;
+
 /// Rows a preset's environment *value* grows to. Shorter than a command's:
 /// values are mostly a path or a word, and the few that are longer are worth
 /// seeing wrapped rather than worth pushing the variables under them down.
@@ -126,35 +134,6 @@ fn env_field<S: ui::TextState>(state: &Entity<S>, read_only: bool) -> gpui::AnyE
     }
 }
 
-/// The switch beside an Env variable between its value being one argument
-/// where the command names it, and being written into the command for bash
-/// to read. Lit for bash; explained on hover, since an icon alone can't say
-/// this.
-fn bash_toggle(id: impl Into<ElementId>, bash: bool) -> Stateful<Div> {
-    let color = if bash { theme::accent() } else { theme::fg_dim() };
-    div()
-        .id(id)
-        .flex_none()
-        .px_1()
-        .py_1()
-        .rounded(theme::CORNER_RADIUS)
-        .cursor_pointer()
-        .hover(|s| s.bg(theme::selected_bg()))
-        .tooltip(move |window, cx| {
-            gpui_component::tooltip::Tooltip::new(if bash {
-                "Read by bash: where the command says $NAME, the value is \
-                 written in as it stands, as if typed there — quotes group, \
-                 spaces part arguments, e.g. for a set of flags. Click to pass \
-                 it as one argument instead."
-            } else {
-                "One argument: where the command says $NAME, the whole value \
-                 is a single argument, spaces and all. Click to have it written \
-                 into the command for bash to read instead."
-            })
-            .build(window, cx)
-        })
-        .child(gpui::svg().path("icons/split.svg").size_3().text_color(color))
-}
 
 /// One text field, built the same way wherever a dialog needs one: a
 /// placeholder, what it starts out holding, and `rows` to make it a box that
@@ -601,6 +580,17 @@ pub fn confirm<V: 'static>(
 
 // ---- New agent ----
 
+/// What an agent runs, as a dialog hands it over.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Runs {
+    /// A preset, by name, resolved afresh at every start — so editing the
+    /// preset reaches the agent.
+    Preset(String),
+    /// A command and environment of the agent's own, which no preset edit
+    /// reaches. An empty command is the built-in `claude`.
+    Own { command: String, env: Env },
+}
+
 pub enum NewAgentEvent {
     /// Spawn the task described in the input — the button, or ctrl-enter.
     Spawn,
@@ -632,10 +622,16 @@ pub struct NewAgentDialog {
     /// settings list and already flattened. Snapshotted at open: presets
     /// only change through the settings dialog, which can't be open at the
     /// same time as this one.
-    selectable_presets: Vec<(usize, PresetRecord)>,
-    /// The picked preset's command, for this one task. Prefilled from the
-    /// preset and editable, because a task often needs one more mount or
-    /// one more flag and that is not a reason to edit the preset itself.
+    selectable_presets: Vec<(usize, state::Resolved)>,
+    /// Whether this task gets a command and environment of its own instead
+    /// of running the picked preset. Off while a preset is picked: the form
+    /// then shows only the preset and the environments to tick, and the
+    /// agent follows the preset from then on. Customize turns it on.
+    pub customized: bool,
+    /// The picked preset's command, for this one task once it is customized.
+    /// Prefilled from the preset and editable, because a task often needs
+    /// one more mount or one more flag and that is not a reason to edit the
+    /// preset itself.
     command: Entity<TextareaState>,
     /// Likewise its environment.
     env: Entity<EnvEditor>,
@@ -673,7 +669,7 @@ impl NewAgentDialog {
             window,
             cx,
         );
-        let selectable_presets: Vec<(usize, PresetRecord)> = settings
+        let selectable_presets: Vec<(usize, state::Resolved)> = settings
             .presets
             .iter()
             .enumerate()
@@ -717,7 +713,7 @@ impl NewAgentDialog {
         let env = cx.new(|cx| {
             EnvEditor::new(
                 "Env",
-                &picked.map(|preset| preset.env.clone()).unwrap_or_default(),
+                &picked.map(|preset| state::chain_vars(&preset.env)).unwrap_or_default(),
                 window,
                 cx,
             )
@@ -726,6 +722,7 @@ impl NewAgentDialog {
             cx.emit(NewAgentEvent::Spawn);
         }));
         let attached = picked.map(|preset| preset.env_presets.clone()).unwrap_or_default();
+        let customized = picked.is_none();
         Self {
             project_path,
             group,
@@ -733,6 +730,9 @@ impl NewAgentDialog {
             planning: false,
             fetch: true,
             selectable_presets,
+            // With nothing to pick there is nothing to follow, and the
+            // command field is the only way to say what runs.
+            customized,
             command,
             env,
             env_presets: environments,
@@ -749,37 +749,52 @@ impl NewAgentDialog {
         }
     }
 
-    /// Open on a task already described and a command already chosen,
-    /// rather than on a preset: no chip is picked, and picking one replaces
-    /// the command as usual.
+    /// Open on a task already described and on what it runs: the preset
+    /// the request names, linked as a picked chip would be, or — when it
+    /// names none that can be spawned — a command already chosen, with no
+    /// chip picked; picking one replaces the command as usual.
     pub fn prefill(
         &mut self,
         request: &crate::extension::SpawnRequest,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.preset = None;
         self.workspace_mode = request.workspace;
+        self.heading = request.heading.clone();
         self.base_branch
             .update(cx, |state, cx| state.set_value(request.base_branch.clone(), window, cx));
-        self.attached = request.env_presets.clone();
-        self.heading = request.heading.clone();
         self.input
             .update(cx, |state, cx| state.set_value(request.task.clone(), window, cx));
+        let linked = request.preset.as_deref().and_then(|name| {
+            self.selectable_presets
+                .iter()
+                .find(|(_, preset)| preset.name == name)
+                .map(|(index, _)| *index)
+        });
+        if let Some(index) = linked {
+            self.pick_preset(index, window, cx);
+            self.attached = request.env_presets.clone();
+            return;
+        }
+        self.preset = None;
+        self.customized = true;
+        self.attached = request.env_presets.clone();
         self.command
             .update(cx, |state, cx| state.set_value(request.command.clone(), window, cx));
         self.env
-            .update(cx, |editor, cx| editor.set_value(&request.env, window, cx));
+            .update(cx, |editor, cx| editor.set_value(request.env.vars(), window, cx));
         cx.notify();
     }
 
-    /// Choose a preset, and fill the command and environment from it.
+    /// Choose a preset for the task to run, and fill the command and
+    /// environment from it for if it is customized.
     ///
-    /// Refilled rather than merged: the chips are the choice of what to
-    /// start from, so picking a different one has to show what that one
-    /// says. Anything typed here was for the preset that was picked before.
-    fn pick_preset(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    /// Picking goes back to running the preset, customized or not: the chips
+    /// are the choice of what to start from, so picking one has to mean that
+    /// one. Anything typed was for the preset that was picked before.
+    pub(crate) fn pick_preset(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.preset = Some(index);
+        self.customized = false;
         let Some((_, preset)) = self
             .selectable_presets
             .iter()
@@ -791,7 +806,7 @@ impl NewAgentDialog {
         self.command
             .update(cx, |state, cx| state.set_value(preset.command, window, cx));
         self.env
-            .update(cx, |editor, cx| editor.set_value(&preset.env, window, cx));
+            .update(cx, |editor, cx| editor.set_value(&state::chain_vars(&preset.env), window, cx));
         self.attached = preset.env_presets;
         cx.notify();
     }
@@ -830,14 +845,30 @@ impl NewAgentDialog {
         Some(row.into_any_element())
     }
 
-    /// What the command and environment fields hold, for the task about to
-    /// be spawned. Empty means "nothing", the way the records read them.
-    pub fn overrides(&self, cx: &App) -> (String, Env, Vec<String>) {
-        (
-            self.command.read(cx).value().trim().to_string(),
-            self.env.read(cx).value(cx),
-            self.attached.clone(),
-        )
+    /// Give this task a command and environment of its own, starting from
+    /// what the picked preset resolves to — which the fields already hold.
+    pub(crate) fn customize(&mut self, cx: &mut Context<Self>) {
+        self.customized = true;
+        cx.notify();
+    }
+
+    /// What the task about to be spawned runs, and the environments it
+    /// extends. Empty fields mean "nothing", the way the records read them.
+    pub fn overrides(&self, cx: &App) -> (Runs, Vec<String>) {
+        let linked = self.preset.filter(|_| !self.customized).and_then(|index| {
+            self.selectable_presets
+                .iter()
+                .find(|(at, _)| *at == index)
+                .map(|(_, preset)| preset.name.clone())
+        });
+        let runs = match linked {
+            Some(name) => Runs::Preset(name),
+            None => Runs::Own {
+                command: self.command.read(cx).value().trim().to_string(),
+                env: self.env.read(cx).value(cx),
+            },
+        };
+        (runs, self.attached.clone())
     }
 
     /// The field the keyboard belongs in when the dialog opens.
@@ -883,18 +914,27 @@ impl Render for NewAgentDialog {
                     .child(SharedString::from(ellipsize(&preset.name, CHIP_LABEL_CHARS))),
             );
         }
+        if !self.customized {
+            chips = chips.child(customize_button("new-agent-customize").on_click(
+                cx.listener(|this, _, _, cx| this.customize(cx)),
+            ));
+        }
         panel = panel.child(chips);
-        panel = panel
-            .child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap_2()
-                    .child(setting_label("Command").pt_0p5())
-                    .child(div().flex_1().min_w_0().child(ui::field(&self.command))),
-            )
-            .children(self.render_env_presets(cx))
-            .child(self.env.clone());
+        if self.customized {
+            panel = panel
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap_2()
+                        .child(setting_label("Command").pt_0p5())
+                        .child(div().flex_1().min_w_0().child(ui::field(&self.command))),
+                )
+                .children(self.render_env_presets(cx))
+                .child(self.env.clone());
+        } else {
+            panel = panel.children(self.render_env_presets(cx));
+        }
 
         // Workspace selector. The task description still names the agent in
         // every mode; this only picks where it works.
@@ -981,30 +1021,61 @@ impl Render for NewAgentDialog {
     }
 }
 
+/// The button that shows what an agent would start, resolved. Offered
+/// wherever a command is edited, because the fields show what was typed and
+/// this shows what it becomes — the two differ by every variable in them.
+fn resolved_button(id: &'static str) -> Stateful<Div> {
+    ui::control(id)
+        .flex_none()
+        .px_3()
+        .border_color(theme::border())
+        .text_color(theme::fg())
+        .hover(|s| s.bg(theme::hover_bg()))
+        .debug_selector(move || id.to_string())
+        .tooltip(|window, cx| {
+            gpui_component::tooltip::Tooltip::new(
+                "What this agent starts: the command as it will be spawned, \
+                 every variable resolved, and the setup scripts, which are \
+                 listed and not run. Resolving runs the `$(…)` in a value, \
+                 as starting does — so a secret one fetches is shown here.",
+            )
+            .build(window, cx)
+        })
+        .child("Show resolved")
+}
+
+/// The button that turns following a preset into a command and environment
+/// of the agent's own. Shared by the spawn form and the agent dialog, so the
+/// one way out of a preset looks the same in both.
+fn customize_button(id: &'static str) -> Stateful<Div> {
+    ui::control(id)
+        .flex_none()
+        .px_3()
+        .border_color(theme::border())
+        .text_color(theme::fg())
+        .hover(|s| s.bg(theme::hover_bg()))
+        .debug_selector(move || id.to_string())
+        .child("Customize")
+}
+
 // ---- Terminal search ----
 
 pub enum AgentEvent {
     Save,
     Cancel,
+    /// Show what this agent would actually start: see [`ResolvedDialog`].
+    ShowResolved,
 }
 
 /// What the agent dialog edits, read out of its fields on save.
 pub struct AgentValues {
     pub name: String,
-    pub command: String,
-    /// The agent's environment as the dialog leaves it.
-    pub env: Env,
+    /// What the agent runs as the dialog leaves it.
+    pub runs: Runs,
     /// Names of the environments it is given.
     pub env_presets: Vec<String>,
 }
 
-/// Editing one agent: what it is called, and the command line it was spawned
-/// with.
-///
-/// The command is a *snapshot*, taken from the preset when the agent was
-/// created, so editing a preset never reaches an agent already running from
-/// it. That is the point — but it also means a command that turns out to be
-/// wrong has, until now, been unreachable without hand-editing state.json.
 /// One entry in the agent dialog's preset dropdown. The value is the entry's
 /// own position, so the command and environment it stands for are looked up
 /// from one list rather than carried through the select.
@@ -1028,22 +1099,32 @@ impl SelectItem for PresetOption {
 
 type PresetSelect = SelectState<SearchableVec<PresetOption>>;
 
+/// Editing one agent: what it is called, and what it runs.
+///
+/// An agent either follows a preset — the dialog then shows which, and the
+/// environments it extends, and nothing else, because the command is the
+/// preset's and is edited there — or has a command and environment of its
+/// own, shown as fields. Customize turns the first into the second, starting
+/// from what the preset resolves to now; Use turns the second back into the
+/// first.
 pub struct AgentDialog {
     name: Entity<InputState>,
     command: Entity<TextareaState>,
-    /// Picks a preset to copy into the fields above. Offered because the
-    /// command here is a snapshot: the way back to what a preset says now,
-    /// short of retyping it, did not otherwise exist.
+    /// Picks a preset: for an agent that follows one, the one it follows;
+    /// for one with its own command, the one Use links it to.
     preset: Entity<PresetSelect>,
-    /// The presets the dropdown offers, already flattened — what spawning
-    /// from each would have run. Templates are left out: a fragment is not
-    /// something to put in an agent. Indexed by a `PresetOption`'s row.
-    presets: Vec<PresetRecord>,
+    /// The presets the dropdown offers, already flattened — what running
+    /// each would start. Templates are left out: a fragment is not something
+    /// to run. Indexed by a `PresetOption`'s row.
+    presets: Vec<state::Resolved>,
     picked: Option<usize>,
-    /// The agent's own environment — its copy of the one the preset it was
-    /// spawned from had. Shown because it is half of what a command means:
-    /// the remote presets put the host in here and reference it from the
-    /// command line.
+    /// The preset the agent follows, by name; `None` while it has its own
+    /// command. May name one that no longer exists, which is shown as such
+    /// rather than quietly swapped for another.
+    linked: Option<String>,
+    /// The agent's own environment, for when it has its own command. Shown
+    /// because it is half of what a command means: the remote presets put
+    /// the host in here and reference it from the command line.
     env: Entity<EnvEditor>,
     /// The named environments on offer, snapshotted when the dialog opened.
     env_presets: Vec<EnvPresetRecord>,
@@ -1061,7 +1142,7 @@ impl AgentDialog {
     /// Empty; the caller fills it with [`Self::set_values`]. `presets` is the
     /// whole saved list — templates included, since a spawnable preset may
     /// extend one — and is flattened here, once, so the dropdown offers what
-    /// spawning from each would actually run.
+    /// running each would actually start.
     pub fn new(
         presets: &[PresetRecord],
         env_presets: &[EnvPresetRecord],
@@ -1083,7 +1164,7 @@ impl AgentDialog {
             window,
             cx,
         );
-        let offered: Vec<PresetRecord> = presets
+        let offered: Vec<state::Resolved> = presets
             .iter()
             .filter(|preset| !preset.template)
             .map(|preset| preset.resolved(presets))
@@ -1097,7 +1178,7 @@ impl AgentDialog {
             })
             .collect();
         let preset = cx.new(|cx| PresetSelect::new(SearchableVec::from(options), None, window, cx));
-        let env = cx.new(|cx| EnvEditor::new("Env", &Env::default(), window, cx));
+        let env = cx.new(|cx| EnvEditor::new("Env", &[], window, cx));
         subscriptions.push(cx.subscribe(&env, |_, _, _: &EnvSubmit, cx| {
             cx.emit(AgentEvent::Save);
         }));
@@ -1105,9 +1186,14 @@ impl AgentDialog {
             &preset,
             |this: &mut Self, _, event: &SelectEvent<SearchableVec<PresetOption>>, cx| {
                 let SelectEvent::Confirm(row) = event;
-                // Remembered, not applied: the button is what overwrites a
-                // command, so picking the wrong entry costs nothing.
                 this.picked = *row;
+                // An agent following a preset switches with the pick: there
+                // is nothing of its own to overwrite. One with its own
+                // command only remembers it — the Use button is what gives
+                // that up, so picking the wrong entry costs nothing.
+                if this.linked.is_some() {
+                    this.use_preset(cx);
+                }
                 cx.notify();
             },
         ));
@@ -1117,6 +1203,7 @@ impl AgentDialog {
             preset,
             presets: offered,
             picked: None,
+            linked: None,
             env,
             env_presets: env_presets.to_vec(),
             attached: Vec::new(),
@@ -1172,24 +1259,38 @@ impl AgentDialog {
         cx.notify();
     }
 
-    /// Copy the picked preset into the command field, and take its
-    /// environment along with it.
-    ///
-    /// Both, because only the command would be a half-move: an agent given
-    /// the command of a preset whose environment it does not have runs a
-    /// command line with `$VAR`s nothing defines. The environment is not on
-    /// screen here, so the line under the field says it is coming too.
-    fn apply_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Make the agent follow the picked preset, and tick the environments
+    /// that preset extends. Whatever command and environment of its own it
+    /// had are given up — Save is still what makes that stick.
+    pub(crate) fn use_preset(&mut self, cx: &mut Context<Self>) {
         let Some(preset) = self.picked.and_then(|row| self.presets.get(row)) else {
             return;
         };
-        let (command, env) = (preset.command.clone(), preset.env.clone());
+        self.linked = Some(preset.name.clone());
         self.attached = preset.env_presets.clone();
-        self.command
-            .update(cx, |state, cx| state.set_value(command, window, cx));
-        self.env
-            .update(cx, |editor, cx| editor.set_value(&env, window, cx));
         cx.notify();
+    }
+
+    /// Give the agent a command and environment of its own: what the preset
+    /// it follows resolves to now, put in the fields to be edited. A preset
+    /// that no longer exists has nothing to start from, so it is left as is.
+    pub(crate) fn customize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(preset) = self.linked_preset().cloned() else {
+            return;
+        };
+        self.linked = None;
+        self.command
+            .update(cx, |state, cx| state.set_value(preset.command, window, cx));
+        self.env
+            .update(cx, |editor, cx| editor.set_value(&state::chain_vars(&preset.env), window, cx));
+        cx.notify();
+    }
+
+    /// The preset the agent follows, flattened, if it follows one that is
+    /// still there.
+    fn linked_preset(&self) -> Option<&state::Resolved> {
+        let name = self.linked.as_deref()?;
+        self.presets.iter().find(|preset| preset.name == name)
     }
 
     pub fn first_focus(&self, cx: &App) -> FocusHandle {
@@ -1200,8 +1301,7 @@ impl AgentDialog {
     pub fn set_values(
         &mut self,
         name: &str,
-        command: &str,
-        env: &Env,
+        runs: &Runs,
         attached: &[String],
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1209,10 +1309,23 @@ impl AgentDialog {
         self.attached = attached.to_vec();
         self.name
             .update(cx, |state, cx| state.set_value(name.to_string(), window, cx));
-        self.command
-            .update(cx, |state, cx| state.set_value(command.to_string(), window, cx));
-        self.env
-            .update(cx, |editor, cx| editor.set_value(env, window, cx));
+        match runs {
+            Runs::Preset(preset) => {
+                self.linked = Some(preset.clone());
+                self.picked = self.presets.iter().position(|offered| offered.name == *preset);
+                let picked = self.picked;
+                self.preset.update(cx, |select, cx| {
+                    select.set_selected_value(&picked.unwrap_or(usize::MAX), window, cx)
+                });
+            }
+            Runs::Own { command, env } => {
+                self.linked = None;
+                self.command
+                    .update(cx, |state, cx| state.set_value(command.clone(), window, cx));
+                self.env
+                    .update(cx, |editor, cx| editor.set_value(env.vars(), window, cx));
+            }
+        }
     }
 
     /// What the fields hold. An empty name keeps the one the agent had: a row
@@ -1220,8 +1333,13 @@ impl AgentDialog {
     pub fn values(&self, cx: &App) -> AgentValues {
         AgentValues {
             name: self.name.read(cx).value().trim().to_string(),
-            command: self.command.read(cx).value().trim().to_string(),
-            env: self.env.read(cx).value(cx),
+            runs: match &self.linked {
+                Some(preset) => Runs::Preset(preset.clone()),
+                None => Runs::Own {
+                    command: self.command.read(cx).value().trim().to_string(),
+                    env: self.env.read(cx).value(cx),
+                },
+            },
             env_presets: self.attached.clone(),
         }
     }
@@ -1240,27 +1358,60 @@ impl Render for AgentDialog {
                 .child(setting_label(label).when(!top, |label| label.pt_0p5()))
                 .child(div().flex_1().min_w_0().child(field))
         };
-        dialog_frame(window)
-            .track_focus(&self.focus_handle)
-            .child(div().text_color(theme::fg()).child("Edit agent"))
-            .child(
-                dialog_body("agent-body", AGENT_WIDTH)
-                    .child(row("Name", ui::field(&self.name), false))
+        let select = div()
+            .flex_1()
+            .min_w_0()
+            .child(Select::new(&self.preset).small().cleanable(false));
+        let mut body = dialog_body("agent-body", AGENT_WIDTH)
+            .child(row("Name", ui::field(&self.name), false));
+        let hint = match &self.linked {
+            Some(name) => {
+                let gone = self.linked_preset().is_none();
+                let mut preset_row = div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(setting_label("Preset"))
+                    .child(select);
+                if !gone {
+                    preset_row = preset_row.child(
+                        customize_button("agent-customize")
+                            .on_click(cx.listener(|this, _, window, cx| this.customize(window, cx))),
+                    );
+                }
+                body = body.child(preset_row);
+                if gone {
+                    body = body.child(
+                        div().pl_24().text_color(theme::error()).text_sm().child(
+                            ui::selectable(
+                                "agent-preset-gone",
+                                format!(
+                                    "The preset `{name}` no longer exists, so this agent \
+                                     will not start until it is given another."
+                                ),
+                            ),
+                        ),
+                    );
+                }
+                body = body.children(self.render_env_presets(cx));
+                "Runs the preset as it is when the session starts, so editing \
+                 the preset reaches this agent. Customize gives it a command \
+                 and environment of its own instead, starting from the \
+                 preset's. Changes take effect the next time this agent's \
+                 session starts."
+            }
+            None => {
+                body = body
                     .child(row("Command", ui::field(&self.command), true))
-                    // Under the field it fills, and only a way *in* to it:
-                    // whatever a preset puts there stays editable.
+                    // Under the field it replaces: the way back to
+                    // following a preset.
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_2()
                             .child(setting_label(""))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(Select::new(&self.preset).small().cleanable(false)),
-                            )
+                            .child(select)
                             .child(
                                 ui::control("agent-use-preset")
                                     .flex_none()
@@ -1272,35 +1423,182 @@ impl Render for AgentDialog {
                                         theme::fg_dim()
                                     })
                                     .hover(|s| s.bg(theme::hover_bg()))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.apply_preset(window, cx)
-                                    }))
+                                    .on_click(cx.listener(|this, _, _, cx| this.use_preset(cx)))
                                     .child("Use"),
                             ),
                     )
                     .children(self.render_env_presets(cx))
-                    .child(self.env.clone())
-                    .child(
-                        div()
-                            .pl_24()
-                            .text_color(theme::fg_dim())
-                            .text_xs()
-                            .child(
-                                "Long commands wrap; enter adds a line and \
-                                 ctrl-enter saves. Using a preset replaces both \
-                                 the command and the environment below it; an \
-                                 extended environment is applied ahead of it, \
-                                 and follows the preset if you edit it later. \
-                                 Changes take effect the next time this agent's \
-                                 session starts.",
-                            ),
-                    ),
-            )
+                    .child(self.env.clone());
+                "Long commands wrap; enter adds a line and ctrl-enter saves. \
+                 Using a preset drops this command and environment, and the \
+                 agent follows the preset from then on. An extended \
+                 environment is applied ahead of this one. Changes take \
+                 effect the next time this agent's session starts."
+            }
+        };
+        body = body.child(
+            div()
+                .pl_24()
+                .text_color(theme::fg_dim())
+                .text_xs()
+                .child(hint),
+        );
+        // Offered whichever shape the agent has: the fields above show what
+        // was typed, and this shows what it becomes.
+        body = body.child(
+            div().pl_24().child(
+                resolved_button("agent-show-resolved")
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(AgentEvent::ShowResolved))),
+            ),
+        );
+        dialog_frame(window)
+            .track_focus(&self.focus_handle)
+            .child(div().text_color(theme::fg()).child("Edit agent"))
+            .child(body)
             .child(dialog_buttons(
                 "Save",
                 cx,
                 |_, _, cx| cx.emit(AgentEvent::Cancel),
                 |_, _, cx| cx.emit(AgentEvent::Save),
+            ))
+    }
+}
+
+/// What an agent would actually start, shown read-only.
+///
+/// # This holds resolved secrets
+///
+/// `env` is the environment as the process gets it, which means every
+/// `$(…)` has already been **run** to build it: a value defined as
+/// `$(secret-tool lookup …)` is a password in this struct, in plain text,
+/// and the panel puts it on screen. That is the point — an environment you
+/// cannot inspect is one you debug by guessing — but it makes this type
+/// different from everything around it, which deals in the unexpanded text
+/// precisely so secrets stay out of `state.json`.
+///
+/// So: never log it, never write it to disk, never put it in a status line
+/// or an error, and do not hand it to an extension. It is built when the
+/// panel opens and dropped when it closes.
+///
+/// The dialogs show what was typed: a command full of `$VARIABLE`s and an
+/// environment whose values are themselves written in terms of others. This
+/// shows the other end — the argv as it will be handed to the process, every
+/// variable with the value it resolves to, and the setup scripts that run
+/// first. Built by the workspace, which is the only place that knows the
+/// preset, the environments and the task variables at once.
+pub struct ResolvedLaunch {
+    /// The program and its arguments, exactly as they will be spawned.
+    pub argv: Vec<String>,
+    /// Every variable the process is given, in the order they are resolved,
+    /// so a later override of an earlier value is visible as both.
+    pub env: Vec<(String, String)>,
+    /// The setup scripts that run before it, by environment, in order.
+    pub setups: Vec<(String, String)>,
+    /// Why there is nothing to show, when there is not.
+    pub problem: Option<String>,
+}
+
+pub struct ResolvedDialog {
+    agent: String,
+    launch: ResolvedLaunch,
+    focus_handle: FocusHandle,
+}
+
+impl EventEmitter<ConfirmEvent> for ResolvedDialog {}
+
+impl gpui::Focusable for ResolvedDialog {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl ResolvedDialog {
+    pub fn new(agent: String, launch: ResolvedLaunch, cx: &mut Context<Self>) -> Self {
+        Self {
+            agent,
+            launch,
+            focus_handle: cx.focus_handle(),
+        }
+    }
+}
+
+impl Render for ResolvedDialog {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let heading = |text: &'static str| {
+            div()
+                .pt_2()
+                .text_color(theme::fg_dim())
+                .text_xs()
+                .child(text)
+        };
+        // Selectable throughout: the reason to open this is usually to copy
+        // a line of it into a shell and see what the command really does.
+        let line = |id: usize, text: String| {
+            div()
+                .font_family(theme::terminal_font().family)
+                .text_xs()
+                .child(ui::selectable(("resolved", id), text))
+        };
+        let mut body = dialog_body("resolved-body", AGENT_WIDTH);
+        if let Some(problem) = &self.launch.problem {
+            body = body.child(
+                div()
+                    .text_color(theme::error())
+                    .child(ui::selectable("resolved-problem", problem.clone())),
+            );
+        }
+        let mut id = 0;
+        let mut next = || {
+            id += 1;
+            id
+        };
+        if !self.launch.argv.is_empty() {
+            body = body.child(heading(
+                "Command, as spawned on the next start — a $NAME here is read \
+                 by bash from the environment below, with bash's own quoting. \
+                 A first spawn appends the task to it.",
+            ));
+            for word in &self.launch.argv {
+                body = body.child(line(next(), word.clone()));
+            }
+        }
+        if !self.launch.env.is_empty() {
+            // In resolution order, duplicates and all: an environment may
+            // set a name another already did, and seeing only the winner
+            // would hide where the value it was built from came from.
+            body = body.child(heading(
+                "Environment, resolved in the order it is applied — where a name \
+                 appears twice, the last is what the process gets.",
+            ));
+            for (name, value) in &self.launch.env {
+                body = body.child(line(next(), format!("{name}={value}")));
+            }
+        }
+        for (name, script) in &self.launch.setups {
+            body = body.child(heading("Setup"));
+            body = body.child(
+                div()
+                    .text_color(theme::fg_dim())
+                    .text_xs()
+                    .child(format!("from `{name}`")),
+            );
+            for script_line in script.lines() {
+                body = body.child(line(next(), script_line.to_string()));
+            }
+        }
+        dialog_frame(window)
+            .track_focus(&self.focus_handle)
+            .child(
+                div()
+                    .text_color(theme::fg())
+                    .child(format!("{} — what it starts", self.agent)),
+            )
+            .child(body)
+            .child(dialog_buttons(
+                "Close",
+                cx,
+                |_, _, cx| cx.emit(ConfirmEvent::Cancel),
+                |_, _, cx| cx.emit(ConfirmEvent::Cancel),
             ))
     }
 }
@@ -1588,8 +1886,6 @@ type ParentSelect = SelectState<SearchableVec<ParentOption>>;
 struct EnvInputs {
     name: Entity<InputState>,
     value: Entity<TextareaState>,
-    /// See [`state::EnvVar::bash`].
-    bash: bool,
 }
 
 /// Raised when enter is pressed in one of the editor's single-line fields.
@@ -1620,7 +1916,12 @@ pub struct EnvEditor {
 impl EventEmitter<EnvSubmit> for EnvEditor {}
 
 impl EnvEditor {
-    pub fn new(label: &'static str, env: &Env, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        label: &'static str,
+        vars: &[state::EnvVar],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let mut editor = Self {
             vars: Vec::new(),
@@ -1629,7 +1930,7 @@ impl EnvEditor {
             read_only: false,
             subscriptions: Vec::new(),
         };
-        editor.set_value(env, window, cx);
+        editor.set_value(vars, window, cx);
         editor
     }
 
@@ -1638,12 +1939,12 @@ impl EnvEditor {
         self
     }
 
-    /// Replace everything in it with the variables `env` holds.
-    pub fn set_value(&mut self, env: &Env, window: &mut Window, cx: &mut Context<Self>) {
+    /// Replace everything in it with `vars`, one row each, in order.
+    pub fn set_value(&mut self, vars: &[state::EnvVar], window: &mut Window, cx: &mut Context<Self>) {
         self.vars.clear();
         self.subscriptions.clear();
-        for var in env.vars() {
-            let var = self.make_var(&var.name, &var.value, var.bash, window, cx);
+        for var in vars {
+            let var = self.make_var(&var.name, &var.value, window, cx);
             self.vars.push(var);
         }
         cx.notify();
@@ -1651,11 +1952,14 @@ impl EnvEditor {
 
     /// What is in it, as a record holds it. Whitespace around a value is
     /// dropped: it is never what was meant.
+    ///
+    /// Two rows under one name are two assignments, in the order they are
+    /// shown: the second is resolved with the first in scope, the way a
+    /// shell reads two of them.
     pub fn value(&self, cx: &App) -> Env {
         Env::from_vars(self.vars.iter().map(|var| state::EnvVar {
             name: ui::text(&var.name, cx),
             value: ui::text(&var.value, cx),
-            bash: var.bash,
         }))
     }
 
@@ -1666,7 +1970,6 @@ impl EnvEditor {
         &mut self,
         name: &str,
         value: &str,
-        bash: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> EnvInputs {
@@ -1683,14 +1986,13 @@ impl EnvEditor {
                 window,
                 cx,
             ),
-            bash,
         }
     }
 
     /// Add an empty variable at the end, and put the cursor in it — the
     /// point of pressing this is to type a name.
     fn add_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let var = self.make_var("", "", false, window, cx);
+        let var = self.make_var("", "", window, cx);
         window.focus(&var.name.focus_handle(cx), cx);
         self.vars.push(var);
         cx.notify();
@@ -1743,17 +2045,6 @@ impl Render for EnvEditor {
         let mut list = div().flex().flex_col().gap_1();
         let read_only = self.read_only;
         for (slot, var) in self.vars.iter().enumerate() {
-            let toggle = bash_toggle(id("env-split", slot), var.bash);
-            let toggle = if read_only {
-                toggle.cursor_default()
-            } else {
-                toggle.on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(var) = this.vars.get_mut(slot) {
-                        var.bash = !var.bash;
-                    }
-                    cx.notify();
-                }))
-            };
             list = list.child(
                 div()
                     .flex()
@@ -1771,7 +2062,6 @@ impl Render for EnvEditor {
                             .child(env_field(&var.name, read_only)),
                     )
                     .child(div().flex_1().min_w_0().child(env_field(&var.value, read_only)))
-                    .child(toggle)
                     .when(!read_only, |row| {
                         row.child(row_button(id("env-remove", slot), "×", true).on_click(
                             cx.listener(move |this, _, window, cx| this.remove_row(slot, window, cx)),
@@ -1801,6 +2091,10 @@ impl Render for EnvEditor {
 }
 
 struct PresetInputs {
+    /// The name the row was saved under, `None` for one added in this visit:
+    /// how a rename is told apart from a removal and an addition, so the
+    /// agents following the preset can be taken along.
+    saved_as: Option<String>,
     name: Entity<InputState>,
     command: Entity<TextareaState>,
     env: Entity<EnvEditor>,
@@ -1852,6 +2146,11 @@ struct EnvPresetInputs {
     extends: Vec<usize>,
     /// See [`EnvPresetRecord::agents_only`].
     agents_only: bool,
+    /// See [`EnvPresetRecord::setup`].
+    setup: Entity<TextareaState>,
+    /// Whether the script is shown whole. Only ever asked of a script with
+    /// more lines than [`SETUP_PREVIEW_LINES`]; a short one is always whole.
+    setup_open: bool,
 }
 
 /// Everything the settings dialog edits, read out of its fields on save.
@@ -1866,6 +2165,10 @@ pub struct SettingsValues {
     /// row after empty rows are dropped. `None` is the built-in `claude -p`.
     pub planner_preset: Option<String>,
     pub planner_env_presets: Vec<String>,
+    /// Presets saved under another name than they were opened with, as
+    /// `(old, new)`. A preset whose row was removed is not in here: what
+    /// followed it is left naming it, and says so when it is started.
+    pub preset_renames: Vec<(String, String)>,
     /// What was added to each environment an extension provides; `None`
     /// where that is still the default, so a later default reaches it.
     pub env_additions: Vec<(String, Option<Env>)>,
@@ -1946,9 +2249,18 @@ impl SettingsDialog {
             .iter()
             .map(|preset| EnvPresetInputs {
                 name: Self::make_input("Name", &preset.name, &mut subscriptions, window, cx),
-                env: Self::make_env_editor("Env", &preset.env, &mut subscriptions, window, cx),
+                env: Self::make_env_editor("Env", preset.env.vars(), &mut subscriptions, window, cx),
                 extends: Vec::new(),
                 agents_only: preset.agents_only,
+                setup: Self::make_area(
+                    "Setup (bash, run before an agent starts)",
+                    &preset.setup,
+                    MAX_SETUP_ROWS,
+                    &mut subscriptions,
+                    window,
+                    cx,
+                ),
+                setup_open: false,
             })
             .collect();
         // Names resolved to rows once, here, where the saved list is still
@@ -2026,11 +2338,11 @@ impl SettingsDialog {
                 ProvidedInputs {
                     name: SharedString::from(environment.name.clone()),
                     fixed: cx.new(|cx| {
-                        EnvEditor::new("Env", &environment.fixed, window, cx).read_only()
+                        EnvEditor::new("Env", environment.fixed.vars(), window, cx).read_only()
                     }),
                     additions: Self::make_env_editor(
                         "Added",
-                        added,
+                        added.vars(),
                         &mut self.subscriptions,
                         window,
                         cx,
@@ -2093,12 +2405,12 @@ impl SettingsDialog {
     /// other single-line field in it.
     fn make_env_editor(
         label: &'static str,
-        env: &Env,
+        vars: &[state::EnvVar],
         subscriptions: &mut Vec<Subscription>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<EnvEditor> {
-        let editor = cx.new(|cx| EnvEditor::new(label, env, window, cx));
+        let editor = cx.new(|cx| EnvEditor::new(label, vars, window, cx));
         subscriptions.push(cx.subscribe(&editor, |_, _, _: &EnvSubmit, cx| {
             cx.emit(SettingsEvent::Save);
         }));
@@ -2157,9 +2469,10 @@ impl SettingsDialog {
             },
         ));
         PresetInputs {
+            saved_as: (!preset.name.is_empty()).then(|| preset.name.clone()),
             name,
             command,
-            env: Self::make_env_editor("Env", &preset.env, subscriptions, window, cx),
+            env: Self::make_env_editor("Env", preset.env.vars(), subscriptions, window, cx),
             parent_row: None,
             parent,
             template: preset.template,
@@ -2262,18 +2575,23 @@ impl SettingsDialog {
         };
         let mut presets: Vec<PresetRecord> = Vec::new();
         let mut planner_preset = None;
+        let mut preset_renames = Vec::new();
         for (row, inputs) in self.preset_inputs.iter().enumerate() {
             let Some(name) = saved_name[row].clone() else {
                 continue;
             };
+            if let Some(old) = inputs.saved_as.as_ref().filter(|old| **old != name) {
+                preset_renames.push((old.clone(), name.clone()));
+            }
             if self.planner_preset_row == Some(row) && !inputs.template {
                 planner_preset = Some(name.clone());
             }
+            let env = inputs.env.read(cx).value(cx);
             presets.push(PresetRecord {
                 name,
                 command: ui::text(&inputs.command, cx),
                 resume_command: None,
-                env: inputs.env.read(cx).value(cx),
+                env,
                 template: inputs.template,
                 env_presets: inputs.environments.iter().filter_map(env_name).collect(),
                 // A parent whose row was left empty is dropped rather than
@@ -2291,6 +2609,7 @@ impl SettingsDialog {
                 Some(EnvPresetRecord {
                     name: env_names[row].clone()?,
                     env: inputs.env.read(cx).value(cx),
+                    setup: ui::text(&inputs.setup, cx),
                     // A row left nameless is dropped, so what extended it
                     // loses that link rather than keeping a dangling name.
                     extends: inputs
@@ -2312,6 +2631,7 @@ impl SettingsDialog {
             env_presets,
             planner_preset,
             planner_env_presets: self.planner_environments.iter().filter_map(env_name).collect(),
+            preset_renames,
             env_additions: self
                 .provided_environments
                 .iter()
@@ -2484,6 +2804,60 @@ impl SettingsDialog {
             // Only once there is something else to extend.
             .when(offered > 0, |card| card.child(extends))
             .child(inputs.env.clone())
+            .child(self.render_env_setup(row, cx))
+            .into_any_element()
+    }
+
+    /// An environment's setup script: the field, and — once it is longer
+    /// than [`SETUP_PREVIEW_LINES`] — an ellipsis and a chevron that folds
+    /// it out. Folding clips the field rather than swapping it for a label,
+    /// so the first lines stay editable either way and nothing moves under
+    /// the cursor when a third line becomes a fourth.
+    fn render_env_setup(&self, row: usize, cx: &Context<Self>) -> gpui::AnyElement {
+        let inputs = &self.env_preset_inputs[row];
+        let lines = ui::text(&inputs.setup, cx).lines().count();
+        let long = lines > SETUP_PREVIEW_LINES;
+        let folded = long && !inputs.setup_open;
+        let rem = theme::rem_size(cx);
+        let preview =
+            theme::CONTROL_LINE_HEIGHT.to_pixels(rem) * SETUP_PREVIEW_LINES as f32;
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(setting_label("Setup"))
+                    .child(div().flex_1().min_w_0())
+                    .when(long, |header| {
+                        header
+                            .child(
+                                div()
+                                    .text_color(theme::fg_dim())
+                                    .child(if folded {
+                                        format!("… {lines} lines")
+                                    } else {
+                                        format!("{lines} lines")
+                                    }),
+                            )
+                            .child(
+                                row_button(("env-setup-fold", row), if folded { "▸" } else { "▾" }, false)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.env_preset_inputs[row].setup_open =
+                                            !this.env_preset_inputs[row].setup_open;
+                                        cx.notify();
+                                    })),
+                            )
+                    }),
+            )
+            .child(
+                div()
+                    .when(folded, |field| field.max_h(preview).overflow_hidden())
+                    .child(ui::field(&inputs.setup)),
+            )
             .into_any_element()
     }
 
@@ -2527,9 +2901,18 @@ impl SettingsDialog {
         let mut subscriptions = Vec::new();
         let inputs = EnvPresetInputs {
             name: Self::make_input("Name", "", &mut subscriptions, window, cx),
-            env: Self::make_env_editor("Env", &Env::default(), &mut subscriptions, window, cx),
+            env: Self::make_env_editor("Env", &[], &mut subscriptions, window, cx),
             extends: Vec::new(),
             agents_only: false,
+            setup: Self::make_area(
+                "Setup (bash, run before an agent starts)",
+                "",
+                MAX_SETUP_ROWS,
+                &mut subscriptions,
+                window,
+                cx,
+            ),
+            setup_open: false,
         };
         window.focus(&inputs.name.focus_handle(cx), cx);
         self.env_preset_inputs.push(inputs);
@@ -2978,17 +3361,17 @@ mod tests {
     /// A settings dialog over one preset with `env`, in a window shaped like
     /// the real one: gpui-component's `Root` owns "a dialog is open", so the
     /// confirmation raised from inside this one has somewhere to go.
-    fn settings_over<'a>(
-        cx: &'a mut gpui::TestAppContext,
-        env: &'static str,
-    ) -> (Entity<SettingsDialog>, &'a mut gpui::VisualTestContext) {
+    fn settings_over(
+        cx: &mut gpui::TestAppContext,
+        env: state::Env,
+    ) -> (Entity<SettingsDialog>, &mut gpui::VisualTestContext) {
         cx.update(gpui_component::init);
         let settings = SettingsRecord {
             presets: vec![PresetRecord {
                 name: "preset".into(),
                 command: "claude".into(),
                 resume_command: None,
-                env: env.into(),
+                env,
                 parent: None,
                 template: false,
                 env_presets: Vec::new(),
@@ -3004,6 +3387,11 @@ mod tests {
         });
         let dialog = holder.borrow().clone().expect("the dialog was built");
         (dialog, cx)
+    }
+
+    /// What an agent with a command of its own runs.
+    fn own(command: &str, env: &str) -> Runs {
+        Runs::Own { command: command.into(), env: state::test_env(env) }
     }
 
     /// An agent dialog over `presets`, in a window shaped like the real one.
@@ -3031,25 +3419,18 @@ mod tests {
         (dialog, cx)
     }
 
-    /// The point of the dropdown: a preset reaches an agent *flattened* —
-    /// its ancestors' command spliced in and their environment in front of
-    /// its own — because that is what spawning from it would have used. And
-    /// the environment comes with the command, since a command full of
-    /// `$VAR`s and no environment to resolve them is not a working agent.
-    #[gpui::test]
-    fn using_a_preset_fills_the_command_and_brings_its_environment(
-        cx: &mut gpui::TestAppContext,
-    ) {
+    /// The presets the agent dialog offers, one a template the other extends.
+    fn site_presets() -> Vec<PresetRecord> {
         let preset = |name: &str, command: &str, env: &str, parent: Option<&str>| PresetRecord {
             name: name.into(),
             command: command.into(),
             resume_command: None,
-            env: env.into(),
+            env: state::test_env(env),
             parent: parent.map(str::to_string),
             template: parent.is_none(),
-            env_presets: Vec::new(),
+            env_presets: if parent.is_some() { vec!["cluster".into()] } else { Vec::new() },
         };
-        let presets = vec![
+        vec![
             preset("site base", "slurm-run $SITE_HOST", "SALLOC_ACCOUNT=proj01", None),
             preset(
                 "site gpu",
@@ -3057,51 +3438,143 @@ mod tests {
                 "SITE_HOST=gpu01",
                 Some("site base"),
             ),
-        ];
-        let (dialog, cx) = agent_over(cx, presets);
+        ]
+    }
+
+    /// Use, on an agent with a command of its own, makes it follow the
+    /// preset — by name, not by copying what the preset says now — and the
+    /// command and environment it had are given up with it.
+    #[gpui::test]
+    fn using_a_preset_makes_the_agent_follow_it(cx: &mut gpui::TestAppContext) {
+        let (dialog, cx) = agent_over(cx, site_presets());
         cx.update(|window, cx| {
             dialog.update(cx, |dialog, cx| {
-                dialog.set_values("agent", "claude", &"KEEP=me".into(), &[], window, cx)
+                dialog.set_values("agent", &own("claude", "KEEP=me"), &[], window, cx)
             })
         });
 
-        // The template is a fragment, not something to put in an agent.
+        // The template is a fragment, not something to run.
         dialog.update(cx, |dialog, _| {
             assert_eq!(dialog.presets.len(), 1, "only the spawnable preset is offered");
         });
 
-        // Picking alone changes nothing — the button is what overwrites.
-        // Emitted through the select rather than set on the dialog, so the
-        // handler that decides how much a pick does is the one under test.
+        // Picking alone changes nothing — the button is what gives the
+        // agent's own command up. Emitted through the select rather than set
+        // on the dialog, so the handler that decides how much a pick does is
+        // the one under test.
         let select = dialog.read_with(cx, |dialog, _| dialog.preset.clone());
         select.update(cx, |_, cx| {
             cx.emit(SelectEvent::<SearchableVec<PresetOption>>::Confirm(Some(0)))
         });
         cx.run_until_parked();
-        dialog.update(cx, |dialog, _| {
-            assert_eq!(dialog.picked, Some(0), "the pick was not registered");
-        });
         let untouched = dialog.read_with(cx, |dialog, cx| dialog.values(cx));
-        assert_eq!(untouched.command, "claude");
-        assert_eq!(untouched.env, "KEEP=me", "the agent's own environment is left alone");
+        assert_eq!(untouched.runs, own("claude", "KEEP=me"));
 
-        cx.update(|window, cx| dialog.update(cx, |dialog, cx| dialog.apply_preset(window, cx)));
-        let applied = dialog.read_with(cx, |dialog, cx| dialog.values(cx));
+        dialog.update(cx, |dialog, cx| dialog.use_preset(cx));
+        let used = dialog.read_with(cx, |dialog, cx| dialog.values(cx));
+        assert_eq!(used.runs, Runs::Preset("site gpu".into()));
+        assert_eq!(used.env_presets, ["cluster"], "the preset's environments come ticked");
+    }
+
+    /// Customize is the way out of a preset: the agent gets a command and an
+    /// environment of its own, starting from what the preset resolves to —
+    /// its ancestors' command spliced in and their environment in front of
+    /// its own, since a command full of `$VAR`s and no environment to resolve
+    /// them is not a working agent.
+    #[gpui::test]
+    fn customizing_turns_the_preset_into_the_agents_own_command(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (dialog, cx) = agent_over(cx, site_presets());
+        cx.update(|window, cx| {
+            dialog.update(cx, |dialog, cx| {
+                dialog.set_values("agent", &Runs::Preset("site gpu".into()), &[], window, cx)
+            })
+        });
+        let linked = dialog.read_with(cx, |dialog, cx| dialog.values(cx));
+        assert_eq!(linked.runs, Runs::Preset("site gpu".into()));
+
+        cx.update(|window, cx| dialog.update(cx, |dialog, cx| dialog.customize(window, cx)));
+        let customized = dialog.read_with(cx, |dialog, cx| dialog.values(cx));
         assert_eq!(
-            applied.command, "slurm-run $SITE_HOST -- claude-isol",
-            "the ancestor's command is spliced in, not left as a variable"
+            customized.runs,
+            own(
+                "slurm-run $SITE_HOST -- claude-isol",
+                "SALLOC_ACCOUNT=proj01 SITE_HOST=gpu01"
+            ),
+            "the chain is flattened into the agent's own"
         );
-        assert_eq!(
-            applied.env, "SALLOC_ACCOUNT=proj01 SITE_HOST=gpu01",
-            "the whole chain's environment replaces the agent's, oldest first"
+    }
+
+    /// An agent following a preset that has since been removed keeps its
+    /// name — the dialog says it is gone rather than quietly showing another
+    /// — and has nothing to customize from.
+    #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "debug selectors are only recorded in debug builds")]
+    fn a_removed_preset_is_kept_and_cannot_be_customized(cx: &mut gpui::TestAppContext) {
+        let (dialog, cx) = agent_over(cx, site_presets());
+        cx.update(|window, cx| {
+            dialog.update(cx, |dialog, cx| {
+                dialog.set_values("agent", &Runs::Preset("gone".into()), &[], window, cx)
+            })
+        });
+        cx.update(|window, cx| dialog.update(cx, |dialog, cx| dialog.customize(window, cx)));
+        let values = dialog.read_with(cx, |dialog, cx| dialog.values(cx));
+        assert_eq!(values.runs, Runs::Preset("gone".into()));
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("agent-customize").is_none(),
+            "a Customize button with nothing behind it"
         );
+
+        // Picking one in the dropdown is how it is given another.
+        let select = dialog.read_with(cx, |dialog, _| dialog.preset.clone());
+        select.update(cx, |_, cx| {
+            cx.emit(SelectEvent::<SearchableVec<PresetOption>>::Confirm(Some(0)))
+        });
+        cx.run_until_parked();
+        let values = dialog.read_with(cx, |dialog, cx| dialog.values(cx));
+        assert_eq!(values.runs, Runs::Preset("site gpu".into()));
+        assert!(cx.debug_bounds("agent-customize").is_some());
+    }
+
+    /// A row saved under another name than it opened with is a rename, and
+    /// says so; a removed row and a new one are not — even when the new one
+    /// takes the removed one's place.
+    #[gpui::test]
+    fn renaming_a_preset_row_is_reported_and_removing_one_is_not(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (dialog, cx) = settings_over(cx, state::Env::default());
+        let unchanged = dialog.read_with(cx, |dialog, cx| dialog.values(cx));
+        assert!(unchanged.preset_renames.is_empty());
+
+        let name = dialog.read_with(cx, |dialog, _| dialog.preset_inputs[0].name.clone());
+        cx.update(|window, cx| {
+            name.update(cx, |state, cx| state.set_value("renamed".to_string(), window, cx))
+        });
+        let renamed = dialog.read_with(cx, |dialog, cx| dialog.values(cx));
+        assert_eq!(renamed.preset_renames, [("preset".to_string(), "renamed".to_string())]);
+
+        cx.update(|window, cx| {
+            dialog.update(cx, |dialog, cx| {
+                dialog.remove_preset_row(0, window, cx);
+                dialog.add_preset_row(window, cx);
+                let name = dialog.preset_inputs[0].name.clone();
+                name.update(cx, |state, cx| state.set_value("other".to_string(), window, cx));
+            })
+        });
+        let replaced = dialog.read_with(cx, |dialog, cx| dialog.values(cx));
+        assert_eq!(replaced.presets.len(), 1);
+        assert!(replaced.preset_renames.is_empty(), "{:?}", replaced.preset_renames);
     }
 
     /// What is on screen is the variables, not the string they are stored
     /// as: two rows, and the quoting of a value with spaces undone.
     #[gpui::test]
     fn a_presets_environment_opens_as_one_row_per_variable(cx: &mut gpui::TestAppContext) {
-        let (dialog, cx) = settings_over(cx, "MODE=sandbox 'GREETING=hello there'");
+        let (dialog, cx) =
+            settings_over(cx, state::env_of([("MODE", "sandbox"), ("GREETING", "hello there")]));
         let editor = dialog.read_with(cx, |dialog, _| dialog.preset_inputs[0].env.clone());
         editor.update(cx, |editor, cx| {
             assert_eq!(editor.vars.len(), 2, "one row per variable");
@@ -3109,7 +3582,7 @@ mod tests {
             assert_eq!(
                 editor.vars[1].value.read(cx).value(),
                 "hello there",
-                "the quotes belong to the stored form, not to the value"
+                "a value is what was typed into it, spaces and all"
             );
         });
     }
@@ -3119,7 +3592,7 @@ mod tests {
     /// was there before.
     #[gpui::test]
     fn adding_a_variable_appends_it_and_saves_nothing_until_named(cx: &mut gpui::TestAppContext) {
-        let (dialog, cx) = settings_over(cx, "A=1 B=2");
+        let (dialog, cx) = settings_over(cx, state::test_env("A=1 B=2"));
         let editor = dialog.read_with(cx, |dialog, _| dialog.preset_inputs[0].env.clone());
         cx.update(|window, cx| editor.update(cx, |editor, cx| editor.add_row(window, cx)));
         editor.update(cx, |editor, cx| {
@@ -3129,7 +3602,7 @@ mod tests {
             assert_eq!(editor.vars[2].name.read(cx).value(), "", "the new row is last");
         });
         let values = dialog.read_with(cx, |dialog, cx| dialog.values(cx));
-        assert_eq!(values.presets[0].env, "A=1 B=2");
+        assert_eq!(state::env_text(values.presets[0].env.vars()), "A=1 B=2");
     }
 
     /// Nothing is dropped on the press alone: the question goes up and the
@@ -3137,7 +3610,7 @@ mod tests {
     /// settings panel with everything else typed into it — stays open.
     #[gpui::test]
     fn removing_a_variable_asks_before_it_drops_anything(cx: &mut gpui::TestAppContext) {
-        let (dialog, cx) = settings_over(cx, "A=1 B=2");
+        let (dialog, cx) = settings_over(cx, state::test_env("A=1 B=2"));
         let editor = dialog.read_with(cx, |dialog, _| dialog.preset_inputs[0].env.clone());
         cx.update(|window, cx| editor.update(cx, |editor, cx| editor.remove_row(0, window, cx)));
         cx.run_until_parked();
@@ -3168,11 +3641,12 @@ mod tests {
     /// default still reaches someone who never touched it.
     #[gpui::test]
     fn a_provided_environment_keeps_only_what_the_user_changed(cx: &mut gpui::TestAppContext) {
-        let (dialog, cx) = settings_over(cx, "");
+        let (dialog, cx) = settings_over(cx, state::Env::default());
         let provided = ProvidedEnvironment {
             name: "provided".into(),
-            fixed: "A=1 B=two".into(),
-            default_additions: "C=3".into(),
+            fixed: state::test_env("A=1 B=two"),
+            default_additions: state::test_env("C=3"),
+            agent_only: Vec::new(),
         };
         cx.update(|window, cx| {
             dialog.update(cx, |dialog, cx| {
@@ -3183,9 +3657,9 @@ mod tests {
         let additions = dialog.read_with(cx, |dialog, cx| {
             let provided = &dialog.provided_environments[0];
             assert_eq!(provided.name.as_ref(), "provided");
-            assert_eq!(provided.fixed.read(cx).value(cx), "A=1 B=two");
+            assert_eq!(state::env_text(provided.fixed.read(cx).value(cx).vars()), "A=1 B=two");
             assert!(provided.fixed.read(cx).read_only);
-            assert_eq!(provided.additions.read(cx).value(cx), "C=3");
+            assert_eq!(state::env_text(provided.additions.read(cx).value(cx).vars()), "C=3");
             assert!(!provided.additions.read(cx).read_only);
             let values = dialog.values(cx);
             assert!(values.env_presets.is_empty(), "it became one of the user's");
@@ -3193,12 +3667,12 @@ mod tests {
             provided.additions.clone()
         });
         cx.update(|window, cx| {
-            additions.update(cx, |editor, cx| editor.set_value(&"C=4 D=5".into(), window, cx))
+            additions.update(cx, |editor, cx| editor.set_value(state::test_env("C=4 D=5").vars(), window, cx))
         });
         let values = dialog.read_with(cx, |dialog, cx| dialog.values(cx));
         assert_eq!(
             values.env_additions,
-            [("provided".to_string(), Some(Env::from("C=4 D=5")))]
+            [("provided".to_string(), Some(state::test_env("C=4 D=5")))]
         );
     }
 
@@ -3209,15 +3683,17 @@ mod tests {
             env_presets: vec![
                 EnvPresetRecord {
                     name: "cluster".into(),
-                    env: "ACCOUNT=proj01".into(),
+                    env: state::test_env("ACCOUNT=proj01"),
                     extends: Vec::new(),
                     agents_only: false,
+                setup: String::new(),
                 },
                 EnvPresetRecord {
                     name: "gpu".into(),
-                    env: "GPUS=4".into(),
+                    env: state::test_env("GPUS=4"),
                     extends: vec!["cluster".into()],
                     agents_only: false,
+                setup: String::new(),
                 },
             ],
             planner_env_presets: vec!["gpu".into(), "provided".into()],
@@ -3243,7 +3719,7 @@ mod tests {
         let values = dialog.read_with(cx, |dialog, cx| dialog.values(cx));
         assert_eq!(values.env_presets.len(), 2);
         assert_eq!(values.env_presets[1].name, "gpu");
-        assert_eq!(values.env_presets[1].env, "GPUS=4");
+        assert_eq!(state::env_text(values.env_presets[1].env.vars()), "GPUS=4");
         assert_eq!(values.env_presets[1].extends, vec!["cluster".to_string()]);
         assert_eq!(values.presets[0].env_presets, ["cluster", "provided"]);
         assert_eq!(values.planner_env_presets, ["gpu", "provided"]);
@@ -3362,13 +3838,14 @@ mod tests {
     /// choice of what to start from, so they have to show what that one
     /// says. What is typed afterwards is what gets spawned.
     #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "debug selectors are only recorded in debug builds")]
     fn the_spawn_dialog_fills_from_the_preset_and_keeps_edits(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_component::init);
         let preset = |name: &str, command: &str, env: &str| PresetRecord {
             name: name.into(),
             command: command.into(),
             resume_command: None,
-            env: env.into(),
+            env: state::test_env(env),
             parent: None,
             template: false,
             env_presets: Vec::new(),
@@ -3383,9 +3860,10 @@ mod tests {
             ],
             env_presets: vec![EnvPresetRecord {
                 name: "cluster".into(),
-                env: "ACCOUNT=proj01".into(),
+                env: state::test_env("ACCOUNT=proj01"),
                 extends: Vec::new(),
                 agents_only: false,
+                setup: String::new(),
             }],
             last_preset: 0,
             ..SettingsRecord::default()
@@ -3402,21 +3880,34 @@ mod tests {
         });
         let dialog = holder.borrow().clone().expect("the dialog was built");
 
-        // Opens on the remembered preset, with its command and environment.
-        let (command, env, attached) = dialog.read_with(cx, |dialog, cx| dialog.overrides(cx));
-        assert_eq!(command, "claude");
-        assert_eq!(env, "A=1");
-        assert!(attached.is_empty());
+        let runs = |dialog: &Entity<NewAgentDialog>, cx: &mut gpui::VisualTestContext| {
+            dialog.read_with(cx, |dialog, cx| dialog.overrides(cx))
+        };
 
-        // Picking another refills both, and ticks the environments it
+        // Opens on the remembered preset, followed rather than copied.
+        let (opened, attached) = runs(&dialog, cx);
+        assert_eq!(opened, Runs::Preset("plain".into()));
+        assert!(attached.is_empty());
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("new-agent-customize").is_some(),
+            "a followed preset is the preset and its environments, and a way out"
+        );
+
+        // Picking another follows that one, and ticks the environments it
         // extends.
         cx.update(|window, cx| dialog.update(cx, |dialog, cx| dialog.pick_preset(1, window, cx)));
-        let (command, env, attached) = dialog.read_with(cx, |dialog, cx| dialog.overrides(cx));
-        assert_eq!(command, "claude-isol --");
-        assert_eq!(env, "B=2");
+        let (picked, attached) = runs(&dialog, cx);
+        assert_eq!(picked, Runs::Preset("sandboxed".into()));
         assert_eq!(attached, vec!["cluster".to_string()]);
-        cx.update(|window, cx| dialog.update(cx, |dialog, cx| dialog.pick_preset(0, window, cx)));
-        cx.update(|window, cx| dialog.update(cx, |dialog, cx| dialog.pick_preset(1, window, cx)));
+
+        // Customized, the task gets the preset's command and environment as
+        // its own, to edit.
+        dialog.update(cx, |dialog, cx| dialog.customize(cx));
+        let (customized, _) = runs(&dialog, cx);
+        assert_eq!(customized, own("claude-isol --", "B=2"));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("new-agent-customize").is_none());
 
         // Edited afterwards, the edit is what comes out.
         cx.update(|window, cx| {
@@ -3425,18 +3916,79 @@ mod tests {
                     state.set_value("claude-isol -v /x:/x --".to_string(), window, cx)
                 });
                 let env = dialog.env.clone();
-                env.update(cx, |editor, cx| editor.set_value(&"B=3 C=4".into(), window, cx));
+                env.update(cx, |editor, cx| editor.set_value(state::test_env("B=3 C=4").vars(), window, cx));
             })
         });
-        let (command, env, _) = dialog.read_with(cx, |dialog, cx| dialog.overrides(cx));
-        assert_eq!(command, "claude-isol -v /x:/x --");
-        assert_eq!(env, "B=3 C=4");
+        assert_eq!(runs(&dialog, cx).0, own("claude-isol -v /x:/x --", "B=3 C=4"));
+
+        // Picking a chip again goes back to following it, the edits with it.
+        cx.update(|window, cx| dialog.update(cx, |dialog, cx| dialog.pick_preset(0, window, cx)));
+        assert_eq!(runs(&dialog, cx).0, Runs::Preset("plain".into()));
+        dialog.update(cx, |dialog, cx| dialog.customize(cx));
+        assert_eq!(runs(&dialog, cx).0, own("claude", "A=1"), "refilled from the pick");
 
         // And the environments are this task's to change, before it is
         // spawned rather than only after it has started.
         dialog.update(cx, |dialog, _| dialog.attached.clear());
-        let (_, _, attached) = dialog.read_with(cx, |dialog, cx| dialog.overrides(cx));
-        assert!(attached.is_empty());
+        assert!(runs(&dialog, cx).1.is_empty());
+    }
+
+    /// A spawn asked for by an agent opens on what that agent runs: the
+    /// preset it follows, linked the way a picked chip is, or — for one with
+    /// a command of its own, or a preset that is not there to follow — that
+    /// command, with no chip picked.
+    #[gpui::test]
+    fn a_requested_spawn_follows_the_requesters_preset(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let settings = SettingsRecord {
+            presets: vec![
+                PresetRecord { name: "plain".into(), command: "claude".into(), ..PresetRecord::default() },
+                PresetRecord {
+                    name: "sandboxed".into(),
+                    command: "claude-isol --".into(),
+                    ..PresetRecord::default()
+                },
+            ],
+            last_preset: 0,
+            ..SettingsRecord::default()
+        };
+        let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let keep = holder.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let dialog = cx.new(|cx| {
+                NewAgentDialog::new(PathBuf::from("/repo"), None, &settings, Vec::new(), window, cx)
+            });
+            *keep.borrow_mut() = Some(dialog.clone());
+            gpui_component::Root::new(gpui::AnyView::from(dialog), window, cx)
+        });
+        let dialog = holder.borrow().clone().expect("the dialog was built");
+        let request = |preset: Option<&str>| crate::extension::SpawnRequest {
+            task: "t".into(),
+            preset: preset.map(str::to_string),
+            command: "requester --own".into(),
+            env: state::test_env("MODE=own"),
+            env_presets: vec!["cluster".into()],
+            ..Default::default()
+        };
+        let opened = |preset: Option<&str>, cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                dialog.update(cx, |dialog, cx| dialog.prefill(&request(preset), window, cx))
+            });
+            dialog.read_with(cx, |dialog, cx| (dialog.preset, dialog.overrides(cx)))
+        };
+        let cluster = vec!["cluster".to_string()];
+        assert_eq!(
+            opened(Some("sandboxed"), cx),
+            (Some(1), (Runs::Preset("sandboxed".into()), cluster.clone())),
+            "the requester's environments, not the preset's"
+        );
+        for preset in [None, Some("gone")] {
+            assert_eq!(
+                opened(preset, cx),
+                (None, (own("requester --own", "MODE=own"), cluster.clone())),
+                "{preset:?}"
+            );
+        }
     }
 
     /// A view with nothing in it but somewhere to put the answer, so the
@@ -3515,7 +4067,7 @@ mod tests {
         let (dialog, cx) = agent_over(cx, Vec::new());
         cx.update(|window, cx| {
             dialog.update(cx, |dialog, cx| {
-                dialog.set_values("agent", "claude", &"NAME=value".into(), &[], window, cx)
+                dialog.set_values("agent", &own("claude", "NAME=value"), &[], window, cx)
             })
         });
         let editor = dialog.read_with(cx, |dialog, _| dialog.env.clone());
@@ -3569,7 +4121,7 @@ mod tests {
         let (dialog, cx) = agent_over(cx, Vec::new());
         cx.update(|window, cx| {
             dialog.update(cx, |dialog, cx| {
-                dialog.set_values("agent", "claude", &"MODE=sandbox HOST=gpu01".into(), &[], window, cx)
+                dialog.set_values("agent", &own("claude", "MODE=sandbox HOST=gpu01"), &[], window, cx)
             })
         });
         let editor = dialog.read_with(cx, |dialog, _| dialog.env.clone());
@@ -3581,8 +4133,8 @@ mod tests {
         // stores it.
         editor.update(cx, |editor, cx| editor.drop_row(0, cx));
         assert_eq!(
-            dialog.read_with(cx, |dialog, cx| dialog.values(cx)).env,
-            "HOST=gpu01"
+            dialog.read_with(cx, |dialog, cx| dialog.values(cx)).runs,
+            own("claude", "HOST=gpu01")
         );
     }
 

@@ -137,10 +137,11 @@ claude-isol … $HARMONIUM_CLAUDE_ISOL_FLAGS -- $HARMONIUM_MCP_CLAUDE_FLAGS
 
 Its first three variables are harmonium's and read-only; below them you can
 add your own. Until you change them, the additions are
-`HARMONIUM_CLAUDE_ISOL_FLAGS`, read by bash, set to
-`-v $HARMONIUM_CONTROL_DIR:$HARMONIUM_CONTROL_DIR`.
+`HARMONIUM_CLAUDE_ISOL_FLAGS`, set to
+`-v $HARMONIUM_CONTROL_DIR:$HARMONIUM_CONTROL_DIR` — name it unquoted in a
+command, so its two words stay two arguments.
 
-`$HARMONIUM_MCP_CLAUDE_FLAGS` is read by bash and stands for
+`$HARMONIUM_MCP_CLAUDE_FLAGS` stands for
 `--mcp-config=$HARMONIUM_MCP_CONFIG`,
 `--dangerously-load-development-channels=server:harmonium` and
 `--allowedTools=mcp__harmonium`. Write them out yourself instead to leave one
@@ -246,6 +247,27 @@ so spawning runs `claude-isol … -- <task>` and resuming `claude-isol … --
 --continue`. The resume flag is fixed at `--continue`; an agent CLI that spells
 it differently can't be expressed as a preset today.
 
+### Agents follow their preset
+
+An agent spawned from a preset **follows** it: it holds the preset's name, and
+the command and environment are worked out from the preset — its whole
+Extends chain included — every time the session starts, resumes or is
+restored. Editing a preset reaches every agent following it on its next start.
+
+The spawn form and the agent's edit dialog show such an agent as just that:
+the preset and the environments it extends. **Customize** turns it into an
+agent with a command and Env of its own, starting from what the preset
+resolves to now; from then on no preset edit reaches it. In the edit dialog,
+**Use** goes the other way: it drops the agent's own command and Env and makes
+it follow the picked preset. Agents spawned before agents followed presets
+have a command of their own, and keep running exactly what they stored.
+
+Renaming a preset in Settings takes the agents following it along. Removing
+one does not hand them to anything else: they keep its name and **refuse to
+start**, saying which preset is missing, until their edit dialog gives them
+another — rather than quietly starting with a different command than they
+had yesterday.
+
 ### Agent preset inheritance
 
 An agent preset can **extend** one other agent preset, picked per preset in
@@ -281,9 +303,9 @@ Details worth knowing:
 - Environment is concatenated, parent first, and evaluated left to right — so
   a child overrides a name its parent set, and can build on one:
   `MODE=$MODE-remote`.
-- A chain is flattened when an agent is spawned, not when it runs. The agent
-  keeps the command and environment it started with, so editing (or deleting)
-  a parent never changes what a running agent resumes into.
+- A chain is flattened at every start of an agent following a preset built on
+  it, so editing a parent reaches those agents too; an agent with a command of
+  its own got the chain flattened into it once, when it was customized.
 - A chain that loops, or names a preset that no longer exists, stops where it
   breaks and says so in the log rather than looping or silently running
   something else.
@@ -311,8 +333,8 @@ and an environment listed later overrides one listed earlier. Order is the order
 visible in one place. The agent's own Env is applied last and beats all of
 them.
 
-Unlike the command, these are **not snapshotted onto the agent**: they are
-re-read on every session start, so fixing a mount here reaches every agent
+Like the preset an agent follows, these are **not copied onto the agent**:
+they are re-read on every session start, so fixing a mount here reaches every agent
 extending it. That is the point of naming one. A loop or a name nothing
 matches is logged and skipped rather than refusing to start the agent.
 
@@ -322,8 +344,8 @@ this one task can still change them; a preset that extends another adds its own
 to its parent's. The planner gets them as well, except those harmonium
 provides — the planner is no agent. Settings → Planner ▸ Environments ticks
 more for the planner alone, those harmonium provides included; from one of
-those it gets everything but harmonium's own variables read by bash, which set
-up an agent's session. A command used where a variable may be missing says
+those it gets everything but the variables an extension marks as one
+agent's, which set up that agent's session. A command used where a variable may be missing says
 what it stands for then, the way bash does: `${HARMONIUM_CLAUDE_ISOL_FLAGS:-}`
 is nothing for an agent without the harmonium environment. Env values
 understand the same `${NAME:-default}` and `${NAME-default}`.
@@ -339,30 +361,48 @@ CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN   1
 CLAUDE_CONFIG_DIR                      $HARMONIUM_TASK_WORKDIR/.claude
 ```
 
-In `state.json` it is an object from name to value, in order:
-`{"CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN": {"value": "1"}}`. A file from before
-that holds one string of `KEY=value` words instead, which still reads.
-Whitespace around a value is dropped.
+In `state.json` it is the list of assignments it is, in order:
+`[{"name": "CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN", "value": "1"}]` — a list
+rather than an object keyed by name, because a name may appear twice and mean
+two assignments, the second reading the first. Whitespace around a value is
+dropped. An object keyed by name, which harmonium wrote before, still reads.
+There is no text form of an environment: each variable is its own pair of
+fields, so a value is exactly what you typed into it, spaces and quotes and
+all.
 
 Those variables reach **every** process harmonium starts for an agent spawned
 from that preset — the agent session, each resume, and the agent's shell tabs.
 Values may reference the task variables below (and harmonium's own
 environment), and an entry may reference one assigned earlier in the same
-field. Like the commands, the field is snapshotted onto the agent at spawn
-time, so editing a preset later doesn't change the environment of agents
-already spawned from it. Where a preset extends another, or an agent extends
-environments, a variable of a name already set replaces it where it stands, so
-what refers to it sees the new value, and `$NAME` in its value stands for what
-it replaces: `PATH=$PATH:/x` adds to the inherited one.
+field. Like the command, it is read from the preset at every start of an agent
+following it, so editing it reaches those agents; one with a command of its
+own has an Env of its own too.
 
-Where a command says `$NAME`, a variable's value is **one argument**, spaces
-and all — a path with a space in it stays one path. The small icon beside each
-variable switches that one to **read by bash**: its value is written into the
-command as it stands, as if typed there, so `FLAGS=--verbose --model "$M"`
-behind `claude $FLAGS` passes three arguments, quotes grouping as bash reads
-them and `$M` filled in by bash. It is stored as `"bash": true` beside the
-value (`"split"`, its old name, still reads). Processes are given such a value
-as written.
+Where a preset extends another, or an agent extends environments, the
+environments are **not merged**: they stay as they are, in the order they
+apply, and a start resolves them one after another — environment by
+environment, variable by variable, each value evaluated by bash with
+everything resolved before it. So a later variable of a name already set
+simply comes later, and may read the earlier value because bash has it:
+`PATH=$PATH:/x` adds to the inherited one — in one environment or across
+several, which resolve identically because nothing distinguishes them. The
+process is given the lot, so the last value under a name is the one it sees. This is the only place values
+are resolved and the only place environments are brought together; nothing
+substitutes a value into a reference by hand.
+
+One consequence worth knowing: a value is resolved **where it is written**.
+An environment that builds flags out of its own variables — `FLAGS=--file=$FILE`
+— carries the `$FILE` of that moment, so overriding `FILE` later changes what
+names it later (the command, a setup script) and not what was already
+resolved. Where that matters, override the flags themselves, or have the
+command name both.
+
+Whether a value becomes one argument or several is decided **where the
+command names it**, by bash's own rule: `claude $FLAGS` splits the value on
+spaces, `claude "$FLAGS"` passes it whole. There is nothing to configure on
+the variable — harmonium hands the command to bash untouched, so the quoting
+you write is the quoting that applies. A file written when a variable carried
+a `bash` or `split` flag still reads; the flag is ignored.
 
 A preset *command* may also start with `KEY=value` words, as in a shell:
 
@@ -419,17 +459,16 @@ installed `claude-isol` afterwards) by hand in Settings ▸ Presets.
 
 Details worth knowing:
 
-- A command is bash's: quoting, `$(…)`, `${NAME:-default}` and leading
-  `KEY=value` words mean what they mean there, with three differences that
-  keep a command saying what it said before bash read it. A variable named
-  outside quotes is one argument, unless bash reads it (it is quoted for
-  bash). A line break outside quotes is a space, so a command written over
-  several lines is one command. And file name patterns are off (`-f`).
-- Quotes are bash's wherever they are written: in the command, and in a
-  value bash reads, where they group as if typed in the command. In any
-  other value they are plain characters. Inside quotes a reference is left
-  to bash, which has a value it reads as written: `"$FLAGS"` is that text as
-  one argument, `'$FLAGS'` is literal.
+- A command is bash's, with nothing rewritten on the way: quoting, `$(…)`,
+  `${NAME:-default}` and leading `KEY=value` words mean exactly what they
+  mean in a shell. File name patterns are off (`-f`), so an unquoted value
+  splits into words without a `*` in it reaching the filesystem.
+- A value is bash's too, and is resolved where it is **defined**, each one
+  evaluated with the variables before it. So `$NAME`, `$(…)` and a default
+  work in a value as they do anywhere, a value may extend what it overrides
+  by naming it, and what reaches the command is a finished string. Quotes
+  *inside* a value are characters by the time the command runs: nothing
+  re-reads them.
 - A variable nobody set is an **error naming it** (`-u`), not nothing: a
   mistyped `$HARMONIUM_TASK_GITROOT` stops the start instead of quietly
   producing `-v :/repo`. Where nothing is fine, say so: `${NAME:-}`.
@@ -449,11 +488,19 @@ Details worth knowing:
   character the command produced, not something to expand again — which is
   what makes `$(secret-tool lookup …)` safe for a secret containing `$`. The
   text *around* a substitution is expanded as usual.
-- **The raw text is what gets stored.** An agent snapshots the preset's Env
-  as written, `$(…)` and all, and re-runs it at every start — so a secret
+- **The raw text is what gets stored.** An Env — a preset's, or an agent's
+  own — is kept as written, `$(…)` and all, and re-runs it at every start — so a secret
   fetched this way is never written to `state.json`. It does reach the
   environment of the agent and its shell tabs, where anything running as you
   can read it from `/proc`.
+- **"Show resolved" runs the substitutions and shows what they returned.**
+  The panel in the agent dialog resolves the launch the same way starting it
+  does, so a `$(secret-tool lookup …)` runs when the panel opens — prompting
+  if your keyring is locked — and the secret it fetched is then on screen in
+  plain text until the panel is closed. Nothing is written to disk, and the
+  setup scripts are listed rather than run, but a resolved Env is as
+  sensitive as the values in it: do not open it while sharing a screen or
+  recording, and remember a screenshot keeps what the panel only displays.
 - **In an Env value, unknown names are left literal**, and `$$` is a literal
   `$`. In a command, `$$` is bash's.
 - Expansion happens per spawn against current values, so `state.json` keeps

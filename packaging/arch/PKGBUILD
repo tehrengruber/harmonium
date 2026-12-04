@@ -7,9 +7,11 @@
 #   cd packaging/arch && makepkg -sf
 #
 # Nothing is written back into the checkout: cargo builds into makepkg's own
-# $srcdir, which makepkg clears between runs, so every package build compiles
-# the dependencies from scratch. An existing CARGO_HOME is reused to save the
-# download — see _cargo_env for why the compiled output is not.
+# $srcdir, which survives between runs — makepkg only clears it for
+# `-C`/`--cleanbuild`, and there are no sources to re-extract — so a second
+# package build is incremental like any other. An existing CARGO_HOME is
+# reused to save the download; see _cargo_env for why the compiled output is
+# kept apart instead.
 
 pkgname=harmonium
 pkgver=0.1.0

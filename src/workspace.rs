@@ -370,9 +370,16 @@ impl Workspace {
             let more = extension.agent_row(agent, cx);
             row.subtitle = row.subtitle.or(more.subtitle);
             row.attention |= more.attention;
-            row.activity = row.activity.or(more.activity);
         }
         row
+    }
+
+    /// What the agent's session is doing, from the first extension that
+    /// can tell — whether or not it runs; callers decide what that means.
+    fn extension_activity(&self, agent: &AgentId, cx: &App) -> Option<Activity> {
+        self.extensions
+            .iter()
+            .find_map(|extension| extension.activity(agent, cx))
     }
 
     fn session_running(&self, id: &str, cx: &App) -> bool {
@@ -386,16 +393,23 @@ impl Workspace {
             .projects
             .iter()
             .flat_map(|project| {
-                project.agents.iter().map(move |agent| AgentInfo {
-                    id: agent.id.clone(),
-                    name: agent.name.clone(),
-                    project: project.name.clone(),
-                    project_path: project.path.clone(),
-                    branch: agent.branch.clone(),
-                    command: agent.start_command(),
-                    env: agent.env.clone(),
-                    env_presets: agent.env_presets.clone(),
-                    running: self.session_running(&agent.id, cx),
+                project.agents.iter().map(move |agent| {
+                    let running = self.session_running(&agent.id, cx);
+                    AgentInfo {
+                        id: agent.id.clone(),
+                        name: agent.name.clone(),
+                        project: project.name.clone(),
+                        project_path: project.path.clone(),
+                        branch: agent.branch.clone(),
+                        command: agent.start_command(),
+                        env: agent.env.clone(),
+                        env_presets: agent.env_presets.clone(),
+                        running,
+                        // A stopped session's last word is not what it is doing.
+                        activity: running
+                            .then(|| self.extension_activity(&agent.id, cx))
+                            .flatten(),
+                    }
                 })
             })
             .collect()
@@ -3097,7 +3111,7 @@ impl Workspace {
                     let indicator = Self::session_indicator(
                         self.terminals.contains_key(&agent.id),
                         exited,
-                        decoration.activity,
+                        self.extension_activity(&agent.id, cx),
                     );
                     let resume_id = agent.id.clone();
                     let remove_id = agent.id.clone();
@@ -5876,6 +5890,37 @@ mod tests {
             planner(cx),
             ["isol", "-v", "/x:/x", "--", "claude", "/repo", "-p", "--model", "haiku", "the prompt"]
         );
+    }
+
+    /// What an extension says a session is doing reaches other extensions
+    /// only while that session runs: a stopped one's last word is stale.
+    #[gpui::test]
+    fn an_agents_activity_is_reported_only_while_it_runs(cx: &mut gpui::TestAppContext) {
+        struct AlwaysDone;
+        impl Extension for AlwaysDone {
+            fn activity(&self, _: &AgentId, _: &App) -> Option<Activity> {
+                Some(Activity::Done)
+            }
+        }
+        let (workspace, cx) = test_window(cx);
+        workspace.update(cx, |this, _| {
+            this.register_extension(Box::new(AlwaysDone));
+            let mut project = ProjectRecord::new(PathBuf::from("/repo"));
+            project.agents.push(agent("a1", None));
+            this.state.projects.push(project);
+        });
+        let info = |cx: &mut gpui::VisualTestContext| {
+            workspace.read_with(cx, |this, cx| this.agent_infos(cx).remove(0))
+        };
+        let stopped = info(cx);
+        assert!(!stopped.running);
+        assert_eq!(stopped.activity, None);
+        workspace.update(cx, |this, cx| {
+            this.start_agent_terminal("a1", "sleep 30".into(), Vec::new(), std::env::temp_dir(), cx)
+        });
+        let running = info(cx);
+        assert!(running.running);
+        assert_eq!(running.activity, Some(Activity::Done));
     }
 
     /// An extension whose environment, `provided`, sets a directory, a

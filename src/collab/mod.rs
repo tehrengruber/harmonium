@@ -23,7 +23,7 @@ use serde::Serialize;
 
 use crate::dialogs::{ConfirmDialog, ConfirmEvent};
 use crate::extension::{
-    self, AgentInfo, AutoAnswer, Extension, Host, LaunchAdditions, ProvidedEnvironment,
+    self, Activity, AgentInfo, AutoAnswer, Extension, Host, LaunchAdditions, ProvidedEnvironment,
     RowDecoration, SpawnOutcome, SpawnRequest, TabContribution,
 };
 use crate::log;
@@ -539,14 +539,7 @@ impl Collab {
                 let agents = agents
                     .iter()
                     .filter(|info| all || info.project_path == caller.project_path)
-                    .map(|info| protocol::AgentInfo {
-                        id: info.id.clone(),
-                        name: info.name.clone(),
-                        project: info.project.clone(),
-                        branch: info.branch.clone(),
-                        status: Some(if info.running { "running" } else { "stopped" }.into()),
-                        is_self: info.id == caller.id,
-                    })
+                    .map(|info| summary(info, &caller))
                     .collect();
                 self.answer(reply, Ok(ListAgentsResult { agents }));
             }
@@ -857,6 +850,23 @@ impl Collab {
 }
 
 /// An agent by id, or by a name only one agent has.
+/// An agent as `list_agents` reports it to `caller`.
+fn summary(info: &AgentInfo, caller: &AgentInfo) -> protocol::AgentInfo {
+    protocol::AgentInfo {
+        id: info.id.clone(),
+        name: info.name.clone(),
+        project: info.project.clone(),
+        branch: info.branch.clone(),
+        status: Some(if info.running { "running" } else { "stopped" }.into()),
+        activity: info.activity.map(|activity| match activity {
+            Activity::Working => protocol::Activity::Working,
+            Activity::Waiting => protocol::Activity::Waiting,
+            Activity::Done => protocol::Activity::Done,
+        }),
+        is_self: info.id == caller.id,
+    }
+}
+
 fn find_agent<'a>(agents: &'a [AgentInfo], wanted: &str) -> Result<&'a AgentInfo, String> {
     if let Some(agent) = agents.iter().find(|agent| agent.id == wanted) {
         return Ok(agent);
@@ -1168,7 +1178,28 @@ mod tests {
             env: state::Env::default(),
             env_presets: Vec::new(),
             running: false,
+            activity: None,
         }
+    }
+
+    #[test]
+    fn list_agents_reports_activity_beside_status() {
+        let caller = agent("1", "a", "claude");
+        let mut other = agent("2", "b", "claude");
+        other.running = true;
+        let summary_of = |other: &AgentInfo| summary(other, &caller);
+        assert_eq!(summary_of(&other).status.as_deref(), Some("running"));
+        assert_eq!(summary_of(&other).activity, None, "cannot tell");
+        for (activity, reported) in [
+            (Activity::Working, protocol::Activity::Working),
+            (Activity::Waiting, protocol::Activity::Waiting),
+            (Activity::Done, protocol::Activity::Done),
+        ] {
+            other.activity = Some(activity);
+            assert_eq!(summary_of(&other).activity, Some(reported));
+        }
+        assert!(summary(&caller, &caller).is_self);
+        assert!(!summary_of(&other).is_self);
     }
 
     #[test]

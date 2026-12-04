@@ -1552,7 +1552,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (project_path, task, group, preset_index, workspace_mode, fetch, overrides) = {
+        let (project_path, task, group, preset_index, workspace_mode, base, fetch, overrides) = {
             let dialog = dialog.read(cx);
             if dialog.planning {
                 return;
@@ -1563,6 +1563,7 @@ impl Workspace {
                 dialog.group.clone(),
                 dialog.preset,
                 dialog.workspace_mode,
+                dialog.base_branch(cx),
                 dialog.fetch,
                 dialog.overrides(cx),
             )
@@ -1620,12 +1621,21 @@ impl Workspace {
                     if fetch {
                         planner::fetch_origin(&repo_for_bg)?;
                     }
+                    // Checked before the planner is paid for: a typo here
+                    // is the user's to fix, not the LLM's to guess around.
+                    if let Some(base) = &base {
+                        planner::base_start_point(&repo_for_bg, base)?;
+                    }
                     // No fallback: if the planner fails (e.g. usage limit
                     // reached), report it instead of inventing a branch. It
                     // runs even when the workspace is already decided — the
                     // agent's name comes from the task in every mode.
-                    let mut plan =
-                        planner::plan_task(&repo_for_bg, &task_for_bg, &planner_settings)?;
+                    let mut plan = planner::plan_task(
+                        &repo_for_bg,
+                        &task_for_bg,
+                        base.as_deref(),
+                        &planner_settings,
+                    )?;
                     planner::apply_workspace_mode(&mut plan, workspace_mode, &task_for_bg);
                     planner::resolve_workspace(&repo_for_bg, &plan, &task_for_bg)
                 })
@@ -1642,8 +1652,8 @@ impl Workspace {
                             // The way out differs by where the collision is.
                             // On a branch, "New worktree" is no help: it keeps
                             // the branch the planner named and would land here
-                            // again, so the description has to change. On the
-                            // main checkout, a worktree is exactly the fix.
+                            // again, so the description has to change. In the
+                            // repository root, a worktree is exactly the fix.
                             let (place, advice) = match &workspace.branch {
                                 Some(branch) => (
                                     format!("on `{branch}` in {}", workspace.workdir.display()),
@@ -1651,10 +1661,10 @@ impl Workspace {
                                 ),
                                 None => (
                                     format!(
-                                        "in the project checkout {}",
+                                        "in the repository root {}",
                                         workspace.workdir.display()
                                     ),
-                                    "spawn this one with New worktree",
+                                    "spawn this one with New worktree instead of Repository root",
                                 ),
                             };
                             Err(format!(
@@ -1771,7 +1781,7 @@ impl Workspace {
     /// The agent already working in `workspace`, if any. One task per
     /// directory, the project's own checkout included: two agents editing the
     /// same files is the hazard, and it doesn't get safer just because the
-    /// directory happens to be the main checkout rather than a worktree.
+    /// directory happens to be the repository root rather than a worktree.
     fn occupant_of(&self, workspace: &planner::Workspace) -> Option<&AgentRecord> {
         self.state
             .projects

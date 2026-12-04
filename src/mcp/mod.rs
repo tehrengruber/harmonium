@@ -604,7 +604,13 @@ pub(crate) mod tests {
             let holder = Rc::new(RefCell::new(None));
             let keep = holder.clone();
             let (_root, cx) = cx.add_window_view(move |window, cx| {
-                let workspace = cx.new(|cx| Workspace::new(state, state_file, window, cx));
+                let workspace = cx.new(|cx| {
+                    let mut workspace = Workspace::new(state, state_file, window, cx);
+                    // Messages start agents that are not running; the
+                    // routing is what is tested, not the session.
+                    workspace.unspawned_terminals = Some(Vec::new());
+                    workspace
+                });
                 let (mcp, extension) = new(&workspace, Paths::new(&dir), cx);
                 extension
                     .tokens
@@ -832,6 +838,13 @@ pub(crate) mod tests {
         let b = fixture.hello(2, "b", "t-b", cx);
         let _welcome = b.try_recv();
         let outcome = deliver(&fixture, "b", "hello", cx);
+        fixture.workspace.read_with(cx, |workspace, _| {
+            assert_eq!(
+                workspace.unspawned_terminals.as_deref(),
+                Some(&["b".to_string()][..]),
+                "the stopped recipient was not started"
+            );
+        });
         assert!(b.try_recv().is_err(), "sent before claude listens");
         assert_eq!(*outcome.borrow(), None);
         fixture.event(

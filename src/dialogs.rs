@@ -127,10 +127,11 @@ fn env_field<S: ui::TextState>(state: &Entity<S>, read_only: bool) -> gpui::AnyE
 }
 
 /// The switch beside an Env variable between its value being one argument
-/// where the command names it, and being split into several. Lit when it
-/// splits; explained on hover, since an icon alone can't say this.
-fn split_toggle(id: impl Into<ElementId>, split: bool) -> Stateful<Div> {
-    let color = if split { theme::accent() } else { theme::fg_dim() };
+/// where the command names it, and being written into the command for bash
+/// to read. Lit for bash; explained on hover, since an icon alone can't say
+/// this.
+fn bash_toggle(id: impl Into<ElementId>, bash: bool) -> Stateful<Div> {
+    let color = if bash { theme::accent() } else { theme::fg_dim() };
     div()
         .id(id)
         .flex_none()
@@ -140,14 +141,15 @@ fn split_toggle(id: impl Into<ElementId>, split: bool) -> Stateful<Div> {
         .cursor_pointer()
         .hover(|s| s.bg(theme::selected_bg()))
         .tooltip(move |window, cx| {
-            gpui_component::tooltip::Tooltip::new(if split {
-                "Split into arguments: where the command says $NAME, the value \
-                 becomes several arguments, split at spaces as a shell would. \
-                 Click to pass it as one argument instead."
+            gpui_component::tooltip::Tooltip::new(if bash {
+                "Read by bash: where the command says $NAME, the value is \
+                 written in as it stands, as if typed there — quotes group, \
+                 spaces part arguments, e.g. for a set of flags. Click to pass \
+                 it as one argument instead."
             } else {
                 "One argument: where the command says $NAME, the whole value \
-                 is a single argument, spaces and all. Click to split it into \
-                 several arguments instead, e.g. for a set of flags."
+                 is a single argument, spaces and all. Click to have it written \
+                 into the command for bash to read instead."
             })
             .build(window, cx)
         })
@@ -1535,8 +1537,8 @@ type ParentSelect = SelectState<SearchableVec<ParentOption>>;
 struct EnvInputs {
     name: Entity<InputState>,
     value: Entity<TextareaState>,
-    /// See [`state::EnvVar::split`].
-    split: bool,
+    /// See [`state::EnvVar::bash`].
+    bash: bool,
 }
 
 /// Raised when enter is pressed in one of the editor's single-line fields.
@@ -1590,7 +1592,7 @@ impl EnvEditor {
         self.vars.clear();
         self.subscriptions.clear();
         for var in env.vars() {
-            let var = self.make_var(&var.name, &var.value, var.split, window, cx);
+            let var = self.make_var(&var.name, &var.value, var.bash, window, cx);
             self.vars.push(var);
         }
         cx.notify();
@@ -1602,7 +1604,7 @@ impl EnvEditor {
         Env::from_vars(self.vars.iter().map(|var| state::EnvVar {
             name: ui::text(&var.name, cx),
             value: ui::text(&var.value, cx),
-            split: var.split,
+            bash: var.bash,
         }))
     }
 
@@ -1613,7 +1615,7 @@ impl EnvEditor {
         &mut self,
         name: &str,
         value: &str,
-        split: bool,
+        bash: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> EnvInputs {
@@ -1630,7 +1632,7 @@ impl EnvEditor {
                 window,
                 cx,
             ),
-            split,
+            bash,
         }
     }
 
@@ -1690,13 +1692,13 @@ impl Render for EnvEditor {
         let mut list = div().flex().flex_col().gap_1();
         let read_only = self.read_only;
         for (slot, var) in self.vars.iter().enumerate() {
-            let toggle = split_toggle(id("env-split", slot), var.split);
+            let toggle = bash_toggle(id("env-split", slot), var.bash);
             let toggle = if read_only {
                 toggle.cursor_default()
             } else {
                 toggle.on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(var) = this.vars.get_mut(slot) {
-                        var.split = !var.split;
+                        var.bash = !var.bash;
                     }
                     cx.notify();
                 }))

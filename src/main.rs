@@ -86,7 +86,7 @@ fn main() {
                 .map(|p| {
                     let name = state::project_name_from_path(&repo);
                     let vars = workspace::planner_task_env(&name, &repo);
-                    workspace::planner_argv(p, &settings.planner_model, &vars)
+                    workspace::planner_argv(p, &settings.planner_model, &[], &vars)
                 })
                 .unwrap_or_default(),
             env: Vec::new(),

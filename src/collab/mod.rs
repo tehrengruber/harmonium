@@ -142,10 +142,10 @@ pub const SANDBOX_FLAGS: &str = "$HARMONIUM_CLAUDE_ISOL_FLAGS";
 /// The environment, the same for every agent: what differs between them is
 /// filled in from their own `$HARMONIUM_TASK_AGENT_ID` when it is applied.
 fn environment(paths: &Paths) -> ProvidedEnvironment {
-    let var = |name: &str, value: String, split: bool| state::EnvVar {
+    let var = |name: &str, value: String, bash: bool| state::EnvVar {
         name: name.into(),
         value,
-        split,
+        bash,
     };
     ProvidedEnvironment {
         name: ENVIRONMENT.into(),
@@ -163,12 +163,11 @@ fn environment(paths: &Paths) -> ProvidedEnvironment {
             ),
             // Each flag in `--flag=value` form: claude's options take any
             // number of values, and spaced out, the task after them would be
-            // read as one more. Quoted, so a path with a space in it stays
-            // one argument.
+            // read as one more.
             var(
                 FLAGS_VAR,
                 format!(
-                    "\"--mcp-config=$HARMONIUM_MCP_CONFIG\" \
+                    "--mcp-config=$HARMONIUM_MCP_CONFIG \
                      --dangerously-load-development-channels=server:{SERVER_NAME} \
                      --allowedTools=mcp__{SERVER_NAME}"
                 ),
@@ -1171,36 +1170,48 @@ mod tests {
             names,
             ["HARMONIUM_CONTROL_DIR", "HARMONIUM_MCP_CONFIG", FLAGS_VAR, SANDBOX_VAR]
         );
-        assert_eq!(provided.fixed.split_names(), [FLAGS_VAR]);
-        assert_eq!(provided.default_additions.split_names(), [SANDBOX_VAR]);
+        assert_eq!(provided.fixed.bash_names(), [FLAGS_VAR]);
+        assert_eq!(provided.default_additions.bash_names(), [SANDBOX_VAR]);
         assert_eq!(AGENT_FLAGS, format!("${FLAGS_VAR}"));
         assert_eq!(SANDBOX_FLAGS, format!("${SANDBOX_VAR}"));
         assert_eq!(
             env.vars()[3].value,
             "-v $HARMONIUM_CONTROL_DIR:$HARMONIUM_CONTROL_DIR"
         );
-        // Applied as harmonium applies it: each value against the ones
-        // before it and the agent's own id, then the flags spliced in and
-        // what they name filled in word by word.
+        // Run as harmonium runs it, with the program printing what it was
+        // given in its place: values filled in against the ones before them
+        // and the agent's own id, the flags written into the command, bash
+        // reading it.
         let control = paths.control.to_string_lossy().into_owned();
         let config_path = env.vars()[1]
             .value
             .replace("$HARMONIUM_CONTROL_DIR", &control)
             .replace("$HARMONIUM_TASK_AGENT_ID", "1");
         assert_eq!(Path::new(&config_path), config, "the environment names another file");
-        let flags = &env.vars()[2].value;
-        let spliced =
-            state::splice_var(&format!("claude {AGENT_FLAGS} --continue"), FLAGS_VAR, flags);
-        let spliced = spliced.replace("$HARMONIUM_MCP_CONFIG", &config_path);
-        let words = crate::planner::split_command(&spliced);
+        let vars: Vec<(String, String)> = vec![
+            ("HARMONIUM_CONTROL_DIR".into(), control),
+            ("HARMONIUM_MCP_CONFIG".into(), config_path),
+            (FLAGS_VAR.into(), env.vars()[2].value.clone()),
+        ];
+        let (program, args) = crate::workspace::bash_command(
+            &format!("printf '%s\\n' {AGENT_FLAGS}"),
+            &[FLAGS_VAR.to_string()],
+            &vars,
+        );
+        let output = std::process::Command::new(program)
+            .args(args)
+            .arg("--continue")
+            .envs(vars)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         assert_eq!(
-            words,
+            String::from_utf8(output.stdout).unwrap().lines().collect::<Vec<_>>(),
             [
-                "claude".to_string(),
                 format!("--mcp-config={}", config.display()),
                 "--dangerously-load-development-channels=server:harmonium".into(),
                 "--allowedTools=mcp__harmonium".into(),
-                "--continue".into(),
+                "--continue".to_string(),
             ]
         );
         let _ = std::fs::remove_dir_all(dir);

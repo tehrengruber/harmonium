@@ -32,7 +32,7 @@ use crate::log;
 use crate::planner;
 use crate::state::{
     AgentGroup, AgentId, AgentRecord, AppState, PendingAgentMove, PresetRecord, ProjectRecord,
-    SaveError, StateFile, TerminalTabRecord, is_var_name, split_assignment,
+    SaveError, StateFile, TerminalTabRecord, is_var_name,
 };
 use crate::state;
 use crate::terminal::view::TerminalView;
@@ -357,17 +357,6 @@ impl Workspace {
         offered
     }
 
-    /// `command` with every variable an extension's environment splits into
-    /// arguments gone — for where it wasn't given: it stands for nothing.
-    fn without_unprovided_split_vars(&self, command: &str, cx: &App) -> String {
-        self.provided_environments(cx)
-            .iter()
-            .flat_map(|provided| provided.env.split_names())
-            .fold(command.to_string(), |command, name| {
-                state::splice_var(&command, &name, "")
-            })
-    }
-
     fn extension_tabs(&self, agent: &AgentId, cx: &App) -> Vec<TabContribution> {
         self.extensions
             .iter()
@@ -591,8 +580,7 @@ impl Workspace {
         self.agent_launch_env(id, cx).0
     }
 
-    /// [`Self::agent_task_env`], and the names of the variables to split
-    /// into arguments.
+    /// [`Self::agent_task_env`], and the names of the variables bash reads.
     fn agent_launch_env(&self, id: &str, cx: &App) -> (Vec<(String, String)>, Vec<String>) {
         let Some(project) = self.state.project_for_agent(id) else {
             return (Vec::new(), Vec::new());
@@ -610,7 +598,7 @@ impl Workspace {
         let env = self.agent_env(record, cx);
         let own = expand_env(&env, &vars);
         vars.extend(own);
-        (vars, env.split_names())
+        (vars, env.bash_names())
     }
 
     /// Respawn the live processes for a saved agent: the agent session with
@@ -1744,7 +1732,7 @@ impl Workspace {
         // environments the preset extends — an extension's are for agents —
         // those ticked for the planner, and the preset's own over them.
         let (preset_argv, env) = match self.planner_preset() {
-            Some(mut preset) => {
+            Some(preset) => {
                 let own = &self.state.settings.env_presets;
                 let ticked: Vec<String> = preset
                     .env_presets
@@ -1753,26 +1741,21 @@ impl Workspace {
                     .chain(&self.state.settings.planner_env_presets)
                     .cloned()
                     .collect();
-                let env = self.environment_with(&ticked, &preset.env, cx);
+                // What an extension itself has bash read sets up an agent's
+                // session, so the planner goes without it even where its
+                // environment is ticked.
+                let agents_only: Vec<String> = self
+                    .extension_environments(cx)
+                    .iter()
+                    .flat_map(|provided| provided.fixed.bash_names())
+                    .collect();
+                let env = self
+                    .environment_with(&ticked, &preset.env, cx)
+                    .without(&agents_only);
                 let expanded = expand_env(&env, &task_vars);
                 let mut vars = task_vars.clone();
                 vars.extend(expanded.iter().cloned());
-                // What an extension itself splits into arguments sets up an
-                // agent's session, so for the planner it stands for nothing
-                // even where its environment is ticked.
-                let fixed: Vec<String> = self
-                    .extension_environments(cx)
-                    .iter()
-                    .flat_map(|provided| provided.fixed.split_names())
-                    .collect();
-                let split: Vec<String> = env
-                    .split_names()
-                    .into_iter()
-                    .filter(|name| !fixed.contains(name))
-                    .collect();
-                preset.command = splice_split_vars(&preset.command, &split, &vars);
-                preset.command = self.without_unprovided_split_vars(&preset.command, cx);
-                (planner_argv(&preset, &model, &vars), expanded)
+                (planner_argv(&preset, &model, &env.bash_names(), &vars), expanded)
             }
             None => (Vec::new(), Vec::new()),
         };
@@ -2115,8 +2098,8 @@ impl Workspace {
     }
 
     /// Spawn an agent session terminal. Agent commands — and only agent
-    /// commands — are configured as a command *line*, so they are word-split
-    /// here and can be replaced wholesale by the test/debug override.
+    /// commands — are configured as a command *line*, so they are run by
+    /// bash here and can be replaced wholesale by the test/debug override.
     fn start_agent_terminal(
         &mut self,
         id: &str,
@@ -2127,47 +2110,27 @@ impl Workspace {
     ) {
         // Test/debug override: replaces the preset command entirely. Scoped
         // to agent terminals so it can't hijack shell tabs.
-        let mut command = std::env::var("HARMONIUM_AGENT_BIN").unwrap_or(command);
-        // Asked before anything is split or expanded, since the command may
-        // name what an extension provides.
+        let command = std::env::var("HARMONIUM_AGENT_BIN").unwrap_or(command);
         let mut auto_answers = Vec::new();
         if let Some(agent) = self.agent_infos(cx).into_iter().find(|agent| agent.id == id) {
             for extension in &self.extensions {
                 auto_answers.extend(extension.launch(&agent, cx).auto_answers);
             }
         }
-        let (task_env, split_vars) = self.agent_launch_env(id, cx);
-        command = splice_split_vars(&command, &split_vars, &task_env);
-        command = self.without_unprovided_split_vars(&command, cx);
-        let mut parts = planner::split_command(&command);
-        // Leading `KEY=value` words are environment for the child, as in a
-        // shell — e.g. `CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1 claude`, which
-        // keeps the agent's output in the scrollback where it can be scrolled
-        // and selected. They are appended last, so an explicit assignment
-        // overrides a task or preset variable of the same name — and unlike the
-        // preset's env field, it reaches only this process, not the shell tabs.
-        let mut env = task_env.clone();
-        while let Some((name, value)) = parts.first().and_then(|word| split_assignment(word)) {
-            env.push((name, expand_vars(&value, &task_env)));
-            parts.remove(0);
-        }
-        // Expanded per spawn, word by word — the stored command keeps the
-        // unexpanded `$VAR`, and a value containing spaces stays one argument.
-        for part in &mut parts {
-            *part = expand_vars(part, &task_env);
-        }
-        if parts.is_empty() {
-            self.set_status(format!("Empty agent command: `{command}`"), true, cx);
+        let (task_env, bash_vars) = self.agent_launch_env(id, cx);
+        // An empty command would run the task as one.
+        if command.trim().is_empty() {
+            self.set_status("Empty agent command".into(), true, cx);
             return;
         }
-        let program = parts.remove(0);
-        parts.extend(extra_args);
+        let (program, mut args) = bash_command(&command, &bash_vars, &task_env);
+        args.extend(extra_args);
         let spawn = replaying_scrollback(
             id,
             Spawn {
                 program,
-                args: parts,
-                env,
+                args,
+                env: task_env,
             },
         );
         self.start_terminal(id, spawn, workdir, false, cx);
@@ -4171,17 +4134,124 @@ impl Workspace {
     }
 }
 
-/// `command` with each variable named in `names` replaced by its value as
-/// text, before the command is split, so the value becomes several
-/// arguments. The
-/// last assignment in `vars` wins, as it does for the process.
-fn splice_split_vars(command: &str, names: &[String], vars: &[(String, String)]) -> String {
-    names.iter().fold(command.to_string(), |command, name| {
-        match vars.iter().rev().find(|(key, _)| key == name) {
-            Some((_, value)) => state::splice_var(&command, name, value),
-            None => command,
+/// How `command` — a command line as the user wrote it — is run: by bash,
+/// with `vars` in its environment and whatever is passed after it as `"$@"`.
+/// The program and the arguments up to there.
+///
+/// What bash reads is the command as written, but for what keeps it saying
+/// what it said before bash read it:
+/// - a variable in `bash_vars` is written in as its value stands, each
+///   value with those before it written in the same way;
+/// - any other variable that is set, named outside quotes, is quoted, so it
+///   is one argument wherever it is named, as if given to the program
+///   directly;
+/// - a line break outside quotes is a space, so a command written over
+///   several lines is still one command.
+///
+/// `-u` makes a variable nobody set an error naming it, where it would
+/// otherwise quietly be nothing — `${NAME:-}` says nothing is fine. `-f`
+/// keeps a value from being taken for a pattern of file names.
+pub fn bash_command(
+    command: &str,
+    bash_vars: &[String],
+    vars: &[(String, String)],
+) -> (String, Vec<String>) {
+    // The last assignment wins, as it does for the process.
+    let lookup = |name: &str| {
+        vars.iter()
+            .rev()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    };
+    let mut written: Vec<(&str, String)> = Vec::new();
+    for name in bash_vars {
+        let Some(value) = lookup(name) else { continue };
+        let value = written
+            .iter()
+            .fold(value.to_string(), |value, (before, text)| {
+                state::splice_var(&value, before, text)
+            });
+        written.push((name, value));
+    }
+    // Last first: what is written in for one is already complete, and must
+    // not have a later one written into it.
+    let command = written
+        .iter()
+        .rev()
+        .fold(command.to_string(), |command, (name, text)| {
+            state::splice_var(&command, name, text)
+        });
+    let is_set = |name: &str| lookup(name).is_some() || std::env::var_os(name).is_some();
+    let script = format!("{} \"$@\"", quote_references(&command, is_set));
+    (
+        "bash".to_string(),
+        vec!["-euf".into(), "-c".into(), script, "bash".into()],
+    )
+}
+
+/// `command` with each reference to a variable `is_set` knows, outside
+/// quotes, put in double quotes, and each line break outside quotes made a
+/// space. What a `$(…)` holds is left to bash's rules: it is a command of
+/// its own.
+fn quote_references(command: &str, is_set: impl Fn(&str) -> bool) -> String {
+    let name_length = |text: &str| {
+        text.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(text.len())
+    };
+    let mut out = String::with_capacity(command.len());
+    let mut quote: Option<char> = None;
+    let mut rest = command;
+    while let Some(c) = rest.chars().next() {
+        match (quote, c) {
+            (Some('\''), '\'') => quote = None,
+            (Some('\''), _) => {}
+            (_, '\\') => {
+                let escaped = rest[1..].chars().next().map_or(0, char::len_utf8);
+                out.push_str(&rest[..1 + escaped]);
+                rest = &rest[1 + escaped..];
+                continue;
+            }
+            (None, '\'') | (None, '"') => quote = Some(c),
+            (Some('"'), '"') => quote = None,
+            (None, '\n') => {
+                out.push(' ');
+                rest = &rest[1..];
+                continue;
+            }
+            (_, '$') => {
+                let after = &rest[1..];
+                let whole = if after.starts_with('$') {
+                    Some((2, None))
+                } else if let Some(inner) = after.strip_prefix('(') {
+                    planner::substitution_end(inner).map(|end| (end + 3, None))
+                } else if let Some(inner) = after.strip_prefix('{') {
+                    state::braces_end(inner)
+                        .map(|end| (end + 3, Some(&inner[..name_length(&inner[..end])])))
+                } else {
+                    let length = name_length(after);
+                    (length > 0).then(|| (length + 1, Some(&after[..length])))
+                };
+                if let Some((length, name)) = whole {
+                    let reference = &rest[..length];
+                    let quoted = quote.is_none()
+                        && name.is_some_and(|name| is_var_name(name) && is_set(name));
+                    if quoted {
+                        out.push('"');
+                        out.push_str(reference);
+                        out.push('"');
+                    } else {
+                        out.push_str(reference);
+                    }
+                    rest = &rest[length..];
+                    continue;
+                }
+            }
+            _ => {}
         }
-    })
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
 }
 
 /// Whether a saved scrollback file is worth replaying into a new shell.
@@ -4296,7 +4366,13 @@ fn expand_env(env: &state::Env, vars: &[(String, String)]) -> Vec<(String, Strin
     let mut scope = vars.to_vec();
     let start = scope.len();
     for var in env.vars() {
-        let value = expand_value(&var.value, &scope);
+        // One bash reads is passed on as written: bash fills it in where the
+        // command names it.
+        let value = if var.bash {
+            var.value.clone()
+        } else {
+            expand_value(&var.value, &scope)
+        };
         scope.push((var.name.clone(), value));
     }
     scope.split_off(start)
@@ -4304,7 +4380,7 @@ fn expand_env(env: &state::Env, vars: &[(String, String)]) -> Vec<(String, Strin
 
 /// Environment harmonium provides for one agent's processes: the agent
 /// session, its resumes, and its shell tabs. Preset commands can reference
-/// these with `$VAR` (see `expand_vars`), which is how an isolation preset
+/// these with `$VAR` (see [`bash_command`]), which is how an isolation preset
 /// learns what to mount: a worktree's `.git` is a *file* pointing into the
 /// main repository's `.git/worktrees/`, so a container that sees only the
 /// workdir has no working git.
@@ -4395,14 +4471,16 @@ pub fn planner_task_env(project_name: &str, repo: &Path) -> Vec<(String, String)
     task_env(None, project_name, repo, repo, None)
 }
 
-/// A planner preset's command, split and `$VAR`-expanded the same way an agent
-/// spawn would do it. Without this a mounted preset reaches the wrapper with a
-/// literal `$HARMONIUM_TASK_GIT_ROOT`, which it rejects as an invalid path.
-pub fn planner_argv(preset: &PresetRecord, model: &str, vars: &[(String, String)]) -> Vec<String> {
-    planner::split_command(&preset.planner_command(model))
-        .iter()
-        .map(|word| expand_vars(word, vars))
-        .collect()
+/// A planner preset's command, run the way an agent's is: see
+/// [`bash_command`]. The prompt goes after it.
+pub fn planner_argv(
+    preset: &PresetRecord,
+    model: &str,
+    bash_vars: &[String],
+    vars: &[(String, String)],
+) -> Vec<String> {
+    let (program, args) = bash_command(&preset.planner_command(model), bash_vars, vars);
+    std::iter::once(program).chain(args).collect()
 }
 
 /// Fold the spawn dialog's command and environment into the preset the task
@@ -4843,20 +4921,99 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// What the program `argv` — as [`bash_command`] builds it — starts
+    /// gets, run with `vars` and `extra` after it: one line per argument,
+    /// its own name first. The programs these tests name are not there, so
+    /// a stand-in prints what it was given; what bash said instead, when it
+    /// stopped.
+    fn received(
+        argv: &[String],
+        vars: &[(String, String)],
+        extra: &[&str],
+    ) -> Result<Vec<String>, String> {
+        let mut argv = argv.to_vec();
+        argv[3] = format!("command_not_found_handle() {{ printf '%s\n' \"$@\"; }}; {}", argv[3]);
+        // By path: the PATH below would hide it too.
+        assert_eq!(argv[0], "bash");
+        let output = std::process::Command::new("/bin/bash")
+            .args(&argv[1..])
+            .args(extra)
+            .envs(vars.iter().cloned())
+            // Nothing found, so nothing real runs, `claude` least of all.
+            .env("PATH", "/nonexistent")
+            .output()
+            .expect("bash runs");
+        if output.status.success() {
+            Ok(String::from_utf8_lossy(&output.stdout).lines().map(str::to_string).collect())
+        } else {
+            Err(String::from_utf8_lossy(&output.stderr).into_owned())
+        }
+    }
+
+    fn launched(
+        command: &str,
+        bash_vars: &[&str],
+        vars: &[(&str, &str)],
+    ) -> Result<Vec<String>, String> {
+        let bash_vars: Vec<String> = bash_vars.iter().map(|name| name.to_string()).collect();
+        let vars: Vec<(String, String)> =
+            vars.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect();
+        let (program, args) = bash_command(command, &bash_vars, &vars);
+        let argv: Vec<String> = std::iter::once(program).chain(args).collect();
+        received(&argv, &vars, &["the task"])
+    }
+
     #[test]
-    fn a_variable_marked_to_split_becomes_several_arguments() {
-        let vars = vec![
-            ("FLAGS".to_string(), "--a 'b c'".to_string()),
-            ("FLAGS".to_string(), "--x --y=$HOME_ISH".to_string()),
-            ("PATHY".to_string(), "/some dir".to_string()),
+    fn a_variable_bash_reads_is_written_into_the_command() {
+        let vars = [
+            ("FLAGS", "--a 'b c'"),
+            // The last one wins, as it does for the process.
+            ("FLAGS", "--x --y=$PATHY 'one arg'"),
+            ("PATHY", "/some dir"),
         ];
-        let command = splice_split_vars("claude $FLAGS -v $PATHY:/p", &["FLAGS".into()], &vars);
-        let words: Vec<String> = planner::split_command(&command)
-            .iter()
-            .map(|word| expand_vars(word, &vars))
-            .collect();
-        // The last FLAGS wins; PATHY, not marked, stays one argument.
-        assert_eq!(words, ["claude", "--x", "--y=$HOME_ISH", "-v", "/some dir:/p"]);
+        assert_eq!(
+            launched("claude $FLAGS -v $PATHY:/p", &["FLAGS"], &vars).unwrap(),
+            ["claude", "--x", "--y=/some dir", "one arg", "-v", "/some dir:/p", "the task"],
+            "PATHY, which bash doesn't read, is one argument wherever it is named"
+        );
+    }
+
+    #[test]
+    fn a_command_is_read_by_bash() {
+        let vars = [("PATHY", "/some dir"), ("EMPTY", "")];
+        // Quoting is bash's: single quotes keep `$` as it is.
+        assert_eq!(
+            launched("claude '$PATHY' \"$PATHY\" a\\ b", &[], &vars).unwrap(),
+            ["claude", "$PATHY", "/some dir", "a b", "the task"]
+        );
+        // A line break is a space, as it was before bash read commands.
+        assert_eq!(
+            launched("claude\n  --x \\\n  --y", &[], &vars).unwrap(),
+            ["claude", "--x", "--y", "the task"]
+        );
+        // A variable that is set but empty is still an argument.
+        assert_eq!(launched("claude $EMPTY", &[], &vars).unwrap(), ["claude", "", "the task"]);
+        // Leading assignments reach only this process.
+        assert_eq!(
+            launched("A=1 printf '%s\\n' \"$PATHY\"", &[], &vars).unwrap(),
+            ["/some dir", "the task"]
+        );
+        // One nobody set is an error naming it; where nothing is fine, the
+        // command says so.
+        let error = launched("claude $HARMONIUM_NOT_SET", &[], &vars).unwrap_err();
+        assert!(error.contains("HARMONIUM_NOT_SET"), "{error}");
+        assert_eq!(
+            launched("claude ${HARMONIUM_NOT_SET:-} ${HARMONIUM_NOT_SET:---x}", &[], &vars)
+                .unwrap(),
+            ["claude", "--x", "the task"]
+        );
+        // A substitution is a command of its own, by bash's rules.
+        assert_eq!(
+            launched("claude $(printf '%s' \"$PATHY\")", &[], &vars).unwrap(),
+            ["claude", "/some", "dir", "the task"]
+        );
+        // And a value is never taken for a pattern of file names.
+        assert_eq!(launched("claude *", &[], &vars).unwrap(), ["claude", "*", "the task"]);
     }
 
     #[test]
@@ -4954,8 +5111,8 @@ mod tests {
         assert_eq!(expand_vars("${EMPTY:-x}", &vars), "x");
         assert_eq!(expand_vars("${EMPTY-x}", &vars), "");
         assert_eq!(expand_vars("${NOPE_UNSET-x}", &vars), "x");
-        // A variable split into arguments is spliced in before the command
-        // is split, so its default can be several arguments too.
+        // A variable bash reads is written in before bash reads the command,
+        // so its default can be several arguments too.
         assert_eq!(
             state::splice_var("isol ${F:--v /a:/a} -- c", "F", ""),
             "isol -v /a:/a -- c"
@@ -5256,22 +5413,23 @@ mod tests {
         assert_eq!(resolved.command, "wrapper --mode=$A --middle --leaf");
 
         let vars = expand_env(&resolved.env, &[]);
-        let argv: Vec<String> = planner::split_command(&resolved.command)
-            .iter()
-            .map(|word| expand_vars(word, &vars))
-            .collect();
-        assert_eq!(argv, ["wrapper", "--mode=leaf", "--middle", "--leaf"]);
+        let (program, args) = bash_command(&resolved.command, &[], &vars);
+        let argv: Vec<String> = std::iter::once(program).chain(args).collect();
+        assert_eq!(
+            received(&argv, &vars, &[]).unwrap(),
+            ["wrapper", "--mode=leaf", "--middle", "--leaf"]
+        );
     }
 
     #[test]
     fn assignments_are_env_names_only() {
         assert_eq!(
-            split_assignment("FOO=bar"),
+            state::split_assignment("FOO=bar"),
             Some(("FOO".to_string(), "bar".to_string()))
         );
-        assert_eq!(split_assignment("/usr/bin/a=b"), None);
-        assert_eq!(split_assignment("2FOO=bar"), None);
-        assert_eq!(split_assignment("claude"), None);
+        assert_eq!(state::split_assignment("/usr/bin/a=b"), None);
+        assert_eq!(state::split_assignment("2FOO=bar"), None);
+        assert_eq!(state::split_assignment("claude"), None);
     }
 
     /// A window shaped like the real one: our workspace inside the `Root`
@@ -5588,46 +5746,13 @@ mod tests {
     /// reporting is often the last thing to happen for a while — so it can
     /// be put away. Nothing is lost: `set_status` writes every message to
     /// the log before showing it.
-    /// A preset written for an extension's split variable still has to run
-    /// where the extension doesn't provide it — an agent without its
-    /// environment, the planner — and there it must not reach the program
-    /// as a literal `$NAME`, which claude would take for the prompt.
+    /// The planner is no agent: from an extension's environment its preset
+    /// ticks it gets nothing, and even ticked for the planner itself, not
+    /// what the extension has bash read, which sets up an agent's session.
+    /// What the user added comes along. A command used for both says where
+    /// nothing is fine, as bash does.
     #[gpui::test]
-    fn an_unprovided_split_variable_stands_for_nothing(cx: &mut gpui::TestAppContext) {
-        let (workspace, cx) = test_window(cx);
-        workspace.update(cx, |this, _| {
-            this.register_extension(Box::new(Provides));
-            this.state.settings.presets.push(PresetRecord {
-                name: "with-flags".into(),
-                command: "isol $EXT_MOUNT -- claude $EXT_FLAGS ${EXT_FLAGS}".into(),
-                env_presets: vec!["provided".into()],
-                ..PresetRecord::default()
-            });
-            this.state.settings.planner_preset = Some("with-flags".into());
-        });
-        workspace.read_with(cx, |this, cx| {
-            assert_eq!(
-                planner::split_command(
-                    &this.without_unprovided_split_vars("claude $EXT_FLAGS --continue", cx)
-                ),
-                ["claude", "--continue"]
-            );
-            assert_eq!(
-                this.without_unprovided_split_vars("claude ${EXT_FLAGS:---instead}", cx),
-                "claude --instead"
-            );
-            // The preset ticks the extension's environment, but that is for
-            // the agents it starts.
-            let argv = this.planner_settings(Path::new("/repo"), cx).preset_argv;
-            assert_eq!(argv[..3], ["isol", "--", "claude"], "the planner was given {argv:?}");
-        });
-    }
-
-    /// Ticked for the planner, an extension's environment gives it what the
-    /// user added to it — a sandbox mount, say — but not what the extension
-    /// splits into arguments itself, which sets up an agent's session.
-    #[gpui::test]
-    fn the_planner_takes_what_was_added_to_an_extensions_environment(
+    fn the_planner_takes_only_what_was_added_to_an_extensions_environment(
         cx: &mut gpui::TestAppContext,
     ) {
         let (workspace, cx) = test_window(cx);
@@ -5635,27 +5760,34 @@ mod tests {
             this.register_extension(Box::new(Provides));
             this.state.settings.presets.push(PresetRecord {
                 name: "with-flags".into(),
-                command: "isol $EXT_MOUNT -- claude $EXT_FLAGS".into(),
+                command: "isol ${EXT_MOUNT:-} -- claude ${EXT_FLAGS:-}".into(),
+                env_presets: vec!["provided".into()],
                 ..PresetRecord::default()
             });
             this.state.settings.planner_preset = Some("with-flags".into());
+        });
+        let planner = |cx: &mut gpui::VisualTestContext| {
+            workspace.read_with(cx, |this, cx| {
+                let settings = this.planner_settings(Path::new("/repo"), cx);
+                received(&settings.preset_argv, &settings.env, &["the prompt"]).unwrap()
+            })
+        };
+        assert_eq!(
+            planner(cx),
+            ["isol", "--", "claude", "-p", "--model", "haiku", "the prompt"]
+        );
+        workspace.update(cx, |this, _| {
             this.state.settings.planner_env_presets = vec!["provided".into()];
         });
-        workspace.read_with(cx, |this, cx| {
-            let settings = this.planner_settings(Path::new("/repo"), cx);
-            assert_eq!(settings.preset_argv[..5], ["isol", "-v", "/x:/x", "--", "claude"]);
-            assert!(
-                !settings.preset_argv.iter().any(|word| word.contains("file")),
-                "the planner was given {:?}",
-                settings.preset_argv
-            );
-            assert!(settings.env.contains(&("EXT_DIR".to_string(), "/x".to_string())));
-        });
+        assert_eq!(
+            planner(cx),
+            ["isol", "-v", "/x:/x", "--", "claude", "-p", "--model", "haiku", "the prompt"]
+        );
     }
 
     /// An extension whose environment, `provided`, sets a directory, a
-    /// value per agent and a variable that splits into arguments, and by
-    /// default adds another that splits.
+    /// value per agent and a variable bash reads, and by default adds
+    /// another bash reads.
     struct Provides;
     impl Extension for Provides {
         fn environments(&self, _: &App) -> Vec<ProvidedEnvironment> {
@@ -5665,23 +5797,23 @@ mod tests {
                     state::EnvVar {
                         name: "EXT_DIR".into(),
                         value: "/x".into(),
-                        split: false,
+                        bash: false,
                     },
                     state::EnvVar {
                         name: "EXT_FILE".into(),
                         value: "/x/$HARMONIUM_TASK_AGENT_ID.json".into(),
-                        split: false,
+                        bash: false,
                     },
                     state::EnvVar {
                         name: "EXT_FLAGS".into(),
                         value: "--file=$EXT_FILE --on".into(),
-                        split: true,
+                        bash: true,
                     },
                 ]),
                 default_additions: state::Env::from_vars([state::EnvVar {
                     name: "EXT_MOUNT".into(),
                     value: "-v $EXT_DIR:$EXT_DIR".into(),
-                    split: true,
+                    bash: true,
                 }]),
             }]
         }
@@ -5713,13 +5845,20 @@ mod tests {
             };
             assert_eq!(value("EXT_FILE").as_deref(), Some("/x/a1.json.bak"));
             assert_eq!(split, ["EXT_FLAGS", "EXT_MOUNT"]);
-            let command = splice_split_vars("claude $EXT_FLAGS", &split, &vars);
+            let (program, args) = bash_command("claude $EXT_FLAGS $EXT_MOUNT", &split, &vars);
+            let argv: Vec<String> = std::iter::once(program).chain(args).collect();
             assert_eq!(
-                planner::split_command(&command),
-                ["claude", "--file=/x/a1.json.bak", "--on"],
+                received(&argv, &vars, &[]).unwrap(),
+                ["claude", "--file=/x/a1.json.bak", "--on", "-v", "/x:/x"],
                 "the agent's override reaches what refers to it"
             );
-            assert_eq!(value("EXT_MOUNT").as_deref(), Some("-v /x:/x"), "the default addition");
+            // Bash reads it where the command names it, so it is passed on
+            // as written.
+            assert_eq!(
+                value("EXT_MOUNT").as_deref(),
+                Some("-v $EXT_DIR:$EXT_DIR"),
+                "the default addition"
+            );
         });
         // What the user adds replaces the default additions, and cannot
         // replace what the extension sets.

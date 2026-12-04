@@ -113,6 +113,26 @@ pub struct LoggedMessage {
     /// sender's log only.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rejected: bool,
+    #[serde(default, skip_serializing_if = "EntryKind::is_message")]
+    pub kind: EntryKind,
+}
+
+/// What an entry in the log stands for.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryKind {
+    /// A message from one agent to another.
+    #[default]
+    Message,
+    /// A request for a new agent: `text` is the task, `to_project` where
+    /// it was to work, and `to` empty — there is no agent to send it to.
+    SpawnRequest,
+}
+
+impl EntryKind {
+    fn is_message(&self) -> bool {
+        *self == Self::Message
+    }
 }
 
 /// Each agent's messages, in and out, one JSON object per line.
@@ -216,6 +236,7 @@ mod tests {
             to_project: "q".into(),
             text: "hi".into(),
             rejected: false,
+            kind: EntryKind::Message,
         };
         log.append("a", &message).unwrap();
         assert_eq!(log.read("a"), vec![message]);
@@ -229,5 +250,6 @@ mod tests {
         let message: LoggedMessage = serde_json::from_str(line).unwrap();
         assert!(!message.rejected);
         assert_eq!(message.to_project, "");
+        assert_eq!(message.kind, EntryKind::Message);
     }
 }

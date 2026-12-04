@@ -74,6 +74,12 @@ pub struct ProvidedEnvironment {
     pub fixed: Env,
     /// The additions until the user changes them.
     pub default_additions: Env,
+    /// Variables of this environment that only an agent should get: flags
+    /// naming one agent's config or socket, which the planner has no
+    /// session for. Named rather than inferred — it used to be read off
+    /// the per-variable bash flag, which said nothing about who the value
+    /// was for.
+    pub agent_only: Vec<String>,
 }
 
 impl ProvidedEnvironment {
@@ -82,19 +88,26 @@ impl ProvidedEnvironment {
     /// replace part of it.
     pub fn with_additions(&self, additions: Option<&Env>) -> EnvPresetRecord {
         let additions = additions.unwrap_or(&self.default_additions);
-        let mut env = self.fixed.clone();
-        env.merge(&Env::from_vars(
-            additions
-                .vars()
-                .iter()
-                .filter(|var| !self.fixed.vars().iter().any(|fixed| fixed.name == var.name))
-                .cloned(),
-        ));
+        // Nothing is overwritten here: an addition under a name this
+        // environment fixes is dropped, so the two halves never share one.
+        let env = Env::from_vars(
+            self.fixed.vars().iter().cloned().chain(
+                additions
+                    .vars()
+                    .iter()
+                    .filter(|var| !self.fixed.vars().iter().any(|fixed| fixed.name == var.name))
+                    .cloned(),
+            ),
+        );
         EnvPresetRecord {
             name: self.name.clone(),
             env,
             extends: Vec::new(),
             agents_only: false,
+            // An extension prepares its own side in `install` and `launch`,
+            // where it can do what a script cannot: mint a token, open a
+            // socket, register the agent with the app.
+            setup: String::new(),
         }
     }
 }
@@ -163,8 +176,15 @@ pub struct AgentInfo {
     pub branch: Option<String>,
     /// The directory it works in: its worktree, or the project's checkout.
     pub workdir: PathBuf,
-    /// What a fresh session is started with.
+    /// The preset it runs, by name, if it runs one; `command` is then that
+    /// preset's, resolved as of now.
+    pub preset: Option<String>,
+    /// What a fresh session is started with. Empty for an agent whose preset
+    /// no longer exists, which cannot be started.
     pub command: String,
+    /// Its own variables — empty while it follows a preset, which carries
+    /// them instead. Not the environments it is given: those are composed
+    /// at every start, and composing is where values are resolved.
     pub env: crate::state::Env,
     pub env_presets: Vec<String>,
     /// Its session has been started in this run of harmonium and not exited.
@@ -192,6 +212,9 @@ pub struct SpawnRequest {
     pub workspace: WorkspaceMode,
     /// Branch the new worktree forks from; empty leaves it to the planner.
     pub base_branch: String,
+    /// The preset to run, by name. When it names one, the form opens linked
+    /// to it and `command` and `env` are ignored.
+    pub preset: Option<String>,
     pub command: String,
     pub env: crate::state::Env,
     pub env_presets: Vec<String>,
@@ -306,7 +329,9 @@ mod tests {
     #[test]
     fn nothing_names_an_extension_it_is_not_built_on() {
         fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let listing = std::fs::read_dir(dir)
+                .unwrap_or_else(|error| panic!("reading {}: {error}", dir.display()));
+            for entry in listing.flatten() {
                 let path = entry.path();
                 if path.is_dir() {
                     sources(&path, out);
@@ -330,7 +355,8 @@ mod tests {
                 relative.starts_with(name)
                     || relative == std::path::Path::new(&format!("{name}.rs"))
             });
-            let text = std::fs::read_to_string(&file).unwrap();
+            let text = std::fs::read_to_string(&file)
+                .unwrap_or_else(|error| panic!("reading {}: {error}", file.display()));
             for (name, _) in EXTENSIONS {
                 let allowed =
                     own.is_some_and(|(own, built_on)| own == name || built_on.contains(name));

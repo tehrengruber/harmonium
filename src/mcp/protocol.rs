@@ -1,0 +1,260 @@
+//! The socket protocol between `harmonium-mcp` and the harmonium app.
+//!
+//! One `harmonium-mcp` runs per agent: the agent's `claude` spawns it as an
+//! MCP server over stdio, and it connects to the app's Unix socket (the path
+//! given with `--socket`). The app decides which tools the agent has and
+//! answers every call to them; messages for the agent come back down the
+//! same connection. `harmonium-mcp` knows nothing about any tool.
+//!
+//! # Framing
+//!
+//! Newline-delimited JSON, UTF-8, one object per line, in both directions.
+//! Every object has a `type` field naming its kind.
+//!
+//! # Client → app
+//!
+//! The first line on a connection is always a hello, which says which agent
+//! this connection belongs to. The token is the secret the app generated for
+//! that agent when it launched it; the app drops a connection whose token
+//! does not match, and it is the app — never the client — that decides who a
+//! message is `from`.
+//!
+//! ```json
+//! {"type":"hello","agent":"<agent id>","token":"<token>"}
+//! ```
+//!
+//! Once claude is listening for channel events, the client says so — again
+//! on every later connection, right after the hello. (Claude gives no signal
+//! for that moment; the client sends `ready` a fixed settle time after
+//! claude's `notifications/initialized`, which in practice is well after.)
+//!
+//! ```json
+//! {"type":"ready"}
+//! ```
+//!
+//! The app holds messages for this agent until it has seen `ready`: claude
+//! silently drops channel notifications that reach it before it listens for
+//! them. (The client also buffers any message that arrives early and
+//! delivers it after the handshake, so an early one is not lost either.)
+//!
+//! Tool calls, each with an `id` unique on this connection, `method` the
+//! tool's name and `params` its arguments, left out when there are none.
+//! Calls may be outstanding concurrently; the app answers each one exactly
+//! once, in any order.
+//!
+//! ```json
+//! {"type":"request","id":1,"method":"list_agents","params":{"scope":"project"}}
+//! {"type":"request","id":2,"method":"list_projects"}
+//! ```
+//!
+//! # App → client
+//!
+//! Right after a hello it accepts, the welcome: the server's instructions
+//! and the tools it offers, which `harmonium-mcp` serves to claude as they
+//! are. Sent again on every connection, and may differ from the last.
+//!
+//! ```json
+//! {"type":"welcome","instructions":"…","tools":[{"name":"list_agents","description":"…","input_schema":{…}}]}
+//! ```
+//!
+//! A response to each request, carrying either a `result` or an `error`
+//! (a human-readable string, shown to the agent as the tool's error):
+//!
+//! ```json
+//! {"type":"response","id":1,"result":{"agents":[…]}}
+//! {"type":"response","id":4,"error":"declined by user"}
+//! ```
+//!
+//! And, at any time, a message for this agent, which `harmonium-mcp` turns
+//! into a `notifications/claude/channel` event:
+//!
+//! ```json
+//! {"type":"message","msg_id":"m-17","from":"<agent id>","from_name":"fix-login","text":"…","reply_to":"m-12"}
+//! ```
+//!
+//! # Timing
+//!
+//! `harmonium-mcp` gives up on a response after [`REQUEST_TIMEOUT`], or
+//! [`USER_TIMEOUT`] for a tool that [waits on the user](Tool::waits_on_user).
+//! If the connection drops, outstanding requests fail and `harmonium-mcp`
+//! reconnects (sending a fresh hello) with backoff.
+//!
+//! Self-contained — serde, serde_json and std only — so that both sides
+//! compile this one file: the app as part of `mcp`, `harmonium-mcp` with
+//! `#[path = "../../mcp/protocol.rs"] mod protocol;`.
+
+// Each side uses its own half.
+#![allow(dead_code)]
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::time::Duration;
+
+/// How long an ordinary request may take before the tool reports a timeout.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a request that may wait on a person to confirm it can take.
+pub const USER_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// A line sent by `harmonium-mcp` to the app.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClientMessage {
+    /// First line on every connection.
+    Hello { agent: String, token: String },
+    /// Claude has finished the MCP handshake: messages may be pushed now.
+    Ready,
+    /// A tool call, to be answered with a [`AppMessage::Response`] of the
+    /// same `id`.
+    Request {
+        id: u64,
+        /// The tool's name.
+        method: String,
+        /// Its arguments, an object; absent when there are none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        params: Option<Value>,
+    },
+}
+
+/// A tool as the app offers it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Tool {
+    pub name: String,
+    pub description: String,
+    /// JSON schema of its arguments, an object.
+    pub input_schema: Value,
+    /// It may wait on the user, so it gets [`USER_TIMEOUT`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waits_on_user: bool,
+}
+
+impl Tool {
+    /// How long to wait for a call's response.
+    pub fn timeout(&self) -> Duration {
+        if self.waits_on_user {
+            USER_TIMEOUT
+        } else {
+            REQUEST_TIMEOUT
+        }
+    }
+}
+
+/// A line sent by the app to `harmonium-mcp`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AppMessage {
+    /// What the server is: sent once a hello is accepted.
+    Welcome(Welcome),
+    /// Answer to the request with the same `id`: exactly one of `result` and
+    /// `error` is set.
+    Response {
+        id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// A message for this agent.
+    Message(ChannelMessage),
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Welcome {
+    /// The MCP server's instructions to the model.
+    pub instructions: String,
+    pub tools: Vec<Tool>,
+}
+
+/// A message delivered to this agent. Every field but `text` becomes an
+/// attribute of the `<channel>` tag claude shows the model.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ChannelMessage {
+    pub msg_id: String,
+    /// Who it is from — set by the app, never taken from the sender.
+    pub from: String,
+    /// Sender display name.
+    pub from_name: String,
+    pub text: String,
+    /// The `msg_id` this message answers, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
+    /// The recipient's own display name — what others call it, which an
+    /// agent has no other way of knowing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_name: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn wire<T: Serialize>(value: &T) -> Value {
+        serde_json::to_value(value).unwrap()
+    }
+
+    #[test]
+    fn client_lines_have_the_documented_shape() {
+        let hello = ClientMessage::Hello {
+            agent: "a1".into(),
+            token: "t".into(),
+        };
+        assert_eq!(
+            wire(&hello),
+            json!({"type": "hello", "agent": "a1", "token": "t"})
+        );
+        assert_eq!(wire(&ClientMessage::Ready), json!({"type": "ready"}));
+        let list = ClientMessage::Request {
+            id: 1,
+            method: "list_agents".into(),
+            params: Some(json!({"scope": "all"})),
+        };
+        assert_eq!(
+            wire(&list),
+            json!({"type": "request", "id": 1, "method": "list_agents", "params": {"scope": "all"}})
+        );
+        let bare = ClientMessage::Request {
+            id: 2,
+            method: "list_projects".into(),
+            params: None,
+        };
+        assert_eq!(
+            wire(&bare),
+            json!({"type": "request", "id": 2, "method": "list_projects"})
+        );
+        let parsed: ClientMessage =
+            serde_json::from_str(r#"{"type":"request","id":2,"method":"list_projects"}"#).unwrap();
+        assert_eq!(parsed, bare);
+    }
+
+    #[test]
+    fn app_lines_parse() {
+        let welcome: AppMessage = serde_json::from_str(
+            r#"{"type":"welcome","instructions":"hi","tools":[{"name":"t","description":"d","input_schema":{"type":"object"}},{"name":"u","description":"d","input_schema":{},"waits_on_user":true}]}"#,
+        )
+        .unwrap();
+        let AppMessage::Welcome(welcome) = welcome else {
+            panic!("not a welcome");
+        };
+        assert_eq!(welcome.tools[0].timeout(), REQUEST_TIMEOUT);
+        assert_eq!(welcome.tools[1].timeout(), USER_TIMEOUT);
+        let ok: AppMessage =
+            serde_json::from_str(r#"{"type":"response","id":7,"result":{"msg_id":"m1"}}"#).unwrap();
+        assert_eq!(
+            ok,
+            AppMessage::Response {
+                id: 7,
+                result: Some(json!({"msg_id": "m1"})),
+                error: None
+            }
+        );
+        let msg: AppMessage = serde_json::from_str(
+            r#"{"type":"message","msg_id":"m2","from":"a","from_name":"A","text":"hi"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            msg,
+            AppMessage::Message(ChannelMessage { reply_to: None, .. })
+        ));
+    }
+}

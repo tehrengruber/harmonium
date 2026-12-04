@@ -6,7 +6,7 @@
 //! connection lives in a background task that keeps trying, and tool calls
 //! made while it is down fail with an error the agent can read.
 
-use crate::protocol::{AppMessage, ChannelMessage, ClientMessage, Request};
+use crate::protocol::{AppMessage, ChannelMessage, ClientMessage, Welcome};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -21,9 +21,10 @@ use tokio::sync::{mpsc, oneshot, watch};
 const MIN_BACKOFF: Duration = Duration::from_millis(200);
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
 
-/// How long a tool call waits for a connection that is not up yet, so a call
-/// made right after startup does not fail on the first connect still running.
-const CONNECT_GRACE: Duration = Duration::from_secs(2);
+/// How long a tool call — or claude asking what the server is — waits for a
+/// connection that is not up yet, so one made right after startup does not
+/// fail on the first connect still running.
+pub const CONNECT_GRACE: Duration = Duration::from_secs(2);
 
 type Reply = Result<Value, String>;
 
@@ -41,6 +42,9 @@ struct Inner {
     connected: watch::Sender<bool>,
     /// Claude has finished the MCP handshake; each connection says so.
     ready: watch::Sender<bool>,
+    /// What the app last said the server is. Kept over a lost connection:
+    /// the tools are still the app's, they just fail until it is back.
+    welcome: watch::Sender<Option<Welcome>>,
 }
 
 impl Bridge {
@@ -60,6 +64,7 @@ impl Bridge {
                 pending: Mutex::new(HashMap::new()),
                 connected: watch::channel(false).0,
                 ready: watch::channel(false).0,
+                welcome: watch::channel(None).0,
             }),
         };
         let hello = serde_json::to_string(&ClientMessage::Hello { agent, token })
@@ -68,11 +73,24 @@ impl Bridge {
         (bridge, inbox_rx)
     }
 
-    /// Send `request` and wait for the app's answer. `Err` carries a message
-    /// meant for the agent: the app's own error, or why it could not be asked.
-    pub async fn request(&self, request: Request) -> Reply {
-        let timeout = request.timeout();
-        let method = method_name(&request);
+    /// What the app says the server is, waiting [`CONNECT_GRACE`] for it
+    /// if it has not said yet.
+    pub async fn welcome(&self) -> Option<Welcome> {
+        let mut welcome = self.inner.welcome.subscribe();
+        let _ = tokio::time::timeout(CONNECT_GRACE, welcome.wait_for(Option::is_some)).await;
+        let current = welcome.borrow().clone();
+        current
+    }
+
+    /// Changes every time the app welcomes this client.
+    pub fn welcomes(&self) -> watch::Receiver<Option<Welcome>> {
+        self.inner.welcome.subscribe()
+    }
+
+    /// Call the tool `method` and wait for the app's answer, at most
+    /// `timeout`. `Err` carries a message meant for the agent: the app's own
+    /// error, or why it could not be asked.
+    pub async fn request(&self, method: &str, params: Option<Value>, timeout: Duration) -> Reply {
         let writer = self.writer().await.ok_or_else(|| {
             format!(
                 "harmonium is not reachable (no connection to {}); \
@@ -82,7 +100,12 @@ impl Bridge {
         })?;
 
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
-        let line = serde_json::to_string(&ClientMessage::Request { id, request })
+        let request = ClientMessage::Request {
+            id,
+            method: method.to_string(),
+            params,
+        };
+        let line = serde_json::to_string(&request)
             .map_err(|e| format!("could not encode the request: {e}"))?;
         let (tx, rx) = oneshot::channel();
         self.inner.pending.lock().unwrap().insert(id, tx);
@@ -209,6 +232,9 @@ impl Bridge {
                             let _ = waiter.send(reply);
                         }
                     }
+                    Ok(AppMessage::Welcome(welcome)) => {
+                        self.inner.welcome.send_replace(Some(welcome));
+                    }
                     Ok(AppMessage::Message(message)) => {
                         let _ = inbox.send(message);
                     }
@@ -229,14 +255,5 @@ impl Bridge {
                 "the connection to harmonium closed before it answered".into()
             ));
         }
-    }
-}
-
-fn method_name(request: &Request) -> &'static str {
-    match request {
-        Request::ListAgents(_) => "list_agents",
-        Request::ListProjects => "list_projects",
-        Request::SendMessage(_) => "send_message",
-        Request::SpawnAgent(_) => "spawn_agent",
     }
 }

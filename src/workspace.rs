@@ -325,6 +325,19 @@ impl Workspace {
     }
 
     pub fn register_extension(&mut self, extension: Box<dyn Extension>) {
+        // Not saved here: it is redone on every start until something else
+        // saves, and finds nothing left to do after.
+        let former = extension.former_names();
+        for (old, new) in former.environments {
+            if self.state.rename_environment(old, new) {
+                log::info(format!("renamed the environment `{old}` to `{new}`"));
+            }
+        }
+        for (old, new) in former.variables {
+            if self.state.rename_variable(old, new) {
+                log::info(format!("renamed ${old} to ${new} in commands and environments"));
+            }
+        }
         self.extensions.push(extension);
     }
 

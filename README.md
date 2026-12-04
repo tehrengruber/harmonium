@@ -125,14 +125,14 @@ agent four tools — `list_agents`, `list_projects`, `send_message`,
 if it is idle.
 
 It is opt-in, and nothing about it is added to a command behind your back. An
-agent takes part when it has the **collaboration** environment ticked (offered
+agent takes part when it has the **harmonium** environment ticked (offered
 next to your own under Extends, and listed with them in Settings →
 Environments, exactly as it is applied). That environment only provides
 variables, so the preset's command has to use them:
 
 ```
-claude $HARMONIUM_COLLAB_CLAUDE_FLAGS
-claude-isol … $HARMONIUM_CLAUDE_ISOL_FLAGS -- $HARMONIUM_COLLAB_CLAUDE_FLAGS
+claude $HARMONIUM_MCP_CLAUDE_FLAGS
+claude-isol … $HARMONIUM_CLAUDE_ISOL_FLAGS -- $HARMONIUM_MCP_CLAUDE_FLAGS
 ```
 
 Its first three variables are harmonium's and read-only; below them you can
@@ -140,7 +140,7 @@ add your own. Until you change them, the additions are
 `HARMONIUM_CLAUDE_ISOL_FLAGS`, read by bash, set to
 `-v $HARMONIUM_CONTROL_DIR:$HARMONIUM_CONTROL_DIR`.
 
-`$HARMONIUM_COLLAB_CLAUDE_FLAGS` is read by bash and stands for
+`$HARMONIUM_MCP_CLAUDE_FLAGS` is read by bash and stands for
 `--mcp-config=$HARMONIUM_MCP_CONFIG`,
 `--dangerously-load-development-channels=server:harmonium` and
 `--allowedTools=mcp__harmonium`. Write them out yourself instead to leave one
@@ -150,6 +150,11 @@ more. `$HARMONIUM_MCP_CONFIG` names the agent's config file, written at each
 launch and readable only by you, as it holds the agent's token;
 `$HARMONIUM_CONTROL_DIR` is where it, the socket and the server live. An
 agent's own Env can override any of them.
+
+The environment was called *collaboration*, and its flags variable
+`$HARMONIUM_COLLAB_CLAUDE_FLAGS`; both are renamed wherever they are saved —
+ticked on agents and presets, written in commands and environments — the first
+time harmonium starts after the rename, which the log says.
 
 - **Nothing happens without you.** The first message from one agent to another
   waits in the sender's **Messages** tab until you allow it; allowing covers
@@ -167,7 +172,8 @@ agent's own Env can override any of them.
   answers it. Agents on Bedrock, Vertex
   or a Team/Enterprise plan without channels enabled can't receive messages.
 - Built without the `collab` feature (`--no-default-features`), none of this is
-  there.
+  there. The server itself is the `mcp` feature, which `collab` builds on: with
+  `mcp` alone an agent with the environment has the server but no tools.
 
 ## Keyboard & mouse
 
@@ -319,7 +325,7 @@ more for the planner alone, those harmonium provides included; from one of
 those it gets everything but harmonium's own variables read by bash, which set
 up an agent's session. A command used where a variable may be missing says
 what it stands for then, the way bash does: `${HARMONIUM_CLAUDE_ISOL_FLAGS:-}`
-is nothing for an agent without the collaboration environment. Env values
+is nothing for an agent without the harmonium environment. Env values
 understand the same `${NAME:-default}` and `${NAME-default}`.
 
 ### An agent preset's own Env
@@ -537,8 +543,11 @@ src/
   main.rs          entry point, window setup, `plan` subcommand
   workspace.rs     root view: sidebar, dialogs, agent lifecycle
   extension.rs     the only way an extension reaches harmonium
-  collab/          agents messaging and spawning agents (an extension)
-  bin/harmonium-mcp/  the channel server each agent's claude runs
+  mcp/             the channel into each agent's claude: socket, tokens,
+                   delivery, the tools others register (an extension)
+  collab/          agents messaging and spawning agents (built on mcp)
+  bin/harmonium-mcp/  the channel server each agent's claude runs; serves
+                   whatever tools the app offers
   state.rs         Project/Agent records + JSON persistence
   planner.rs       LLM task planning + git worktree management
   theme.rs         colors & fonts (also points gpui-component's theme at

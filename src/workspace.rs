@@ -660,6 +660,84 @@ impl Workspace {
         (vars, env.bash_names())
     }
 
+    /// What this agent would start, as a dialog over the one that asked.
+    ///
+    /// Everything here is resolved the way a launch resolves it — the same
+    /// `launch`, `agent_launch_env` and `bash_command` the spawn goes
+    /// through — so what is shown is what would run, not a second rendering
+    /// of it that could drift. The setup scripts are listed, never run.
+    ///
+    /// Note that resolving runs any `$(…)` in an environment value, exactly
+    /// as a start does: a value that asks a password manager will ask it.
+    fn show_resolved(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(name) = self.state.agent(id).map(|record| record.name.clone()) else {
+            return;
+        };
+        let Some(launch) = self.resolved_launch(id, cx) else {
+            return;
+        };
+        let dialog = cx.new(|cx| dialogs::ResolvedDialog::new(name, launch, cx));
+        cx.subscribe_in(&dialog, window, |this, _, event, window, cx| match event {
+            dialogs::ConfirmEvent::Confirm | dialogs::ConfirmEvent::Cancel => {
+                this.close_dialog(window, cx)
+            }
+        })
+        .detach();
+        self.present_dialog(dialog, dialogs::AGENT_WIDTH, window, cx);
+    }
+
+    /// The argv an agent is spawned with, and the environment it is given.
+    ///
+    /// The single place that decides either, so "Show resolved" cannot
+    /// drift from what runs: both the launch and the panel call this, and a
+    /// change to the override, the quoting or the appended arguments moves
+    /// them together. Empty argv means there is no command to run.
+    fn agent_argv(
+        &self,
+        id: &str,
+        command: &str,
+        extra_args: &[String],
+        cx: &App,
+    ) -> (Vec<String>, Vec<(String, String)>) {
+        // Test/debug override: replaces the preset command entirely. Scoped
+        // to agent terminals so it can't hijack shell tabs.
+        let command = std::env::var("HARMONIUM_AGENT_BIN").unwrap_or_else(|_| command.to_string());
+        let (task_env, bash_vars) = self.agent_launch_env(id, cx);
+        if command.trim().is_empty() {
+            return (Vec::new(), task_env);
+        }
+        let (program, mut args) = bash_command(&command, &bash_vars, &task_env);
+        args.extend(extra_args.iter().cloned());
+        let mut argv = vec![program];
+        argv.append(&mut args);
+        (argv, task_env)
+    }
+
+    /// What an agent would start, resolved exactly as a launch resolves it.
+    ///
+    /// Separate from [`Self::show_resolved`] so the answer can be checked
+    /// without a dialog: what this returns is what that shows.
+    fn resolved_launch(&self, id: &str, cx: &App) -> Option<dialogs::ResolvedLaunch> {
+        let record = self.state.agent(id)?.clone();
+        // The command the *next* start uses: a session that has run before
+        // resumes, which is every saved agent and the common case for this
+        // panel. A first spawn also appends the task, which cannot be known
+        // here and is the one difference the heading names.
+        let (argv, env, problem) = match record.launch(&self.state.settings.presets) {
+            Ok(launch) => {
+                let (argv, env) = self.agent_argv(id, &launch.resume, &[], cx);
+                (argv, env, None)
+            }
+            Err(problem) => (Vec::new(), self.agent_launch_env(id, cx).0, Some(problem)),
+        };
+        Some(dialogs::ResolvedLaunch {
+            argv,
+            env,
+            setups: state::resolve_env_setups(&record.env_presets, &self.offered_environments(cx)),
+            problem,
+        })
+    }
+
     /// Run the setup scripts of the environments this agent holds, in the
     /// order [`state::resolve_env_setups`] gives, before anything is
     /// launched.
@@ -2254,9 +2332,6 @@ impl Workspace {
         workdir: PathBuf,
         cx: &mut Context<Self>,
     ) {
-        // Test/debug override: replaces the preset command entirely. Scoped
-        // to agent terminals so it can't hijack shell tabs.
-        let command = std::env::var("HARMONIUM_AGENT_BIN").unwrap_or(command);
         // Whatever the last session was doing, this one has not started on.
         self.activities.remove(id);
         let mut auto_answers = Vec::new();
@@ -2265,23 +2340,22 @@ impl Workspace {
                 auto_answers.extend(extension.launch(&agent, cx).auto_answers);
             }
         }
-        let (task_env, bash_vars) = self.agent_launch_env(id, cx);
+        let (mut argv, task_env) = self.agent_argv(id, &command, &extra_args, cx);
         if let Err(error) = self.run_env_setups(id, &task_env, cx) {
             self.set_status(error, true, cx);
             return;
         }
         // An empty command would run the task as one.
-        if command.trim().is_empty() {
+        if argv.is_empty() {
             self.set_status("Empty agent command".into(), true, cx);
             return;
         }
-        let (program, mut args) = bash_command(&command, &bash_vars, &task_env);
-        args.extend(extra_args);
+        let program = argv.remove(0);
         let spawn = replaying_scrollback(
             id,
             Spawn {
                 program,
-                args,
+                args: argv,
                 env: task_env,
             },
         );
@@ -2702,6 +2776,7 @@ impl Workspace {
         cx.subscribe_in(&dialog, window, move |this, dialog, event, window, cx| {
             match event {
                 AgentEvent::Cancel => this.close_dialog(window, cx),
+                AgentEvent::ShowResolved => this.show_resolved(&id, window, cx),
                 AgentEvent::Save => {
                     let values = dialog.read(cx).values(cx);
                     if let Some(record) = this.state.agent_mut(&id) {
@@ -6190,6 +6265,72 @@ mod tests {
         workspace.update(cx, |this, cx| {
             this.start_agent_terminal("a1", command.into(), Vec::new(), std::env::temp_dir(), cx)
         });
+    }
+
+    /// What "Show resolved" shows is what would run: the argv after every
+    /// variable is filled in, the environment it is given, and the setup
+    /// scripts that go first. The fields in the dialogs show what was
+    /// typed, and the two differ by every variable in them — which is the
+    /// whole reason to have this.
+    #[gpui::test]
+    fn the_resolved_launch_is_what_would_run(cx: &mut gpui::TestAppContext) {
+        let (workspace, cx) = one_agent(cx);
+        workspace.update(cx, |this, _| {
+            this.state.settings.env_presets = vec![state::EnvPresetRecord {
+                name: "sandbox".into(),
+                env: state::Env::parse("MOUNT='-v $HARMONIUM_TASK_WORKDIR:/w'"),
+                extends: Vec::new(),
+                agents_only: false,
+                setup: "mkdir -p $HARMONIUM_TASK_WORKDIR/private".into(),
+            }];
+            let agent = &mut this.state.projects[0].agents[0];
+            agent.env_presets = vec!["sandbox".into()];
+            agent.command = Some("claude --where $MOUNT".into());
+        });
+
+        let resolved = workspace
+            .read_with(cx, |this, cx| this.resolved_launch("a1", cx))
+            .expect("the agent exists");
+
+        assert_eq!(resolved.problem, None);
+        // A bash-read variable is left for bash: harmonium hands it the
+        // command as a template and the value in the environment, so the
+        // quoting is bash's own. That is why the panel shows both halves —
+        // the argv here, the values below — rather than one line that would
+        // be a second rendering of the quoting and could differ from it.
+        assert_eq!(
+            resolved.argv,
+            vec![
+                "bash",
+                "-euf",
+                "-c",
+                "claude --where \"$MOUNT\" --continue \"$@\"",
+                "bash"
+            ],
+            "the argv is what the next start spawns — a resume — template and all"
+        );
+        // The same function the launch calls, so the two cannot disagree.
+        let (spawned, _) = workspace.read_with(cx, |this, cx| {
+            this.agent_argv("a1", "claude --where $MOUNT --continue", &[], cx)
+        });
+        assert_eq!(resolved.argv, spawned, "shown is what runs");
+        assert!(
+            resolved.env.iter().any(|(k, v)| k == "MOUNT" && v == "-v /repo:/w"),
+            "the environment is shown resolved too: {:?}",
+            resolved.env
+        );
+        assert!(
+            resolved.env.iter().any(|(k, _)| k == "HARMONIUM_TASK_WORKDIR"),
+            "including the task variables the rest is written in terms of"
+        );
+        assert_eq!(
+            resolved.setups,
+            vec![(
+                "sandbox".to_string(),
+                "mkdir -p $HARMONIUM_TASK_WORKDIR/private".to_string()
+            )],
+            "setup is listed as written — this shows what runs, it does not run it"
+        );
     }
 
     /// A setup script that fails stops the start and says which

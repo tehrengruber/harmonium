@@ -143,7 +143,8 @@ pub struct PlannerSettings {
     /// model. Empty when no preset is selected.
     pub preset_argv: Vec<String>,
     /// Environment from that preset, so planning runs with the same settings
-    /// as the work — a sandbox preset plans inside the sandbox.
+    /// as the work — a sandbox preset plans inside the sandbox — and the
+    /// task variables, which bash fills in where the command names them.
     pub env: Vec<(String, String)>,
     /// Model for the default `claude -p --model <model>` command.
     pub model: String,

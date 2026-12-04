@@ -482,6 +482,20 @@ impl Terminal {
         let _ = std::fs::remove_file(state::terminal_history_path(&self.id));
     }
 
+    /// The visible screen as plain text, one line per row.
+    pub fn screen_text(&self) -> String {
+        let term = self.term.lock();
+        let grid = term.grid();
+        let mut text = String::new();
+        for line in 0..grid.screen_lines() {
+            for cell in grid[Line(line as i32)].into_iter() {
+                text.push(if cell.c == '\0' { ' ' } else { cell.c });
+            }
+            text.push('\n');
+        }
+        text
+    }
+
     /// Capture all lines currently in the terminal grid (scrollback + visible)
     /// as ANSI-styled text: cell colors and attributes are re-encoded as SGR
     /// escape sequences so a replay through the PTY restores the styling.
@@ -1371,6 +1385,9 @@ mod tests {
     /// one thing that is already known and never the answer.
     #[gpui::test]
     fn cwd_follows_the_shell(cx: &mut gpui::TestAppContext) {
+        // A real PTY reports from a thread of its own, which the test
+        // scheduler otherwise takes for a nondeterministic test.
+        cx.executor().allow_parking();
         let root = std::env::temp_dir().join(format!("harmonium-cwd-{}", std::process::id()));
         let start = root.join("start");
         let moved = root.join("moved");
@@ -1438,6 +1455,9 @@ mod tests {
     fn the_last_assignment_of_a_name_is_the_one_that_reaches_the_process(
         cx: &mut gpui::TestAppContext,
     ) {
+        // A real PTY reports from a thread of its own, which the test
+        // scheduler otherwise takes for a nondeterministic test.
+        cx.executor().allow_parking();
         let terminal = cx
             .update(|cx| {
                 Terminal::create(
@@ -1490,7 +1510,7 @@ mod tests {
     /// wrapping. The modified chords have to arrive as something else.
     #[test]
     fn modified_enter_asks_for_a_newline() {
-        let bytes = |keys: &str| {
+        let bytes = |keys: &'static str| {
             keystroke_to_bytes(&Keystroke::parse(keys).unwrap(), TermMode::default())
         };
         assert_eq!(bytes("enter"), Some(b"\r".to_vec()));

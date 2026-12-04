@@ -25,11 +25,11 @@ pub struct AgentRecord {
     /// beside it. See [`AgentRecord::resume_command`].
     #[serde(default, skip_serializing)]
     pub resume_command: Option<String>,
-    /// `KEY=value` words from the preset, given to every process started for
-    /// this agent. Snapshotted at spawn like the commands above, so editing a
+    /// Variables from the preset, given to every process started for this
+    /// agent. Snapshotted at spawn like the commands above, so editing a
     /// preset doesn't change the environment of agents already spawned from it.
-    #[serde(default)]
-    pub env: Option<String>,
+    #[serde(default, skip_serializing_if = "Env::is_empty")]
+    pub env: Env,
     /// Extra terminal tabs opened next to the agent tab. Persisted so the
     /// same tabs reappear after a restart; each restarts as a fresh shell
     /// in the agent's workdir.
@@ -131,42 +131,202 @@ pub fn is_var_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// A preset's Env field split into the assignments it is made of, for
-/// editing them one at a time. The stored form is shell words, so a value
-/// with spaces is quoted there and comes back bare here.
-///
-/// A word that is not an assignment is dropped. Nothing is lost that was not
-/// already being lost: such a word is skipped when the preset is spawned too
-/// (with a line in the log), so it has never been part of the environment.
-pub fn split_env(text: &str) -> Vec<(String, String)> {
-    crate::planner::split_command(text)
-        .iter()
-        .filter_map(|word| split_assignment(word))
-        .collect()
+/// One variable of an [`Env`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct EnvVar {
+    pub name: String,
+    pub value: String,
+    /// Read by bash: where the command names it, the value is written in as
+    /// it stands, as if it had been typed there — quotes group, spaces part
+    /// arguments, `$NAME` is bash's. Otherwise the value, with harmonium's
+    /// `$NAME`s filled in, is one argument wherever it is named.
+    pub bash: bool,
 }
 
-/// The inverse of [`split_env`]: the assignments written back as the one
-/// string the record holds. Nameless entries are dropped — a value with
-/// nothing to call it is not an assignment.
+/// Variables given to an agent's processes, by name, in order: a value may
+/// refer to a variable before it. Each name appears once.
 ///
-/// A value is quoted only when it would otherwise come back as several
-/// words, so the common case reads in `state.json` exactly as it was typed
-/// and an unrelated edit does not churn the file.
-pub fn join_env(vars: &[(String, String)]) -> String {
-    vars.iter()
-        .filter(|(name, _)| !name.trim().is_empty())
-        .map(|(name, value)| {
-            let word = format!("{}={value}", name.trim());
-            if value.chars().any(char::is_whitespace) || value.contains(['\'', '"']) {
-                shlex::try_quote(&word)
-                    .map(|quoted| quoted.into_owned())
-                    .unwrap_or(word)
-            } else {
-                word
+/// Stored as a JSON object from name to `{"value": …, "bash": true}`,
+/// `bash` left out when off. An older state file holds a string of
+/// shell-style `KEY=value` words instead, which still reads.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Env {
+    vars: Vec<EnvVar>,
+}
+
+impl Env {
+    /// From variables as edited: nameless ones are dropped — a value with
+    /// nothing to call it is not an assignment — and a name given twice is
+    /// merged as [`Env::merge`] does.
+    pub fn from_vars(vars: impl IntoIterator<Item = EnvVar>) -> Self {
+        let mut env = Env::default();
+        for mut var in vars {
+            var.name = var.name.trim().to_string();
+            if !var.name.is_empty() {
+                env.merge(&Env { vars: vec![var] });
             }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+        }
+        env
+    }
+
+    /// The `KEY=value` words older state files hold. A word that is not an
+    /// assignment is dropped, as it always was when spawning.
+    pub fn parse(text: &str) -> Self {
+        Self::from_vars(
+            crate::planner::split_command(text)
+                .iter()
+                .filter_map(|word| split_assignment(word))
+                .map(|(name, value)| EnvVar {
+                    name,
+                    value,
+                    bash: false,
+                }),
+        )
+    }
+
+    pub fn vars(&self) -> &[EnvVar] {
+        &self.vars
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.vars.is_empty()
+    }
+
+    /// This one without the variables named in `names`.
+    pub fn without(&self, names: &[String]) -> Env {
+        Env {
+            vars: self
+                .vars
+                .iter()
+                .filter(|var| !names.contains(&var.name))
+                .cloned()
+                .collect(),
+        }
+    }
+
+    /// Names of the variables bash reads.
+    pub fn bash_names(&self) -> Vec<String> {
+        self.vars
+            .iter()
+            .filter(|var| var.bash)
+            .map(|var| var.name.clone())
+            .collect()
+    }
+
+    /// `other` laid over this one, as a child over what it inherits, the
+    /// way a dict is updated: a name both have keeps its place and takes
+    /// `other`'s value — so whatever refers to it sees the override — with
+    /// `$NAME` in that value standing for the one it replaces, so
+    /// `PATH=$PATH:/x` extends an inherited `PATH`. New names go at the end.
+    pub fn merge(&mut self, other: &Env) {
+        for var in &other.vars {
+            match self.vars.iter_mut().find(|held| held.name == var.name) {
+                Some(held) => {
+                    held.value = splice_var(&var.value, &var.name, &held.value);
+                    held.bash = var.bash;
+                }
+                None => self.vars.push(var.clone()),
+            }
+        }
+    }
+}
+
+/// Shell-style `KEY=value` words, for showing an environment on one line.
+impl std::fmt::Display for Env {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let words: Vec<String> = self
+            .vars
+            .iter()
+            .map(|var| {
+                let word = format!("{}={}", var.name, var.value);
+                if var.value.chars().any(char::is_whitespace) || var.value.contains(['\'', '"']) {
+                    shlex::try_quote(&word)
+                        .map(|quoted| quoted.into_owned())
+                        .unwrap_or(word)
+                } else {
+                    word
+                }
+            })
+            .collect();
+        f.write_str(&words.join(" "))
+    }
+}
+
+impl From<&str> for Env {
+    fn from(text: &str) -> Self {
+        Env::parse(text)
+    }
+}
+
+/// Compares with the `KEY=value` form, which is what tests read best in.
+impl PartialEq<&str> for Env {
+    fn eq(&self, text: &&str) -> bool {
+        *self == Env::parse(text)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredVar {
+    value: String,
+    /// `split` before bash read the command, which it is the same as.
+    #[serde(default, skip_serializing_if = "is_false", alias = "split")]
+    bash: bool,
+}
+
+impl Serialize for Env {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+        let mut map = serializer.serialize_map(Some(self.vars.len()))?;
+        for var in &self.vars {
+            map.serialize_entry(
+                &var.name,
+                &StoredVar {
+                    value: var.value.clone(),
+                    bash: var.bash,
+                },
+            )?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for Env {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Env;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an object of variables, or a string of KEY=value words")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Env, E> {
+                Ok(Env::parse(text))
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Env, E> {
+                Ok(Env::default())
+            }
+
+            fn visit_none<E: serde::de::Error>(self) -> Result<Env, E> {
+                Ok(Env::default())
+            }
+
+            // In document order, which is the order values refer back in.
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Env, A::Error> {
+                let mut vars = Vec::new();
+                while let Some((name, stored)) = map.next_entry::<String, StoredVar>()? {
+                    vars.push(EnvVar {
+                        name,
+                        value: stored.value,
+                        bash: stored.bash,
+                    });
+                }
+                Ok(Env::from_vars(vars))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
 }
 
 /// What a project at `path` is called before anyone renames it: the
@@ -373,35 +533,35 @@ impl PresetRecord {
     /// or deleted. This also keeps editing a parent from silently changing
     /// what a running agent resumes into.
     ///
-    /// Environment is concatenated rather than merged, ancestors first. That
-    /// is exactly the inheritance asked for, because the field is evaluated
-    /// left to right: a later entry may refer to an earlier one, and a child's
-    /// assignment overrides its parent's of the same name.
+    /// Environment is merged ancestors first (see [`Env::merge`]): a child's
+    /// variable overrides its parent's of the same name, and may build on it.
     pub fn resolved(&self, presets: &[PresetRecord]) -> PresetRecord {
         let mut chain = self.ancestry(presets).into_iter();
         let Some(root) = chain.next() else {
             return self.clone();
         };
         let mut command = root.command.clone();
-        let mut env: Vec<&str> = Vec::new();
-        if !root.env.trim().is_empty() {
-            env.push(root.env.trim());
-        }
+        let mut env = root.env.clone();
+        let mut env_presets = root.env_presets.clone();
         for preset in chain {
             command = splice_parent_command(&preset.command, &command);
-            if !preset.env.trim().is_empty() {
-                env.push(preset.env.trim());
+            env.merge(&preset.env);
+            for name in &preset.env_presets {
+                if !env_presets.contains(name) {
+                    env_presets.push(name.clone());
+                }
             }
         }
         PresetRecord {
             name: self.name.clone(),
             command,
             resume_command: None,
-            env: env.join(" "),
+            env,
             parent: None,
             // Flattened to be run: whatever the chain was made of, the result
             // is not a fragment waiting to be extended.
             template: false,
+            env_presets,
         }
     }
 
@@ -506,8 +666,54 @@ fn with_git_root_mount(command: &str) -> Option<String> {
 /// `$$` is passed through untouched for the same reason: it is the escape the
 /// later expansion understands, not one this step should consume.
 fn splice_parent_command(command: &str, parent: &str) -> String {
-    let braced = format!("${{{PARENT_COMMAND_VAR}}}");
-    let bare = format!("${PARENT_COMMAND_VAR}");
+    splice_var(command, PARENT_COMMAND_VAR, parent)
+}
+
+/// Where the `}` closing a `${` is, as an offset into `rest`, the text after
+/// the `${`. A `${…}` nested in a default is skipped over whole.
+pub(crate) fn braces_end(rest: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut chars = rest.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '$' if chars.peek().is_some_and(|(_, next)| *next == '{') => {
+                chars.next();
+                depth += 1;
+            }
+            '}' if depth == 0 => return Some(at),
+            '}' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// What is inside `${…}` when it gives a default, as bash has it:
+/// `NAME:-default` takes the default when `NAME` is unset or empty,
+/// `NAME-default` only when it is unset. Its name, whether an empty value
+/// counts as unset, and the default.
+pub(crate) fn with_default(inner: &str) -> Option<(&str, bool, &str)> {
+    let end = inner.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))?;
+    let (name, rest) = inner.split_at(end);
+    if name.is_empty() || name.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    match rest.strip_prefix(":-") {
+        Some(default) => Some((name, true, default)),
+        None => rest.strip_prefix('-').map(|default| (name, false, default)),
+    }
+}
+
+/// `command` with every reference to the variable `name` replaced by `value`
+/// as text, before the command is split into words — so a value of several
+/// words stays several words, unlike `$VAR` expansion, which happens word by
+/// word afterwards. `$$` is passed through for that later expansion.
+///
+/// A reference giving a default, `${NAME:-default}`, becomes the default
+/// where bash would use it — `value` empty — and is otherwise `value` too.
+pub fn splice_var(command: &str, name: &str, value: &str) -> String {
+    let braced = format!("${{{name}}}");
+    let bare = format!("${name}");
     let mut out = String::with_capacity(command.len());
     let mut rest = command;
     while let Some(at) = rest.find('$') {
@@ -515,6 +721,19 @@ fn splice_parent_command(command: &str, parent: &str) -> String {
         rest = &rest[at..];
         if let Some(tail) = rest.strip_prefix("$$") {
             out.push_str("$$");
+            rest = tail;
+            continue;
+        }
+        let defaulted = rest.strip_prefix("${").and_then(|inner| {
+            let end = braces_end(inner)?;
+            let (named, unset_if_empty, default) = with_default(&inner[..end])?;
+            (named == name).then(|| {
+                let used = if unset_if_empty && value.is_empty() { default } else { value };
+                (used, &inner[end + 1..])
+            })
+        });
+        if let Some((used, tail)) = defaulted {
+            out.push_str(used);
             rest = tail;
             continue;
         }
@@ -526,7 +745,7 @@ fn splice_parent_command(command: &str, parent: &str) -> String {
         });
         match matched {
             Some(tail) => {
-                out.push_str(parent);
+                out.push_str(value);
                 rest = tail;
             }
             None => {
@@ -625,9 +844,8 @@ impl AgentRecord {
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct EnvPresetRecord {
     pub name: String,
-    /// `KEY=value` words, as [`PresetRecord::env`] holds them.
     #[serde(default)]
-    pub env: String,
+    pub env: Env,
     /// Environment presets this one is built out of. Several, unlike a
     /// an agent preset's single parent: combining sets is well defined, and
     /// the whole reason to name one is to put it in more than one place.
@@ -635,8 +853,8 @@ pub struct EnvPresetRecord {
     pub extends: Vec<String>,
 }
 
-/// Flatten `names` — environments, by name — into the one string an
-/// environment is held as, ancestors ahead of the presets that extend them.
+/// Flatten `names` — environments, by name — into one environment,
+/// ancestors merged under the presets that extend them.
 ///
 /// Each preset contributes once however many times it is reached: extending
 /// two presets that both extend a third is the obvious way to use these, and
@@ -650,15 +868,15 @@ pub struct EnvPresetRecord {
 /// or a cycle, is logged and skipped — the alternative is an agent that
 /// either does not start or starts with half an environment and no word
 /// about it.
-pub fn resolve_env_presets(names: &[String], presets: &[EnvPresetRecord]) -> String {
-    let mut parts: Vec<&str> = Vec::new();
+pub fn resolve_env_presets(names: &[String], presets: &[EnvPresetRecord]) -> Env {
+    let mut parts: Vec<&Env> = Vec::new();
     let mut done: Vec<&str> = Vec::new();
     let mut path: Vec<&str> = Vec::new();
 
     fn visit<'a>(
         name: &'a str,
         presets: &'a [EnvPresetRecord],
-        parts: &mut Vec<&'a str>,
+        parts: &mut Vec<&'a Env>,
         done: &mut Vec<&'a str>,
         path: &mut Vec<&'a str>,
     ) {
@@ -684,15 +902,17 @@ pub fn resolve_env_presets(names: &[String], presets: &[EnvPresetRecord]) -> Str
         }
         path.pop();
         done.push(name);
-        if !preset.env.trim().is_empty() {
-            parts.push(preset.env.trim());
-        }
+        parts.push(&preset.env);
     }
 
     for name in names {
         visit(name, presets, &mut parts, &mut done, &mut path);
     }
-    parts.join(" ")
+    let mut env = Env::default();
+    for part in parts {
+        env.merge(part);
+    }
+    env
 }
 
 /// A named agent command configuration selectable when spawning a task.
@@ -710,12 +930,11 @@ pub struct PresetRecord {
     /// but never written back.
     #[serde(default, skip_serializing)]
     pub resume_command: Option<String>,
-    /// Environment for the agent's processes, written as shell-style
-    /// `KEY=value` words (`FOO=bar BAZ="a b"`). Applies to the agent session,
+    /// Environment for the agent's processes. Applies to the agent session,
     /// its resumes and its shell tabs, unlike a `KEY=value` prefix on
     /// `command`, which only reaches the process that command starts.
     #[serde(default)]
-    pub env: String,
+    pub env: Env,
     /// Name of the preset this one extends, if any. The parent's environment
     /// comes before this preset's own, and the parent's command is available
     /// to this one's as [`PARENT_COMMAND_VAR`]. Skipped when absent so a
@@ -728,6 +947,12 @@ pub struct PresetRecord {
     /// that would do the wrong thing on its own.
     #[serde(default, skip_serializing_if = "is_false")]
     pub template: bool,
+    /// Environments this preset extends, by name. Picking the preset ticks
+    /// them in the spawn dialog — where this one agent may still change
+    /// them — so they reach the agent the way any it is given do. A child
+    /// preset adds its own to its parent's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_presets: Vec<String>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -795,9 +1020,10 @@ fn seeded_presets(isolation_available: bool) -> Vec<PresetRecord> {
         name: "claude-code".into(),
         command: "claude".into(),
         resume_command: None,
-        env: String::new(),
+        env: Env::default(),
         parent: None,
         template: false,
+        env_presets: Vec::new(),
     }];
     if isolation_available {
         // The wrapper and the mount, which both sandboxes want and neither
@@ -809,9 +1035,10 @@ fn seeded_presets(isolation_available: bool) -> Vec<PresetRecord> {
             name: ISOLATION_BASE_PRESET.into(),
             command: format!("{ISOLATION_WRAPPER} {MOUNT_GIT_ROOT}"),
             resume_command: None,
-            env: String::new(),
+            env: Env::default(),
             parent: None,
             template: true,
+            env_presets: Vec::new(),
         });
         // What is left of each sandbox once the shared part is inherited:
         // one flag and the separator.
@@ -819,17 +1046,19 @@ fn seeded_presets(isolation_available: bool) -> Vec<PresetRecord> {
             name: "claude-code isolated bubblewrap".into(),
             command: format!("${PARENT_COMMAND_VAR} --local --"),
             resume_command: None,
-            env: String::new(),
+            env: Env::default(),
             parent: Some(ISOLATION_BASE_PRESET.into()),
             template: false,
+            env_presets: Vec::new(),
         });
         presets.push(PresetRecord {
             name: "claude-code isolated container".into(),
             command: format!("${PARENT_COMMAND_VAR} --"),
             resume_command: None,
-            env: String::new(),
+            env: Env::default(),
             parent: Some(ISOLATION_BASE_PRESET.into()),
             template: false,
+            env_presets: Vec::new(),
         });
     }
     presets
@@ -868,6 +1097,14 @@ pub struct SettingsRecord {
     /// from state files written before they existed.
     #[serde(default)]
     pub env_presets: Vec<EnvPresetRecord>,
+    /// What the user added to environments extensions provide, by name. One
+    /// not in here has the extension's default additions.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub env_additions: std::collections::BTreeMap<String, Env>,
+    /// Environments the planner runs with, beside the user's own that its
+    /// preset extends. Unlike those, these may be ones extensions provide.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub planner_env_presets: Vec<String>,
 }
 
 pub const DEFAULT_SIDEBAR_WIDTH: f32 = 280.;
@@ -888,6 +1125,8 @@ impl Default for SettingsRecord {
             ui_font: crate::theme::DEFAULT_UI_FONT.to_string(),
             log_panel_open: false,
             env_presets: Vec::new(),
+            env_additions: Default::default(),
+            planner_env_presets: Vec::new(),
         }
     }
 }
@@ -1314,7 +1553,7 @@ mod tests {
                     branch: None,
                     command: None,
                     resume_command: None,
-                    env: None,
+                    env: Env::default(),
                     env_presets: Vec::new(),
                     terminals: Vec::new(),
                     group,
@@ -1440,9 +1679,10 @@ mod tests {
             name: "p".into(),
             command: command.into(),
             resume_command: resume.map(str::to_string),
-            env: String::new(),
+            env: Env::default(),
             parent: None,
             template: false,
+            env_presets: Vec::new(),
         }
     }
 
@@ -1540,9 +1780,10 @@ mod tests {
             name: name.to_string(),
             command: command.to_string(),
             resume_command: None,
-            env: env.to_string(),
+            env: Env::parse(env),
             parent: parent.map(str::to_string),
             template: false,
+            env_presets: Vec::new(),
         }
     }
 
@@ -1574,6 +1815,23 @@ mod tests {
         assert_eq!(resolved.parent, None);
     }
 
+    /// The environments a preset extends are inherited too: a child's are
+    /// added to its parent's, each once.
+    #[test]
+    fn a_child_preset_adds_its_environments_to_its_parents() {
+        let presets = vec![
+            PresetRecord {
+                env_presets: vec!["cluster".into(), "gpu".into()],
+                ..extending("base", "run", "", None)
+            },
+            PresetRecord {
+                env_presets: vec!["gpu".into(), "debug".into()],
+                ..extending("child", &format!("${PARENT_COMMAND_VAR}"), "", Some("base"))
+            },
+        ];
+        assert_eq!(presets[1].resolved(&presets).env_presets, ["cluster", "gpu", "debug"]);
+    }
+
     /// Environment is inherited, and the child has the last word — including
     /// over a name its parent set, and while being able to build on one.
     #[test]
@@ -1588,14 +1846,7 @@ mod tests {
             ),
         ];
         let resolved = presets[1].resolved(&presets);
-        // Concatenated, parent first. What that ordering *means* — the child
-        // winning, and being able to build on what the parent set — is the
-        // evaluation's, and is asserted where that code lives:
-        // `workspace::tests::an_inherited_environment_lets_the_child_win`.
-        assert_eq!(
-            resolved.env,
-            "HOST=localhost MODE=sandbox HOST=builder MODE=$MODE-remote"
-        );
+        assert_eq!(resolved.env, "HOST=builder MODE=sandbox-remote");
     }
 
     /// A grandchild reaches the whole chain, and each `$HARMONIUM_PARENT_PRESET_CMD`
@@ -1737,47 +1988,49 @@ mod tests {
         assert!(!resolved.template);
     }
 
-    /// The env field is edited as pairs and stored as one string, so the two
-    /// conversions have to be each other's inverse — a value that survives
-    /// being split must survive being written back and split again, or
-    /// opening settings and pressing Save would quietly rewrite it.
+    /// An environment is stored as an object from name to value and flag,
+    /// in order — a value may refer to one before it — and the string form
+    /// older state files hold still reads.
     #[test]
-    fn splitting_an_env_field_and_joining_it_back_is_a_round_trip() {
-        let vars = vec![
-            ("MODE".to_string(), "sandbox".to_string()),
-            // The ones that need quoting on the way out, and the ones that
-            // must *not* be expanded or unescaped on the way through.
-            ("GREETING".to_string(), "hello there".to_string()),
-            ("WORKDIR".to_string(), "$HARMONIUM_TASK_WORKDIR".to_string()),
-            ("EMPTY".to_string(), String::new()),
-            ("CMD".to_string(), "sh -c 'echo hi'".to_string()),
-        ];
-        assert_eq!(split_env(&join_env(&vars)), vars);
-
-        // Spelled out, because the stored form is what a hand-edited
-        // state.json and every diff of one shows: a value that does not need
-        // quoting does not get any.
+    fn an_environment_is_stored_by_name_and_reads_the_old_string() {
+        let var = |name: &str, value: &str, bash: bool| EnvVar {
+            name: name.into(),
+            value: value.into(),
+            bash,
+        };
+        let env = Env::from_vars([
+            var("ZED", "1", false),
+            var("GREETING", "hello there", false),
+            var("FLAGS", "--a --b=c", true),
+            // Nameless: not an assignment, so not kept.
+            var(" ", "orphan", false),
+        ]);
+        let stored = serde_json::to_string(&env).unwrap();
         assert_eq!(
-            join_env(&vars),
-            "MODE=sandbox 'GREETING=hello there' WORKDIR=$HARMONIUM_TASK_WORKDIR EMPTY= \
-             \"CMD=sh -c 'echo hi'\""
+            stored,
+            r#"{"ZED":{"value":"1"},"GREETING":{"value":"hello there"},"FLAGS":{"value":"--a --b=c","bash":true}}"#
         );
+        let older: Env = serde_json::from_str(r#"{"FLAGS":{"value":"--a","split":true}}"#).unwrap();
+        assert_eq!(older.bash_names(), ["FLAGS"]);
+        assert_eq!(serde_json::from_str::<Env>(&stored).unwrap(), env);
+        assert_eq!(env.bash_names(), ["FLAGS"]);
+
+        let old: Env = serde_json::from_str(r#""A=1 stray =2 2B=x 'B_2=o k' A=3""#).unwrap();
+        assert_eq!(
+            old.vars(),
+            [var("A", "3", false), var("B_2", "o k", false)],
+            "words that aren't assignments are dropped, a repeated name is merged"
+        );
+        assert_eq!(serde_json::from_str::<Env>("null").unwrap(), Env::default());
     }
 
+    /// A child's variable replaces its parent's of the same name, and can
+    /// build on it.
     #[test]
-    fn an_env_field_drops_what_was_never_an_assignment() {
-        // A nameless value and a bare word are not assignments and are
-        // skipped when the preset spawns too, so neither survives a visit to
-        // the settings panel. A name that merely looks odd is kept.
-        assert_eq!(
-            split_env("A=1 stray =2 2B=x _C.D=y B_2=ok"),
-            vec![
-                ("A".to_string(), "1".to_string()),
-                ("B_2".to_string(), "ok".to_string()),
-            ]
-        );
-        // Nor is a pair with nothing to call it written out.
-        assert_eq!(join_env(&[(String::new(), "orphan".to_string())]), "");
+    fn merging_lets_a_variable_extend_the_one_it_replaces() {
+        let mut env = Env::parse("PATH=/a MODE=parent KEEP=1");
+        env.merge(&Env::parse("PATH=$PATH:/b MODE=child"));
+        assert_eq!(env.to_string(), "PATH=/a:/b MODE=child KEEP=1");
     }
 
     /// A preset that extends nothing comes out exactly as written — the
@@ -1793,7 +2046,7 @@ mod tests {
     fn env_preset(name: &str, env: &str, extends: &[&str]) -> EnvPresetRecord {
         EnvPresetRecord {
             name: name.to_string(),
-            env: env.to_string(),
+            env: Env::parse(env),
             extends: extends.iter().map(|name| name.to_string()).collect(),
         }
     }
@@ -1861,8 +2114,8 @@ mod tests {
         ];
         // Whatever it resolves to, it resolves — and keeps both halves.
         let resolved = resolve_env_presets(&["a".to_string()], &looped);
-        assert!(resolved.contains("A=1"), "got {resolved:?}");
-        assert!(resolved.contains("B=2"), "got {resolved:?}");
+        assert!(resolved.to_string().contains("A=1"), "got {resolved:?}");
+        assert!(resolved.to_string().contains("B=2"), "got {resolved:?}");
 
         let orphan = vec![env_preset("only", "X=1", &["gone"])];
         assert_eq!(resolve_env_presets(&["only".to_string()], &orphan), "X=1");
@@ -1883,7 +2136,7 @@ mod tests {
             branch: None,
             command: command.map(str::to_string),
             resume_command: legacy.map(str::to_string),
-            env: None,
+            env: Env::default(),
             terminals: Vec::new(),
             env_presets: Vec::new(),
             group: None,

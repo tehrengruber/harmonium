@@ -111,6 +111,60 @@ on the same branch picks up where this one left off. Nothing is deleted for a
 base-mode agent (it runs in the project's own checkout), or in the case a
 state file from before the rule above still has two agents sharing a worktree.
 
+## Agents working together
+
+Agents can message each other and ask for new agents, through `harmonium-mcp`
+run as a Claude Code
+[channel](https://code.claude.com/docs/en/channels-reference): it gives the
+agent four tools — `list_agents`, `list_projects`, `send_message`,
+`spawn_agent` — and puts messages from other agents in front of it, waking it
+if it is idle.
+
+It is opt-in, and nothing about it is added to a command behind your back. An
+agent takes part when it has the **collaboration** environment ticked (offered
+next to your own under Extends, and listed with them in Settings →
+Environments, exactly as it is applied). That environment only provides
+variables, so the preset's command has to use them:
+
+```
+claude $HARMONIUM_COLLAB_CLAUDE_FLAGS
+claude-isol … $HARMONIUM_CLAUDE_ISOL_FLAGS -- $HARMONIUM_COLLAB_CLAUDE_FLAGS
+```
+
+Its first three variables are harmonium's and read-only; below them you can
+add your own. Until you change them, the additions are
+`HARMONIUM_CLAUDE_ISOL_FLAGS`, read by bash, set to
+`-v $HARMONIUM_CONTROL_DIR:$HARMONIUM_CONTROL_DIR`.
+
+`$HARMONIUM_COLLAB_CLAUDE_FLAGS` is read by bash and stands for
+`--mcp-config=$HARMONIUM_MCP_CONFIG`,
+`--dangerously-load-development-channels=server:harmonium` and
+`--allowedTools=mcp__harmonium`. Write them out yourself instead to leave one
+out or add your own `--mcp-config=` next to it; keep the `=`, since these
+options take any number of values and spaced out would take the task as one
+more. `$HARMONIUM_MCP_CONFIG` names the agent's config file, written at each
+launch and readable only by you, as it holds the agent's token;
+`$HARMONIUM_CONTROL_DIR` is where it, the socket and the server live. An
+agent's own Env can override any of them.
+
+- **Nothing happens without you.** The first message from one agent to another
+  waits in the sender's **Messages** tab until you allow it; allowing covers
+  that direction for a day (Settings → Collaboration). A request for a new
+  agent shows the spawn form there, filled in with the asking agent's command
+  and environment — change anything, then Spawn or Cancel. A dot on the
+  agent's row says something is waiting.
+- **A message to a stopped agent starts it**, as selecting it would, and is
+  delivered once it is up.
+- A message can only go to an agent with the environment; a spawned agent
+  starts with the asking agent's command and environments.
+- An agent another one asked for shows `↳ <parent>` after its name.
+- Channels are a research preview: Claude asks whether to load the development
+  channel on every start, and for an agent with the environment harmonium
+  answers it. Agents on Bedrock, Vertex
+  or a Team/Enterprise plan without channels enabled can't receive messages.
+- Built without the `collab` feature (`--no-default-features`), none of this is
+  there.
+
 ## Keyboard & mouse
 
 Only the parts that aren't obvious from the UI:
@@ -156,7 +210,7 @@ for that run**, which is handy for one-off experiments.
 | --- | --- | --- | --- |
 | `HARMONIUM_PLANNER_CMD` | Planner ▸ Command | `claude -p --model haiku` | Planner command line; the planning prompt is appended as the last argument. Haiku is the default because planning is a tiny classification task — a `claude -p` call boots a full Claude Code session (~15–19K tokens of scaffolding), which costs ~$0.14 on a premium model but ~$0.003 on haiku with a warm prompt cache. |
 | `HARMONIUM_PLANNER_MODEL` | Planner ▸ Model | `haiku` | Sets just the planner's `--model`, keeping the default `claude -p` command. A planner command takes precedence: setting both env vars is an error, and in the dialog the model is marked unused while a command is set. |
-| – | Planner ▸ Preset | `Default (claude)` | Runs the planner through one of the agent presets, so planning uses the same binary, wrapper and environment as the work — pick the sandboxed preset and planning happens inside the sandbox. Templates are not offered. The preset's command (with anything it extends folded in) gets `-p --model <model>` and the prompt appended, runs in the project directory, and has its `$VAR`s expanded: there is no task yet, so `HARMONIUM_TASK_GIT_ROOT` and `HARMONIUM_TASK_WORKDIR` are both the project, `HARMONIUM_PROJECT_NAME` is the project as always, and `HARMONIUM_TASK_BRANCH` and `HARMONIUM_TASK_AGENT_ID` are unset. Settings-only; a planner command overrides it. |
+| – | Planner ▸ Preset | `Default (claude)` | Runs the planner through one of the agent presets, so planning uses the same binary, wrapper and environment as the work — pick the sandboxed preset and planning happens inside the sandbox. Templates are not offered. The preset's command (with anything it extends folded in) gets `-p --model <model>` and the prompt appended, runs in the project directory, and is run by bash like an agent's: there is no task yet, so `HARMONIUM_TASK_GIT_ROOT` and `HARMONIUM_TASK_WORKDIR` are both the project, `HARMONIUM_PROJECT_NAME` is the project as always, and `HARMONIUM_TASK_BRANCH` and `HARMONIUM_TASK_AGENT_ID` are unset. Settings-only; a planner command overrides it. |
 | `HARMONIUM_TERMINAL_FONT` | Fonts ▸ Terminal | `DejaVu Sans Mono` | Terminal font family. Applies immediately on save. |
 | `HARMONIUM_UI_FONT` | Fonts ▸ UI | `DejaVu Sans` | UI font family. Applies immediately on save. |
 | `HARMONIUM_DATA_DIR` | – | `~/.local/share/harmonium` | State + worktrees. Env-only: it decides where `state.json` itself lives. |
@@ -208,8 +262,9 @@ nothing about parents, so a preset can equally extend an ordinary runnable one.
 
 Details worth knowing:
 
-- The parent's command is spliced in **as text, before the command is split**,
-  so it contributes words rather than one argument with spaces in it.
+- The parent's command is spliced in **as text, before bash reads the
+  command**, so it contributes words rather than one argument with spaces in
+  it.
 - `$VAR` inside it is expanded afterwards, against the **child's**
   environment. The parent says how to run something; the child can say what it
   runs it on.
@@ -251,6 +306,18 @@ re-read on every session start, so fixing a mount here reaches every agent
 extending it. That is the point of naming one. A loop or a name nothing
 matches is logged and skipped rather than refusing to start the agent.
 
+An **agent preset can extend environments** too, ticked under its
+Environments. Picking the preset in the spawn dialog ticks them there, where
+this one task can still change them; a preset that extends another adds its own
+to its parent's. The planner gets them as well, except those harmonium
+provides — the planner is no agent. Settings → Planner ▸ Environments ticks
+more for the planner alone, those harmonium provides included; from one of
+those it gets everything but harmonium's own variables read by bash, which set
+up an agent's session. A command used where a variable may be missing says
+what it stands for then, the way bash does: `${HARMONIUM_CLAUDE_ISOL_FLAGS:-}`
+is nothing for an agent without the collaboration environment. Env values
+understand the same `${NAME:-default}` and `${NAME-default}`.
+
 ### An agent preset's own Env
 
 An agent preset has an **Env** list, edited one variable to a line: a name, and a
@@ -262,10 +329,10 @@ CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN   1
 CLAUDE_CONFIG_DIR                      $HARMONIUM_TASK_WORKDIR/.claude
 ```
 
-In `state.json` it is still one string of shell-style `KEY=value` words, so a
-hand-edited file keeps working; a value is quoted there only when it would
-otherwise come back as several words. Whitespace around a value is dropped —
-the stored form could never carry it unquoted anyway.
+In `state.json` it is an object from name to value, in order:
+`{"CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN": {"value": "1"}}`. A file from before
+that holds one string of `KEY=value` words instead, which still reads.
+Whitespace around a value is dropped.
 
 Those variables reach **every** process harmonium starts for an agent spawned
 from that preset — the agent session, each resume, and the agent's shell tabs.
@@ -273,7 +340,19 @@ Values may reference the task variables below (and harmonium's own
 environment), and an entry may reference one assigned earlier in the same
 field. Like the commands, the field is snapshotted onto the agent at spawn
 time, so editing a preset later doesn't change the environment of agents
-already spawned from it. Words that aren't `KEY=value` are ignored and logged.
+already spawned from it. Where a preset extends another, or an agent extends
+environments, a variable of a name already set replaces it where it stands, so
+what refers to it sees the new value, and `$NAME` in its value stands for what
+it replaces: `PATH=$PATH:/x` adds to the inherited one.
+
+Where a command says `$NAME`, a variable's value is **one argument**, spaces
+and all — a path with a space in it stays one path. The small icon beside each
+variable switches that one to **read by bash**: its value is written into the
+command as it stands, as if typed there, so `FLAGS=--verbose --model "$M"`
+behind `claude $FLAGS` passes three arguments, quotes grouping as bash reads
+them and `$M` filled in by bash. It is stored as `"bash": true` beside the
+value (`"split"`, its old name, still reads). Processes are given such a value
+as written.
 
 A preset *command* may also start with `KEY=value` words, as in a shell:
 
@@ -307,9 +386,9 @@ and the agent's shell tabs — is given the task's own environment:
 | `HARMONIUM_TASK_AGENT_ID` | The agent's id, stable for as long as the agent exists — what to name a per-agent resource after. **Unset** while planning, since there is no agent yet. |
 | `HARMONIUM_TASK_BRANCH` | The agent's branch. **Unset** (not empty) when the agent works on whatever the base checkout has out. |
 
-Preset commands may reference them as `$VAR` or `${VAR}`, expanded by
-harmonium at spawn time — the command is exec'd directly, without a shell, so
-nothing else would expand them. This is what a sandbox preset needs: a
+Preset commands may reference them as `$VAR` or `${VAR}`. A command is run
+by bash, as `bash -euf -c '<command> "$@"' bash <task>`. This is what a
+sandbox preset needs: a
 worktree's `.git` is a *file* pointing into the main repository's
 `.git/worktrees/`, so a container that mounts only the workdir has no working
 git. Mount the main repository at its own path, which is where that file
@@ -330,9 +409,23 @@ installed `claude-isol` afterwards) by hand in Settings ▸ Presets.
 
 Details worth knowing:
 
-- Expansion looks at the task variables first, then the preset's own Env
-  entries, then harmonium's environment — so `$HOME` and friends work too, and
-  a command can reuse a value defined once in Env.
+- A command is bash's: quoting, `$(…)`, `${NAME:-default}` and leading
+  `KEY=value` words mean what they mean there, with three differences that
+  keep a command saying what it said before bash read it. A variable named
+  outside quotes is one argument, unless bash reads it (it is quoted for
+  bash). A line break outside quotes is a space, so a command written over
+  several lines is one command. And file name patterns are off (`-f`).
+- Quotes are bash's wherever they are written: in the command, and in a
+  value bash reads, where they group as if typed in the command. In any
+  other value they are plain characters. Inside quotes a reference is left
+  to bash, which has a value it reads as written: `"$FLAGS"` is that text as
+  one argument, `'$FLAGS'` is literal.
+- A variable nobody set is an **error naming it** (`-u`), not nothing: a
+  mistyped `$HARMONIUM_TASK_GITROOT` stops the start instead of quietly
+  producing `-v :/repo`. Where nothing is fine, say so: `${NAME:-}`.
+- Expansion in Env values looks at the task variables first, then the
+  preset's own Env entries, then harmonium's environment — so `$HOME` and
+  friends work too, and a command can reuse a value defined once in Env.
 - **`$(command)` in an Env value is run by bash** and replaced with what it
   printed, trailing newlines dropped. It runs at spawn with the variables
   resolved so far as its environment and the agent's workdir as its working
@@ -341,7 +434,7 @@ Details worth knowing:
   quoted parens are handled; `$$(` is a literal. One that fails, cannot be
   started, or runs longer than five seconds is **left as written** and
   logged — it runs on the thread drawing the window, so it cannot be allowed
-  to hang. Commands are not substituted, only Env values.
+  to hang. In a command, `$(…)` is bash's own, with no time limit.
 - **What a command prints is inserted verbatim.** A `$` in its output is a
   character the command produced, not something to expand again — which is
   what makes `$(secret-tool lookup …)` safe for a secret containing `$`. The
@@ -351,12 +444,10 @@ Details worth knowing:
   fetched this way is never written to `state.json`. It does reach the
   environment of the agent and its shell tabs, where anything running as you
   can read it from `/proc`.
-- **Unknown names are left literal.** A mistyped `$HARMONIUM_TASK_GITROOT`
-  reaches the program as written instead of expanding to nothing and quietly
-  producing `-v :/repo`. Write `$$` for a literal `$`.
-- Expansion happens per word *after* the command is split, so a path
-  containing spaces stays a single argument; and per spawn against current
-  values, so `state.json` keeps the unexpanded command and stays portable.
+- **In an Env value, unknown names are left literal**, and `$$` is a literal
+  `$`. In a command, `$$` is bash's.
+- Expansion happens per spawn against current values, so `state.json` keeps
+  the unexpanded command and stays portable.
 - A `KEY=value` prefix wins over a preset Env entry, which wins over a task
   variable of the same name, e.g. `HARMONIUM_TASK_GIT_ROOT=/elsewhere
   claude-isol …`. The winner is also what a `$VAR` elsewhere expands to: the
@@ -369,12 +460,13 @@ Details worth knowing:
 cargo build --release
 ```
 
-Needs the usual GPUI Linux dependencies (Wayland/X11 headers, fontconfig,
-freetype, libxkbcommon, Vulkan loader). GPUI comes from crates.io (`0.2.2`),
-which is the release [gpui-component](https://github.com/longbridge/gpui-component)
-builds against — the widget library the dialogs and text fields are built
-from. Both resolve to one `gpui`; pinning the Zed git tag instead would pull
-in a second, incompatible copy.
+Needs Rust 1.100 or newer (gpui uses `std::mem::DropGuard`), and the usual GPUI Linux dependencies (Wayland/X11 headers, fontconfig,
+freetype, libxkbcommon, Vulkan loader). GPUI is `gpui-pre` from crates.io,
+pinned to exactly the release [gpui-component](https://github.com/longbridge/gpui-component)
+(the widget library the dialogs and text fields are built from) depends on, so
+both resolve to one gpui; any other version would pull in a second,
+incompatible copy. Its platform layer comes as `gpui-pre-platform`, pinned the
+same way.
 The exact Debian/Ubuntu package list lives in
 `.github/actions/linux-build-deps/action.yml`; the Arch list is in
 `packaging/arch/PKGBUILD` (and in the headless-testing skill).
@@ -395,7 +487,7 @@ The exact Debian/Ubuntu package list lives in
 
 | Workflow | Trigger | What it does |
 | --- | --- | --- |
-| `.github/workflows/ci.yml` | push to `main`, every PR | debug build of all targets, `cargo test`, release build (uploaded as an artifact); a second, advisory job runs clippy and prints the rustfmt diff |
+| `.github/workflows/ci.yml` | push to `main`, every PR | debug build of all targets, `cargo test` (also without the `collab` feature), release build (uploaded as an artifact); a second, advisory job runs clippy and prints the rustfmt diff |
 | `.github/workflows/packages.yml` | push to `main`, `v*` tags, packaging-related PRs, manual | builds the Ubuntu `.deb` and the Arch package, install-tests both, and on a tag attaches them to the GitHub release |
 | `.github/workflows/smoke.yml` | manual, weekly | starts the real binary under headless sway with a software Vulkan renderer and asserts the window painted; uploads the screenshot |
 
@@ -440,6 +532,9 @@ Both install `/usr/bin/harmonium` plus `packaging/harmonium.desktop`. Tagging
 src/
   main.rs          entry point, window setup, `plan` subcommand
   workspace.rs     root view: sidebar, dialogs, agent lifecycle
+  extension.rs     the only way an extension reaches harmonium
+  collab/          agents messaging and spawning agents (an extension)
+  bin/harmonium-mcp/  the channel server each agent's claude runs
   state.rs         Project/Agent records + JSON persistence
   planner.rs       LLM task planning + git worktree management
   theme.rs         colors & fonts (also points gpui-component's theme at

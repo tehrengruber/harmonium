@@ -11,10 +11,11 @@
 //! than choosing whichever `Size` comes closest.
 
 use gpui::{
-    div, transparent_black, Div, ElementId, Entity, InteractiveElement as _, Stateful,
-    Styled as _,
+    div, transparent_black, AnyElement, App, Div, ElementId, Entity, InteractiveElement as _,
+    IntoElement as _, SharedString, Stateful, Styled as _,
 };
-use gpui_component::input::{Input, InputState};
+use gpui_component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_component::Sizable as _;
 
 use crate::theme;
 
@@ -42,14 +43,72 @@ pub fn control(id: impl Into<ElementId>) -> Stateful<Div> {
 /// including its fixed 32px height, which is the whole reason a field used
 /// to tower over the chips under it. Left to size itself, it comes out as
 /// the line box plus this padding, which is what [`control`] is.
-pub fn field(state: &Entity<InputState>) -> Input {
-    Input::new(state).px_1p5().py_0p5().h_auto()
+pub fn field<S: TextState>(state: &Entity<S>) -> AnyElement {
+    S::field(state)
 }
 
 /// A field that shows text rather than taking it: the pointer still selects
 /// and `ctrl-shift-c` still copies, but nothing can be typed into it.
 /// `disabled` on an input stops text being *replaced*, which leaves
 /// selection alone — that is the whole trick here.
-pub fn readonly_field(state: &Entity<InputState>) -> Input {
-    Input::new(state).appearance(false).h_auto().disabled(true)
+pub fn readonly_field<S: TextState>(state: &Entity<S>) -> AnyElement {
+    S::readonly_field(state)
+}
+
+/// A text state either widget can show: a one-line [`InputState`] or a
+/// multi-line [`TextareaState`], each drawn by its own element.
+pub trait TextState: 'static + Sized {
+    fn field(state: &Entity<Self>) -> AnyElement;
+    fn readonly_field(state: &Entity<Self>) -> AnyElement;
+    fn text(state: &Entity<Self>, cx: &App) -> SharedString;
+}
+
+/// What a field holds, trimmed.
+pub fn text<S: TextState>(state: &Entity<S>, cx: &App) -> String {
+    S::text(state, cx).trim().to_string()
+}
+
+impl TextState for InputState {
+    fn field(state: &Entity<Self>) -> AnyElement {
+        Input::new(state).px_1p5().py_0p5().h_auto().into_any_element()
+    }
+    fn text(state: &Entity<Self>, cx: &App) -> SharedString {
+        state.read(cx).value()
+    }
+    fn readonly_field(state: &Entity<Self>) -> AnyElement {
+        Input::new(state)
+            .appearance(false)
+            .h_auto()
+            .disabled(true)
+            .into_any_element()
+    }
+}
+
+/// A box of several lines pads its text from the inside as well, by an
+/// amount its size picks and nothing else sets — so the smallest size, whose
+/// inner padding is 4px across and none down, plus 2px on the frame lands on
+/// the same 6px and 2px a one-line field has. Text stays the size every
+/// other field's is.
+impl TextState for TextareaState {
+    fn field(state: &Entity<Self>) -> AnyElement {
+        Textarea::new(state)
+            .xsmall()
+            .text_sm()
+            .px_0p5()
+            .py_0p5()
+            .h_auto()
+            .into_any_element()
+    }
+    fn text(state: &Entity<Self>, cx: &App) -> SharedString {
+        state.read(cx).value()
+    }
+    fn readonly_field(state: &Entity<Self>) -> AnyElement {
+        Textarea::new(state)
+            .xsmall()
+            .text_sm()
+            .appearance(false)
+            .h_auto()
+            .disabled(true)
+            .into_any_element()
+    }
 }

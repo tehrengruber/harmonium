@@ -1,7 +1,7 @@
 //! Root view: project/agent sidebar on the left, terminal pane on the right.
 //! The modal dialogs are views of their own in [`crate::dialogs`]; this view
-//! opens them, draws gpui-component's dialog layer over itself, and reacts to
-//! the events they emit.
+//! opens them and reacts to the events they emit, and gpui-component draws
+//! them over it.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -14,7 +14,7 @@ use gpui::{
     Styled as _, Subscription, Task, WeakEntity, Window,
 };
 
-use gpui_component::input::{InputEvent, InputState, SelectAll};
+use gpui_component::input::{InputEvent, InputState, SelectAll, TextareaState};
 use gpui_component::WindowExt as _;
 
 use crate::dialogs::{
@@ -23,11 +23,16 @@ use crate::dialogs::{
     SettingsValues,
 };
 use crate::dialogs;
+use crate::extension::{
+    self, AgentInfo, Extension, ProjectInfo, ProvidedEnvironment, RowDecoration,
+    SettingsSection, SpawnDone,
+    SpawnOutcome, SpawnRequest, TabContribution,
+};
 use crate::log;
 use crate::planner;
 use crate::state::{
     AgentGroup, AgentId, AgentRecord, AppState, PendingAgentMove, PresetRecord, ProjectRecord,
-    SaveError, StateFile, TerminalTabRecord, is_var_name, split_assignment,
+    SaveError, StateFile, TerminalTabRecord, is_var_name,
 };
 use crate::state;
 use crate::terminal::view::TerminalView;
@@ -44,6 +49,10 @@ use crate::ui;
 const LOG_MAX_ROWS: usize = 2000;
 
 const HISTORY_AUTOSAVE: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Marks a tab id as one an extension contributed, so it can never collide
+/// with a shell tab's.
+const EXTENSION_TAB_PREFIX: &str = "ext:";
 
 const MIN_SIDEBAR_WIDTH: f32 = 180.;
 const MAX_SIDEBAR_WIDTH: f32 = 600.;
@@ -216,7 +225,7 @@ pub struct Workspace {
     /// The log panel's contents, held in a field so they can be selected.
     /// Rewritten only when something is actually logged, so a selection
     /// survives for as long as nothing new arrives.
-    log_text: Entity<InputState>,
+    log_text: Entity<TextareaState>,
     _filter_subscription: Subscription,
     /// Scroll position of the log panel, so new output can pin to the bottom.
     log_scroll: ScrollHandle,
@@ -226,7 +235,15 @@ pub struct Workspace {
     log_task: Option<Task<()>>,
     /// Timer writing live terminal scrollback out; see [`HISTORY_AUTOSAVE`].
     history_task: Option<Task<()>>,
+    /// See [`crate::extension`].
+    extensions: Vec<Box<dyn Extension>>,
+    /// Prompts an extension asked to have answered, per freshly launched
+    /// agent terminal, with when it was launched.
+    auto_answers: HashMap<String, (std::time::Instant, Vec<extension::AutoAnswer>)>,
     focus_handle: FocusHandle,
+    /// How many times it has rendered, for the test that keeps it cached.
+    #[cfg(test)]
+    renders: usize,
 }
 
 impl Workspace {
@@ -252,8 +269,7 @@ impl Workspace {
         // selected and copied. Multi-line and wrapping, because the lines
         // that matter are the long ones.
         let log_text = cx.new(|cx| {
-            InputState::new(window, cx)
-                .multi_line(true)
+            TextareaState::new(window, cx)
                 .auto_grow(1, LOG_MAX_ROWS)
                 .soft_wrap(true)
         });
@@ -289,7 +305,11 @@ impl Workspace {
             log_text,
             log_task: None,
             history_task: None,
+            extensions: Vec::new(),
+            auto_answers: HashMap::new(),
             focus_handle: cx.focus_handle(),
+            #[cfg(test)]
+            renders: 0,
         };
         if workspace.state.settings.log_panel_open {
             workspace.sync_log_text(window, cx);
@@ -302,6 +322,186 @@ impl Workspace {
         })
         .detach();
         workspace
+    }
+
+    pub fn register_extension(&mut self, extension: Box<dyn Extension>) {
+        self.extensions.push(extension);
+    }
+
+    /// The environments extensions offer, as they define them. One named
+    /// like one of the user's is left out: the user's is the one their
+    /// agents mean.
+    fn extension_environments(&self, cx: &App) -> Vec<ProvidedEnvironment> {
+        let own = &self.state.settings.env_presets;
+        self.extensions
+            .iter()
+            .flat_map(|extension| extension.environments(cx))
+            .filter(|provided| !own.iter().any(|preset| preset.name == provided.name))
+            .collect()
+    }
+
+    /// The environments extensions offer, with what the user added to them.
+    fn provided_environments(&self, cx: &App) -> Vec<state::EnvPresetRecord> {
+        let additions = &self.state.settings.env_additions;
+        self.extension_environments(cx)
+            .iter()
+            .map(|provided| provided.with_additions(additions.get(&provided.name)))
+            .collect()
+    }
+
+    /// The user's environments followed by those extensions offer: what
+    /// the dialogs list to tick, and what an agent's are looked up in.
+    fn offered_environments(&self, cx: &App) -> Vec<state::EnvPresetRecord> {
+        let mut offered = self.state.settings.env_presets.clone();
+        offered.extend(self.provided_environments(cx));
+        offered
+    }
+
+    fn extension_tabs(&self, agent: &AgentId, cx: &App) -> Vec<TabContribution> {
+        self.extensions
+            .iter()
+            .flat_map(|extension| extension.agent_tabs(agent, cx))
+            .collect()
+    }
+
+    pub(crate) fn extension_row(&self, agent: &AgentId, cx: &App) -> RowDecoration {
+        let mut row = RowDecoration::default();
+        for extension in &self.extensions {
+            let more = extension.agent_row(agent, cx);
+            row.subtitle = row.subtitle.or(more.subtitle);
+            row.attention |= more.attention;
+        }
+        row
+    }
+
+    fn session_running(&self, id: &str, cx: &App) -> bool {
+        self.terminals
+            .get(id)
+            .is_some_and(|view| !view.read(cx).terminal.read(cx).exited)
+    }
+
+    pub(crate) fn agent_infos(&self, cx: &App) -> Vec<AgentInfo> {
+        self.state
+            .projects
+            .iter()
+            .flat_map(|project| {
+                project.agents.iter().map(move |agent| AgentInfo {
+                    id: agent.id.clone(),
+                    name: agent.name.clone(),
+                    project: project.name.clone(),
+                    project_path: project.path.clone(),
+                    branch: agent.branch.clone(),
+                    command: agent.start_command(),
+                    env: agent.env.clone(),
+                    env_presets: agent.env_presets.clone(),
+                    running: self.session_running(&agent.id, cx),
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn project_infos(&self) -> Vec<ProjectInfo> {
+        self.state
+            .projects
+            .iter()
+            .map(|project| ProjectInfo {
+                name: project.name.clone(),
+                path: project.path.clone(),
+                default_branch: planner::default_branch(&project.path),
+                agent_count: project.agents.len(),
+            })
+            .collect()
+    }
+
+    /// Bring an agent's session up if it isn't: restored if it was never
+    /// started in this run, resumed if it has exited.
+    pub(crate) fn ensure_running(&mut self, id: &AgentId, cx: &mut Context<Self>) {
+        if self.state.agent(id).is_none() || self.session_running(id, cx) {
+            return;
+        }
+        if self.restored.contains(id) {
+            self.resume_agent(id.clone(), false, cx);
+        } else {
+            self.restore_agent(id, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn spawn_form(
+        &mut self,
+        request: SpawnRequest,
+        done: SpawnDone,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyView {
+        let environments = self.offered_environments(cx);
+        let dialog = cx.new(|cx| {
+            let mut dialog = NewAgentDialog::new(
+                request.project_path.clone(),
+                None,
+                &self.state.settings,
+                environments,
+                window,
+                cx,
+            );
+            dialog.prefill(&request, window, cx);
+            dialog
+        });
+        // Shared by both ways out: a spawn that fails to plan leaves the form
+        // up for another try, so the answer is only taken once it is final.
+        let done = std::rc::Rc::new(std::cell::RefCell::new(Some(done)));
+        cx.subscribe_in(&dialog, window, move |this, dialog, event, window, cx| {
+            let done = done.clone();
+            match event {
+                NewAgentEvent::Spawn => this.spawn_agent(
+                    dialog,
+                    Some(Box::new(move |outcome, cx| {
+                        if let Some(done) = done.borrow_mut().take() {
+                            done(outcome, cx);
+                        }
+                    })),
+                    window,
+                    cx,
+                ),
+                NewAgentEvent::Cancel => {
+                    if let Some(done) = done.borrow_mut().take() {
+                        done(SpawnOutcome::Cancelled, cx);
+                    }
+                }
+            }
+        })
+        .detach();
+        dialog.into()
+    }
+
+    /// Type the answer to any prompt an extension is waiting for on this
+    /// terminal, once it shows.
+    fn answer_prompts(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(terminal) = self.terminals.get(id).map(|view| view.read(cx).terminal.clone())
+        else {
+            return;
+        };
+        let Some((launched, answers)) = self.auto_answers.get_mut(id) else {
+            return;
+        };
+        if launched.elapsed() <= extension::AUTO_ANSWER_WINDOW {
+            let screen = terminal.read(cx).screen_text();
+            answers.retain(|answer| {
+                if !screen.contains(&answer.screen_contains) {
+                    return true;
+                }
+                log::info(format!(
+                    "terminal {id}: answering the prompt showing “{}”",
+                    answer.screen_contains
+                ));
+                terminal.read(cx).write(answer.input.clone().into_bytes());
+                false
+            });
+            if !answers.is_empty() {
+                return;
+            }
+        }
+        self.auto_answers.remove(id);
     }
 
     /// Write scrollback history for every live terminal and persist state.
@@ -346,57 +546,59 @@ impl Workspace {
         }));
     }
 
-    /// The environment for a saved agent's processes: the `HARMONIUM_TASK_*`
-    /// variables followed by the preset's own `KEY=value` words. Resolved from
+    /// An agent's environment as its processes get it: the environments it
+    /// extends, with its own laid over them — what was typed into this one
+    /// agent beats the shared floor.
+    ///
+    /// Resolved here rather than read off the record, which is the one
+    /// deliberate difference from the command: editing an environment is
+    /// meant to reach the agents built on it, on their next start.
+    fn agent_env(&self, record: &AgentRecord, cx: &App) -> state::Env {
+        self.environment_with(&record.env_presets, &record.env, cx)
+    }
+
+    /// The environments named in `ticked`, the user's and extensions' alike,
+    /// in the order they are offered, with `own` laid over them.
+    fn environment_with(&self, ticked: &[String], own: &state::Env, cx: &App) -> state::Env {
+        let offered = self.offered_environments(cx);
+        let ordered: Vec<String> = offered
+            .iter()
+            .map(|preset| preset.name.clone())
+            .filter(|name| ticked.contains(name))
+            .collect();
+        let mut env = state::resolve_env_presets(&ordered, &offered);
+        env.merge(own);
+        env
+    }
+
+    /// The variables for a saved agent's processes: the `HARMONIUM_TASK_*`
+    /// ones, then [`Self::agent_env`] expanded against them. Resolved from
     /// state at spawn time so resume and lazy restore see the same values as
     /// the first spawn — including the owning project's path, which the agent
     /// record doesn't store.
-    fn agent_task_env(&self, id: &AgentId) -> Vec<(String, String)> {
+    fn agent_task_env(&self, id: &str, cx: &App) -> Vec<(String, String)> {
+        self.agent_launch_env(id, cx).0
+    }
+
+    /// [`Self::agent_task_env`], and the names of the variables bash reads.
+    fn agent_launch_env(&self, id: &str, cx: &App) -> (Vec<(String, String)>, Vec<String>) {
         let Some(project) = self.state.project_for_agent(id) else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
-        let Some(record) = project.agents.iter().find(|a| &a.id == id) else {
-            return Vec::new();
+        let Some(record) = project.agents.iter().find(|a| a.id == id) else {
+            return (Vec::new(), Vec::new());
         };
-        let mut env = task_env(
-            Some(id),
+        let mut vars = task_env(
+            Some(&record.id),
             &project.name,
             &project.path,
             &record.workdir,
             record.branch.as_deref(),
         );
-        // Appended, so each of these overrides a name set before it — the
-        // same precedence a `KEY=value` command prefix has. The agent's own
-        // environment comes last: the presets it extends are a shared floor,
-        // and what was typed into this one agent beats them.
-        //
-        // Resolved here rather than read off the record, which is the one
-        // deliberate difference from the command: editing an environment
-        // preset is meant to reach the agents built on it, on their next
-        // start.
-        let attached = state::resolve_env_presets(
-            &self.ordered_env_presets(&record.env_presets),
-            &self.state.settings.env_presets,
-        );
-        let attached = parse_env(&attached, &env);
-        env.extend(attached);
-        let own = parse_env(record.env.as_deref().unwrap_or_default(), &env);
-        env.extend(own);
-        env
-    }
-
-    /// The agent's environments in the order they are *listed* in
-    /// settings, whatever order they were attached in. Precedence between
-    /// two presets is then something visible in one place rather than a
-    /// property of the clicks that attached them.
-    fn ordered_env_presets(&self, attached: &[String]) -> Vec<String> {
-        self.state
-            .settings
-            .env_presets
-            .iter()
-            .map(|preset| preset.name.clone())
-            .filter(|name| attached.contains(name))
-            .collect()
+        let env = self.agent_env(record, cx);
+        let own = expand_env(&env, &vars);
+        vars.extend(own);
+        (vars, env.bash_names())
     }
 
     /// Respawn the live processes for a saved agent: the agent session with
@@ -413,17 +615,10 @@ impl Workspace {
         };
         self.restored.insert(id.clone());
         let resume = record.resume_command();
-        let task_env = self.agent_task_env(id);
         if !self.terminals.contains_key(id) {
-            self.start_agent_terminal(
-                id,
-                resume,
-                Vec::new(),
-                record.workdir.clone(),
-                task_env.clone(),
-                cx,
-            );
+            self.start_agent_terminal(id, resume, Vec::new(), record.workdir.clone(), cx);
         }
+        let task_env = self.agent_task_env(id, cx);
         for tab in &record.terminals {
             // Guard against restoring a tab that was just spawned by hand.
             if !self.terminals.contains_key(&tab.id) {
@@ -994,6 +1189,38 @@ impl Workspace {
             )
     }
 
+    /// An agent's name, with what extensions add to it on the same line, so
+    /// the row keeps its height.
+    fn agent_label(name: String, decoration: RowDecoration) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(theme::fg())
+                    .text_sm()
+                    .whitespace_nowrap()
+                    .child(SharedString::from(name)),
+            )
+            .children(decoration.subtitle.map(|subtitle| {
+                div()
+                    .min_w_0()
+                    .text_color(theme::fg_dim())
+                    .text_xs()
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .child(SharedString::from(format!("↳ {subtitle}")))
+            }))
+            .when(decoration.attention, |label| {
+                label.child(div().flex_none().text_color(theme::accent()).text_xs().child("●"))
+            })
+    }
+
     /// Record (or clear) the row under the pointer. A row's leave arrives
     /// after the next row's enter, so a leave only clears the state when it
     /// still names the row that set it.
@@ -1130,12 +1357,14 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let dialog = cx
-            .new(|cx| NewAgentDialog::new(project_path, group, &self.state.settings, window, cx));
+        let environments = self.offered_environments(cx);
+        let dialog = cx.new(|cx| {
+            NewAgentDialog::new(project_path, group, &self.state.settings, environments, window, cx)
+        });
         // Detached rather than stored: the subscription lives no longer than
         // the dialog entity, which the dialog layer drops on close.
         cx.subscribe_in(&dialog, window, |this, dialog, event, window, cx| match event {
-            NewAgentEvent::Spawn => this.spawn_agent(dialog, window, cx),
+            NewAgentEvent::Spawn => this.spawn_agent(dialog, None, window, cx),
             NewAgentEvent::Cancel => this.close_dialog(window, cx),
         })
         .detach();
@@ -1148,7 +1377,7 @@ impl Workspace {
         );
         // After presenting, never before: opening the dialog layer focuses
         // the dialog itself, which would take the keyboard off the field.
-        window.focus(&focus);
+        window.focus(&focus, cx);
     }
 
     // ---- Settings ----
@@ -1158,9 +1387,33 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<SettingsDialog> {
-        let dialog = cx.new(|cx| SettingsDialog::new(&self.state.settings, window, cx));
-        cx.subscribe_in(&dialog, window, |this, dialog, event, window, cx| match event {
+        let sections: Vec<SettingsSection> = self
+            .extensions
+            .iter()
+            .filter_map(|extension| extension.settings_section(window, cx))
+            .collect();
+        let (views, saves): (Vec<_>, Vec<_>) = sections
+            .into_iter()
+            .map(|section| (section.view, section.save))
+            .unzip();
+        let saves = std::cell::RefCell::new(saves);
+        let provided = self.extension_environments(cx);
+        let dialog = cx.new(|cx| {
+            let mut dialog = SettingsDialog::new(&self.state.settings, window, cx);
+            dialog.extra_sections = views;
+            dialog.show_provided_environments(
+                &provided,
+                &self.state.settings.env_additions,
+                window,
+                cx,
+            );
+            dialog
+        });
+        cx.subscribe_in(&dialog, window, move |this, dialog, event, window, cx| match event {
             SettingsEvent::Save => {
+                for save in saves.borrow_mut().drain(..) {
+                    save(cx);
+                }
                 let values = dialog.read(cx).values(cx);
                 this.save_settings(values, window, cx);
             }
@@ -1182,7 +1435,7 @@ impl Workspace {
             window,
             cx,
         );
-        window.focus(&focus);
+        window.focus(&focus, cx);
         // Handed back for the focus test; every in-app caller drops it.
         dialog
     }
@@ -1205,7 +1458,7 @@ impl Workspace {
         if let Some(id) = self.selected.clone() {
             if let Some(view) = self.active_terminal(&id) {
                 let handle = view.focus_handle(cx);
-                window.focus(&handle);
+                window.focus(&handle, cx);
             }
         }
         cx.notify();
@@ -1224,18 +1477,41 @@ impl Workspace {
             ui_font,
             presets,
             env_presets,
+            env_additions,
             planner_preset,
+            planner_env_presets,
         } = values;
         self.state.settings.presets = presets;
-        // Agents hold these by name, so a renamed or deleted one has to stop
-        // being referenced rather than silently resolving to nothing on the
-        // next start.
-        let kept: Vec<&str> = env_presets.iter().map(|p| p.name.as_str()).collect();
+        for (name, additions) in env_additions {
+            match additions {
+                Some(additions) => self.state.settings.env_additions.insert(name, additions),
+                None => self.state.settings.env_additions.remove(&name),
+            };
+        }
+        // Agents and presets hold these by name, so a renamed or deleted one
+        // has to stop being referenced rather than silently resolving to
+        // nothing on the next start.
+        let provided: Vec<String> = self
+            .provided_environments(cx)
+            .into_iter()
+            .map(|provided| provided.name)
+            .collect();
+        let kept: Vec<&str> = env_presets
+            .iter()
+            .map(|p| p.name.as_str())
+            .chain(provided.iter().map(String::as_str))
+            .collect();
         for project in &mut self.state.projects {
             for agent in &mut project.agents {
                 agent.env_presets.retain(|name| kept.contains(&name.as_str()));
             }
         }
+        for preset in &mut self.state.settings.presets {
+            preset.env_presets.retain(|name| kept.contains(&name.as_str()));
+        }
+        let mut planner_env_presets = planner_env_presets;
+        planner_env_presets.retain(|name| kept.contains(&name.as_str()));
+        self.state.settings.planner_env_presets = planner_env_presets;
         self.state.settings.env_presets = env_presets;
         self.state.settings.planner_preset = planner_preset;
         self.state.settings.last_preset = self
@@ -1266,9 +1542,13 @@ impl Workspace {
         }
     }
 
+    /// Plan and spawn what the form describes. `done` is for a form that
+    /// isn't the modal dialog: it hears of the spawn instead of the dialog
+    /// being closed.
     fn spawn_agent(
         &mut self,
         dialog: &Entity<NewAgentDialog>,
+        done: Option<SpawnDone>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1306,9 +1586,10 @@ impl Workspace {
                 name: "claude".into(),
                 command: "claude".into(),
                 resume_command: None,
-                env: String::new(),
+                env: state::Env::default(),
                 parent: None,
                 template: false,
+                env_presets: Vec::new(),
             });
         let (command, env, env_presets) = overrides;
         apply_overrides(&mut preset, command, env);
@@ -1319,7 +1600,7 @@ impl Workspace {
         cx.notify();
 
         let repo = project_path.clone();
-        let planner_settings = self.planner_settings(&project_path);
+        let planner_settings = self.planner_settings(&project_path, cx);
         // Weak: escape may close the dialog while the planner runs, and a
         // dead handle is how the completion learns the error has nowhere to
         // go but the status line.
@@ -1387,10 +1668,15 @@ impl Workspace {
                 };
                 match outcome {
                     Ok(workspace) => {
-                        window.close_dialog(cx);
-                        this.finish_spawn(
+                        if done.is_none() {
+                            window.close_dialog(cx);
+                        }
+                        let spawned = this.finish_spawn(
                             repo, group, task, workspace, preset, env_presets, window, cx,
                         );
+                        if let (Some(done), Some((agent, name))) = (done, spawned) {
+                            done(SpawnOutcome::Spawned { agent, name }, cx);
+                        }
                     }
                     Err(message) => {
                         // Keep the dialog open so the task text isn't lost;
@@ -1427,9 +1713,8 @@ impl Workspace {
             .map(|preset| preset.resolved(presets))
     }
 
-    fn planner_settings(&self, repo: &Path) -> planner::PlannerSettings {
+    fn planner_settings(&self, repo: &Path, cx: &App) -> planner::PlannerSettings {
         let model = self.state.settings.planner_model.clone();
-        let preset = self.planner_preset();
         // The project's own name, not the directory's, so a renamed project
         // is called the same thing while planning as it is once the agent is
         // running — a preset that names a directory after it would otherwise
@@ -1441,18 +1726,44 @@ impl Workspace {
             .find(|project| project.path == repo)
             .map(|project| project.name.clone())
             .unwrap_or_else(|| state::project_name_from_path(repo));
+        let task_vars = planner_task_env(&name, repo);
+        // The planner is a one-shot run of the same agent, so it runs with
+        // the preset's environment the way an agent would: the user's
+        // environments the preset extends — an extension's are for agents —
+        // those ticked for the planner, and the preset's own over them.
+        let (preset_argv, env) = match self.planner_preset() {
+            Some(preset) => {
+                let own = &self.state.settings.env_presets;
+                let ticked: Vec<String> = preset
+                    .env_presets
+                    .iter()
+                    .filter(|name| own.iter().any(|env| &env.name == *name))
+                    .chain(&self.state.settings.planner_env_presets)
+                    .cloned()
+                    .collect();
+                // What an extension itself has bash read sets up an agent's
+                // session, so the planner goes without it even where its
+                // environment is ticked.
+                let agents_only: Vec<String> = self
+                    .extension_environments(cx)
+                    .iter()
+                    .flat_map(|provided| provided.fixed.bash_names())
+                    .collect();
+                let env = self
+                    .environment_with(&ticked, &preset.env, cx)
+                    .without(&agents_only);
+                let mut vars = task_vars.clone();
+                vars.extend(expand_env(&env, &task_vars));
+                // All of them, the task variables too: bash fills in what the
+                // command names from the planner's environment.
+                (planner_argv(&preset, &model, &env.bash_names(), &vars), vars)
+            }
+            None => (Vec::new(), Vec::new()),
+        };
         planner::PlannerSettings {
             command: self.state.settings.planner_command.clone(),
-            preset_argv: preset
-                .as_ref()
-                .map(|preset| planner_argv(preset, &model, &name, repo))
-                .unwrap_or_default(),
-            // The planner is a one-shot run of the same agent, so it gets the
-            // preset's environment too, expanded against the same variables.
-            env: preset
-                .as_ref()
-                .map(|preset| parse_env(&preset.env, &planner_task_env(&name, repo)))
-                .unwrap_or_default(),
+            preset_argv,
+            env,
             model,
         }
     }
@@ -1479,7 +1790,7 @@ impl Workspace {
         env_presets: Vec<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<(AgentId, String)> {
         let id = uuid::Uuid::new_v4().to_string();
         let command = preset.command.clone();
         let record = AgentRecord {
@@ -1491,7 +1802,7 @@ impl Workspace {
             command: Some(preset.command.clone()),
             // Never written: derived from `command` by `resume_command()`.
             resume_command: None,
-            env: Some(preset.env.clone()),
+            env: preset.env.clone(),
             env_presets,
             terminals: Vec::new(),
             group: None,
@@ -1503,7 +1814,7 @@ impl Workspace {
             .find(|p| p.path == project_path)
         else {
             self.set_status("Project disappeared while planning".into(), true, cx);
-            return;
+            return None;
         };
         log::info(format!(
             "agent {}: created on {} in {}",
@@ -1523,13 +1834,13 @@ impl Workspace {
         }
         self.persist(cx);
 
-        let task_env = self.agent_task_env(&id);
-        self.start_agent_terminal(&id, command, vec![task], workspace.workdir, task_env, cx);
+        self.start_agent_terminal(&id, command, vec![task], workspace.workdir, cx);
         // A brand-new agent has nothing saved to restore.
         self.restored.insert(id.clone());
         self.active_tabs.insert(id.clone(), id.clone());
         self.status = None;
-        self.select_agent(id, window, cx);
+        self.select_agent(id.clone(), window, cx);
+        Some((id, workspace.agent_name))
     }
 
     /// The `+` in the tab bar, and its ctrl-shift-t binding: append a
@@ -1649,7 +1960,8 @@ impl Workspace {
                 cx.notify();
             });
             // Select the old query so the next keystroke replaces it.
-            window.focus(&dialog.read(cx).first_focus(cx));
+            let focus = dialog.read(cx).first_focus(cx);
+            window.focus(&focus, cx);
             window.dispatch_action(Box::new(SelectAll), cx);
             cx.notify();
             return;
@@ -1668,7 +1980,7 @@ impl Workspace {
             window,
             cx,
         );
-        window.focus(&focus);
+        window.focus(&focus, cx);
     }
 
     /// Run one search step against the terminal the user is looking at, and
@@ -1740,7 +2052,7 @@ impl Workspace {
             return;
         };
         let tab_id = uuid::Uuid::new_v4().to_string();
-        let task_env = self.agent_task_env(&agent_id);
+        let task_env = self.agent_task_env(&agent_id, cx);
         self.start_shell_tab(&tab_id, &record.workdir, task_env, cx);
         if let Some(record) = self.state.agent_mut(&agent_id) {
             record.terminals.push(TerminalTabRecord {
@@ -1787,52 +2099,50 @@ impl Workspace {
     }
 
     /// Spawn an agent session terminal. Agent commands — and only agent
-    /// commands — are configured as a command *line*, so they are word-split
-    /// here and can be replaced wholesale by the test/debug override.
+    /// commands — are configured as a command *line*, so they are run by
+    /// bash here and can be replaced wholesale by the test/debug override.
     fn start_agent_terminal(
         &mut self,
         id: &str,
         command: String,
         extra_args: Vec<String>,
         workdir: PathBuf,
-        task_env: Vec<(String, String)>,
         cx: &mut Context<Self>,
     ) {
         // Test/debug override: replaces the preset command entirely. Scoped
         // to agent terminals so it can't hijack shell tabs.
         let command = std::env::var("HARMONIUM_AGENT_BIN").unwrap_or(command);
-        let mut parts = planner::split_command(&command);
-        // Leading `KEY=value` words are environment for the child, as in a
-        // shell — e.g. `CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1 claude`, which
-        // keeps the agent's output in the scrollback where it can be scrolled
-        // and selected. They are appended last, so an explicit assignment
-        // overrides a task or preset variable of the same name — and unlike the
-        // preset's env field, it reaches only this process, not the shell tabs.
-        let mut env = task_env.clone();
-        while let Some((name, value)) = parts.first().and_then(|word| split_assignment(word)) {
-            env.push((name, expand_vars(&value, &task_env)));
-            parts.remove(0);
+        let mut auto_answers = Vec::new();
+        if let Some(agent) = self.agent_infos(cx).into_iter().find(|agent| agent.id == id) {
+            for extension in &self.extensions {
+                auto_answers.extend(extension.launch(&agent, cx).auto_answers);
+            }
         }
-        // Expanded per spawn, word by word — the stored command keeps the
-        // unexpanded `$VAR`, and a value containing spaces stays one argument.
-        for part in &mut parts {
-            *part = expand_vars(part, &task_env);
-        }
-        if parts.is_empty() {
-            self.set_status(format!("Empty agent command: `{command}`"), true, cx);
+        let (task_env, bash_vars) = self.agent_launch_env(id, cx);
+        // An empty command would run the task as one.
+        if command.trim().is_empty() {
+            self.set_status("Empty agent command".into(), true, cx);
             return;
         }
-        let program = parts.remove(0);
-        parts.extend(extra_args);
+        let (program, mut args) = bash_command(&command, &bash_vars, &task_env);
+        args.extend(extra_args);
         let spawn = replaying_scrollback(
             id,
             Spawn {
                 program,
-                args: parts,
-                env,
+                args,
+                env: task_env,
             },
         );
         self.start_terminal(id, spawn, workdir, false, cx);
+        if self.terminals.contains_key(id) {
+            if auto_answers.is_empty() {
+                self.auto_answers.remove(id);
+            } else {
+                self.auto_answers
+                    .insert(id.to_string(), (std::time::Instant::now(), auto_answers));
+            }
+        }
     }
 
     /// Spawn `program args...` — already resolved, never re-split — and wire
@@ -1871,6 +2181,9 @@ impl Workspace {
                         // Plain output already redraws the terminal view
                         // itself; only title/exit change what the workspace
                         // chrome renders.
+                        if matches!(event, TerminalEvent::Output) {
+                            this.answer_prompts(&terminal_id, cx);
+                        }
                         if matches!(event, TerminalEvent::Exited) {
                             log::info(format!("terminal {terminal_id}: process exited"));
                         }
@@ -1975,8 +2288,7 @@ impl Workspace {
             (record.resume_command(), "resuming with")
         };
         log::info(format!("agent {}: {how} `{resume}`", record.name));
-        let task_env = self.agent_task_env(&id);
-        self.start_agent_terminal(&id, resume, Vec::new(), workdir.clone(), task_env.clone(), cx);
+        self.start_agent_terminal(&id, resume, Vec::new(), workdir.clone(), cx);
         if !self.terminals.contains_key(&id) {
             // The respawn failed; without the snapshot dropped, the "No live
             // session / Resume" UI would be unreachable for a retry.
@@ -2111,8 +2423,12 @@ impl Workspace {
         for project in &mut self.state.projects {
             project.agents.retain(|a| a.id != id);
         }
+        self.auto_answers.remove(&id);
         self.inline_edit = None;
         self.persist(cx);
+        for extension in &self.extensions {
+            extension.agent_removed(&id, cx);
+        }
         cx.notify();
     }
 
@@ -2154,7 +2470,7 @@ impl Workspace {
         self.restore_agent(&id, cx);
         if let Some(view) = self.active_terminal(&id) {
             let handle = view.focus_handle(cx);
-            window.focus(&handle);
+            window.focus(&handle, cx);
         }
         cx.notify();
     }
@@ -2168,9 +2484,14 @@ impl Workspace {
     ) {
         self.active_tabs.insert(agent_id.clone(), tab_id);
         self.inline_edit = None;
-        if let Some(view) = self.active_terminal(&agent_id) {
-            let handle = view.focus_handle(cx);
-            window.focus(&handle);
+        match self.active_terminal(&agent_id) {
+            Some(view) => {
+                let handle = view.focus_handle(cx);
+                window.focus(&handle, cx);
+            }
+            // A contributed tab: typing must not go on into the terminal
+            // that is no longer on screen.
+            None => window.focus(&self.focus_handle, cx),
         }
         cx.notify();
     }
@@ -2191,13 +2512,13 @@ impl Workspace {
         let (name, command, env, attached) = (
             record.name.clone(),
             record.command.clone().unwrap_or_default(),
-            record.env.clone().unwrap_or_default(),
+            record.env.clone(),
             record.env_presets.clone(),
         );
         // Cloned because the dialog outlives this borrow of state, and a
         // preset edited later must not change what this dialog offers.
         let presets = self.state.settings.presets.clone();
-        let env_presets = self.state.settings.env_presets.clone();
+        let env_presets = self.offered_environments(cx);
         let dialog = cx.new(|cx| AgentDialog::new(&presets, &env_presets, window, cx));
         dialog.update(cx, |dialog, cx| {
             dialog.set_values(&name, &command, &env, &attached, window, cx)
@@ -2217,7 +2538,7 @@ impl Workspace {
                         record.command = (!values.command.is_empty()).then_some(values.command);
                         // Emptied the same way the command is: no variables
                         // is the absence of an environment, not a blank one.
-                        record.env = (!values.env.is_empty()).then_some(values.env);
+                        record.env = values.env;
                         record.env_presets = values.env_presets;
                     }
                     this.close_dialog(window, cx);
@@ -2234,7 +2555,7 @@ impl Workspace {
             window,
             cx,
         );
-        window.focus(&focus);
+        window.focus(&focus, cx);
         Some(dialog)
     }
 
@@ -2316,7 +2637,7 @@ impl Workspace {
                 this.commit_inline_edit(&committed, &text, cx);
             }
         });
-        window.focus(&input.focus_handle(cx));
+        window.focus(&input.focus_handle(cx), cx);
         self.inline_edit = Some(InlineEdit {
             target,
             input,
@@ -2437,7 +2758,7 @@ impl Workspace {
     fn clear_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.filter
             .update(cx, |state, cx| state.set_value(String::new(), window, cx));
-        window.focus(&self.filter.focus_handle(cx));
+        window.focus(&self.filter.focus_handle(cx), cx);
         cx.notify();
     }
 
@@ -2870,7 +3191,10 @@ impl Workspace {
                             // Name only: the branch used to be shown on a
                             // second line, which doubled the row height for
                             // information the agent name already implies.
-                            .child(Self::row_label(agent.name.clone(), theme::fg()))
+                            .child(Self::agent_label(
+                                agent.name.clone(),
+                                self.extension_row(&agent.id, cx),
+                            ))
                             .when(is_hovered, |row| {
                                 row.child(Self::row_action(
                                     ("edit-agent", project_index * 1000 + agent_index),
@@ -3572,6 +3896,23 @@ impl Workspace {
             ));
         }
 
+        for contribution in self.extension_tabs(&agent.id, cx) {
+            let tab_id = format!("{EXTENSION_TAB_PREFIX}{}", contribution.id);
+            let owner_id = agent.id.clone();
+            let select_id = tab_id.clone();
+            row = row.child(tab(
+                &tab_id,
+                contribution.title.to_string(),
+                active_id == tab_id,
+                false,
+                agent.id.clone(),
+                Box::new(move |this, _: &ClickEvent, window, cx| {
+                    this.select_tab(owner_id.clone(), select_id.clone(), window, cx);
+                }),
+                cx,
+            ));
+        }
+
         // Add new terminal tab.
         let add_agent_id = agent.id.clone();
         row = row.child(
@@ -3671,7 +4012,21 @@ impl Workspace {
                     .get(&id)
                     .cloned()
                     .unwrap_or_else(|| id.clone());
-                if let Some(outgoing) = self.outgoing_terminals.get(&active_tab_id) {
+                let contributed = active_tab_id
+                    .strip_prefix(EXTENSION_TAB_PREFIX)
+                    .map(|tab| {
+                        self.extension_tabs(&id, cx)
+                            .into_iter()
+                            .find(|contribution| contribution.id.as_ref() == tab)
+                            .map(|contribution| contribution.view)
+                    });
+                if let Some(contributed) = contributed {
+                    // A tab that has since gone away shows the session.
+                    let view = contributed.or_else(|| {
+                        self.terminals.get(&id).map(|view| view.clone().into())
+                    });
+                    pane = pane.child(div().flex_1().min_h_0().overflow_hidden().children(view));
+                } else if let Some(outgoing) = self.outgoing_terminals.get(&active_tab_id) {
                     // A resume is in progress: show the superseded terminal's
                     // last screen. The live terminal is still laid out (so it
                     // gets a size) but invisible until its first output
@@ -3780,6 +4135,143 @@ impl Workspace {
     }
 }
 
+/// How `command` — a command line as the user wrote it — is run: by bash,
+/// with `vars` in its environment and whatever is passed after it as `"$@"`.
+/// The program and the arguments up to there.
+///
+/// What bash reads is the command as written, but for what keeps it saying
+/// what it said before bash read it, all outside quotes — inside them a
+/// reference is bash's:
+/// - a variable in `bash_vars` is written in as its value stands, each
+///   value with those before it written in the same way;
+/// - any other variable that is set is quoted, so it is one argument
+///   wherever it is named, as if given to the program directly;
+/// - a line break is a space, so a command written over several lines is
+///   still one command.
+///
+/// `-u` makes a variable nobody set an error naming it, where it would
+/// otherwise quietly be nothing — `${NAME:-}` says nothing is fine. `-f`
+/// keeps a value from being taken for a pattern of file names.
+pub fn bash_command(
+    command: &str,
+    bash_vars: &[String],
+    vars: &[(String, String)],
+) -> (String, Vec<String>) {
+    // The last assignment wins, as it does for the process.
+    let lookup = |name: &str| {
+        vars.iter()
+            .rev()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    };
+    let written: Vec<(&str, &str)> = bash_vars
+        .iter()
+        .filter_map(|name| Some((name.as_str(), lookup(name)?)))
+        .collect();
+    let is_set = |name: &str| lookup(name).is_some() || std::env::var_os(name).is_some();
+    let script = format!("{} \"$@\"", for_bash(command, &written, &is_set));
+    (
+        "bash".to_string(),
+        vec!["-euf".into(), "-c".into(), script, "bash".into()],
+    )
+}
+
+/// `text` as [`bash_command`] hands it to bash, with `written` the variables
+/// bash reads, in order, and their values.
+fn for_bash(text: &str, written: &[(&str, &str)], is_set: &dyn Fn(&str) -> bool) -> String {
+    let name_length = |text: &str| {
+        text.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(text.len())
+    };
+    // A value sees only the variables before it.
+    let write_in = |name: &str| {
+        let at = written.iter().position(|(written, _)| *written == name)?;
+        Some(for_bash(written[at].1, &written[..at], is_set))
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut quote: Option<&str> = None;
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let escaped = |rest: &str| 1 + rest[1..].chars().next().map_or(0, char::len_utf8);
+        let taken = match (quote, c) {
+            (Some("'"), '\'') | (Some("$'"), '\'') | (Some("\""), '"') => {
+                quote = None;
+                1
+            }
+            (Some("'"), _) => c.len_utf8(),
+            (Some("$'"), '\\') | (Some("\""), '\\') | (None, '\\') => escaped(rest),
+            (None, '\'') => {
+                quote = Some("'");
+                1
+            }
+            (None, '"') => {
+                quote = Some("\"");
+                1
+            }
+            (None, '\n') => {
+                out.push(' ');
+                rest = &rest[1..];
+                continue;
+            }
+            (None, '$') => {
+                let after = &rest[1..];
+                if after.starts_with('\'') {
+                    quote = Some("$'");
+                    2
+                } else if after.starts_with('$') {
+                    2
+                } else if let Some(inner) = after.strip_prefix('(') {
+                    // A command of its own: bash's rules inside.
+                    planner::substitution_end(inner).map_or(1, |end| end + 3)
+                } else {
+                    let (length, name, default) = match after.strip_prefix('{') {
+                        Some(inner) => match state::braces_end(inner) {
+                            Some(end) => {
+                                let reference = &inner[..end];
+                                match state::with_default(reference) {
+                                    Some((name, empty, default)) => {
+                                        (end + 3, name, Some((empty, default)))
+                                    }
+                                    None => (end + 3, reference, None),
+                                }
+                            }
+                            None => (1, "", None),
+                        },
+                        None => {
+                            let length = name_length(after);
+                            (length + 1, &after[..length], None)
+                        }
+                    };
+                    if is_var_name(name) {
+                        if let Some(value) = write_in(name) {
+                            match default {
+                                Some((true, default)) if value.is_empty() => {
+                                    out.push_str(&for_bash(default, written, is_set))
+                                }
+                                _ => out.push_str(&value),
+                            }
+                            rest = &rest[length..];
+                            continue;
+                        }
+                        if is_set(name) {
+                            out.push('"');
+                            out.push_str(&rest[..length]);
+                            out.push('"');
+                            rest = &rest[length..];
+                            continue;
+                        }
+                    }
+                    length
+                }
+            }
+            _ => c.len_utf8(),
+        };
+        out.push_str(&rest[..taken]);
+        rest = &rest[taken..];
+    }
+    out
+}
+
 /// Whether a saved scrollback file is worth replaying into a new shell.
 ///
 /// The file is written whole or not at all, but that only binds the writer:
@@ -3886,34 +4378,27 @@ fn replaying_scrollback(id: &str, spawn: Spawn) -> Spawn {
     }
 }
 
-/// Parse a preset's environment field — shell-style `KEY=value` words, quoted
-/// like a command line so a value may contain spaces. Values are expanded
-/// against `vars` and against everything assigned earlier in the same field,
-/// so one entry can build on another.
-///
-/// Words that aren't assignments are dropped with a log line: the field has no
-/// other meaning, and silently exec'ing something because of a stray word would
-/// be worse than ignoring it.
-fn parse_env(text: &str, vars: &[(String, String)]) -> Vec<(String, String)> {
-    let mut parsed: Vec<(String, String)> = Vec::new();
-    for word in planner::split_command(text) {
-        match split_assignment(&word) {
-            Some((name, value)) => {
-                let mut scope = vars.to_vec();
-                scope.extend(parsed.iter().cloned());
-                parsed.push((name, expand_value(&value, &scope)));
-            }
-            None => log::error(format!(
-                "preset environment: ignoring `{word}`, expected KEY=value"
-            )),
-        }
+/// `env`'s values expanded against `vars` and against every variable before
+/// them in `env`, so one entry can build on another.
+fn expand_env(env: &state::Env, vars: &[(String, String)]) -> Vec<(String, String)> {
+    let mut scope = vars.to_vec();
+    let start = scope.len();
+    for var in env.vars() {
+        // One bash reads is passed on as written: bash fills it in where the
+        // command names it.
+        let value = if var.bash {
+            var.value.clone()
+        } else {
+            expand_value(&var.value, &scope)
+        };
+        scope.push((var.name.clone(), value));
     }
-    parsed
+    scope.split_off(start)
 }
 
 /// Environment harmonium provides for one agent's processes: the agent
 /// session, its resumes, and its shell tabs. Preset commands can reference
-/// these with `$VAR` (see `expand_vars`), which is how an isolation preset
+/// these with `$VAR` (see [`bash_command`]), which is how an isolation preset
 /// learns what to mount: a worktree's `.git` is a *file* pointing into the
 /// main repository's `.git/worktrees/`, so a container that sees only the
 /// workdir has no working git.
@@ -4000,35 +4485,22 @@ fn filter_project(project: &ProjectRecord, needle: &str) -> Filtered {
 /// The task variables that exist before there is a task: the project is
 /// known, a worktree is not. `WORKDIR` is the repository itself, which is
 /// where the planner runs, so a preset that mounts either still resolves.
-fn planner_task_env(project_name: &str, repo: &Path) -> Vec<(String, String)> {
+pub fn planner_task_env(project_name: &str, repo: &Path) -> Vec<(String, String)> {
     task_env(None, project_name, repo, repo, None)
 }
 
-/// A planner preset's command, split and `$VAR`-expanded the same way an agent
-/// spawn would do it. Without this a mounted preset reaches the wrapper with a
-/// literal `$HARMONIUM_TASK_GIT_ROOT`, which it rejects as an invalid path.
+/// A planner preset's command, run the way an agent's is: see
+/// [`bash_command`]. The prompt goes after it.
 pub fn planner_argv(
     preset: &PresetRecord,
     model: &str,
-    project_name: &str,
-    repo: &Path,
+    bash_vars: &[String],
+    vars: &[(String, String)],
 ) -> Vec<String> {
-    let vars = planner_task_env(project_name, repo);
-    planner::split_command(&preset.planner_command(model))
-        .iter()
-        .map(|word| expand_vars(word, &vars))
-        .collect()
+    let (program, args) = bash_command(&preset.planner_command(model), bash_vars, vars);
+    std::iter::once(program).chain(args).collect()
 }
 
-/// Expand `$NAME` and `${NAME}` in one command word against `vars`, falling
-/// back to the process environment. Commands are exec'd without a shell, so
-/// without this a preset's `-v $HARMONIUM_TASK_GIT_ROOT:/repo` would reach
-/// the program literally.
-///
-/// Unknown names are left as written rather than expanded to nothing: an
-/// empty expansion would turn a typo into a plausible-looking `-v :/repo`,
-/// whereas the literal text points straight at the mistake. `$$` is a
-/// literal `$`.
 /// Fold the spawn dialog's command and environment into the preset the task
 /// is starting from.
 ///
@@ -4037,7 +4509,7 @@ pub fn planner_argv(
 /// emptied command falls back to the preset's, because clearing a field is
 /// not a way to ask for an agent that runs nothing — an emptied environment
 /// *is* meaningful, though, so that one is taken as given.
-fn apply_overrides(preset: &mut PresetRecord, command: String, env: String) {
+fn apply_overrides(preset: &mut PresetRecord, command: String, env: state::Env) {
     if !command.is_empty() {
         preset.command = command;
     }
@@ -4190,6 +4662,17 @@ fn run_substitution(command: &str, vars: &[(String, String)]) -> Option<String> 
     Some(stdout.trim_end_matches('\n').to_string())
 }
 
+/// Expand `$NAME` and `${NAME}` in one command word against `vars`, falling
+/// back to the process environment. Commands are exec'd without a shell, so
+/// without this a preset's `-v $HARMONIUM_TASK_GIT_ROOT:/repo` would reach
+/// the program literally.
+///
+/// Unknown names are left as written rather than expanded to nothing: an
+/// empty expansion would turn a typo into a plausible-looking `-v :/repo`,
+/// whereas the literal text points straight at the mistake. `$$` is a
+/// literal `$`. Asking for nothing is said the way bash says it:
+/// `${NAME:-default}` is the default where `NAME` is unset or empty, and
+/// `${NAME-default}` where it is unset.
 fn expand_vars(word: &str, vars: &[(String, String)]) -> String {
     let lookup = |name: &str| -> Option<String> {
         if !is_var_name(name) {
@@ -4221,6 +4704,21 @@ fn expand_vars(word: &str, vars: &[(String, String)]) -> String {
             }
             Some('{') => {
                 chars.next();
+                let rest: String = chars.clone().collect();
+                if let Some(end) = state::braces_end(&rest) {
+                    if let Some((name, unset_if_empty, default)) =
+                        state::with_default(&rest[..end])
+                    {
+                        match lookup(name).filter(|value| !(unset_if_empty && value.is_empty())) {
+                            Some(value) => out.push_str(&value),
+                            None => out.push_str(&expand_vars(default, vars)),
+                        }
+                        for _ in rest[..=end].chars() {
+                            chars.next();
+                        }
+                        continue;
+                    }
+                }
                 let mut name = String::new();
                 let mut closed = false;
                 for c in chars.by_ref() {
@@ -4281,6 +4779,10 @@ impl Focusable for Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.renders += 1;
+        }
         // A release outside the list never reaches a drop handler, but the
         // preview showed where the item would land, so commit it rather than
         // snapping back.
@@ -4360,18 +4862,12 @@ impl Render for Workspace {
     }
 }
 
-/// The window's root view: the workspace, with gpui-component's dialog layer
-/// over it.
+/// The window's root view: the workspace, as a cached view.
 ///
-/// `Root` owns the open dialog but renders only the view it is handed, so
-/// placing the layer is the app's job — and it deliberately does not happen
-/// in [`Workspace::render`]. This view separates "I am the workspace" from
-/// "I place the window's overlays", and it keeps a whole class of panic
-/// unreachable: the dialogs render themselves today, but should one ever
-/// read workspace state while it renders, drawing the layer from inside the
-/// workspace's own render would re-enter the workspace ("cannot update ...
-/// while it is already being updated"). Here the entity being updated is
-/// this one, and the workspace stays free.
+/// gpui-component's `Root` draws its layers — dialogs among them — after the
+/// view it is handed. Handed the workspace directly, every frame a dialog
+/// needed would rebuild the workspace too; behind this view, it is reused
+/// until it notifies.
 pub struct WindowRoot {
     workspace: Entity<Workspace>,
 }
@@ -4383,26 +4879,15 @@ impl WindowRoot {
 }
 
 impl Render for WindowRoot {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Our rem, not gpui-component's: `Root::render` has just set the
-        // window's rem from its own theme, and everything below — the
-        // workspace *and* the dialog layer's widgets — must scale with the
-        // app's font-size setting instead. The workspace sets the same value
-        // again for itself, but the layer renders here, not under the
-        // workspace, so without this its widgets would pick up the
-        // component library's rem.
-        window.set_rem_size(theme::rem_size(cx));
-        div()
-            .relative()
-            .size_full()
-            .child(self.workspace.clone())
-            .children(gpui_component::Root::render_dialog_layer(window, cx).map(|layer| {
-                // Tagged so a test can assert the layer is actually placed
-                // here. `debug_selector` compiles away outside tests, and the
-                // wrapper takes no space of its own — the layer inside it
-                // positions itself against the root above.
-                div().debug_selector(|| "dialog-layer".into()).child(layer)
-            }))
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        // Cached: dialogs are drawn over it, on every frame one scrolls or a
+        // cursor blinks in it, and rebuilding the whole sidebar and terminal
+        // under them each time is what made dialogs crawl. The workspace
+        // still redraws whenever it notifies.
+        div().relative().size_full().child(
+            gpui::AnyView::from(self.workspace.clone())
+                .cached(gpui::StyleRefinement::default().size_full()),
+        )
     }
 }
 
@@ -4452,6 +4937,138 @@ mod tests {
         assert!(!torn.exists(), "rubble is cleared, not replayed next time too");
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What the program `argv` — as [`bash_command`] builds it — starts
+    /// gets, run with `vars` and `extra` after it: one line per argument,
+    /// its own name first. The programs these tests name are not there, so
+    /// a stand-in prints what it was given; what bash said instead, when it
+    /// stopped.
+    fn received(
+        argv: &[String],
+        vars: &[(String, String)],
+        extra: &[&str],
+    ) -> Result<Vec<String>, String> {
+        let mut argv = argv.to_vec();
+        argv[3] = format!("command_not_found_handle() {{ printf '%s\n' \"$@\"; }}; {}", argv[3]);
+        // By path: the PATH below would hide it too.
+        assert_eq!(argv[0], "bash");
+        let output = std::process::Command::new("/bin/bash")
+            .args(&argv[1..])
+            .args(extra)
+            .envs(vars.iter().cloned())
+            // Nothing found, so nothing real runs, `claude` least of all.
+            .env("PATH", "/nonexistent")
+            .output()
+            .expect("bash runs");
+        if output.status.success() {
+            Ok(String::from_utf8_lossy(&output.stdout).lines().map(str::to_string).collect())
+        } else {
+            Err(String::from_utf8_lossy(&output.stderr).into_owned())
+        }
+    }
+
+    fn launched(
+        command: &str,
+        bash_vars: &[&str],
+        vars: &[(&str, &str)],
+    ) -> Result<Vec<String>, String> {
+        let bash_vars: Vec<String> = bash_vars.iter().map(|name| name.to_string()).collect();
+        let vars: Vec<(String, String)> =
+            vars.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect();
+        let (program, args) = bash_command(command, &bash_vars, &vars);
+        let argv: Vec<String> = std::iter::once(program).chain(args).collect();
+        received(&argv, &vars, &["the task"])
+    }
+
+    #[test]
+    fn a_variable_bash_reads_is_written_into_the_command() {
+        let vars = [
+            ("FLAGS", "--a 'b c'"),
+            // The last one wins, as it does for the process.
+            ("FLAGS", "--x --y=$PATHY 'one arg'"),
+            ("PATHY", "/some dir"),
+        ];
+        assert_eq!(
+            launched("claude $FLAGS -v $PATHY:/p", &["FLAGS"], &vars).unwrap(),
+            ["claude", "--x", "--y=/some dir", "one arg", "-v", "/some dir:/p", "the task"],
+            "PATHY, which bash doesn't read, is one argument wherever it is named"
+        );
+    }
+
+    /// Quotes mean what bash makes of them: in the command, in a value bash
+    /// reads, and around a reference — and in any other value they are
+    /// just characters.
+    #[test]
+    fn quotes_are_bashs_wherever_they_are_written() {
+        let vars = [
+            ("A", "it's \"x\""),
+            ("F", "--a 'b c' \"d e\" $A"),
+            ("G", "$F --g"),
+            ("EMPTY", ""),
+        ];
+        let run = |command: &str| launched(command, &["F", "G", "EMPTY"], &vars).unwrap();
+        let a = "it's \"x\"";
+        assert_eq!(
+            run(r#"claude "--x=$A" '--y=$A' --z="$A" $A"#),
+            ["claude", &format!("--x={a}"), "--y=$A", &format!("--z={a}"), a, "the task"]
+        );
+        assert_eq!(
+            run(r#"claude "it's" 'say "hi"' don\'t $'it\'s $A'"#),
+            ["claude", "it's", "say \"hi\"", "don't", "it's $A", "the task"]
+        );
+        // Written in where it stands outside quotes, each value with the
+        // ones before it written in too.
+        assert_eq!(
+            run("claude $G"),
+            ["claude", "--a", "b c", "d e", a, "--g", "the task"]
+        );
+        // Inside quotes the reference is bash's, and bash has the value as
+        // written: one argument in double quotes, none in single.
+        assert_eq!(
+            run(r#"claude "$F" '$F'"#),
+            ["claude", "--a 'b c' \"d e\" $A", "$F", "the task"]
+        );
+        // And empty, a default stands in.
+        assert_eq!(run("claude ${EMPTY:-'x y'}"), ["claude", "x y", "the task"]);
+    }
+
+    #[test]
+    fn a_command_is_read_by_bash() {
+        let vars = [("PATHY", "/some dir"), ("EMPTY", "")];
+        // Quoting is bash's: single quotes keep `$` as it is.
+        assert_eq!(
+            launched("claude '$PATHY' \"$PATHY\" a\\ b", &[], &vars).unwrap(),
+            ["claude", "$PATHY", "/some dir", "a b", "the task"]
+        );
+        // A line break is a space, as it was before bash read commands.
+        assert_eq!(
+            launched("claude\n  --x \\\n  --y", &[], &vars).unwrap(),
+            ["claude", "--x", "--y", "the task"]
+        );
+        // A variable that is set but empty is still an argument.
+        assert_eq!(launched("claude $EMPTY", &[], &vars).unwrap(), ["claude", "", "the task"]);
+        // Leading assignments reach only this process.
+        assert_eq!(
+            launched("A=1 printf '%s\\n' \"$PATHY\"", &[], &vars).unwrap(),
+            ["/some dir", "the task"]
+        );
+        // One nobody set is an error naming it; where nothing is fine, the
+        // command says so.
+        let error = launched("claude $HARMONIUM_NOT_SET", &[], &vars).unwrap_err();
+        assert!(error.contains("HARMONIUM_NOT_SET"), "{error}");
+        assert_eq!(
+            launched("claude ${HARMONIUM_NOT_SET:-} ${HARMONIUM_NOT_SET:---x}", &[], &vars)
+                .unwrap(),
+            ["claude", "--x", "the task"]
+        );
+        // A substitution is a command of its own, by bash's rules.
+        assert_eq!(
+            launched("claude $(printf '%s' \"$PATHY\")", &[], &vars).unwrap(),
+            ["claude", "/some", "dir", "the task"]
+        );
+        // And a value is never taken for a pattern of file names.
+        assert_eq!(launched("claude *", &[], &vars).unwrap(), ["claude", "*", "the task"]);
     }
 
     #[test]
@@ -4536,11 +5153,34 @@ mod tests {
     }
 
     #[test]
+    fn a_default_is_taken_where_bash_takes_it() {
+        let mut vars = vars();
+        vars.push(("EMPTY".into(), String::new()));
+        assert_eq!(expand_vars("${NOPE_UNSET:-}", &vars), "");
+        assert_eq!(expand_vars("${NOPE_UNSET:-x}/y", &vars), "x/y");
+        assert_eq!(
+            expand_vars("${NOPE_UNSET:-${HARMONIUM_TASK_GIT_ROOT}}/y", &vars),
+            "/repos/harmonium/y"
+        );
+        assert_eq!(expand_vars("${HARMONIUM_TASK_GIT_ROOT:-x}", &vars), "/repos/harmonium");
+        assert_eq!(expand_vars("${EMPTY:-x}", &vars), "x");
+        assert_eq!(expand_vars("${EMPTY-x}", &vars), "");
+        assert_eq!(expand_vars("${NOPE_UNSET-x}", &vars), "x");
+        // A variable bash reads is written in before bash reads the command,
+        // so its default can be several arguments too.
+        assert_eq!(
+            state::splice_var("isol ${F:--v /a:/a} -- c", "F", ""),
+            "isol -v /a:/a -- c"
+        );
+        assert_eq!(state::splice_var("isol ${F:-} -- c", "F", "-v /b:/b"), "isol -v /b:/b -- c");
+        assert_eq!(state::splice_var("${G:-x} ${F}", "F", "1"), "${G:-x} 1", "another name");
+    }
+
+    #[test]
     fn preset_env_is_parsed_and_expanded() {
         let vars = vars();
         assert_eq!(
-            parse_env(
-                "FOO=bar CLAUDE_CONFIG_DIR=$HARMONIUM_TASK_WORKDIR/.claude",
+            expand_env(&state::Env::parse("FOO=bar CLAUDE_CONFIG_DIR=$HARMONIUM_TASK_WORKDIR/.claude"),
                 &vars
             ),
             vec![
@@ -4553,15 +5193,15 @@ mod tests {
         );
         // Quoted values keep their spaces, and later entries see earlier ones.
         assert_eq!(
-            parse_env("GREETING=\"hello there\" LOUD=$GREETING!", &vars),
+            expand_env(&state::Env::parse("GREETING=\"hello there\" LOUD=$GREETING!"), &vars),
             vec![
                 ("GREETING".to_string(), "hello there".to_string()),
                 ("LOUD".to_string(), "hello there!".to_string()),
             ]
         );
         // Non-assignments are dropped rather than silently becoming something.
-        assert_eq!(parse_env("claude --continue", &vars), Vec::new());
-        assert_eq!(parse_env("", &vars), Vec::new());
+        assert_eq!(expand_env(&state::Env::parse("claude --continue"), &vars), Vec::new());
+        assert_eq!(expand_env(&state::Env::parse(""), &vars), Vec::new());
     }
 
     /// The other half of preset inheritance: `PresetRecord::resolved` puts the
@@ -4571,7 +5211,7 @@ mod tests {
     #[test]
     fn an_inherited_environment_lets_the_child_win() {
         let inherited = "HOST=localhost MODE=sandbox HOST=builder MODE=$MODE-remote";
-        let env = parse_env(inherited, &[]);
+        let env = expand_env(&state::Env::parse(inherited), &[]);
         let value = |name: &str| {
             env.iter()
                 .rev()
@@ -4604,14 +5244,14 @@ mod tests {
             ];
             let mut project = ProjectRecord::new(PathBuf::from("/repo"));
             let mut record = agent("a1", None);
-            record.env = Some("MODE=mine".to_string());
+            record.env = "MODE=$MODE-mine".into();
             // Attached back to front, to show the order comes from settings.
             record.env_presets = vec!["debug".into(), "gpu".into()];
             project.agents.push(record);
             this.state.projects.push(project);
         });
 
-        let env = workspace.read_with(cx, |this, _| this.agent_task_env(&"a1".to_string()));
+        let env = workspace.read_with(cx, |this, cx| this.agent_task_env("a1", cx));
         let value = |name: &str| {
             env.iter()
                 .rev()
@@ -4623,18 +5263,9 @@ mod tests {
         assert_eq!(value("ACCOUNT"), Some("csstaff"));
         assert_eq!(value("GPUS"), Some("4"));
         // `gpu` is listed before `debug`, so `debug` overrides it whichever
-        // order they were ticked in — and the agent's own beats both.
-        assert_eq!(value("MODE"), Some("mine"));
-        let modes: Vec<&str> = env
-            .iter()
-            .filter(|(key, _)| key == "MODE")
-            .map(|(_, value)| value.as_str())
-            .collect();
-        assert_eq!(
-            modes,
-            ["batch", "debug", "mine"],
-            "applied in the order settings lists them, with the agent's own last"
-        );
+        // order they were ticked in — and the agent's own, building on what
+        // it overrides, beats both.
+        assert_eq!(value("MODE"), Some("debug-mine"));
     }
 
     /// The same thing three levels deep, and resolved rather than written
@@ -4648,9 +5279,10 @@ mod tests {
             name: name.to_string(),
             command: format!("${} --{name}", state::PARENT_COMMAND_VAR),
             resume_command: None,
-            env: env.to_string(),
+            env: env.into(),
             parent: parent.map(str::to_string),
             template: false,
+            env_presets: Vec::new(),
         };
         let mut root = preset("root", "ROOT=grandparent MODE=sandbox", None);
         root.command = "wrapper".to_string();
@@ -4661,7 +5293,7 @@ mod tests {
         ];
 
         let resolved = presets[2].resolved(&presets);
-        let env = parse_env(&resolved.env, &[]);
+        let env = expand_env(&resolved.env, &[]);
         let value = |name: &str| {
             env.iter()
                 .rev()
@@ -4688,6 +5320,7 @@ mod tests {
             env: "A=1".into(),
             parent: None,
             template: false,
+            env_presets: Vec::new(),
         };
 
         let mut preset = base();
@@ -4704,7 +5337,7 @@ mod tests {
         // An emptied environment is meaningful — it means this task wants
         // none of what the preset sets.
         let mut preset = base();
-        apply_overrides(&mut preset, "claude".into(), String::new());
+        apply_overrides(&mut preset, "claude".into(), state::Env::default());
         assert_eq!(preset.env, "");
     }
 
@@ -4715,7 +5348,7 @@ mod tests {
     fn a_command_in_an_environment_value_is_run() {
         let vars = vec![("HARMONIUM_TASK_WORKDIR".to_string(), "/".to_string())];
         let value = |text: &str| {
-            parse_env(text, &vars)
+            expand_env(&state::Env::parse(text), &vars)
                 .into_iter()
                 .find(|(name, _)| name == "V")
                 .map(|(_, value)| value)
@@ -4757,7 +5390,7 @@ mod tests {
     fn a_substitution_that_cannot_run_is_left_as_written() {
         let vars: Vec<(String, String)> = Vec::new();
         let value = |text: &str| {
-            parse_env(text, &vars)
+            expand_env(&state::Env::parse(text), &vars)
                 .into_iter()
                 .find(|(name, _)| name == "V")
                 .map(|(_, value)| value)
@@ -4793,7 +5426,7 @@ mod tests {
             Path::new("/data/worktrees/fix-login"),
             None,
         );
-        let preset = parse_env("HARMONIUM_TASK_WORKDIR=/elsewhere", &vars);
+        let preset = expand_env(&state::Env::parse("HARMONIUM_TASK_WORKDIR=/elsewhere"), &vars);
         vars.extend(preset);
         assert_eq!(
             expand_vars("-v $HARMONIUM_TASK_WORKDIR:/w", &vars),
@@ -4818,9 +5451,10 @@ mod tests {
             name: name.to_string(),
             command: command.to_string(),
             resume_command: None,
-            env: env.to_string(),
+            env: env.into(),
             parent: parent.map(str::to_string),
             template: false,
+            env_presets: Vec::new(),
         };
         let extends = format!("${}", state::PARENT_COMMAND_VAR);
         let presets = vec![
@@ -4833,23 +5467,24 @@ mod tests {
         // Still unexpanded here: the command keeps its `$A` until it is spawned.
         assert_eq!(resolved.command, "wrapper --mode=$A --middle --leaf");
 
-        let vars = parse_env(&resolved.env, &[]);
-        let argv: Vec<String> = planner::split_command(&resolved.command)
-            .iter()
-            .map(|word| expand_vars(word, &vars))
-            .collect();
-        assert_eq!(argv, ["wrapper", "--mode=leaf", "--middle", "--leaf"]);
+        let vars = expand_env(&resolved.env, &[]);
+        let (program, args) = bash_command(&resolved.command, &[], &vars);
+        let argv: Vec<String> = std::iter::once(program).chain(args).collect();
+        assert_eq!(
+            received(&argv, &vars, &[]).unwrap(),
+            ["wrapper", "--mode=leaf", "--middle", "--leaf"]
+        );
     }
 
     #[test]
     fn assignments_are_env_names_only() {
         assert_eq!(
-            split_assignment("FOO=bar"),
+            state::split_assignment("FOO=bar"),
             Some(("FOO".to_string(), "bar".to_string()))
         );
-        assert_eq!(split_assignment("/usr/bin/a=b"), None);
-        assert_eq!(split_assignment("2FOO=bar"), None);
-        assert_eq!(split_assignment("claude"), None);
+        assert_eq!(state::split_assignment("/usr/bin/a=b"), None);
+        assert_eq!(state::split_assignment("2FOO=bar"), None);
+        assert_eq!(state::split_assignment("claude"), None);
     }
 
     /// A window shaped like the real one: our workspace inside the `Root`
@@ -4877,9 +5512,8 @@ mod tests {
         let (_root, cx) = cx.add_window_view(move |window, cx| {
             let workspace = cx.new(|cx| Workspace::new(state, state_file, window, cx));
             *keep.borrow_mut() = Some(workspace.clone());
-            // Built the same way the real window is, `WindowRoot` and all:
-            // the dialog layer is placed there, so a test window without it
-            // would pass on dialogs the app never draws.
+            // Built the same way the real window is, `WindowRoot` and all, so
+            // what a test sees drawn is what the app draws.
             let root = cx.new(|_| WindowRoot::new(workspace));
             gpui_component::Root::new(root, window, cx)
         });
@@ -4902,7 +5536,7 @@ mod tests {
             branch: None,
             command: None,
             resume_command: None,
-            env: None,
+            env: state::Env::default(),
             terminals,
             env_presets: Vec::new(),
             group: None,
@@ -4994,7 +5628,7 @@ mod tests {
                 branch: None,
                 command: Some("claude".to_string()),
                 resume_command: None,
-                env: None,
+                env: state::Env::default(),
                 terminals: Vec::new(),
                 env_presets: Vec::new(),
                 group: None,
@@ -5012,7 +5646,7 @@ mod tests {
 
         cx.update(|window, cx| {
             dialog.update(cx, |dialog, cx| {
-                dialog.set_values("after", "claude --x", "MODE=sandbox", &[], window, cx)
+                dialog.set_values("after", "claude --x", &"MODE=sandbox".into(), &[], window, cx)
             })
         });
         cx.update(|_, cx| dialog.update(cx, |_, cx| cx.emit(crate::dialogs::AgentEvent::Save)));
@@ -5022,7 +5656,7 @@ mod tests {
         assert_eq!(agent.name, "after");
         assert_eq!(agent.command.as_deref(), Some("claude --x"));
         // The environment is edited here too, and saved with the rest.
-        assert_eq!(agent.env.as_deref(), Some("MODE=sandbox"));
+        assert_eq!(agent.env, "MODE=sandbox");
         // And the resume line follows the command it was just given.
         assert_eq!(agent.resume_command(), "claude --x --continue");
     }
@@ -5070,6 +5704,7 @@ mod tests {
     /// opened by the filter so a match inside it is reachable, and the rows
     /// that survive are exactly the ones asked for.
     #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "debug selectors are only recorded in debug builds")]
     fn the_filter_draws_a_matching_project_whole_and_a_matching_agent_alone(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -5166,7 +5801,167 @@ mod tests {
     /// reporting is often the last thing to happen for a while — so it can
     /// be put away. Nothing is lost: `set_status` writes every message to
     /// the log before showing it.
+    /// The planner is no agent: from an extension's environment its preset
+    /// ticks it gets nothing, and even ticked for the planner itself, not
+    /// what the extension has bash read, which sets up an agent's session.
+    /// What the user added comes along. A command used for both says where
+    /// nothing is fine, as bash does.
     #[gpui::test]
+    fn the_planner_takes_only_what_was_added_to_an_extensions_environment(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (workspace, cx) = test_window(cx);
+        workspace.update(cx, |this, _| {
+            this.register_extension(Box::new(Provides));
+            this.state.settings.presets.push(PresetRecord {
+                name: "with-flags".into(),
+                command: "isol ${EXT_MOUNT:-} -- claude ${EXT_FLAGS:-} $HARMONIUM_TASK_GIT_ROOT"
+                    .into(),
+                env_presets: vec!["provided".into()],
+                ..PresetRecord::default()
+            });
+            this.state.settings.planner_preset = Some("with-flags".into());
+        });
+        let planner = |cx: &mut gpui::VisualTestContext| {
+            workspace.read_with(cx, |this, cx| {
+                let settings = this.planner_settings(Path::new("/repo"), cx);
+                received(&settings.preset_argv, &settings.env, &["the prompt"]).unwrap()
+            })
+        };
+        assert_eq!(
+            planner(cx),
+            ["isol", "--", "claude", "/repo", "-p", "--model", "haiku", "the prompt"]
+        );
+        workspace.update(cx, |this, _| {
+            this.state.settings.planner_env_presets = vec!["provided".into()];
+        });
+        assert_eq!(
+            planner(cx),
+            ["isol", "-v", "/x:/x", "--", "claude", "/repo", "-p", "--model", "haiku", "the prompt"]
+        );
+    }
+
+    /// An extension whose environment, `provided`, sets a directory, a
+    /// value per agent and a variable bash reads, and by default adds
+    /// another bash reads.
+    struct Provides;
+    impl Extension for Provides {
+        fn environments(&self, _: &App) -> Vec<ProvidedEnvironment> {
+            vec![ProvidedEnvironment {
+                name: "provided".into(),
+                fixed: state::Env::from_vars([
+                    state::EnvVar {
+                        name: "EXT_DIR".into(),
+                        value: "/x".into(),
+                        bash: false,
+                    },
+                    state::EnvVar {
+                        name: "EXT_FILE".into(),
+                        value: "/x/$HARMONIUM_TASK_AGENT_ID.json".into(),
+                        bash: false,
+                    },
+                    state::EnvVar {
+                        name: "EXT_FLAGS".into(),
+                        value: "--file=$EXT_FILE --on".into(),
+                        bash: true,
+                    },
+                ]),
+                default_additions: state::Env::from_vars([state::EnvVar {
+                    name: "EXT_MOUNT".into(),
+                    value: "-v $EXT_DIR:$EXT_DIR".into(),
+                    bash: true,
+                }]),
+            }]
+        }
+    }
+
+    /// Ticked on an agent, an extension's environment is applied like one
+    /// of the user's: offered beside them, its values filled in for that
+    /// agent, its split variable as several arguments — and the agent's own
+    /// still wins.
+    #[gpui::test]
+    fn a_provided_environment_is_applied_like_the_users(cx: &mut gpui::TestAppContext) {
+        let (workspace, cx) = test_window(cx);
+        workspace.update(cx, |this, _| {
+            this.register_extension(Box::new(Provides));
+            let mut project = ProjectRecord::new(PathBuf::from("/repo"));
+            let mut record = agent("a1", None);
+            record.env_presets = vec!["provided".into()];
+            record.env = "EXT_FILE=$EXT_FILE.bak".into();
+            project.agents.push(record);
+            this.state.projects.push(project);
+        });
+        workspace.read_with(cx, |this, cx| {
+            let offered: Vec<String> =
+                this.offered_environments(cx).into_iter().map(|env| env.name).collect();
+            assert!(offered.contains(&"provided".to_string()));
+            let (vars, split) = this.agent_launch_env("a1", cx);
+            let value = |name: &str| {
+                vars.iter().rev().find(|(key, _)| key == name).map(|(_, v)| v.clone())
+            };
+            assert_eq!(value("EXT_FILE").as_deref(), Some("/x/a1.json.bak"));
+            assert_eq!(split, ["EXT_FLAGS", "EXT_MOUNT"]);
+            let (program, args) = bash_command("claude $EXT_FLAGS $EXT_MOUNT", &split, &vars);
+            let argv: Vec<String> = std::iter::once(program).chain(args).collect();
+            assert_eq!(
+                received(&argv, &vars, &[]).unwrap(),
+                ["claude", "--file=/x/a1.json.bak", "--on", "-v", "/x:/x"],
+                "the agent's override reaches what refers to it"
+            );
+            // Bash reads it where the command names it, so it is passed on
+            // as written.
+            assert_eq!(
+                value("EXT_MOUNT").as_deref(),
+                Some("-v $EXT_DIR:$EXT_DIR"),
+                "the default addition"
+            );
+        });
+        // What the user adds replaces the default additions, and cannot
+        // replace what the extension sets.
+        workspace.update(cx, |this, _| {
+            this.state
+                .settings
+                .env_additions
+                .insert("provided".into(), "EXT_DIR=/elsewhere OTHER=1".into());
+        });
+        workspace.read_with(cx, |this, cx| {
+            let (vars, split) = this.agent_launch_env("a1", cx);
+            let value = |name: &str| {
+                vars.iter().rev().find(|(key, _)| key == name).map(|(_, v)| v.clone())
+            };
+            assert_eq!(value("EXT_DIR").as_deref(), Some("/x"));
+            assert_eq!(value("OTHER").as_deref(), Some("1"));
+            assert_eq!(value("EXT_MOUNT"), None);
+            assert_eq!(split, ["EXT_FLAGS"]);
+        });
+    }
+
+    /// A dialog redraws on every frame it scrolls or a cursor blinks in it.
+    /// None of those may rebuild the workspace drawn under it — the sidebar,
+    /// the terminal — which is what made a dialog over a busy workspace
+    /// crawl. It held only once the workspace was a cached view *and* the
+    /// text fields in it stopped marking it changed on every paint.
+    #[gpui::test]
+    fn a_dialog_redrawing_does_not_redraw_the_workspace(cx: &mut gpui::TestAppContext) {
+        let (workspace, cx) = test_window(cx);
+        let dialog = cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| this.open_settings_dialog(window, cx))
+        });
+        cx.run_until_parked();
+        let before = workspace.read_with(cx, |this, _| this.renders);
+        for _ in 0..10 {
+            dialog.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            workspace.read_with(cx, |this, _| this.renders),
+            before,
+            "the workspace was rebuilt for frames only the dialog needed"
+        );
+    }
+
+    #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "debug selectors are only recorded in debug builds")]
     fn a_status_message_can_be_dismissed(cx: &mut gpui::TestAppContext) {
         let (workspace, cx) = test_window(cx);
         workspace.update(cx, |this, cx| {
@@ -5273,6 +6068,7 @@ mod tests {
     /// they belong to a group by name and the list is drawn group by group,
     /// so nothing about the agents themselves has to move.
     #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "debug selectors are only recorded in debug builds")]
     fn dragging_a_group_moves_the_run_under_it(cx: &mut gpui::TestAppContext) {
         let (workspace, cx) = test_window(cx);
         workspace.update(cx, |this, cx| {
@@ -5332,6 +6128,7 @@ mod tests {
     /// a drag — without it the rows do not move until the drop, and there is
     /// nothing to aim at.
     #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "debug selectors are only recorded in debug builds")]
     fn dragging_a_header_previews_the_move_before_the_drop(cx: &mut gpui::TestAppContext) {
         let (workspace, cx) = test_window(cx);
         workspace.update(cx, |this, cx| {
@@ -5444,6 +6241,7 @@ mod tests {
     /// over the whole list, so the question is whether what lands on screen
     /// is what was asked for when some of that list is not drawn.
     #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "debug selectors are only recorded in debug builds")]
     fn reordering_across_a_hidden_row_moves_what_is_on_screen(cx: &mut gpui::TestAppContext) {
         let (workspace, cx) = test_window(cx);
         cx.update(|window, cx| {
@@ -5575,6 +6373,7 @@ mod tests {
     /// Opening a dialog has to reach the dialog layer — the layer is the
     /// only owner of "open", and a dialog it never shows does not exist.
     #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "debug selectors are only recorded in debug builds")]
     fn opening_a_dialog_puts_it_in_the_dialog_layer(cx: &mut gpui::TestAppContext) {
         let (workspace, cx) = test_window(cx);
 
@@ -5584,10 +6383,10 @@ mod tests {
             })
         });
         assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
-        // Holding the state is not the point: `Root` draws only the view it
-        // is given, so a dialog whose layer nobody renders takes the keyboard
-        // and stays invisible — indistinguishable from a button that does
-        // nothing. Assert the layer reached the screen, not just the state.
+        // Holding the state is not the point: a dialog whose layer nobody
+        // renders takes the keyboard and stays invisible — indistinguishable
+        // from a button that does nothing. Assert the layer reached the
+        // screen, not just the state; gpui-component tags it.
         cx.run_until_parked();
         assert!(
             cx.debug_bounds("dialog-layer").is_some(),
@@ -5623,6 +6422,7 @@ mod tests {
     /// its content until the buttons were off the bottom of the screen, with
     /// no way to scroll to them.
     #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "debug selectors are only recorded in debug builds")]
     fn a_dialog_taller_than_the_window_keeps_its_buttons_on_screen(cx: &mut gpui::TestAppContext) {
         let (workspace, cx) = test_window(cx);
 
@@ -5633,9 +6433,10 @@ mod tests {
                     name: format!("preset-{i}"),
                     command: "claude".into(),
                     resume_command: None,
-                    env: String::new(),
+                    env: state::Env::default(),
                     parent: None,
                     template: false,
+                    env_presets: Vec::new(),
                 })
                 .collect();
             cx.notify();
@@ -5666,6 +6467,7 @@ mod tests {
     /// it collapsed every field towards nothing and put the buttons at the
     /// right-hand edge of the rows out of reach.
     #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "debug selectors are only recorded in debug builds")]
     fn a_dialog_covers_most_of_the_window_but_never_squeezes_its_rows(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -5718,7 +6520,7 @@ mod tests {
         // And the part hanging off the edge is reachable: keeping the width
         // without a way to scroll to it would just hide the right-hand half.
         let before = body.origin.x;
-        cx.simulate_event(gpui::ScrollWheelEvent {
+        cx.simulate_event(gpui::ScrollEvent {
             position: frame.center(),
             delta: gpui::ScrollDelta::Pixels(gpui::point(px(-80.), px(0.))),
             ..Default::default()
@@ -5740,6 +6542,7 @@ mod tests {
     /// it is never visible at once. Measured as the dialog getting taller,
     /// which is the only thing a wrap can be seen as from out here.
     #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "debug selectors are only recorded in debug builds")]
     fn a_long_preset_command_wraps_into_a_taller_row(cx: &mut gpui::TestAppContext) {
         fn row_height(cx: &mut gpui::TestAppContext, command: &str) -> f32 {
             let (workspace, cx) = test_window(cx);
@@ -5749,9 +6552,10 @@ mod tests {
                     name: "preset".into(),
                     command: command.into(),
                     resume_command: None,
-                    env: String::new(),
+                    env: state::Env::default(),
                     parent: None,
                     template: false,
+                    env_presets: Vec::new(),
                 }];
                 cx.notify();
             });
@@ -5804,6 +6608,7 @@ mod tests {
     /// against the window for that reason, and the body scrolls whatever the
     /// cap misjudges. Either way the buttons stay reachable.
     #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "debug selectors are only recorded in debug builds")]
     fn a_long_agent_command_keeps_the_dialog_on_screen(cx: &mut gpui::TestAppContext) {
         let (workspace, cx) = test_window(cx);
 
@@ -5828,6 +6633,11 @@ mod tests {
             })
         })
         .expect("the agent is in state, so the dialog opens");
+        cx.run_until_parked();
+        // A growing field sizes itself from its previous paint, and asks for
+        // the frame that shows the new size only when the size changed; the
+        // app draws that frame on its own, a test has to ask for it.
+        cx.update(|window, _| window.refresh());
         cx.run_until_parked();
 
         let window_height = cx.update(|window, _| window.viewport_size().height);
@@ -5857,6 +6667,9 @@ mod tests {
     /// the new one draws.
     #[gpui::test]
     fn a_restarted_agent_replays_what_was_on_its_screen(cx: &mut gpui::TestAppContext) {
+        // A real PTY reports from a thread of its own, which the test
+        // scheduler otherwise takes for a nondeterministic test.
+        cx.executor().allow_parking();
         let id = "replay-agent";
         let path = state::terminal_history_path(id);
         std::fs::create_dir_all(path.parent().expect("a parent directory"))
@@ -5946,6 +6759,9 @@ mod tests {
     /// restart happened before it did.
     #[gpui::test]
     fn the_hand_off_ends_with_the_restart_rule(cx: &mut gpui::TestAppContext) {
+        // A real PTY reports from a thread of its own, which the test
+        // scheduler otherwise takes for a nondeterministic test.
+        cx.executor().allow_parking();
         let id = "rule-agent";
         let path = state::terminal_history_path(id);
         std::fs::create_dir_all(path.parent().expect("a parent directory"))
@@ -6033,7 +6849,7 @@ mod tests {
             branch: None,
             command: None,
             resume_command: None,
-            env: None,
+            env: state::Env::default(),
             terminals: Vec::new(),
             env_presets: Vec::new(),
             group: group.map(str::to_string),

@@ -23,6 +23,9 @@ license=('MIT')
 # picked up automatically.
 depends=('gcc-libs' 'glibc' 'libxkbcommon' 'libxkbcommon-x11' 'libxcb' 'libxau'
          'libxdmcp' 'wayland' 'vulkan-icd-loader' 'fontconfig' 'git')
+# Needs Rust 1.100 or newer (Cargo.toml's rust-version says so when it is
+# not). Not written as a version here: `rust` provides `cargo` unversioned,
+# and so does rustup, so `cargo>=…` could never be satisfied.
 makedepends=('cargo' 'cmake' 'clang' 'pkgconf' 'git' 'wayland-protocols'
              'vulkan-headers' 'freetype2' 'alsa-lib' 'openssl' 'zstd')
 optdepends=('vulkan-swrast: software Vulkan renderer for machines without a GPU driver'
@@ -86,6 +89,8 @@ check() {
 package() {
   _cargo_env
   install -Dm755 "$CARGO_TARGET_DIR/release/$pkgname" "$pkgdir/usr/bin/$pkgname"
+  # The MCP server each agent's claude spawns to reach the app.
+  install -Dm755 "$CARGO_TARGET_DIR/release/$pkgname-mcp" "$pkgdir/usr/bin/$pkgname-mcp"
   install -Dm644 "$_repo/packaging/harmonium.desktop" \
     "$pkgdir/usr/share/applications/$pkgname.desktop"
   install -Dm644 "$_repo/README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"

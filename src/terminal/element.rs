@@ -7,8 +7,8 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::vte::ansi::CursorShape;
 use gpui::{
     fill, point, px, relative, size, App, Bounds, DispatchPhase, Element, Entity, GlobalElementId,
-    Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollWheelEvent, ShapedLine,
+    Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, ShapedLine,
     SharedString, Style, StrikethroughStyle, TextRun, UnderlineStyle, Window,
 };
 
@@ -357,7 +357,7 @@ impl Element for TerminalElement {
                 bounds.origin.x,
                 bounds.origin.y + line_height * row as f32,
             );
-            let _ = line.paint(origin, line_height, window, cx);
+            let _ = line.paint(origin, line_height, gpui::TextAlign::Left, None, window, cx);
         }
 
         if let Some(cursor) = &prepaint.cursor {
@@ -365,7 +365,7 @@ impl Element for TerminalElement {
                 CursorShape::Block => {
                     window.paint_quad(fill(cursor.bounds, cursor.color));
                     if let Some(overlay) = &cursor.overlay {
-                        let _ = overlay.paint(cursor.bounds.origin, line_height, window, cx);
+                        let _ = overlay.paint(cursor.bounds.origin, line_height, gpui::TextAlign::Left, None, window, cx);
                     }
                 }
                 CursorShape::HollowBlock => {
@@ -420,7 +420,7 @@ impl Element for TerminalElement {
         // keeps the wheel for the terminal, as in xterm.
         let terminal = self.terminal.clone();
         let scroll_hitbox = hitbox.clone();
-        window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
+        window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble && scroll_hitbox.should_handle_scroll(window) {
                 let delta_y = event.delta.pixel_delta(line_height).y / line_height;
                 let delta = delta_y.round() as i32;
@@ -578,10 +578,4 @@ impl Element for TerminalElement {
     }
 }
 
-impl IntoElement for TerminalElement {
-    type Element = Self;
 
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}

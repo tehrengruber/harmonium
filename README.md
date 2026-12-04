@@ -246,6 +246,27 @@ so spawning runs `claude-isol … -- <task>` and resuming `claude-isol … --
 --continue`. The resume flag is fixed at `--continue`; an agent CLI that spells
 it differently can't be expressed as a preset today.
 
+### Agents follow their preset
+
+An agent spawned from a preset **follows** it: it holds the preset's name, and
+the command and environment are worked out from the preset — its whole
+Extends chain included — every time the session starts, resumes or is
+restored. Editing a preset reaches every agent following it on its next start.
+
+The spawn form and the agent's edit dialog show such an agent as just that:
+the preset and the environments it extends. **Customize** turns it into an
+agent with a command and Env of its own, starting from what the preset
+resolves to now; from then on no preset edit reaches it. In the edit dialog,
+**Use** goes the other way: it drops the agent's own command and Env and makes
+it follow the picked preset. Agents spawned before agents followed presets
+have a command of their own, and keep running exactly what they stored.
+
+Renaming a preset in Settings takes the agents following it along. Removing
+one does not hand them to anything else: they keep its name and **refuse to
+start**, saying which preset is missing, until their edit dialog gives them
+another — rather than quietly starting with a different command than they
+had yesterday.
+
 ### Agent preset inheritance
 
 An agent preset can **extend** one other agent preset, picked per preset in
@@ -281,9 +302,9 @@ Details worth knowing:
 - Environment is concatenated, parent first, and evaluated left to right — so
   a child overrides a name its parent set, and can build on one:
   `MODE=$MODE-remote`.
-- A chain is flattened when an agent is spawned, not when it runs. The agent
-  keeps the command and environment it started with, so editing (or deleting)
-  a parent never changes what a running agent resumes into.
+- A chain is flattened at every start of an agent following a preset built on
+  it, so editing a parent reaches those agents too; an agent with a command of
+  its own got the chain flattened into it once, when it was customized.
 - A chain that loops, or names a preset that no longer exists, stops where it
   breaks and says so in the log rather than looping or silently running
   something else.
@@ -311,8 +332,8 @@ and an environment listed later overrides one listed earlier. Order is the order
 visible in one place. The agent's own Env is applied last and beats all of
 them.
 
-Unlike the command, these are **not snapshotted onto the agent**: they are
-re-read on every session start, so fixing a mount here reaches every agent
+Like the preset an agent follows, these are **not copied onto the agent**:
+they are re-read on every session start, so fixing a mount here reaches every agent
 extending it. That is the point of naming one. A loop or a name nothing
 matches is logged and skipped rather than refusing to start the agent.
 
@@ -348,9 +369,9 @@ Those variables reach **every** process harmonium starts for an agent spawned
 from that preset — the agent session, each resume, and the agent's shell tabs.
 Values may reference the task variables below (and harmonium's own
 environment), and an entry may reference one assigned earlier in the same
-field. Like the commands, the field is snapshotted onto the agent at spawn
-time, so editing a preset later doesn't change the environment of agents
-already spawned from it. Where a preset extends another, or an agent extends
+field. Like the command, it is read from the preset at every start of an
+agent following it, so editing it reaches those agents; one with a command of
+its own has an Env of its own too. Where a preset extends another, or an agent extends
 environments, a variable of a name already set replaces it where it stands, so
 what refers to it sees the new value, and `$NAME` in its value stands for what
 it replaces: `PATH=$PATH:/x` adds to the inherited one.
@@ -449,8 +470,8 @@ Details worth knowing:
   character the command produced, not something to expand again — which is
   what makes `$(secret-tool lookup …)` safe for a secret containing `$`. The
   text *around* a substitution is expanded as usual.
-- **The raw text is what gets stored.** An agent snapshots the preset's Env
-  as written, `$(…)` and all, and re-runs it at every start — so a secret
+- **The raw text is what gets stored.** An Env — a preset's, or an agent's
+  own — is kept as written, `$(…)` and all, and re-runs it at every start — so a secret
   fetched this way is never written to `state.json`. It does reach the
   environment of the agent and its shell tabs, where anything running as you
   can read it from `/proc`.

@@ -1061,6 +1061,15 @@ fn resolved_button(id: &'static str) -> Stateful<Div> {
         .text_color(theme::fg())
         .hover(|s| s.bg(theme::hover_bg()))
         .debug_selector(move || id.to_string())
+        .tooltip(|window, cx| {
+            gpui_component::tooltip::Tooltip::new(
+                "What this agent starts: the command as it will be spawned, \
+                 every variable resolved, and the setup scripts, which are \
+                 listed and not run. Resolving runs the `$(…)` in a value, \
+                 as starting does — so a secret one fetches is shown here.",
+            )
+            .build(window, cx)
+        })
         .child("Show resolved")
 }
 
@@ -1485,6 +1494,20 @@ impl Render for AgentDialog {
 }
 
 /// What an agent would actually start, shown read-only.
+///
+/// # This holds resolved secrets
+///
+/// `env` is the environment as the process gets it, which means every
+/// `$(…)` has already been **run** to build it: a value defined as
+/// `$(secret-tool lookup …)` is a password in this struct, in plain text,
+/// and the panel puts it on screen. That is the point — an environment you
+/// cannot inspect is one you debug by guessing — but it makes this type
+/// different from everything around it, which deals in the unexpanded text
+/// precisely so secrets stay out of `state.json`.
+///
+/// So: never log it, never write it to disk, never put it in a status line
+/// or an error, and do not hand it to an extension. It is built when the
+/// panel opens and dropped when it closes.
 ///
 /// The dialogs show what was typed: a command full of `$VARIABLE`s and an
 /// environment whose values are themselves written in terms of others. This

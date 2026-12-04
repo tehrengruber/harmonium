@@ -1,0 +1,307 @@
+//! What each agent's claude is doing — working, waiting for the user, or
+//! done — as its own hooks report it.
+//!
+//! Ticking the environment gives an agent a `--settings` file of hooks, one
+//! per Claude Code event that changes what the session is doing. Each writes
+//! a word to the agent's state file; harmonium reads the files and shows the
+//! word on the agent's row. Files rather than a socket so a hook needs nothing
+//! but `sh` and a mount of the directory.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::Duration;
+
+use gpui::{App, Entity, Window};
+
+use crate::extension::{
+    Activity, AgentInfo, Extension, Host, LaunchAdditions, ProvidedEnvironment, RowDecoration,
+};
+use crate::log;
+use crate::state::{self, AgentId};
+use crate::workspace::Workspace;
+
+const ENVIRONMENT: &str = "agent state";
+
+/// How often the state files are read. A hook writes once per event, so this
+/// is how far the row may lag behind the session.
+const POLL: Duration = Duration::from_millis(250);
+
+/// Each word a hook writes, and the events that write it. `matcher` narrows
+/// an event to the tools or notification types given.
+///
+/// What is left out, and why:
+/// - Interrupting (Esc) fires no event at all, mid-answer or at a permission
+///   dialog. `idle_prompt` — sent once the prompt has sat unused for a
+///   minute — is what brings such a session back to done.
+/// - `permission_prompt` notifications come some seconds after the dialog,
+///   possibly after it has been answered; `PermissionRequest` comes with it.
+///   It covers `AskUserQuestion` too.
+const HOOKS: &[(&str, Option<&str>, Word)] = &[
+    ("SessionStart", None, Word::Idle),
+    ("UserPromptSubmit", None, Word::Working),
+    ("PostToolUse", None, Word::Working),
+    ("PostToolUseFailure", None, Word::Working),
+    ("PermissionDenied", None, Word::Working),
+    ("ElicitationResult", None, Word::Working),
+    ("PermissionRequest", None, Word::Waiting),
+    ("Elicitation", None, Word::Waiting),
+    ("Stop", None, Word::Done),
+    ("StopFailure", None, Word::Done),
+    ("Notification", Some("idle_prompt"), Word::Done),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Word {
+    Idle,
+    Working,
+    Waiting,
+    Done,
+}
+
+impl Word {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Working => "working",
+            Self::Waiting => "waiting",
+            Self::Done => "done",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        [Self::Idle, Self::Working, Self::Waiting, Self::Done]
+            .into_iter()
+            .find(|word| word.as_str() == text.trim())
+    }
+
+    fn activity(self) -> Option<Activity> {
+        match self {
+            Self::Idle => None,
+            Self::Working => Some(Activity::Working),
+            Self::Waiting => Some(Activity::Waiting),
+            Self::Done => Some(Activity::Done),
+        }
+    }
+}
+
+pub fn install(workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App) {
+    let dir = state::data_dir().join("agent-state");
+    if let Err(error) = std::fs::create_dir_all(&dir) {
+        log::error(format!(
+            "agent state is off: cannot create {}: {error}",
+            dir.display()
+        ));
+        return;
+    }
+    let shared = Rc::new(RefCell::new(Shared::default()));
+    let host = Host::new(workspace.downgrade());
+    workspace.update(cx, |workspace, _| {
+        workspace.register_extension(Box::new(AgentStateExtension {
+            environment: environment(&dir),
+            dir: dir.clone(),
+            shared: shared.clone(),
+        }))
+    });
+    let workspace = workspace.downgrade();
+    window
+        .spawn(cx, async move |cx| loop {
+            cx.background_executor().timer(POLL).await;
+            if workspace.upgrade().is_none() {
+                return;
+            }
+            if shared.borrow_mut().poll(&dir) {
+                let _ = cx.update(|_, cx| host.notify(cx));
+            }
+        })
+        .detach();
+}
+
+/// The variable a command names to get the hooks, and claude-isol's to mount
+/// where they write.
+const FLAGS_VAR: &str = "HARMONIUM_AGENT_STATE_CLAUDE_FLAGS";
+const SANDBOX_VAR: &str = "HARMONIUM_AGENT_STATE_ISOL_FLAGS";
+
+fn environment(dir: &Path) -> ProvidedEnvironment {
+    let var = |name: &str, value: String, bash: bool| state::EnvVar {
+        name: name.into(),
+        value,
+        bash,
+    };
+    ProvidedEnvironment {
+        name: ENVIRONMENT.into(),
+        fixed: state::Env::from_vars([
+            var(
+                "HARMONIUM_AGENT_STATE_DIR",
+                dir.to_string_lossy().into_owned(),
+                false,
+            ),
+            // Where `launch` writes it.
+            var(
+                FLAGS_VAR,
+                "--settings=$HARMONIUM_AGENT_STATE_DIR/$HARMONIUM_TASK_AGENT_ID.json".into(),
+                true,
+            ),
+        ]),
+        // claude-isol's, so up to the user, as collaboration's mount is.
+        default_additions: state::Env::from_vars([var(
+            SANDBOX_VAR,
+            "-v $HARMONIUM_AGENT_STATE_DIR:$HARMONIUM_AGENT_STATE_DIR".into(),
+            true,
+        )]),
+    }
+}
+
+fn settings_path(dir: &Path, agent: &str) -> PathBuf {
+    dir.join(format!("{agent}.json"))
+}
+
+fn state_path(dir: &Path, agent: &str) -> PathBuf {
+    dir.join(format!("{agent}.state"))
+}
+
+/// Claude Code settings holding nothing but the hooks that write `state`.
+fn settings(state: &Path) -> serde_json::Value {
+    let target = shlex::try_quote(&state.to_string_lossy())
+        .map(|quoted| quoted.into_owned())
+        .unwrap_or_default();
+    let mut hooks = serde_json::Map::new();
+    for (event, matcher, word) in HOOKS {
+        let mut entry = serde_json::json!({
+            "hooks": [{
+                "type": "command",
+                "command": format!("printf {} > {target}", word.as_str()),
+            }],
+        });
+        if let Some(matcher) = matcher {
+            entry["matcher"] = (*matcher).into();
+        }
+        hooks.insert((*event).into(), serde_json::json!([entry]));
+    }
+    serde_json::json!({ "hooks": hooks })
+}
+
+#[derive(Default)]
+struct Shared {
+    /// Agents launched with the hooks, and what their file last said.
+    words: HashMap<AgentId, Option<Word>>,
+}
+
+impl Shared {
+    /// Read every watched agent's file; whether anything changed.
+    fn poll(&mut self, dir: &Path) -> bool {
+        let mut changed = false;
+        for (agent, word) in &mut self.words {
+            // An empty or half-written file says nothing new.
+            let Some(read) = std::fs::read_to_string(state_path(dir, agent))
+                .ok()
+                .and_then(|text| Word::parse(&text))
+            else {
+                continue;
+            };
+            if *word != Some(read) {
+                *word = Some(read);
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
+struct AgentStateExtension {
+    dir: PathBuf,
+    environment: ProvidedEnvironment,
+    shared: Rc<RefCell<Shared>>,
+}
+
+impl Extension for AgentStateExtension {
+    fn environments(&self, _cx: &App) -> Vec<ProvidedEnvironment> {
+        vec![self.environment.clone()]
+    }
+
+    fn launch(&self, agent: &AgentInfo, _cx: &App) -> LaunchAdditions {
+        let mut shared = self.shared.borrow_mut();
+        // What the last session said is not this one's.
+        let state = state_path(&self.dir, &agent.id);
+        let _ = std::fs::remove_file(&state);
+        shared.words.remove(&agent.id);
+        if !agent.env_presets.iter().any(|name| name == ENVIRONMENT) {
+            return LaunchAdditions::default();
+        }
+        let path = settings_path(&self.dir, &agent.id);
+        match std::fs::write(&path, settings(&state).to_string()) {
+            Ok(()) => {
+                shared.words.insert(agent.id.clone(), None);
+            }
+            Err(error) => log::error(format!(
+                "agent state: cannot write {} for {}: {error}",
+                path.display(),
+                agent.name
+            )),
+        }
+        LaunchAdditions::default()
+    }
+
+    fn agent_removed(&self, agent: &AgentId, _cx: &mut App) {
+        self.shared.borrow_mut().words.remove(agent);
+        let _ = std::fs::remove_file(state_path(&self.dir, agent));
+        let _ = std::fs::remove_file(settings_path(&self.dir, agent));
+    }
+
+    fn agent_row(&self, agent: &AgentId, _cx: &App) -> RowDecoration {
+        RowDecoration {
+            activity: self
+                .shared
+                .borrow()
+                .words
+                .get(agent)
+                .copied()
+                .flatten()
+                .and_then(Word::activity),
+            ..RowDecoration::default()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_hook_writes_its_word_to_the_state_file() {
+        let settings = settings(Path::new("/data dir/agent-state/a1.state"));
+        let stop = &settings["hooks"]["Stop"][0];
+        assert_eq!(
+            stop["hooks"][0]["command"],
+            "printf done > '/data dir/agent-state/a1.state'"
+        );
+        assert!(stop.get("matcher").is_none());
+        let idle = &settings["hooks"]["Notification"][0];
+        assert_eq!(idle["matcher"], "idle_prompt");
+        assert_eq!(settings["hooks"].as_object().unwrap().len(), HOOKS.len());
+    }
+
+    #[test]
+    fn polling_picks_up_what_a_hook_wrote() {
+        let dir =
+            std::env::temp_dir().join(format!("harmonium-agent-state-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut shared = Shared::default();
+        shared.words.insert("a1".into(), None);
+        assert!(!shared.poll(&dir), "no file yet");
+        std::fs::write(state_path(&dir, "a1"), "working").unwrap();
+        assert!(shared.poll(&dir));
+        assert!(!shared.poll(&dir), "nothing new");
+        std::fs::write(state_path(&dir, "a1"), "").unwrap();
+        assert!(!shared.poll(&dir), "an empty file keeps the last word");
+        assert_eq!(shared.words["a1"], Some(Word::Working));
+        std::fs::write(state_path(&dir, "a1"), "waiting").unwrap();
+        assert!(shared.poll(&dir));
+        assert_eq!(
+            shared.words["a1"].and_then(Word::activity),
+            Some(Activity::Waiting)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

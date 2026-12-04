@@ -298,6 +298,7 @@ impl Extension for CollabExtension {
                 .views
                 .get(agent)
                 .is_some_and(|view| !view.read(cx).requests.is_empty()),
+            ..RowDecoration::default()
         }
     }
 

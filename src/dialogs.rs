@@ -1050,6 +1050,20 @@ impl Render for NewAgentDialog {
     }
 }
 
+/// The button that shows what an agent would start, resolved. Offered
+/// wherever a command is edited, because the fields show what was typed and
+/// this shows what it becomes — the two differ by every variable in them.
+fn resolved_button(id: &'static str) -> Stateful<Div> {
+    ui::control(id)
+        .flex_none()
+        .px_3()
+        .border_color(theme::border())
+        .text_color(theme::fg())
+        .hover(|s| s.bg(theme::hover_bg()))
+        .debug_selector(move || id.to_string())
+        .child("Show resolved")
+}
+
 /// The button that turns following a preset into a command and environment
 /// of the agent's own. Shared by the spawn form and the agent dialog, so the
 /// one way out of a preset looks the same in both.
@@ -1069,6 +1083,8 @@ fn customize_button(id: &'static str) -> Stateful<Div> {
 pub enum AgentEvent {
     Save,
     Cancel,
+    /// Show what this agent would actually start: see [`ResolvedDialog`].
+    ShowResolved,
 }
 
 /// What the agent dialog edits, read out of its fields on save.
@@ -1447,6 +1463,14 @@ impl Render for AgentDialog {
                 .text_xs()
                 .child(hint),
         );
+        // Offered whichever shape the agent has: the fields above show what
+        // was typed, and this shows what it becomes.
+        body = body.child(
+            div().pl_24().child(
+                resolved_button("agent-show-resolved")
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(AgentEvent::ShowResolved))),
+            ),
+        );
         dialog_frame(window)
             .track_focus(&self.focus_handle)
             .child(div().text_color(theme::fg()).child("Edit agent"))
@@ -1456,6 +1480,125 @@ impl Render for AgentDialog {
                 cx,
                 |_, _, cx| cx.emit(AgentEvent::Cancel),
                 |_, _, cx| cx.emit(AgentEvent::Save),
+            ))
+    }
+}
+
+/// What an agent would actually start, shown read-only.
+///
+/// The dialogs show what was typed: a command full of `$VARIABLE`s and an
+/// environment whose values are themselves written in terms of others. This
+/// shows the other end — the argv as it will be handed to the process, every
+/// variable with the value it resolves to, and the setup scripts that run
+/// first. Built by the workspace, which is the only place that knows the
+/// preset, the environments and the task variables at once.
+pub struct ResolvedLaunch {
+    /// The program and its arguments, exactly as they will be spawned.
+    pub argv: Vec<String>,
+    /// Every variable the process is given, in the order they are resolved,
+    /// so a later override of an earlier value is visible as both.
+    pub env: Vec<(String, String)>,
+    /// The setup scripts that run before it, by environment, in order.
+    pub setups: Vec<(String, String)>,
+    /// Why there is nothing to show, when there is not.
+    pub problem: Option<String>,
+}
+
+pub struct ResolvedDialog {
+    agent: String,
+    launch: ResolvedLaunch,
+    focus_handle: FocusHandle,
+}
+
+impl EventEmitter<ConfirmEvent> for ResolvedDialog {}
+
+impl gpui::Focusable for ResolvedDialog {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl ResolvedDialog {
+    pub fn new(agent: String, launch: ResolvedLaunch, cx: &mut Context<Self>) -> Self {
+        Self {
+            agent,
+            launch,
+            focus_handle: cx.focus_handle(),
+        }
+    }
+}
+
+impl Render for ResolvedDialog {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let heading = |text: &'static str| {
+            div()
+                .pt_2()
+                .text_color(theme::fg_dim())
+                .text_xs()
+                .child(text)
+        };
+        // Selectable throughout: the reason to open this is usually to copy
+        // a line of it into a shell and see what the command really does.
+        let line = |id: usize, text: String| {
+            div()
+                .font_family(theme::terminal_font().family)
+                .text_xs()
+                .child(ui::selectable(("resolved", id), text))
+        };
+        let mut body = dialog_body("resolved-body", AGENT_WIDTH);
+        if let Some(problem) = &self.launch.problem {
+            body = body.child(
+                div()
+                    .text_color(theme::error())
+                    .child(ui::selectable("resolved-problem", problem.clone())),
+            );
+        }
+        let mut id = 0;
+        let mut next = || {
+            id += 1;
+            id
+        };
+        if !self.launch.argv.is_empty() {
+            body = body.child(heading(
+                "Command, as spawned on the next start — a $NAME here is read \
+                 by bash from the environment below, with bash's own quoting. \
+                 A first spawn appends the task to it.",
+            ));
+            for word in &self.launch.argv {
+                body = body.child(line(next(), word.clone()));
+            }
+        }
+        if !self.launch.env.is_empty() {
+            body = body.child(heading("Environment, resolved"));
+            for (name, value) in &self.launch.env {
+                body = body.child(line(next(), format!("{name}={value}")));
+            }
+        }
+        for (name, script) in &self.launch.setups {
+            body = body.child(heading("Setup"));
+            body = body.child(
+                div()
+                    .text_color(theme::fg_dim())
+                    .text_xs()
+                    .child(format!("from `{name}`")),
+            );
+            for script_line in script.lines() {
+                body = body.child(line(next(), script_line.to_string()));
+            }
+        }
+        dialog_frame(window)
+            .track_focus(&self.focus_handle)
+            .child(
+                div()
+                    .text_color(theme::fg())
+                    .child(format!("{} — what it starts", self.agent)),
+            )
+            .child(body)
+            .child(dialog_buttons(
+                "Close",
+                cx,
+                |_, _, cx| cx.emit(ConfirmEvent::Cancel),
+                |_, _, cx| cx.emit(ConfirmEvent::Cancel),
             ))
     }
 }

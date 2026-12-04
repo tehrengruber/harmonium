@@ -347,7 +347,9 @@ struct Pending {
 /// A message waiting for its recipient's session to come up.
 struct Undelivered {
     message: ChannelMessage,
+    from_project: String,
     to_name: String,
+    to_project: String,
     reply: Reply,
 }
 
@@ -380,7 +382,8 @@ impl Collab {
             .into_iter()
             .map(|agent| {
                 let messages = log.read(&agent);
-                let view = cx.new(|_| MessagesView::new(agent.clone(), messages));
+                let view =
+                    cx.new(|_| MessagesView::new(agent.clone(), host.clone(), messages));
                 (agent, view)
             })
             .collect();
@@ -419,7 +422,9 @@ impl Collab {
     fn view(&mut self, agent: &AgentId, cx: &mut Context<Self>) -> Entity<MessagesView> {
         self.views
             .entry(agent.clone())
-            .or_insert_with(|| cx.new(|_| MessagesView::new(agent.clone(), Vec::new())))
+            .or_insert_with(|| {
+                cx.new(|_| MessagesView::new(agent.clone(), self.host.clone(), Vec::new()))
+            })
             .clone()
     }
 
@@ -590,9 +595,9 @@ impl Collab {
                     to_name: Some(recipient.name.clone()),
                 };
                 if self.store.allowed(&caller.id, &recipient.id, store::now()) {
-                    self.deliver(message, &recipient, reply, cx);
+                    self.deliver(message, caller.project, &recipient, reply, cx);
                 } else {
-                    self.ask_to_send(message, recipient, reply, cx);
+                    self.ask_to_send(message, caller.project, recipient, reply, cx);
                 }
             }
             Request::SpawnAgent(params) => {
@@ -684,6 +689,7 @@ impl Collab {
     fn ask_to_send(
         &mut self,
         message: ChannelMessage,
+        from_project: String,
         recipient: AgentInfo,
         reply: Reply,
         cx: &mut Context<Self>,
@@ -716,9 +722,27 @@ impl Collab {
                 ConfirmEvent::Confirm => {
                     this.store.allow(&message.from, &recipient.id, store::now());
                     this.save();
-                    this.deliver(message.clone(), &recipient, reply, cx);
+                    this.deliver(message.clone(), from_project.clone(), &recipient, reply, cx);
                 }
-                ConfirmEvent::Cancel => this.answer::<()>(reply, Err(DECLINED.into())),
+                ConfirmEvent::Cancel => {
+                    this.answer::<()>(reply, Err(DECLINED.into()));
+                    // Kept where the sender's messages are, marked, so it
+                    // does not look as if it had never been written.
+                    let logged = LoggedMessage {
+                        at: store::now(),
+                        msg_id: message.msg_id.clone(),
+                        from: message.from.clone(),
+                        from_name: message.from_name.clone(),
+                        from_project: from_project.clone(),
+                        to: recipient.id.clone(),
+                        to_name: recipient.name.clone(),
+                        to_project: recipient.project.clone(),
+                        text: message.text.clone(),
+                        rejected: true,
+                    };
+                    let sender = logged.from.clone();
+                    this.record(logged, &[sender], cx);
+                }
             }
         });
         self.add_request(&requester, reply, dialog.into(), Some(subscription), cx);
@@ -766,13 +790,16 @@ impl Collab {
     fn deliver(
         &mut self,
         message: ChannelMessage,
+        from_project: String,
         recipient: &AgentInfo,
         reply: Reply,
         cx: &mut Context<Self>,
     ) {
         let undelivered = Undelivered {
             message,
+            from_project,
             to_name: recipient.name.clone(),
+            to_project: recipient.project.clone(),
             reply,
         };
         let listening = self
@@ -805,7 +832,9 @@ impl Collab {
         };
         let Undelivered {
             message,
+            from_project,
             to_name,
+            to_project,
             reply,
         } = undelivered;
         let logged = LoggedMessage {
@@ -813,14 +842,23 @@ impl Collab {
             msg_id: message.msg_id.clone(),
             from: message.from.clone(),
             from_name: message.from_name.clone(),
+            from_project,
             to: to.clone(),
             to_name,
+            to_project,
             text: message.text.clone(),
+            rejected: false,
         };
         let msg_id = message.msg_id.clone();
         self.send(conn, AppMessage::Message(message));
         self.answer(reply, Ok(SendMessageResult { msg_id }));
-        for agent in [&logged.from, &logged.to] {
+        let agents = [logged.from.clone(), logged.to.clone()];
+        self.record(logged, &agents, cx);
+    }
+
+    /// Write a message into these agents' logs and Messages tabs.
+    fn record(&mut self, logged: LoggedMessage, agents: &[AgentId], cx: &mut Context<Self>) {
+        for agent in agents {
             if let Err(error) = self.log.append(agent, &logged) {
                 log::error(format!("collaboration: cannot log a message: {error}"));
             }
@@ -1062,6 +1100,18 @@ mod tests {
         answer(&fixture, "a", false, cx);
         assert_eq!(response(&a), (1, Err(DECLINED.to_string())));
         assert!(b.try_recv().is_err());
+        fixture.collab.read_with(cx, |collab, cx| {
+            let log = &collab.views["a"].read(cx).log;
+            assert_eq!(log.len(), 1, "the sender's tab keeps it");
+            assert!(log[0].rejected);
+            assert_eq!(log[0].text, "hello");
+            assert_eq!(log[0].to_project, "p", "the project it was meant for is kept");
+            assert!(
+                collab.views.get("b").is_none_or(|view| view.read(cx).log.is_empty()),
+                "it never reached b"
+            );
+            assert_eq!(collab.log.read("a"), log.clone(), "and it outlasts the run");
+        });
         // Declining is for this message only.
         request(&fixture, 1, 2, say("b", "hello?"), cx);
         assert!(waiting(&fixture, "a", cx).is_some());

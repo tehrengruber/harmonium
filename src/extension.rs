@@ -219,6 +219,24 @@ impl Host {
         }
     }
 
+    pub fn has_agent(&self, agent: &AgentId, cx: &App) -> bool {
+        self.workspace
+            .upgrade()
+            .is_some_and(|workspace| workspace.read(cx).has_agent(agent))
+    }
+
+    /// Show the agent, as clicking its row would. Nothing happens for one
+    /// that is gone.
+    pub fn select_agent(&self, agent: &AgentId, window: &mut Window, cx: &mut App) {
+        if let Some(workspace) = self.workspace.upgrade() {
+            workspace.update(cx, |workspace, cx| {
+                if workspace.has_agent(agent) {
+                    workspace.select_agent(agent.clone(), window, cx);
+                }
+            });
+        }
+    }
+
     /// The spawn dialog's form as a view to place anywhere. Submitting it
     /// plans and spawns exactly as the dialog does; `done` hears how it
     /// ended, once.

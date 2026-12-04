@@ -2434,9 +2434,16 @@ mod tests {
         // while the app is running.
         assert!(read_at(&file).unwrap().is_none());
 
-        // The lock goes with the handle, so quitting hands the session on.
+        // The lock goes with the handle, so quitting hands the session on —
+        // though not quite at once here: a test forking a process in
+        // parallel gives its child a copy of every open file until it execs,
+        // and the lock is released only when the last copy closes.
         drop(first);
-        assert!(StateFile::load_from(file).is_ok());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while StateFile::load_from(file.clone()).is_err() {
+            assert!(std::time::Instant::now() < deadline, "the session was not handed on");
+            std::thread::yield_now();
+        }
     }
 
     /// The temporary file a save goes through is an implementation detail of

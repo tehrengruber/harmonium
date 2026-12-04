@@ -84,6 +84,17 @@ impl TextState for InputState {
     }
 }
 
+/// A one-line field drawn as [`field`] is, greyed out and taking no input:
+/// for a value that does not apply in the form's current state.
+pub fn disabled_field(state: &Entity<InputState>) -> AnyElement {
+    Input::new(state)
+        .px_1p5()
+        .py_0p5()
+        .h_auto()
+        .disabled(true)
+        .into_any_element()
+}
+
 /// A box of several lines pads its text from the inside as well, by an
 /// amount its size picks and nothing else sets — so the smallest size, whose
 /// inner padding is 4px across and none down, plus 2px on the frame lands on

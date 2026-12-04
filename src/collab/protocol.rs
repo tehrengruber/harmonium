@@ -182,6 +182,10 @@ pub struct SpawnAgentParams {
     /// Where the agent works; [`WorkspaceMode::Auto`] when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<WorkspaceMode>,
+    /// Branch to fork the new agent's branch from, instead of the one the
+    /// planner would pick.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_branch: Option<String>,
 }
 
 /// The spawn dialog's Workspace row; same names as the app's own
@@ -193,8 +197,8 @@ pub enum WorkspaceMode {
     Auto,
     /// Always a worktree on its own branch.
     NewWorktree,
-    /// Always the project's own checkout.
-    MainBranch,
+    /// Always the repository's own checkout, no worktree.
+    RepoRoot,
 }
 
 /// Result of `list_agents`.
@@ -351,12 +355,25 @@ mod tests {
                 project: "p".into(),
                 task: "do it".into(),
                 workspace: Some(WorkspaceMode::NewWorktree),
+                base_branch: Some("session-collaboration".into()),
             }),
         };
         assert_eq!(
             wire(&spawn),
             json!({"type": "request", "id": 4, "method": "spawn_agent",
-                   "params": {"project": "p", "task": "do it", "workspace": "new_worktree"}})
+                   "params": {"project": "p", "task": "do it", "workspace": "new_worktree",
+                              "base_branch": "session-collaboration"}})
+        );
+
+        let in_place = Request::SpawnAgent(SpawnAgentParams {
+            project: "p".into(),
+            task: "do it".into(),
+            workspace: Some(WorkspaceMode::RepoRoot),
+            base_branch: None,
+        });
+        assert_eq!(
+            serde_json::to_value(&in_place).unwrap()["params"],
+            json!({"project": "p", "task": "do it", "workspace": "repo_root"})
         );
     }
 
@@ -409,6 +426,7 @@ mod tests {
             project: "p".into(),
             task: "t".into(),
             workspace: None,
+            base_branch: None,
         });
         let send = Request::SendMessage(SendMessageParams {
             to: "a".into(),

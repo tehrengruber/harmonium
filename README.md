@@ -22,8 +22,12 @@ runs there in an embedded PTY with the task appended as its last argument.
 The **Workspace** row in the spawn dialog decides how much of that is left to
 the LLM. *Auto* is the above. *New worktree* always puts the agent on a branch
 of its own, keeping the branch name the LLM suggested (or deriving one from
-the agent's name when it wanted the base checkout). *Main branch* always uses
-the project's own checkout, with no branch or worktree of its own. **The agent
+the agent's name when it wanted the base checkout). *Repository root* always
+uses the project's own checkout, with no branch or worktree of its own. A
+**Base branch** given in the dialog takes that choice away from the LLM too:
+the new branch forks from it, and the LLM only names the branch and the
+agent. It needs a new worktree, so it is not available with *Repository
+root*. **The agent
 name is LLM-derived in every mode** — the planner runs regardless, only its
 workspace decision is overridden. The dialog opens on *Auto* every time: a
 forced workspace applies to the task you are spawning, not to the next one.
@@ -69,11 +73,11 @@ may carry commits of your own.
 **One task per directory.** Git allows a branch to be checked out in only one
 worktree, so a plan naming a branch that another agent already occupies would
 drop the new task into that agent's directory; the project's own checkout can
-collide the same way when two tasks both want *Main branch*. Spawning is
+collide the same way when two tasks both want *Repository root*. Spawning is
 refused in either case, with the dialog left open and the occupying task
 **named**, so you can resume it instead — or, if you meant a second task,
 reword this one onto a different branch (when the clash is on a branch) or
-pick *New worktree* (when it is on the main checkout).
+pick *New worktree* (when it is on the project's own checkout).
 
 A **filter** above the list narrows it to what matches, as a plain
 case-insensitive substring — not a pattern. A project whose *name* matches

@@ -155,6 +155,8 @@ pub struct SpawnRequest {
     pub project_path: PathBuf,
     pub task: String,
     pub workspace: WorkspaceMode,
+    /// Branch the new worktree forks from; empty leaves it to the planner.
+    pub base_branch: String,
     pub command: String,
     pub env: crate::state::Env,
     pub env_presets: Vec<String>,

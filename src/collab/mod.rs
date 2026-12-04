@@ -609,8 +609,20 @@ impl Collab {
                 let workspace = match params.workspace {
                     None | Some(protocol::WorkspaceMode::Auto) => state::WorkspaceMode::Auto,
                     Some(protocol::WorkspaceMode::NewWorktree) => state::WorkspaceMode::NewWorktree,
-                    Some(protocol::WorkspaceMode::MainBranch) => state::WorkspaceMode::MainBranch,
+                    Some(protocol::WorkspaceMode::RepoRoot) => state::WorkspaceMode::RepoRoot,
                 };
+                let base_branch = params
+                    .base_branch
+                    .map(|branch| branch.trim().to_string())
+                    .unwrap_or_default();
+                if !base_branch.is_empty() && workspace == state::WorkspaceMode::RepoRoot {
+                    return self.answer::<()>(
+                        reply,
+                        Err("base_branch needs a new worktree; it cannot be combined with \
+                             workspace \"repo_root\""
+                            .into()),
+                    );
+                }
                 let spawn = SpawnRequest {
                     project_path: project.path,
                     task: format!(
@@ -618,6 +630,7 @@ impl Collab {
                         params.task, caller.name, caller.id
                     ),
                     workspace,
+                    base_branch,
                     command: caller.command.clone(),
                     env: caller.env.clone(),
                     env_presets: caller.env_presets.clone(),
@@ -1081,6 +1094,7 @@ mod tests {
             project: "p".into(),
             task: "write the tests".into(),
             workspace: Some(protocol::WorkspaceMode::NewWorktree),
+            base_branch: Some("session-collaboration".into()),
         });
         request(&fixture, 1, 3, spawn, cx);
         let form = waiting(&fixture, "a", cx)
@@ -1092,6 +1106,7 @@ mod tests {
             assert!(form.task(cx).contains("agent-a"), "the task does not say who asked");
             assert_eq!(form.overrides(cx).0, "claude");
             assert_eq!(form.workspace_mode, state::WorkspaceMode::NewWorktree);
+            assert_eq!(form.base_branch(cx).as_deref(), Some("session-collaboration"));
             assert_eq!(form.preset, None);
         });
         assert!(a.try_recv().is_err());
@@ -1099,6 +1114,23 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(response(&a), (3, Err(DECLINED.to_string())));
         assert!(waiting(&fixture, "a", cx).is_none());
+    }
+
+    #[gpui::test]
+    fn a_base_branch_in_the_repository_root_is_refused(cx: &mut TestAppContext) {
+        let (fixture, cx) = fixture(cx);
+        let a = connect(&fixture, 1, "a", "t-a", cx);
+        let spawn = Request::SpawnAgent(SpawnAgentParams {
+            project: "p".into(),
+            task: "write the tests".into(),
+            workspace: Some(protocol::WorkspaceMode::RepoRoot),
+            base_branch: Some("session-collaboration".into()),
+        });
+        request(&fixture, 1, 3, spawn, cx);
+        let (id, result) = response(&a);
+        assert_eq!(id, 3);
+        assert!(result.unwrap_err().contains("repo_root"));
+        assert!(waiting(&fixture, "a", cx).is_none(), "no form for a refused request");
     }
 
     #[gpui::test]

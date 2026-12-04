@@ -1,13 +1,14 @@
 //! The Messages tab and the settings section.
 
 use gpui::{
-    div, AnyView, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Window,
+    div, prelude::FluentBuilder as _, AnyView, App, AppContext as _, Context, Entity,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window,
 };
 use gpui_component::input::InputState;
 
 use super::store::{LoggedMessage, Settings};
+use crate::extension::Host;
 use crate::state::AgentId;
 use crate::{theme, ui};
 
@@ -21,14 +22,16 @@ pub struct Request {
 /// sent and received.
 pub struct MessagesView {
     agent: AgentId,
+    host: Host,
     pub requests: Vec<Request>,
     pub log: Vec<LoggedMessage>,
 }
 
 impl MessagesView {
-    pub fn new(agent: AgentId, log: Vec<LoggedMessage>) -> Self {
+    pub fn new(agent: AgentId, host: Host, log: Vec<LoggedMessage>) -> Self {
         Self {
             agent,
+            host,
             requests: Vec::new(),
             log,
         }
@@ -36,7 +39,7 @@ impl MessagesView {
 }
 
 impl Render for MessagesView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut column = div()
             .id("collab-messages")
             .size_full()
@@ -64,12 +67,53 @@ impl Render for MessagesView {
                     .child("No messages yet."),
             );
         }
-        for message in self.log.iter().rev() {
-            let (arrow, peer) = if message.from == self.agent {
-                ("→", &message.to_name)
+        for (index, message) in self.log.iter().enumerate().rev() {
+            let (arrow, peer, peer_name, peer_project) = if message.from == self.agent {
+                ("→", &message.to, &message.to_name, &message.to_project)
             } else {
-                ("←", &message.from_name)
+                ("←", &message.from, &message.from_name, &message.from_project)
             };
+            let peer_name = SharedString::from(peer_name.clone());
+            // A link while there is an agent to go to; a removed one is
+            // only a name.
+            let peer = if self.host.has_agent(peer, cx) {
+                let peer = peer.clone();
+                div()
+                    .id(("message-peer", index))
+                    .cursor_pointer()
+                    .text_color(theme::accent())
+                    .hover(|s| s.underline())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.host.select_agent(&peer, window, cx);
+                    }))
+                    .child(peer_name)
+                    .into_any_element()
+            } else {
+                div().child(peer_name).into_any_element()
+            };
+            let header = div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_xs()
+                .text_color(theme::fg_dim())
+                .child(SharedString::from(format!("{} UTC {arrow}", clock(message.at))))
+                .child(peer)
+                .when(!peer_project.is_empty(), |header| {
+                    header.child(SharedString::from(format!("in {peer_project}")))
+                })
+                .when(message.rejected, |header| {
+                    header.child(
+                        div()
+                            .ml_1()
+                            .px_1()
+                            .rounded(theme::CORNER_RADIUS)
+                            .border_1()
+                            .border_color(theme::error())
+                            .text_color(theme::error())
+                            .child("rejected"),
+                    )
+                });
             // Each in a box of its own, so where one ends and the next
             // begins is never a question.
             column = column.child(
@@ -82,20 +126,19 @@ impl Render for MessagesView {
                     .border_1()
                     .border_color(theme::border())
                     .bg(theme::panel_bg())
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme::fg_dim())
-                            .child(SharedString::from(format!(
-                                "{} UTC {arrow} {peer}",
-                                clock(message.at)
-                            ))),
-                    )
+                    .child(header)
                     .child(
                         div()
                             .text_sm()
-                            .text_color(theme::fg())
-                            .child(SharedString::from(message.text.clone())),
+                            .text_color(if message.rejected {
+                                theme::fg_dim()
+                            } else {
+                                theme::fg()
+                            })
+                            .child(ui::selectable(
+                                ("message-text", index),
+                                message.text.clone(),
+                            )),
                     ),
             );
         }

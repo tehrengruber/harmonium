@@ -101,9 +101,18 @@ pub struct LoggedMessage {
     pub msg_id: String,
     pub from: AgentId,
     pub from_name: String,
+    /// The project the sender is in. Empty in logs from before it was kept.
+    #[serde(default)]
+    pub from_project: String,
     pub to: AgentId,
     pub to_name: String,
+    #[serde(default)]
+    pub to_project: String,
     pub text: String,
+    /// The user declined it: it never reached `to`, and is kept in the
+    /// sender's log only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rejected: bool,
 }
 
 /// Each agent's messages, in and out, one JSON object per line.
@@ -201,13 +210,24 @@ mod tests {
             msg_id: "m-1".into(),
             from: "a".into(),
             from_name: "A".into(),
+            from_project: "p".into(),
             to: "b".into(),
             to_name: "B".into(),
+            to_project: "q".into(),
             text: "hi".into(),
+            rejected: false,
         };
         log.append("a", &message).unwrap();
         assert_eq!(log.read("a"), vec![message]);
         assert_eq!(log.agents(), vec!["a".to_string()]);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_line_from_before_rejections_were_logged_reads_as_delivered() {
+        let line = r#"{"at":1,"msg_id":"m","from":"a","from_name":"A","to":"b","to_name":"B","text":"hi"}"#;
+        let message: LoggedMessage = serde_json::from_str(line).unwrap();
+        assert!(!message.rejected);
+        assert_eq!(message.to_project, "");
     }
 }

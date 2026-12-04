@@ -905,6 +905,17 @@ pub struct EnvPresetRecord {
     /// a preset that already names it keeps it, and it still applies.
     #[serde(default, skip_serializing_if = "is_false")]
     pub agents_only: bool,
+    /// Bash run on the host before an agent that holds this environment
+    /// starts: in the agent's workdir, with the environment already
+    /// resolved and expanded, so it can prepare what the variables point
+    /// at — a directory to mount, a file to write.
+    ///
+    /// It runs on *every* start, resume and restore included, so it has to
+    /// be idempotent; `mkdir -p` is, `mkdir` is not. A non-zero exit stops
+    /// the start and says so, rather than launching into a half-made setup
+    /// and failing later somewhere less obvious.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub setup: String,
 }
 
 /// Flatten `names` — environments, by name — into one environment,
@@ -923,14 +934,46 @@ pub struct EnvPresetRecord {
 /// either does not start or starts with half an environment and no word
 /// about it.
 pub fn resolve_env_presets(names: &[String], presets: &[EnvPresetRecord]) -> Env {
-    let mut parts: Vec<&Env> = Vec::new();
-    let mut done: Vec<&str> = Vec::new();
-    let mut path: Vec<&str> = Vec::new();
+    let mut env = Env::default();
+    for preset in env_presets_in_order(names, presets) {
+        env.merge(&preset.env);
+    }
+    env
+}
+
+/// The setup scripts of `names` and everything they extend, each with the
+/// environment it came from, in the order they must run.
+///
+/// Same walk as [`resolve_env_presets`], and deliberately so: an environment
+/// reached twice contributes once, ancestors go before what extends them,
+/// and a script runs in the order its variables were merged. Environments
+/// with nothing to run are left out rather than returned empty.
+pub fn resolve_env_setups(names: &[String], presets: &[EnvPresetRecord]) -> Vec<(String, String)> {
+    env_presets_in_order(names, presets)
+        .into_iter()
+        .filter(|preset| !preset.setup.trim().is_empty())
+        .map(|preset| (preset.name.clone(), preset.setup.clone()))
+        .collect()
+}
+
+/// `names` and everything they extend, ancestors first, each exactly once.
+///
+/// The one walk both resolvers use, so what an environment contributes and
+/// what it runs can never disagree about order or about being reached at
+/// all. A cycle and a name nothing answers to are logged and skipped, which
+/// is what lets the rest of a settings file still work.
+fn env_presets_in_order<'a>(
+    names: &'a [String],
+    presets: &'a [EnvPresetRecord],
+) -> Vec<&'a EnvPresetRecord> {
+    let mut found: Vec<&'a EnvPresetRecord> = Vec::new();
+    let mut done: Vec<&'a str> = Vec::new();
+    let mut path: Vec<&'a str> = Vec::new();
 
     fn visit<'a>(
         name: &'a str,
         presets: &'a [EnvPresetRecord],
-        parts: &mut Vec<&'a Env>,
+        found: &mut Vec<&'a EnvPresetRecord>,
         done: &mut Vec<&'a str>,
         path: &mut Vec<&'a str>,
     ) {
@@ -952,21 +995,17 @@ pub fn resolve_env_presets(names: &[String], presets: &[EnvPresetRecord]) -> Env
         };
         path.push(name);
         for parent in &preset.extends {
-            visit(parent, presets, parts, done, path);
+            visit(parent, presets, found, done, path);
         }
         path.pop();
         done.push(name);
-        parts.push(&preset.env);
+        found.push(preset);
     }
 
     for name in names {
-        visit(name, presets, &mut parts, &mut done, &mut path);
+        visit(name, presets, &mut found, &mut done, &mut path);
     }
-    let mut env = Env::default();
-    for part in parts {
-        env.merge(part);
-    }
-    env
+    found
 }
 
 /// A named agent command configuration selectable when spawning a task.
@@ -2167,7 +2206,55 @@ mod tests {
             env: Env::parse(env),
             extends: extends.iter().map(|name| name.to_string()).collect(),
             agents_only: false,
+            setup: String::new(),
         }
+    }
+
+    /// Setup scripts run in the order their variables were merged, and an
+    /// environment reached twice runs once — the same rule as the values,
+    /// because they come off the same walk. Anything else and a script
+    /// would run before the ancestor whose directory it writes into, or
+    /// twice for a diamond.
+    #[test]
+    fn setups_run_in_merge_order_and_once_each() {
+        let with_setup = |name: &str, extends: &[&str], setup: &str| EnvPresetRecord {
+            setup: setup.to_string(),
+            ..env_preset(name, "", extends)
+        };
+        let presets = vec![
+            with_setup("base", &[], "mkdir -p base"),
+            with_setup("left", &["base"], "mkdir -p left"),
+            // Nothing to run: it should not appear at all.
+            with_setup("right", &["base"], "   "),
+            with_setup("both", &["left", "right"], "mkdir -p both"),
+        ];
+        let names = vec!["both".to_string()];
+        assert_eq!(
+            resolve_env_setups(&names, &presets),
+            vec![
+                ("base".to_string(), "mkdir -p base".to_string()),
+                ("left".to_string(), "mkdir -p left".to_string()),
+                ("both".to_string(), "mkdir -p both".to_string()),
+            ],
+            "ancestors first, the diamond's base once, and no empty scripts"
+        );
+        // The same walk the values take, so the two cannot disagree.
+        assert!(resolve_env_presets(&names, &presets).to_string().is_empty());
+    }
+
+    /// A script is written only once there is one, so a settings file that
+    /// never used one is byte for byte what it was.
+    #[test]
+    fn a_setup_is_stored_only_when_written() {
+        let plain = env_preset("plain", "K=v", &[]);
+        let json = serde_json::to_string(&plain).unwrap();
+        assert!(!json.contains("setup"), "{json}");
+        assert!(serde_json::from_str::<EnvPresetRecord>(&json).unwrap().setup.is_empty());
+
+        let scripted = EnvPresetRecord { setup: "mkdir -p x".into(), ..plain };
+        let json = serde_json::to_string(&scripted).unwrap();
+        assert!(json.contains("\"setup\":\"mkdir -p x\""), "{json}");
+        assert_eq!(serde_json::from_str::<EnvPresetRecord>(&json).unwrap(), scripted);
     }
 
     /// The flag is written only once set, so a state file that never used it
@@ -2613,6 +2700,7 @@ mod tests {
             env: Env::default(),
             extends: vec!["old".into()],
             agents_only: false,
+            setup: String::new(),
         });
         state
             .settings

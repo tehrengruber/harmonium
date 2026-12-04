@@ -45,6 +45,14 @@ const MIN_GROWTH_ROWS: usize = 2;
 /// take the whole window would push every other preset out of view.
 const MAX_PRESET_COMMAND_ROWS: usize = 6;
 
+/// How much of an environment's setup script is shown before it is folded
+/// away: enough to recognise a `mkdir -p` at a glance, not enough for a long
+/// one to push everything else off the card.
+const SETUP_PREVIEW_LINES: usize = 3;
+
+/// How far an unfolded setup script grows before it scrolls instead.
+const MAX_SETUP_ROWS: usize = 16;
+
 /// Rows a preset's environment *value* grows to. Shorter than a command's:
 /// values are mostly a path or a word, and the few that are longer are worth
 /// seeing wrapped rather than worth pushing the variables under them down.
@@ -1852,6 +1860,11 @@ struct EnvPresetInputs {
     extends: Vec<usize>,
     /// See [`EnvPresetRecord::agents_only`].
     agents_only: bool,
+    /// See [`EnvPresetRecord::setup`].
+    setup: Entity<TextareaState>,
+    /// Whether the script is shown whole. Only ever asked of a script with
+    /// more lines than [`SETUP_PREVIEW_LINES`]; a short one is always whole.
+    setup_open: bool,
 }
 
 /// Everything the settings dialog edits, read out of its fields on save.
@@ -1949,6 +1962,15 @@ impl SettingsDialog {
                 env: Self::make_env_editor("Env", &preset.env, &mut subscriptions, window, cx),
                 extends: Vec::new(),
                 agents_only: preset.agents_only,
+                setup: Self::make_area(
+                    "Setup (bash, run before an agent starts)",
+                    &preset.setup,
+                    MAX_SETUP_ROWS,
+                    &mut subscriptions,
+                    window,
+                    cx,
+                ),
+                setup_open: false,
             })
             .collect();
         // Names resolved to rows once, here, where the saved list is still
@@ -2291,6 +2313,7 @@ impl SettingsDialog {
                 Some(EnvPresetRecord {
                     name: env_names[row].clone()?,
                     env: inputs.env.read(cx).value(cx),
+                    setup: ui::text(&inputs.setup, cx),
                     // A row left nameless is dropped, so what extended it
                     // loses that link rather than keeping a dangling name.
                     extends: inputs
@@ -2484,6 +2507,60 @@ impl SettingsDialog {
             // Only once there is something else to extend.
             .when(offered > 0, |card| card.child(extends))
             .child(inputs.env.clone())
+            .child(self.render_env_setup(row, cx))
+            .into_any_element()
+    }
+
+    /// An environment's setup script: the field, and — once it is longer
+    /// than [`SETUP_PREVIEW_LINES`] — an ellipsis and a chevron that folds
+    /// it out. Folding clips the field rather than swapping it for a label,
+    /// so the first lines stay editable either way and nothing moves under
+    /// the cursor when a third line becomes a fourth.
+    fn render_env_setup(&self, row: usize, cx: &Context<Self>) -> gpui::AnyElement {
+        let inputs = &self.env_preset_inputs[row];
+        let lines = ui::text(&inputs.setup, cx).lines().count();
+        let long = lines > SETUP_PREVIEW_LINES;
+        let folded = long && !inputs.setup_open;
+        let rem = theme::rem_size(cx);
+        let preview =
+            theme::CONTROL_LINE_HEIGHT.to_pixels(rem) * SETUP_PREVIEW_LINES as f32;
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(setting_label("Setup"))
+                    .child(div().flex_1().min_w_0())
+                    .when(long, |header| {
+                        header
+                            .child(
+                                div()
+                                    .text_color(theme::fg_dim())
+                                    .child(if folded {
+                                        format!("… {lines} lines")
+                                    } else {
+                                        format!("{lines} lines")
+                                    }),
+                            )
+                            .child(
+                                row_button(("env-setup-fold", row), if folded { "▸" } else { "▾" }, false)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.env_preset_inputs[row].setup_open =
+                                            !this.env_preset_inputs[row].setup_open;
+                                        cx.notify();
+                                    })),
+                            )
+                    }),
+            )
+            .child(
+                div()
+                    .when(folded, |field| field.max_h(preview).overflow_hidden())
+                    .child(ui::field(&inputs.setup)),
+            )
             .into_any_element()
     }
 
@@ -2530,6 +2607,15 @@ impl SettingsDialog {
             env: Self::make_env_editor("Env", &Env::default(), &mut subscriptions, window, cx),
             extends: Vec::new(),
             agents_only: false,
+            setup: Self::make_area(
+                "Setup (bash, run before an agent starts)",
+                "",
+                MAX_SETUP_ROWS,
+                &mut subscriptions,
+                window,
+                cx,
+            ),
+            setup_open: false,
         };
         window.focus(&inputs.name.focus_handle(cx), cx);
         self.env_preset_inputs.push(inputs);
@@ -3212,12 +3298,14 @@ mod tests {
                     env: "ACCOUNT=proj01".into(),
                     extends: Vec::new(),
                     agents_only: false,
+                setup: String::new(),
                 },
                 EnvPresetRecord {
                     name: "gpu".into(),
                     env: "GPUS=4".into(),
                     extends: vec!["cluster".into()],
                     agents_only: false,
+                setup: String::new(),
                 },
             ],
             planner_env_presets: vec!["gpu".into(), "provided".into()],
@@ -3386,6 +3474,7 @@ mod tests {
                 env: "ACCOUNT=proj01".into(),
                 extends: Vec::new(),
                 agents_only: false,
+                setup: String::new(),
             }],
             last_preset: 0,
             ..SettingsRecord::default()

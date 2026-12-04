@@ -55,14 +55,6 @@ pub trait Extension: 'static {
         RowDecoration::default()
     }
 
-    /// What the agent's session is doing, when the extension can tell.
-    /// Asked only while the session runs, by the sidebar and by
-    /// [`Host::agents`] — so also from inside other extensions' work: answer
-    /// from what is at hand, never by reading an entity of your own.
-    fn activity(&self, _agent: &AgentId, _cx: &App) -> Option<Activity> {
-        None
-    }
-
     /// A section for the settings dialog, built each time it opens.
     fn settings_section(&self, _window: &mut Window, _cx: &mut App) -> Option<SettingsSection> {
         None
@@ -170,8 +162,9 @@ pub struct AgentInfo {
     pub env_presets: Vec<String>,
     /// Its session has been started in this run of harmonium and not exited.
     pub running: bool,
-    /// What its session is doing, as an extension reports it. `None` while
-    /// it is not running, and while no extension can tell.
+    /// What its session is doing, as an extension last set it with
+    /// [`Host::set_activity`]. `None` while it is not running, and while no
+    /// extension has said.
     pub activity: Option<Activity>,
 }
 
@@ -273,6 +266,18 @@ impl Host {
         Some(workspace.update(cx, |workspace, cx| {
             workspace.spawn_form(request, done, window, cx)
         }))
+    }
+
+    /// Say what the agent's session is doing; `None` when it can no longer
+    /// tell. Kept only for the session running now: ignored for an agent
+    /// whose session is not running, and forgotten when it stops or is
+    /// started again. When two extensions set it, the last one wins.
+    pub fn set_activity(&self, agent: &AgentId, activity: Option<Activity>, cx: &mut App) {
+        if let Some(workspace) = self.workspace.upgrade() {
+            workspace.update(cx, |workspace, cx| {
+                workspace.set_activity(agent, activity, cx)
+            });
+        }
     }
 
     /// Redraw: something an extension contributes has changed.

@@ -404,11 +404,24 @@ impl Workspace {
         // Late word from a session that has already gone — a hook that
         // fired on its way out — is not what anything is doing.
         let activity = activity.filter(|_| self.session_running(agent, cx));
+        self.store_activity(agent, activity, cx);
+    }
+
+    /// The one place the activity map changes, so every change is heard.
+    fn store_activity(
+        &mut self,
+        agent: &AgentId,
+        activity: Option<Activity>,
+        cx: &mut Context<Self>,
+    ) {
         let before = match activity {
             Some(activity) => self.activities.insert(agent.clone(), activity),
             None => self.activities.remove(agent),
         };
         if before != activity {
+            for extension in &self.extensions {
+                extension.activity_changed(agent, activity, cx);
+            }
             cx.notify();
         }
     }
@@ -430,6 +443,7 @@ impl Workspace {
                         project: project.name.clone(),
                         project_path: project.path.clone(),
                         branch: agent.branch.clone(),
+                        workdir: agent.workdir.clone(),
                         command: agent.start_command(),
                         env: agent.env.clone(),
                         env_presets: agent.env_presets.clone(),
@@ -2190,7 +2204,7 @@ impl Workspace {
         // to agent terminals so it can't hijack shell tabs.
         let command = std::env::var("HARMONIUM_AGENT_BIN").unwrap_or(command);
         // Whatever the last session was doing, this one has not started on.
-        self.activities.remove(id);
+        self.store_activity(&id.to_string(), None, cx);
         let mut auto_answers = Vec::new();
         if let Some(agent) = self.agent_infos(cx).into_iter().find(|agent| agent.id == id) {
             for extension in &self.extensions {
@@ -2266,7 +2280,7 @@ impl Workspace {
                         if matches!(event, TerminalEvent::Exited) {
                             log::info(format!("terminal {terminal_id}: process exited"));
                             // An agent's session terminal has the agent's id.
-                            this.activities.remove(&terminal_id);
+                            this.store_activity(&terminal_id, None, cx);
                         }
                         if !matches!(event, TerminalEvent::Output) {
                             cx.notify();
@@ -5984,6 +5998,36 @@ mod tests {
         set(&workspace, Some(Activity::Done), cx);
         workspace.update(cx, |this, cx| this.teardown_agent(&"a1".into(), &[], cx));
         assert_eq!(reported(&workspace, cx).activity, None, "torn down");
+    }
+
+    /// Records every activity change an extension hears.
+    struct Hears(std::rc::Rc<std::cell::RefCell<Vec<Option<Activity>>>>);
+    impl Extension for Hears {
+        fn activity_changed(&self, agent: &AgentId, activity: Option<Activity>, _: &mut App) {
+            assert_eq!(agent, "a1");
+            self.0.borrow_mut().push(activity);
+        }
+    }
+
+    /// Extensions hear each change once, whoever made it — another
+    /// extension, or the session starting — and nothing that changes nothing.
+    #[gpui::test]
+    fn extensions_hear_every_change_of_activity(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let (workspace, cx) = one_agent(cx);
+        let heard = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        workspace.update(cx, |this, _| this.register_extension(Box::new(Hears(heard.clone()))));
+        set(&workspace, Some(Activity::Done), cx);
+        start(&workspace, "sleep 30", cx);
+        set(&workspace, Some(Activity::Working), cx);
+        set(&workspace, Some(Activity::Working), cx);
+        set(&workspace, Some(Activity::Done), cx);
+        start(&workspace, "sleep 30", cx);
+        assert_eq!(
+            *heard.borrow(),
+            [Some(Activity::Working), Some(Activity::Done), None],
+            "not running, then working, done, and cleared by the restart"
+        );
     }
 
     /// A session that exits takes its activity with it.

@@ -55,6 +55,11 @@ pub trait Extension: 'static {
         RowDecoration::default()
     }
 
+    /// What the agent's session is doing changed: an extension said so with
+    /// [`Host::set_activity`], or the session started or exited, which
+    /// clears it.
+    fn activity_changed(&self, _agent: &AgentId, _activity: Option<Activity>, _cx: &mut App) {}
+
     /// A section for the settings dialog, built each time it opens.
     fn settings_section(&self, _window: &mut Window, _cx: &mut App) -> Option<SettingsSection> {
         None
@@ -156,6 +161,8 @@ pub struct AgentInfo {
     pub project: String,
     pub project_path: PathBuf,
     pub branch: Option<String>,
+    /// The directory it works in: its worktree, or the project's checkout.
+    pub workdir: PathBuf,
     /// What a fresh session is started with.
     pub command: String,
     pub env: crate::state::Env,

@@ -809,6 +809,7 @@ mod tests {
             name: name.into(),
             project: "p".into(),
             project_path: "/p".into(),
+            workdir: "/p".into(),
             branch: None,
             command: "claude".into(),
             env: state::Env::default(),

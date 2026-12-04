@@ -23,11 +23,11 @@ use serde::Serialize;
 
 use crate::dialogs::{ConfirmDialog, ConfirmEvent};
 use crate::extension::{
-    self, AgentInfo, AutoAnswer, Extension, Host, LaunchAdditions, RowDecoration, SpawnOutcome,
-    SpawnRequest, TabContribution,
+    self, AgentInfo, AutoAnswer, Extension, Host, LaunchAdditions, ProvidedEnvironment,
+    RowDecoration, SpawnOutcome, SpawnRequest, TabContribution,
 };
 use crate::log;
-use crate::state::{self, AgentId, EnvPresetRecord};
+use crate::state::{self, AgentId};
 use crate::workspace::Workspace;
 
 use protocol::{
@@ -131,22 +131,25 @@ const ENVIRONMENT: &str = "collaboration";
 /// stands for all of them.
 const FLAGS_VAR: &str = "HARMONIUM_COLLAB_CLAUDE_FLAGS";
 
-/// What a command needs to say to take part: claude's flags, and for a
-/// sandbox, the mount in front of its `--`. Shown in the settings.
+/// claude-isol's flags that mount the control directory.
+const SANDBOX_VAR: &str = "HARMONIUM_CLAUDE_ISOL_FLAGS";
+
+/// What a command needs to say to take part: claude's flags, and for
+/// claude-isol, its own in front of its `--`. Shown in the settings.
 pub const AGENT_FLAGS: &str = "$HARMONIUM_COLLAB_CLAUDE_FLAGS";
-pub const SANDBOX_MOUNT: &str = "-v $HARMONIUM_CONTROL_DIR:$HARMONIUM_CONTROL_DIR";
+pub const SANDBOX_FLAGS: &str = "$HARMONIUM_CLAUDE_ISOL_FLAGS";
 
 /// The environment, the same for every agent: what differs between them is
 /// filled in from their own `$HARMONIUM_TASK_AGENT_ID` when it is applied.
-fn environment(paths: &Paths) -> EnvPresetRecord {
+fn environment(paths: &Paths) -> ProvidedEnvironment {
     let var = |name: &str, value: String, split: bool| state::EnvVar {
         name: name.into(),
         value,
         split,
     };
-    EnvPresetRecord {
+    ProvidedEnvironment {
         name: ENVIRONMENT.into(),
-        env: state::Env::from_vars([
+        fixed: state::Env::from_vars([
             var(
                 "HARMONIUM_CONTROL_DIR",
                 paths.control.to_string_lossy().into_owned(),
@@ -172,7 +175,13 @@ fn environment(paths: &Paths) -> EnvPresetRecord {
                 true,
             ),
         ]),
-        extends: Vec::new(),
+        // An addition rather than fixed: it is claude-isol's, and someone
+        // sandboxing another way says something else.
+        default_additions: state::Env::from_vars([var(
+            SANDBOX_VAR,
+            "-v $HARMONIUM_CONTROL_DIR:$HARMONIUM_CONTROL_DIR".into(),
+            true,
+        )]),
     }
 }
 
@@ -211,7 +220,7 @@ struct CollabExtension {
     /// while collaboration may be in the middle of an update of its own —
     /// building a spawn form, say.
     paths: Paths,
-    environment: EnvPresetRecord,
+    environment: ProvidedEnvironment,
     /// Shared with [`Collab`]: issued here, at launch, checked there.
     tokens: Rc<RefCell<HashMap<AgentId, String>>>,
 }
@@ -232,7 +241,7 @@ impl CollabExtension {
 }
 
 impl Extension for CollabExtension {
-    fn environments(&self, _cx: &App) -> Vec<EnvPresetRecord> {
+    fn environments(&self, _cx: &App) -> Vec<ProvidedEnvironment> {
         vec![self.environment.clone()]
     }
 
@@ -1155,12 +1164,21 @@ mod tests {
             written["mcpServers"]["harmonium"]["args"],
             serde_json::json!(["--agent", "1", "--token", "t", "--socket", socket])
         );
-        let env = environment(&paths).env;
+        let provided = environment(&paths);
+        let env = provided.with_additions(None).env;
         let names: Vec<&str> = env.vars().iter().map(|var| var.name.as_str()).collect();
-        assert_eq!(names, ["HARMONIUM_CONTROL_DIR", "HARMONIUM_MCP_CONFIG", FLAGS_VAR]);
-        assert!(SANDBOX_MOUNT.contains("$HARMONIUM_CONTROL_DIR"));
-        assert_eq!(env.split_names(), [FLAGS_VAR]);
+        assert_eq!(
+            names,
+            ["HARMONIUM_CONTROL_DIR", "HARMONIUM_MCP_CONFIG", FLAGS_VAR, SANDBOX_VAR]
+        );
+        assert_eq!(provided.fixed.split_names(), [FLAGS_VAR]);
+        assert_eq!(provided.default_additions.split_names(), [SANDBOX_VAR]);
         assert_eq!(AGENT_FLAGS, format!("${FLAGS_VAR}"));
+        assert_eq!(SANDBOX_FLAGS, format!("${SANDBOX_VAR}"));
+        assert_eq!(
+            env.vars()[3].value,
+            "-v $HARMONIUM_CONTROL_DIR:$HARMONIUM_CONTROL_DIR"
+        );
         // Applied as harmonium applies it: each value against the ones
         // before it and the agent's own id, then the flags spliced in and
         // what they name filled in word by word.

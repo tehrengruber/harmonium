@@ -122,14 +122,18 @@ if it is idle.
 
 It is opt-in, and nothing about it is added to a command behind your back. An
 agent takes part when it has the **collaboration** environment ticked (offered
-next to your own under Extends, and listed read-only with them in Settings →
+next to your own under Extends, and listed with them in Settings →
 Environments, exactly as it is applied). That environment only provides
 variables, so the preset's command has to use them:
 
 ```
 claude $HARMONIUM_COLLAB_CLAUDE_FLAGS
-claude-isol … -v $HARMONIUM_CONTROL_DIR:$HARMONIUM_CONTROL_DIR -- $HARMONIUM_COLLAB_CLAUDE_FLAGS
+claude-isol … $HARMONIUM_CLAUDE_ISOL_FLAGS -- $HARMONIUM_COLLAB_CLAUDE_FLAGS
 ```
+
+Its first three variables are harmonium's and read-only; below them you can
+add your own. Until you change them, the additions are
+`HARMONIUM_CLAUDE_ISOL_FLAGS`, split into `-v $HARMONIUM_CONTROL_DIR:$HARMONIUM_CONTROL_DIR`.
 
 `$HARMONIUM_COLLAB_CLAUDE_FLAGS` is split into arguments and stands for
 `--mcp-config=$HARMONIUM_MCP_CONFIG`,
@@ -304,7 +308,15 @@ An **agent preset can extend environments** too, ticked under its
 Environments. Picking the preset in the spawn dialog ticks them there, where
 this one task can still change them; a preset that extends another adds its own
 to its parent's. The planner gets them as well, except those harmonium
-provides — the planner is no agent.
+provides — the planner is no agent. Settings → Planner ▸ Environments ticks
+more for the planner alone, those harmonium provides included; from one of
+those it gets everything but harmonium's own variables that split into
+arguments, which set up an agent's session.
+
+A reference can say what it stands for where the variable is unset, the way
+bash does: `${NAME:-default}` takes the default when `NAME` is unset or
+empty, `${NAME-default}` only when unset. `${HARMONIUM_CLAUDE_ISOL_FLAGS:-}`
+is nothing for an agent without the collaboration environment.
 
 ### An agent preset's own Env
 

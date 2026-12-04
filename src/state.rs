@@ -655,10 +655,48 @@ fn splice_parent_command(command: &str, parent: &str) -> String {
     splice_var(command, PARENT_COMMAND_VAR, parent)
 }
 
+/// Where the `}` closing a `${` is, as an offset into `rest`, the text after
+/// the `${`. A `${…}` nested in a default is skipped over whole.
+pub(crate) fn braces_end(rest: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut chars = rest.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '$' if chars.peek().is_some_and(|(_, next)| *next == '{') => {
+                chars.next();
+                depth += 1;
+            }
+            '}' if depth == 0 => return Some(at),
+            '}' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// What is inside `${…}` when it gives a default, as bash has it:
+/// `NAME:-default` takes the default when `NAME` is unset or empty,
+/// `NAME-default` only when it is unset. Its name, whether an empty value
+/// counts as unset, and the default.
+pub(crate) fn with_default(inner: &str) -> Option<(&str, bool, &str)> {
+    let end = inner.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))?;
+    let (name, rest) = inner.split_at(end);
+    if name.is_empty() || name.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    match rest.strip_prefix(":-") {
+        Some(default) => Some((name, true, default)),
+        None => rest.strip_prefix('-').map(|default| (name, false, default)),
+    }
+}
+
 /// `command` with every reference to the variable `name` replaced by `value`
 /// as text, before the command is split into words — so a value of several
 /// words stays several words, unlike `$VAR` expansion, which happens word by
 /// word afterwards. `$$` is passed through for that later expansion.
+///
+/// A reference giving a default, `${NAME:-default}`, becomes the default
+/// where bash would use it — `value` empty — and is otherwise `value` too.
 pub fn splice_var(command: &str, name: &str, value: &str) -> String {
     let braced = format!("${{{name}}}");
     let bare = format!("${name}");
@@ -669,6 +707,19 @@ pub fn splice_var(command: &str, name: &str, value: &str) -> String {
         rest = &rest[at..];
         if let Some(tail) = rest.strip_prefix("$$") {
             out.push_str("$$");
+            rest = tail;
+            continue;
+        }
+        let defaulted = rest.strip_prefix("${").and_then(|inner| {
+            let end = braces_end(inner)?;
+            let (named, unset_if_empty, default) = with_default(&inner[..end])?;
+            (named == name).then(|| {
+                let used = if unset_if_empty && value.is_empty() { default } else { value };
+                (used, &inner[end + 1..])
+            })
+        });
+        if let Some((used, tail)) = defaulted {
+            out.push_str(used);
             rest = tail;
             continue;
         }
@@ -1032,6 +1083,14 @@ pub struct SettingsRecord {
     /// from state files written before they existed.
     #[serde(default)]
     pub env_presets: Vec<EnvPresetRecord>,
+    /// What the user added to environments extensions provide, by name. One
+    /// not in here has the extension's default additions.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub env_additions: std::collections::BTreeMap<String, Env>,
+    /// Environments the planner runs with, beside the user's own that its
+    /// preset extends. Unlike those, these may be ones extensions provide.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub planner_env_presets: Vec<String>,
 }
 
 pub const DEFAULT_SIDEBAR_WIDTH: f32 = 280.;
@@ -1052,6 +1111,8 @@ impl Default for SettingsRecord {
             ui_font: crate::theme::DEFAULT_UI_FONT.to_string(),
             log_panel_open: false,
             env_presets: Vec::new(),
+            env_additions: Default::default(),
+            planner_env_presets: Vec::new(),
         }
     }
 }

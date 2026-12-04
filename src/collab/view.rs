@@ -107,7 +107,7 @@ pub struct SettingsSection {
     /// What to write in a command, as fields so it can be selected and
     /// copied.
     agent_flags: Entity<InputState>,
-    sandbox_mount: Entity<InputState>,
+    sandbox_flags: Entity<InputState>,
 }
 
 impl SettingsSection {
@@ -122,7 +122,7 @@ impl SettingsSection {
         Self {
             ask_again_hours: field(settings.ask_again_hours.to_string(), window, cx),
             agent_flags: field(super::AGENT_FLAGS.to_string(), window, cx),
-            sandbox_mount: field(super::SANDBOX_MOUNT.to_string(), window, cx),
+            sandbox_flags: field(super::SANDBOX_FLAGS.to_string(), window, cx),
         }
     }
 
@@ -170,10 +170,10 @@ impl Render for SettingsSection {
                 div()
                     .text_color(theme::fg_dim())
                     .text_xs()
-                    .child("Agents with the collaboration environment can message each other and ask for new agents. The environment (listed under Environments) adds nothing to a command by itself: the command has to name what it provides — $HARMONIUM_COLLAB_CLAUDE_FLAGS among claude's arguments, and for claude-isol the mount in front of its --. The first message from one agent to another asks you, and asks again once the allowance is this many hours old (0: every time)."),
+                    .child("Agents with the collaboration environment can message each other and ask for new agents. The environment (listed under Environments) adds nothing to a command by itself: the command has to name what it provides — $HARMONIUM_COLLAB_CLAUDE_FLAGS among claude's arguments, and for claude-isol $HARMONIUM_CLAUDE_ISOL_FLAGS in front of its --, which mounts the control directory and can be changed there. The first message from one agent to another asks you, and asks again once the allowance is this many hours old (0: every time)."),
             )
             .child(row("Ask again after (hours)", &self.ask_again_hours))
             .child(readonly_row("Claude flags", &self.agent_flags))
-            .child(readonly_row("Sandbox mount", &self.sandbox_mount))
+            .child(readonly_row("claude-isol flags", &self.sandbox_flags))
     }
 }

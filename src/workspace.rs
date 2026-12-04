@@ -24,7 +24,8 @@ use crate::dialogs::{
 };
 use crate::dialogs;
 use crate::extension::{
-    self, AgentInfo, Extension, ProjectInfo, RowDecoration, SettingsSection, SpawnDone,
+    self, AgentInfo, Extension, ProjectInfo, ProvidedEnvironment, RowDecoration,
+    SettingsSection, SpawnDone,
     SpawnOutcome, SpawnRequest, TabContribution,
 };
 use crate::log;
@@ -327,14 +328,24 @@ impl Workspace {
         self.extensions.push(extension);
     }
 
-    /// The environments extensions offer. One named like one of the user's
-    /// is left out: the user's is the one their agents mean.
-    fn provided_environments(&self, cx: &App) -> Vec<state::EnvPresetRecord> {
+    /// The environments extensions offer, as they define them. One named
+    /// like one of the user's is left out: the user's is the one their
+    /// agents mean.
+    fn extension_environments(&self, cx: &App) -> Vec<ProvidedEnvironment> {
         let own = &self.state.settings.env_presets;
         self.extensions
             .iter()
             .flat_map(|extension| extension.environments(cx))
             .filter(|provided| !own.iter().any(|preset| preset.name == provided.name))
+            .collect()
+    }
+
+    /// The environments extensions offer, with what the user added to them.
+    fn provided_environments(&self, cx: &App) -> Vec<state::EnvPresetRecord> {
+        let additions = &self.state.settings.env_additions;
+        self.extension_environments(cx)
+            .iter()
+            .map(|provided| provided.with_additions(additions.get(&provided.name)))
             .collect()
     }
 
@@ -554,14 +565,20 @@ impl Workspace {
     /// deliberate difference from the command: editing an environment is
     /// meant to reach the agents built on it, on their next start.
     fn agent_env(&self, record: &AgentRecord, cx: &App) -> state::Env {
+        self.environment_with(&record.env_presets, &record.env, cx)
+    }
+
+    /// The environments named in `ticked`, the user's and extensions' alike,
+    /// in the order they are offered, with `own` laid over them.
+    fn environment_with(&self, ticked: &[String], own: &state::Env, cx: &App) -> state::Env {
         let offered = self.offered_environments(cx);
         let ordered: Vec<String> = offered
             .iter()
             .map(|preset| preset.name.clone())
-            .filter(|name| record.env_presets.contains(name))
+            .filter(|name| ticked.contains(name))
             .collect();
         let mut env = state::resolve_env_presets(&ordered, &offered);
-        env.merge(&record.env);
+        env.merge(own);
         env
     }
 
@@ -1392,11 +1409,16 @@ impl Workspace {
             .map(|section| (section.view, section.save))
             .unzip();
         let saves = std::cell::RefCell::new(saves);
-        let provided = self.provided_environments(cx);
+        let provided = self.extension_environments(cx);
         let dialog = cx.new(|cx| {
             let mut dialog = SettingsDialog::new(&self.state.settings, window, cx);
             dialog.extra_sections = views;
-            dialog.show_provided_environments(&provided, window, cx);
+            dialog.show_provided_environments(
+                &provided,
+                &self.state.settings.env_additions,
+                window,
+                cx,
+            );
             dialog
         });
         cx.subscribe_in(&dialog, window, move |this, dialog, event, window, cx| match event {
@@ -1467,9 +1489,17 @@ impl Workspace {
             ui_font,
             presets,
             env_presets,
+            env_additions,
             planner_preset,
+            planner_env_presets,
         } = values;
         self.state.settings.presets = presets;
+        for (name, additions) in env_additions {
+            match additions {
+                Some(additions) => self.state.settings.env_additions.insert(name, additions),
+                None => self.state.settings.env_additions.remove(&name),
+            };
+        }
         // Agents and presets hold these by name, so a renamed or deleted one
         // has to stop being referenced rather than silently resolving to
         // nothing on the next start.
@@ -1491,6 +1521,9 @@ impl Workspace {
         for preset in &mut self.state.settings.presets {
             preset.env_presets.retain(|name| kept.contains(&name.as_str()));
         }
+        let mut planner_env_presets = planner_env_presets;
+        planner_env_presets.retain(|name| kept.contains(&name.as_str()));
+        self.state.settings.planner_env_presets = planner_env_presets;
         self.state.settings.env_presets = env_presets;
         self.state.settings.planner_preset = planner_preset;
         self.state.settings.last_preset = self
@@ -1694,11 +1727,6 @@ impl Workspace {
 
     fn planner_settings(&self, repo: &Path, cx: &App) -> planner::PlannerSettings {
         let model = self.state.settings.planner_model.clone();
-        // The planner is no agent, so no extension's environment is its.
-        let preset = self.planner_preset().map(|mut preset| {
-            preset.command = self.without_unprovided_split_vars(&preset.command, cx);
-            preset
-        });
         // The project's own name, not the directory's, so a renamed project
         // is called the same thing while planning as it is once the agent is
         // running — a preset that names a directory after it would otherwise
@@ -1710,31 +1738,48 @@ impl Workspace {
             .find(|project| project.path == repo)
             .map(|project| project.name.clone())
             .unwrap_or_else(|| state::project_name_from_path(repo));
+        let task_vars = planner_task_env(&name, repo);
+        // The planner is a one-shot run of the same agent, so it runs with
+        // the preset's environment the way an agent would: the user's
+        // environments the preset extends — an extension's are for agents —
+        // those ticked for the planner, and the preset's own over them.
+        let (preset_argv, env) = match self.planner_preset() {
+            Some(mut preset) => {
+                let own = &self.state.settings.env_presets;
+                let ticked: Vec<String> = preset
+                    .env_presets
+                    .iter()
+                    .filter(|name| own.iter().any(|env| &env.name == *name))
+                    .chain(&self.state.settings.planner_env_presets)
+                    .cloned()
+                    .collect();
+                let env = self.environment_with(&ticked, &preset.env, cx);
+                let expanded = expand_env(&env, &task_vars);
+                let mut vars = task_vars.clone();
+                vars.extend(expanded.iter().cloned());
+                // What an extension itself splits into arguments sets up an
+                // agent's session, so for the planner it stands for nothing
+                // even where its environment is ticked.
+                let fixed: Vec<String> = self
+                    .extension_environments(cx)
+                    .iter()
+                    .flat_map(|provided| provided.fixed.split_names())
+                    .collect();
+                let split: Vec<String> = env
+                    .split_names()
+                    .into_iter()
+                    .filter(|name| !fixed.contains(name))
+                    .collect();
+                preset.command = splice_split_vars(&preset.command, &split, &vars);
+                preset.command = self.without_unprovided_split_vars(&preset.command, cx);
+                (planner_argv(&preset, &model, &vars), expanded)
+            }
+            None => (Vec::new(), Vec::new()),
+        };
         planner::PlannerSettings {
             command: self.state.settings.planner_command.clone(),
-            preset_argv: preset
-                .as_ref()
-                .map(|preset| planner_argv(preset, &model, &name, repo))
-                .unwrap_or_default(),
-            // The planner is a one-shot run of the same agent, so it gets the
-            // preset's environment too, expanded against the same variables:
-            // the environments it extends — the user's; it is no agent, so
-            // not an extension's — and its own over them.
-            env: preset
-                .as_ref()
-                .map(|preset| {
-                    let own = &self.state.settings.env_presets;
-                    let names: Vec<String> = preset
-                        .env_presets
-                        .iter()
-                        .filter(|name| own.iter().any(|env| &env.name == *name))
-                        .cloned()
-                        .collect();
-                    let mut env = state::resolve_env_presets(&names, own);
-                    env.merge(&preset.env);
-                    expand_env(&env, &planner_task_env(&name, repo))
-                })
-                .unwrap_or_default(),
+            preset_argv,
+            env,
             model,
         }
     }
@@ -4346,35 +4391,20 @@ fn filter_project(project: &ProjectRecord, needle: &str) -> Filtered {
 /// The task variables that exist before there is a task: the project is
 /// known, a worktree is not. `WORKDIR` is the repository itself, which is
 /// where the planner runs, so a preset that mounts either still resolves.
-fn planner_task_env(project_name: &str, repo: &Path) -> Vec<(String, String)> {
+pub fn planner_task_env(project_name: &str, repo: &Path) -> Vec<(String, String)> {
     task_env(None, project_name, repo, repo, None)
 }
 
 /// A planner preset's command, split and `$VAR`-expanded the same way an agent
 /// spawn would do it. Without this a mounted preset reaches the wrapper with a
 /// literal `$HARMONIUM_TASK_GIT_ROOT`, which it rejects as an invalid path.
-pub fn planner_argv(
-    preset: &PresetRecord,
-    model: &str,
-    project_name: &str,
-    repo: &Path,
-) -> Vec<String> {
-    let vars = planner_task_env(project_name, repo);
+pub fn planner_argv(preset: &PresetRecord, model: &str, vars: &[(String, String)]) -> Vec<String> {
     planner::split_command(&preset.planner_command(model))
         .iter()
-        .map(|word| expand_vars(word, &vars))
+        .map(|word| expand_vars(word, vars))
         .collect()
 }
 
-/// Expand `$NAME` and `${NAME}` in one command word against `vars`, falling
-/// back to the process environment. Commands are exec'd without a shell, so
-/// without this a preset's `-v $HARMONIUM_TASK_GIT_ROOT:/repo` would reach
-/// the program literally.
-///
-/// Unknown names are left as written rather than expanded to nothing: an
-/// empty expansion would turn a typo into a plausible-looking `-v :/repo`,
-/// whereas the literal text points straight at the mistake. `$$` is a
-/// literal `$`.
 /// Fold the spawn dialog's command and environment into the preset the task
 /// is starting from.
 ///
@@ -4536,6 +4566,17 @@ fn run_substitution(command: &str, vars: &[(String, String)]) -> Option<String> 
     Some(stdout.trim_end_matches('\n').to_string())
 }
 
+/// Expand `$NAME` and `${NAME}` in one command word against `vars`, falling
+/// back to the process environment. Commands are exec'd without a shell, so
+/// without this a preset's `-v $HARMONIUM_TASK_GIT_ROOT:/repo` would reach
+/// the program literally.
+///
+/// Unknown names are left as written rather than expanded to nothing: an
+/// empty expansion would turn a typo into a plausible-looking `-v :/repo`,
+/// whereas the literal text points straight at the mistake. `$$` is a
+/// literal `$`. Asking for nothing is said the way bash says it:
+/// `${NAME:-default}` is the default where `NAME` is unset or empty, and
+/// `${NAME-default}` where it is unset.
 fn expand_vars(word: &str, vars: &[(String, String)]) -> String {
     let lookup = |name: &str| -> Option<String> {
         if !is_var_name(name) {
@@ -4567,6 +4608,21 @@ fn expand_vars(word: &str, vars: &[(String, String)]) -> String {
             }
             Some('{') => {
                 chars.next();
+                let rest: String = chars.clone().collect();
+                if let Some(end) = state::braces_end(&rest) {
+                    if let Some((name, unset_if_empty, default)) =
+                        state::with_default(&rest[..end])
+                    {
+                        match lookup(name).filter(|value| !(unset_if_empty && value.is_empty())) {
+                            Some(value) => out.push_str(&value),
+                            None => out.push_str(&expand_vars(default, vars)),
+                        }
+                        for _ in rest[..=end].chars() {
+                            chars.next();
+                        }
+                        continue;
+                    }
+                }
                 let mut name = String::new();
                 let mut closed = false;
                 for c in chars.by_ref() {
@@ -4882,6 +4938,30 @@ mod tests {
         );
         assert_eq!(expand_vars("cost: 5$", &vars), "cost: 5$");
         assert_eq!(expand_vars("$$HOME", &vars), "$HOME");
+    }
+
+    #[test]
+    fn a_default_is_taken_where_bash_takes_it() {
+        let mut vars = vars();
+        vars.push(("EMPTY".into(), String::new()));
+        assert_eq!(expand_vars("${NOPE_UNSET:-}", &vars), "");
+        assert_eq!(expand_vars("${NOPE_UNSET:-x}/y", &vars), "x/y");
+        assert_eq!(
+            expand_vars("${NOPE_UNSET:-${HARMONIUM_TASK_GIT_ROOT}}/y", &vars),
+            "/repos/harmonium/y"
+        );
+        assert_eq!(expand_vars("${HARMONIUM_TASK_GIT_ROOT:-x}", &vars), "/repos/harmonium");
+        assert_eq!(expand_vars("${EMPTY:-x}", &vars), "x");
+        assert_eq!(expand_vars("${EMPTY-x}", &vars), "");
+        assert_eq!(expand_vars("${NOPE_UNSET-x}", &vars), "x");
+        // A variable split into arguments is spliced in before the command
+        // is split, so its default can be several arguments too.
+        assert_eq!(
+            state::splice_var("isol ${F:--v /a:/a} -- c", "F", ""),
+            "isol -v /a:/a -- c"
+        );
+        assert_eq!(state::splice_var("isol ${F:-} -- c", "F", "-v /b:/b"), "isol -v /b:/b -- c");
+        assert_eq!(state::splice_var("${G:-x} ${F}", "F", "1"), "${G:-x} 1", "another name");
     }
 
     #[test]
@@ -5519,7 +5599,8 @@ mod tests {
             this.register_extension(Box::new(Provides));
             this.state.settings.presets.push(PresetRecord {
                 name: "with-flags".into(),
-                command: "claude $EXT_FLAGS ${EXT_FLAGS}".into(),
+                command: "isol $EXT_MOUNT -- claude $EXT_FLAGS ${EXT_FLAGS}".into(),
+                env_presets: vec!["provided".into()],
                 ..PresetRecord::default()
             });
             this.state.settings.planner_preset = Some("with-flags".into());
@@ -5531,22 +5612,61 @@ mod tests {
                 ),
                 ["claude", "--continue"]
             );
-            let argv = this.planner_settings(Path::new("/repo"), cx).preset_argv;
-            assert!(
-                !argv.iter().any(|word| word.contains("EXT_FLAGS")),
-                "the planner was given {argv:?}"
+            assert_eq!(
+                this.without_unprovided_split_vars("claude ${EXT_FLAGS:---instead}", cx),
+                "claude --instead"
             );
+            // The preset ticks the extension's environment, but that is for
+            // the agents it starts.
+            let argv = this.planner_settings(Path::new("/repo"), cx).preset_argv;
+            assert_eq!(argv[..3], ["isol", "--", "claude"], "the planner was given {argv:?}");
         });
     }
 
-    /// An extension whose environment, `provided`, sets a value per agent
-    /// and a variable that splits into arguments.
+    /// Ticked for the planner, an extension's environment gives it what the
+    /// user added to it — a sandbox mount, say — but not what the extension
+    /// splits into arguments itself, which sets up an agent's session.
+    #[gpui::test]
+    fn the_planner_takes_what_was_added_to_an_extensions_environment(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (workspace, cx) = test_window(cx);
+        workspace.update(cx, |this, _| {
+            this.register_extension(Box::new(Provides));
+            this.state.settings.presets.push(PresetRecord {
+                name: "with-flags".into(),
+                command: "isol $EXT_MOUNT -- claude $EXT_FLAGS".into(),
+                ..PresetRecord::default()
+            });
+            this.state.settings.planner_preset = Some("with-flags".into());
+            this.state.settings.planner_env_presets = vec!["provided".into()];
+        });
+        workspace.read_with(cx, |this, cx| {
+            let settings = this.planner_settings(Path::new("/repo"), cx);
+            assert_eq!(settings.preset_argv[..5], ["isol", "-v", "/x:/x", "--", "claude"]);
+            assert!(
+                !settings.preset_argv.iter().any(|word| word.contains("file")),
+                "the planner was given {:?}",
+                settings.preset_argv
+            );
+            assert!(settings.env.contains(&("EXT_DIR".to_string(), "/x".to_string())));
+        });
+    }
+
+    /// An extension whose environment, `provided`, sets a directory, a
+    /// value per agent and a variable that splits into arguments, and by
+    /// default adds another that splits.
     struct Provides;
     impl Extension for Provides {
-        fn environments(&self, _: &App) -> Vec<state::EnvPresetRecord> {
-            vec![state::EnvPresetRecord {
+        fn environments(&self, _: &App) -> Vec<ProvidedEnvironment> {
+            vec![ProvidedEnvironment {
                 name: "provided".into(),
-                env: state::Env::from_vars([
+                fixed: state::Env::from_vars([
+                    state::EnvVar {
+                        name: "EXT_DIR".into(),
+                        value: "/x".into(),
+                        split: false,
+                    },
                     state::EnvVar {
                         name: "EXT_FILE".into(),
                         value: "/x/$HARMONIUM_TASK_AGENT_ID.json".into(),
@@ -5558,7 +5678,11 @@ mod tests {
                         split: true,
                     },
                 ]),
-                extends: Vec::new(),
+                default_additions: state::Env::from_vars([state::EnvVar {
+                    name: "EXT_MOUNT".into(),
+                    value: "-v $EXT_DIR:$EXT_DIR".into(),
+                    split: true,
+                }]),
             }]
         }
     }
@@ -5588,13 +5712,32 @@ mod tests {
                 vars.iter().rev().find(|(key, _)| key == name).map(|(_, v)| v.clone())
             };
             assert_eq!(value("EXT_FILE").as_deref(), Some("/x/a1.json.bak"));
-            assert_eq!(split, ["EXT_FLAGS"]);
+            assert_eq!(split, ["EXT_FLAGS", "EXT_MOUNT"]);
             let command = splice_split_vars("claude $EXT_FLAGS", &split, &vars);
             assert_eq!(
                 planner::split_command(&command),
                 ["claude", "--file=/x/a1.json.bak", "--on"],
                 "the agent's override reaches what refers to it"
             );
+            assert_eq!(value("EXT_MOUNT").as_deref(), Some("-v /x:/x"), "the default addition");
+        });
+        // What the user adds replaces the default additions, and cannot
+        // replace what the extension sets.
+        workspace.update(cx, |this, _| {
+            this.state
+                .settings
+                .env_additions
+                .insert("provided".into(), "EXT_DIR=/elsewhere OTHER=1".into());
+        });
+        workspace.read_with(cx, |this, cx| {
+            let (vars, split) = this.agent_launch_env("a1", cx);
+            let value = |name: &str| {
+                vars.iter().rev().find(|(key, _)| key == name).map(|(_, v)| v.clone())
+            };
+            assert_eq!(value("EXT_DIR").as_deref(), Some("/x"));
+            assert_eq!(value("OTHER").as_deref(), Some("1"));
+            assert_eq!(value("EXT_MOUNT"), None);
+            assert_eq!(split, ["EXT_FLAGS"]);
         });
     }
 

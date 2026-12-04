@@ -136,17 +136,18 @@ pub fn is_var_name(name: &str) -> bool {
 pub struct EnvVar {
     pub name: String,
     pub value: String,
-    /// Split into arguments: where the command names it, the value stands
-    /// for the several arguments it splits into, shell-style, rather than
-    /// for one.
-    pub split: bool,
+    /// Read by bash: where the command names it, the value is written in as
+    /// it stands, as if it had been typed there — quotes group, spaces part
+    /// arguments, `$NAME` is bash's. Otherwise the value, with harmonium's
+    /// `$NAME`s filled in, is one argument wherever it is named.
+    pub bash: bool,
 }
 
 /// Variables given to an agent's processes, by name, in order: a value may
 /// refer to a variable before it. Each name appears once.
 ///
-/// Stored as a JSON object from name to `{"value": …, "split": true}`,
-/// `split` left out when off. An older state file holds a string of
+/// Stored as a JSON object from name to `{"value": …, "bash": true}`,
+/// `bash` left out when off. An older state file holds a string of
 /// shell-style `KEY=value` words instead, which still reads.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Env {
@@ -178,7 +179,7 @@ impl Env {
                 .map(|(name, value)| EnvVar {
                     name,
                     value,
-                    split: false,
+                    bash: false,
                 }),
         )
     }
@@ -191,11 +192,23 @@ impl Env {
         self.vars.is_empty()
     }
 
-    /// Names of the variables that split into arguments.
-    pub fn split_names(&self) -> Vec<String> {
+    /// This one without the variables named in `names`.
+    pub fn without(&self, names: &[String]) -> Env {
+        Env {
+            vars: self
+                .vars
+                .iter()
+                .filter(|var| !names.contains(&var.name))
+                .cloned()
+                .collect(),
+        }
+    }
+
+    /// Names of the variables bash reads.
+    pub fn bash_names(&self) -> Vec<String> {
         self.vars
             .iter()
-            .filter(|var| var.split)
+            .filter(|var| var.bash)
             .map(|var| var.name.clone())
             .collect()
     }
@@ -210,7 +223,7 @@ impl Env {
             match self.vars.iter_mut().find(|held| held.name == var.name) {
                 Some(held) => {
                     held.value = splice_var(&var.value, &var.name, &held.value);
-                    held.split = var.split;
+                    held.bash = var.bash;
                 }
                 None => self.vars.push(var.clone()),
             }
@@ -255,8 +268,9 @@ impl PartialEq<&str> for Env {
 #[derive(Serialize, Deserialize)]
 struct StoredVar {
     value: String,
-    #[serde(default, skip_serializing_if = "is_false")]
-    split: bool,
+    /// `split` before bash read the command, which it is the same as.
+    #[serde(default, skip_serializing_if = "is_false", alias = "split")]
+    bash: bool,
 }
 
 impl Serialize for Env {
@@ -268,7 +282,7 @@ impl Serialize for Env {
                 &var.name,
                 &StoredVar {
                     value: var.value.clone(),
-                    split: var.split,
+                    bash: var.bash,
                 },
             )?;
         }
@@ -305,7 +319,7 @@ impl<'de> Deserialize<'de> for Env {
                     vars.push(EnvVar {
                         name,
                         value: stored.value,
-                        split: stored.split,
+                        bash: stored.bash,
                     });
                 }
                 Ok(Env::from_vars(vars))
@@ -1979,10 +1993,10 @@ mod tests {
     /// older state files hold still reads.
     #[test]
     fn an_environment_is_stored_by_name_and_reads_the_old_string() {
-        let var = |name: &str, value: &str, split: bool| EnvVar {
+        let var = |name: &str, value: &str, bash: bool| EnvVar {
             name: name.into(),
             value: value.into(),
-            split,
+            bash,
         };
         let env = Env::from_vars([
             var("ZED", "1", false),
@@ -1994,10 +2008,12 @@ mod tests {
         let stored = serde_json::to_string(&env).unwrap();
         assert_eq!(
             stored,
-            r#"{"ZED":{"value":"1"},"GREETING":{"value":"hello there"},"FLAGS":{"value":"--a --b=c","split":true}}"#
+            r#"{"ZED":{"value":"1"},"GREETING":{"value":"hello there"},"FLAGS":{"value":"--a --b=c","bash":true}}"#
         );
+        let older: Env = serde_json::from_str(r#"{"FLAGS":{"value":"--a","split":true}}"#).unwrap();
+        assert_eq!(older.bash_names(), ["FLAGS"]);
         assert_eq!(serde_json::from_str::<Env>(&stored).unwrap(), env);
-        assert_eq!(env.split_names(), ["FLAGS"]);
+        assert_eq!(env.bash_names(), ["FLAGS"]);
 
         let old: Env = serde_json::from_str(r#""A=1 stray =2 2B=x 'B_2=o k' A=3""#).unwrap();
         assert_eq!(

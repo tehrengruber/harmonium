@@ -133,9 +133,10 @@ claude-isol … $HARMONIUM_CLAUDE_ISOL_FLAGS -- $HARMONIUM_COLLAB_CLAUDE_FLAGS
 
 Its first three variables are harmonium's and read-only; below them you can
 add your own. Until you change them, the additions are
-`HARMONIUM_CLAUDE_ISOL_FLAGS`, split into `-v $HARMONIUM_CONTROL_DIR:$HARMONIUM_CONTROL_DIR`.
+`HARMONIUM_CLAUDE_ISOL_FLAGS`, read by bash, set to
+`-v $HARMONIUM_CONTROL_DIR:$HARMONIUM_CONTROL_DIR`.
 
-`$HARMONIUM_COLLAB_CLAUDE_FLAGS` is split into arguments and stands for
+`$HARMONIUM_COLLAB_CLAUDE_FLAGS` is read by bash and stands for
 `--mcp-config=$HARMONIUM_MCP_CONFIG`,
 `--dangerously-load-development-channels=server:harmonium` and
 `--allowedTools=mcp__harmonium`. Write them out yourself instead to leave one
@@ -209,7 +210,7 @@ for that run**, which is handy for one-off experiments.
 | --- | --- | --- | --- |
 | `HARMONIUM_PLANNER_CMD` | Planner ▸ Command | `claude -p --model haiku` | Planner command line; the planning prompt is appended as the last argument. Haiku is the default because planning is a tiny classification task — a `claude -p` call boots a full Claude Code session (~15–19K tokens of scaffolding), which costs ~$0.14 on a premium model but ~$0.003 on haiku with a warm prompt cache. |
 | `HARMONIUM_PLANNER_MODEL` | Planner ▸ Model | `haiku` | Sets just the planner's `--model`, keeping the default `claude -p` command. A planner command takes precedence: setting both env vars is an error, and in the dialog the model is marked unused while a command is set. |
-| – | Planner ▸ Preset | `Default (claude)` | Runs the planner through one of the agent presets, so planning uses the same binary, wrapper and environment as the work — pick the sandboxed preset and planning happens inside the sandbox. Templates are not offered. The preset's command (with anything it extends folded in) gets `-p --model <model>` and the prompt appended, runs in the project directory, and has its `$VAR`s expanded: there is no task yet, so `HARMONIUM_TASK_GIT_ROOT` and `HARMONIUM_TASK_WORKDIR` are both the project, `HARMONIUM_PROJECT_NAME` is the project as always, and `HARMONIUM_TASK_BRANCH` and `HARMONIUM_TASK_AGENT_ID` are unset. Settings-only; a planner command overrides it. |
+| – | Planner ▸ Preset | `Default (claude)` | Runs the planner through one of the agent presets, so planning uses the same binary, wrapper and environment as the work — pick the sandboxed preset and planning happens inside the sandbox. Templates are not offered. The preset's command (with anything it extends folded in) gets `-p --model <model>` and the prompt appended, runs in the project directory, and is run by bash like an agent's: there is no task yet, so `HARMONIUM_TASK_GIT_ROOT` and `HARMONIUM_TASK_WORKDIR` are both the project, `HARMONIUM_PROJECT_NAME` is the project as always, and `HARMONIUM_TASK_BRANCH` and `HARMONIUM_TASK_AGENT_ID` are unset. Settings-only; a planner command overrides it. |
 | `HARMONIUM_TERMINAL_FONT` | Fonts ▸ Terminal | `DejaVu Sans Mono` | Terminal font family. Applies immediately on save. |
 | `HARMONIUM_UI_FONT` | Fonts ▸ UI | `DejaVu Sans` | UI font family. Applies immediately on save. |
 | `HARMONIUM_DATA_DIR` | – | `~/.local/share/harmonium` | State + worktrees. Env-only: it decides where `state.json` itself lives. |
@@ -261,8 +262,9 @@ nothing about parents, so a preset can equally extend an ordinary runnable one.
 
 Details worth knowing:
 
-- The parent's command is spliced in **as text, before the command is split**,
-  so it contributes words rather than one argument with spaces in it.
+- The parent's command is spliced in **as text, before bash reads the
+  command**, so it contributes words rather than one argument with spaces in
+  it.
 - `$VAR` inside it is expanded afterwards, against the **child's**
   environment. The parent says how to run something; the child can say what it
   runs it on.
@@ -310,13 +312,11 @@ this one task can still change them; a preset that extends another adds its own
 to its parent's. The planner gets them as well, except those harmonium
 provides — the planner is no agent. Settings → Planner ▸ Environments ticks
 more for the planner alone, those harmonium provides included; from one of
-those it gets everything but harmonium's own variables that split into
-arguments, which set up an agent's session.
-
-A reference can say what it stands for where the variable is unset, the way
-bash does: `${NAME:-default}` takes the default when `NAME` is unset or
-empty, `${NAME-default}` only when unset. `${HARMONIUM_CLAUDE_ISOL_FLAGS:-}`
-is nothing for an agent without the collaboration environment.
+those it gets everything but harmonium's own variables read by bash, which set
+up an agent's session. A command used where a variable may be missing says
+what it stands for then, the way bash does: `${HARMONIUM_CLAUDE_ISOL_FLAGS:-}`
+is nothing for an agent without the collaboration environment. Env values
+understand the same `${NAME:-default}` and `${NAME-default}`.
 
 ### An agent preset's own Env
 
@@ -347,11 +347,12 @@ it replaces: `PATH=$PATH:/x` adds to the inherited one.
 
 Where a command says `$NAME`, a variable's value is **one argument**, spaces
 and all — a path with a space in it stays one path. The small icon beside each
-variable switches that one to **split into arguments**: its value is put into
-the command before it is split, so `FLAGS=--verbose --model haiku` behind
-`claude $FLAGS` passes three arguments, quoted the way a shell would read them.
-It is stored as `"split": true` beside the value. This applies to the agent's
-command line only; its processes are given the value like any other variable.
+variable switches that one to **read by bash**: its value is written into the
+command as it stands, as if typed there, so `FLAGS=--verbose --model "$M"`
+behind `claude $FLAGS` passes three arguments, quotes grouping as bash reads
+them and `$M` filled in by bash. It is stored as `"bash": true` beside the
+value (`"split"`, its old name, still reads). Processes are given such a value
+as written.
 
 A preset *command* may also start with `KEY=value` words, as in a shell:
 
@@ -385,9 +386,9 @@ and the agent's shell tabs — is given the task's own environment:
 | `HARMONIUM_TASK_AGENT_ID` | The agent's id, stable for as long as the agent exists — what to name a per-agent resource after. **Unset** while planning, since there is no agent yet. |
 | `HARMONIUM_TASK_BRANCH` | The agent's branch. **Unset** (not empty) when the agent works on whatever the base checkout has out. |
 
-Preset commands may reference them as `$VAR` or `${VAR}`, expanded by
-harmonium at spawn time — the command is exec'd directly, without a shell, so
-nothing else would expand them. This is what a sandbox preset needs: a
+Preset commands may reference them as `$VAR` or `${VAR}`. A command is run
+by bash, as `bash -euf -c '<command> "$@"' bash <task>`. This is what a
+sandbox preset needs: a
 worktree's `.git` is a *file* pointing into the main repository's
 `.git/worktrees/`, so a container that mounts only the workdir has no working
 git. Mount the main repository at its own path, which is where that file
@@ -408,9 +409,18 @@ installed `claude-isol` afterwards) by hand in Settings ▸ Presets.
 
 Details worth knowing:
 
-- Expansion looks at the task variables first, then the preset's own Env
-  entries, then harmonium's environment — so `$HOME` and friends work too, and
-  a command can reuse a value defined once in Env.
+- A command is bash's: quoting, `$(…)`, `${NAME:-default}` and leading
+  `KEY=value` words mean what they mean there, with three differences that
+  keep a command saying what it said before bash read it. A variable named
+  outside quotes is one argument, unless bash reads it (it is quoted for
+  bash). A line break outside quotes is a space, so a command written over
+  several lines is one command. And file name patterns are off (`-f`).
+- A variable nobody set is an **error naming it** (`-u`), not nothing: a
+  mistyped `$HARMONIUM_TASK_GITROOT` stops the start instead of quietly
+  producing `-v :/repo`. Where nothing is fine, say so: `${NAME:-}`.
+- Expansion in Env values looks at the task variables first, then the
+  preset's own Env entries, then harmonium's environment — so `$HOME` and
+  friends work too, and a command can reuse a value defined once in Env.
 - **`$(command)` in an Env value is run by bash** and replaced with what it
   printed, trailing newlines dropped. It runs at spawn with the variables
   resolved so far as its environment and the agent's workdir as its working
@@ -419,7 +429,7 @@ Details worth knowing:
   quoted parens are handled; `$$(` is a literal. One that fails, cannot be
   started, or runs longer than five seconds is **left as written** and
   logged — it runs on the thread drawing the window, so it cannot be allowed
-  to hang. Commands are not substituted, only Env values.
+  to hang. In a command, `$(…)` is bash's own, with no time limit.
 - **What a command prints is inserted verbatim.** A `$` in its output is a
   character the command produced, not something to expand again — which is
   what makes `$(secret-tool lookup …)` safe for a secret containing `$`. The
@@ -429,12 +439,10 @@ Details worth knowing:
   fetched this way is never written to `state.json`. It does reach the
   environment of the agent and its shell tabs, where anything running as you
   can read it from `/proc`.
-- **Unknown names are left literal.** A mistyped `$HARMONIUM_TASK_GITROOT`
-  reaches the program as written instead of expanding to nothing and quietly
-  producing `-v :/repo`. Write `$$` for a literal `$`.
-- Expansion happens per word *after* the command is split, so a path
-  containing spaces stays a single argument; and per spawn against current
-  values, so `state.json` keeps the unexpanded command and stays portable.
+- **In an Env value, unknown names are left literal**, and `$$` is a literal
+  `$`. In a command, `$$` is bash's.
+- Expansion happens per spawn against current values, so `state.json` keeps
+  the unexpanded command and stays portable.
 - A `KEY=value` prefix wins over a preset Env entry, which wins over a task
   variable of the same name, e.g. `HARMONIUM_TASK_GIT_ROOT=/elsewhere
   claude-isol …`. The winner is also what a `$VAR` elsewhere expands to: the

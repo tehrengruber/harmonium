@@ -22,9 +22,9 @@ pub trait Extension: 'static {
     /// way an extension reaches a session's command line, so what a session
     /// runs with is always written where the user can see it.
     ///
-    /// A variable split into arguments that an agent doesn't have — it
-    /// lacks the environment, or it is the planner — stands for nothing
-    /// rather than reaching the program as literal text.
+    /// Where an agent may lack one — it lacks the environment, or it is
+    /// the planner, which gets none of what the extension has bash read —
+    /// the command says so the way bash does, `${NAME:-}`.
     fn environments(&self, _cx: &App) -> Vec<ProvidedEnvironment> {
         Vec::new()
     }

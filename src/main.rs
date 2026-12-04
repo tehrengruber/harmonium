@@ -80,16 +80,13 @@ fn main() {
             .planner_preset
             .as_deref()
             .and_then(|name| settings.presets.iter().find(|p| p.name == name));
+        let vars = workspace::planner_task_env(&state::project_name_from_path(&repo), &repo);
         let planner_settings = planner::PlannerSettings {
             command: settings.planner_command,
             preset_argv: preset
-                .map(|p| {
-                    let name = state::project_name_from_path(&repo);
-                    let vars = workspace::planner_task_env(&name, &repo);
-                    workspace::planner_argv(p, &settings.planner_model, &[], &vars)
-                })
+                .map(|p| workspace::planner_argv(p, &settings.planner_model, &[], &vars))
                 .unwrap_or_default(),
-            env: Vec::new(),
+            env: vars.clone(),
             model: settings.planner_model,
         };
         match planner::plan_task(&repo, &task, &planner_settings) {

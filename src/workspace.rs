@@ -1752,10 +1752,11 @@ impl Workspace {
                 let env = self
                     .environment_with(&ticked, &preset.env, cx)
                     .without(&agents_only);
-                let expanded = expand_env(&env, &task_vars);
                 let mut vars = task_vars.clone();
-                vars.extend(expanded.iter().cloned());
-                (planner_argv(&preset, &model, &env.bash_names(), &vars), expanded)
+                vars.extend(expand_env(&env, &task_vars));
+                // All of them, the task variables too: bash fills in what the
+                // command names from the planner's environment.
+                (planner_argv(&preset, &model, &env.bash_names(), &vars), vars)
             }
             None => (Vec::new(), Vec::new()),
         };
@@ -5814,7 +5815,8 @@ mod tests {
             this.register_extension(Box::new(Provides));
             this.state.settings.presets.push(PresetRecord {
                 name: "with-flags".into(),
-                command: "isol ${EXT_MOUNT:-} -- claude ${EXT_FLAGS:-}".into(),
+                command: "isol ${EXT_MOUNT:-} -- claude ${EXT_FLAGS:-} $HARMONIUM_TASK_GIT_ROOT"
+                    .into(),
                 env_presets: vec!["provided".into()],
                 ..PresetRecord::default()
             });
@@ -5828,14 +5830,14 @@ mod tests {
         };
         assert_eq!(
             planner(cx),
-            ["isol", "--", "claude", "-p", "--model", "haiku", "the prompt"]
+            ["isol", "--", "claude", "/repo", "-p", "--model", "haiku", "the prompt"]
         );
         workspace.update(cx, |this, _| {
             this.state.settings.planner_env_presets = vec!["provided".into()];
         });
         assert_eq!(
             planner(cx),
-            ["isol", "-v", "/x:/x", "--", "claude", "-p", "--model", "haiku", "the prompt"]
+            ["isol", "-v", "/x:/x", "--", "claude", "/repo", "-p", "--model", "haiku", "the prompt"]
         );
     }
 

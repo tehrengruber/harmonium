@@ -2497,7 +2497,11 @@ impl Workspace {
         false
     }
 
-    fn select_agent(&mut self, id: AgentId, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn has_agent(&self, id: &str) -> bool {
+        self.state.agent(id).is_some()
+    }
+
+    pub(crate) fn select_agent(&mut self, id: AgentId, window: &mut Window, cx: &mut Context<Self>) {
         self.selected = Some(id.clone());
         self.inline_edit = None;
         if self.reveal_agent(&id) {
@@ -4130,7 +4134,7 @@ impl Workspace {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(SharedString::from(message.clone())),
+                            .child(ui::selectable("status-message", message.clone())),
                     )
                     // Dismissable, because the line stays until something
                     // else replaces it — and the thing it is reporting is

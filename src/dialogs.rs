@@ -945,7 +945,7 @@ impl Render for NewAgentDialog {
                 div()
                     .text_color(theme::error())
                     .text_sm()
-                    .child(SharedString::from(error.clone())),
+                    .child(ui::selectable("new-agent-error", error.clone())),
             );
         }
 
@@ -954,13 +954,12 @@ impl Render for NewAgentDialog {
         // that is more than a short window has.
         let frame = dialog_frame(window)
             .child(
-                div()
-                    .text_color(theme::fg())
-                    .child(SharedString::from(
-                        self.heading
-                            .clone()
-                            .unwrap_or_else(|| "New agent — describe the task".into()),
-                    )),
+                div().text_color(theme::fg()).child(ui::selectable(
+                    "new-agent-heading",
+                    self.heading
+                        .clone()
+                        .unwrap_or_else(|| "New agent — describe the task".into()),
+                )),
             )
             .child(panel);
 
@@ -1380,13 +1379,17 @@ impl Render for ConfirmDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         dialog_frame(window)
             .track_focus(&self.focus_handle)
-            .child(div().text_color(theme::fg()).child(self.question.clone()))
+            .child(
+                div()
+                    .text_color(theme::fg())
+                    .child(ui::selectable("confirm-question", self.question.clone())),
+            )
             .when_some(self.detail.clone(), |frame, detail| {
                 frame.child(
                     div()
                         .text_color(theme::fg_dim())
                         .text_xs()
-                        .child(detail),
+                        .child(ui::selectable("confirm-detail", detail)),
                 )
             })
             .when_some(self.checkbox, |frame, label| {
@@ -1491,7 +1494,7 @@ impl Render for SearchDialog {
                 div()
                     .text_color(theme::fg_dim())
                     .text_sm()
-                    .child(SharedString::from(status.clone())),
+                    .child(ui::selectable("search-status", status.clone())),
             );
         }
 

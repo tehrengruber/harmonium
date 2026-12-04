@@ -25,7 +25,7 @@ use crate::mcp::{self, protocol::ChannelMessage, Call, ConnId, Mcp, Reply};
 use crate::state::{self, AgentId};
 use crate::workspace::Workspace;
 
-use store::{LoggedMessage, MessageLog, Parent, Store};
+use store::{EntryKind, LoggedMessage, MessageLog, Parent, Store};
 use tools::{
     ListAgentsResult, ListProjectsResult, Request, Scope, SendMessageResult, SpawnAgentResult,
 };
@@ -351,7 +351,22 @@ impl Collab {
                     env_presets: caller.env_presets.clone(),
                     heading: Some(format!("{} asks for a new agent", caller.name)),
                 };
-                self.ask_to_spawn(spawn, caller, reply, window, cx);
+                // What the log keeps of it should the user decline: the task
+                // as the agent wrote it, without what is added above.
+                let entry = LoggedMessage {
+                    at: 0,
+                    msg_id: format!("s-{}", uuid::Uuid::new_v4().simple()),
+                    from: caller.id.clone(),
+                    from_name: caller.name.clone(),
+                    from_project: caller.project.clone(),
+                    to: AgentId::new(),
+                    to_name: String::new(),
+                    to_project: params.project,
+                    text: params.task,
+                    rejected: true,
+                    kind: EntryKind::SpawnRequest,
+                };
+                self.ask_to_spawn(spawn, caller, entry, reply, window, cx);
             }
         }
     }
@@ -448,6 +463,7 @@ impl Collab {
                         to_project: recipient.project.clone(),
                         text: message.text.clone(),
                         rejected: true,
+                        kind: EntryKind::Message,
                     };
                     let sender = logged.from.clone();
                     this.record(logged, &[sender], cx);
@@ -461,6 +477,7 @@ impl Collab {
         &mut self,
         request: SpawnRequest,
         caller: AgentInfo,
+        declined: LoggedMessage,
         reply: Reply,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -472,7 +489,7 @@ impl Collab {
             name: caller.name.clone(),
         };
         let done = Box::new(move |outcome: SpawnOutcome, cx: &mut App| {
-            let _ = this.update(cx, |this, cx| this.spawned(key, parent, outcome, cx));
+            let _ = this.update(cx, |this, cx| this.spawned(key, parent, declined, outcome, cx));
         });
         let Some(form) = self.host.spawn_form(request, done, window, cx) else {
             return self.answer::<()>(reply, Err("harmonium is shutting down".into()), cx);
@@ -480,7 +497,14 @@ impl Collab {
         self.add_request(&caller.id, reply, form, None, cx);
     }
 
-    fn spawned(&mut self, key: u64, parent: Parent, outcome: SpawnOutcome, cx: &mut Context<Self>) {
+    fn spawned(
+        &mut self,
+        key: u64,
+        parent: Parent,
+        mut declined: LoggedMessage,
+        outcome: SpawnOutcome,
+        cx: &mut Context<Self>,
+    ) {
         let Some(reply) = self.settle(key, cx) else {
             return;
         };
@@ -490,7 +514,12 @@ impl Collab {
                 self.save();
                 self.answer(reply, Ok(SpawnAgentResult { agent_id: agent, name }), cx);
             }
-            SpawnOutcome::Cancelled => self.answer::<()>(reply, Err(DECLINED.into()), cx),
+            SpawnOutcome::Cancelled => {
+                self.answer::<()>(reply, Err(DECLINED.into()), cx);
+                declined.at = store::now();
+                let requester = declined.from.clone();
+                self.record(declined, &[requester], cx);
+            }
         }
     }
 
@@ -515,6 +544,7 @@ impl Collab {
             to_project: recipient.project.clone(),
             text: message.text.clone(),
             rejected: false,
+            kind: EntryKind::Message,
         };
         let this = cx.entity().downgrade();
         let done = Box::new(move |result: Result<(), String>, cx: &mut App| {
@@ -773,6 +803,15 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(response(&a), (3, Err(DECLINED.to_string())));
         assert!(waiting(&fixture, "a", cx).is_none());
+        fixture.collab.read_with(cx, |collab, cx| {
+            let log = &collab.views["a"].read(cx).log;
+            assert_eq!(log.len(), 1, "the declined request stays in a's tab");
+            assert_eq!(log[0].kind, EntryKind::SpawnRequest);
+            assert!(log[0].rejected);
+            assert_eq!(log[0].text, "write the tests", "the task as a wrote it");
+            assert_eq!(log[0].to_project, "p");
+            assert_eq!(collab.log.read("a"), log.clone(), "and it outlasts the run");
+        });
     }
 
     #[gpui::test]

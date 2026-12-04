@@ -7,7 +7,7 @@ use gpui::{
 };
 use gpui_component::input::InputState;
 
-use super::store::{LoggedMessage, Settings};
+use super::store::{EntryKind, LoggedMessage, Settings};
 use crate::extension::Host;
 use crate::state::AgentId;
 use crate::{theme, ui};
@@ -75,8 +75,10 @@ impl Render for MessagesView {
             };
             let peer_name = SharedString::from(peer_name.clone());
             // A link while there is an agent to go to; a removed one is
-            // only a name.
-            let peer = if self.host.has_agent(peer, cx) {
+            // only a name, and a request for a new agent has none yet.
+            let peer = if message.kind == EntryKind::SpawnRequest {
+                div().child("new agent").into_any_element()
+            } else if self.host.has_agent(peer, cx) {
                 let peer = peer.clone();
                 div()
                     .id(("message-peer", index))

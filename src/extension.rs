@@ -13,19 +13,19 @@ use std::path::PathBuf;
 
 use gpui::{AnyView, App, SharedString, WeakEntity, Window};
 
-use crate::state::{AgentId, EnvPresetRecord, WorkspaceMode};
+use crate::state::{AgentId, Env, EnvPresetRecord, WorkspaceMode};
 use crate::workspace::Workspace;
 
 pub trait Extension: 'static {
     /// Environments offered beside the user's own: listed with them in the
-    /// settings, read-only, and ticked onto an agent the same way. They are
-    /// the only way an extension reaches a session's command line, so what
-    /// a session runs with is always written where the user can see it.
+    /// settings, and ticked onto an agent the same way. They are the only
+    /// way an extension reaches a session's command line, so what a session
+    /// runs with is always written where the user can see it.
     ///
     /// A variable split into arguments that an agent doesn't have — it
     /// lacks the environment, or it is the planner — stands for nothing
     /// rather than reaching the program as literal text.
-    fn environments(&self, _cx: &App) -> Vec<EnvPresetRecord> {
+    fn environments(&self, _cx: &App) -> Vec<ProvidedEnvironment> {
         Vec::new()
     }
 
@@ -50,6 +50,38 @@ pub trait Extension: 'static {
     /// A section for the settings dialog, built each time it opens.
     fn settings_section(&self, _window: &mut Window, _cx: &mut App) -> Option<SettingsSection> {
         None
+    }
+}
+
+/// An environment an extension offers: what it needs, which the user sees
+/// but cannot change, and what the user may add to it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProvidedEnvironment {
+    pub name: String,
+    pub fixed: Env,
+    /// The additions until the user changes them.
+    pub default_additions: Env,
+}
+
+impl ProvidedEnvironment {
+    /// The environment as agents get it: `additions`, or the defaults
+    /// without any, laid over what is fixed — except where they would
+    /// replace part of it.
+    pub fn with_additions(&self, additions: Option<&Env>) -> EnvPresetRecord {
+        let additions = additions.unwrap_or(&self.default_additions);
+        let mut env = self.fixed.clone();
+        env.merge(&Env::from_vars(
+            additions
+                .vars()
+                .iter()
+                .filter(|var| !self.fixed.vars().iter().any(|fixed| fixed.name == var.name))
+                .cloned(),
+        ));
+        EnvPresetRecord {
+            name: self.name.clone(),
+            env,
+            extends: Vec::new(),
+        }
     }
 }
 

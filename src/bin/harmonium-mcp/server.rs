@@ -115,7 +115,13 @@ fn tools() -> Vec<Tool> {
         Tool::new(
             "list_agents",
             "List the harmonium agents you can message: id (what send_message takes as `to`), \
-             name, project, branch and status.",
+             name, project, branch, status and activity. status is \"running\" or \"stopped\": \
+             whether the agent's session is up (a stopped agent is started when messaged). \
+             activity, for a running agent, is \"working\" (mid-turn), \"waiting\" (stopped on a \
+             question or permission prompt for the user) or \"done\" (finished its turn). It is \
+             absent for agents that do not report it and for stopped ones: absent means unknown, \
+             not idle or done. It can lag the agent by a moment, and an agent interrupted by the \
+             user may still say \"working\" for up to a minute.",
             schema(json!({
                 "type": "object",
                 "properties": {
@@ -250,5 +256,29 @@ impl ServerHandler for HarmoniumServer {
             },
         };
         Ok(result.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::Activity;
+
+    /// The description is all an agent knows about the values, so it has to
+    /// name each one the wire can carry — and say what a missing one means.
+    #[test]
+    fn list_agents_says_what_every_status_and_activity_means() {
+        let tools = tools();
+        let list = tools.iter().find(|tool| tool.name == "list_agents").unwrap();
+        let description = list.description.as_deref().unwrap();
+        let activities = [Activity::Working, Activity::Waiting, Activity::Done]
+            .map(|activity| serde_json::to_value(activity).unwrap());
+        for value in activities.iter().map(|value| value.to_string()) {
+            assert!(description.contains(&value), "{value} is not described");
+        }
+        for value in ["\"running\"", "\"stopped\""] {
+            assert!(description.contains(value), "{value} is not described");
+        }
+        assert!(description.contains("absent means unknown"));
     }
 }

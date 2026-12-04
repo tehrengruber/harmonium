@@ -47,6 +47,14 @@ pub trait Extension: 'static {
         RowDecoration::default()
     }
 
+    /// What the agent's session is doing, when the extension can tell.
+    /// Asked only while the session runs, by the sidebar and by
+    /// [`Host::agents`] — so also from inside other extensions' work: answer
+    /// from what is at hand, never by reading an entity of your own.
+    fn activity(&self, _agent: &AgentId, _cx: &App) -> Option<Activity> {
+        None
+    }
+
     /// A section for the settings dialog, built each time it opens.
     fn settings_section(&self, _window: &mut Window, _cx: &mut App) -> Option<SettingsSection> {
         None
@@ -117,9 +125,6 @@ pub struct RowDecoration {
     pub subtitle: Option<SharedString>,
     /// Something here wants the user.
     pub attention: bool,
-    /// What the session is doing, when the extension can tell. Shown only
-    /// while it runs.
-    pub activity: Option<Activity>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,6 +156,9 @@ pub struct AgentInfo {
     pub env_presets: Vec<String>,
     /// Its session has been started in this run of harmonium and not exited.
     pub running: bool,
+    /// What its session is doing, as an extension reports it. `None` while
+    /// it is not running, and while no extension can tell.
+    pub activity: Option<Activity>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -245,8 +253,9 @@ impl Host {
 
 #[cfg(test)]
 mod tests {
-    /// Extensions are compiled out by feature, so nothing in harmonium may
-    /// name one — except the line in `main.rs` that registers it.
+    /// Extensions are compiled out by feature, so nothing in harmonium — nor
+    /// one extension — may name one, except the line in `main.rs` that
+    /// registers it.
     #[test]
     fn harmonium_does_not_name_its_extensions() {
         fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -264,20 +273,21 @@ mod tests {
         sources(&src, &mut files);
         for file in files {
             let relative = file.strip_prefix(&src).unwrap();
-            if relative.starts_with("collab")
-                || relative.starts_with("bin")
-                || relative == std::path::Path::new("main.rs")
-            {
+            if relative.starts_with("bin") || relative == std::path::Path::new("main.rs") {
                 continue;
             }
             let text = std::fs::read_to_string(&file).unwrap();
             // Split so this file does not trip over its own test.
-            let path = concat!("col", "lab::");
-            assert!(
-                !text.contains(path),
-                "{} uses collaboration directly; go through src/extension.rs",
-                relative.display()
-            );
+            for (extension, home, path) in [
+                ("collaboration", "collab", concat!("col", "lab::")),
+                ("agent state", "agent_state.rs", concat!("agent_", "state::")),
+            ] {
+                assert!(
+                    relative.starts_with(home) || !text.contains(path),
+                    "{} uses {extension} directly; go through src/extension.rs",
+                    relative.display()
+                );
+            }
         }
     }
 }

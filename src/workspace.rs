@@ -250,6 +250,10 @@ pub struct Workspace {
     /// How many times it has rendered, for the test that keeps it cached.
     #[cfg(test)]
     renders: usize,
+    /// Set by tests that only need a terminal *asked for*: its id is
+    /// recorded here and no process is started.
+    #[cfg(test)]
+    pub(crate) unspawned_terminals: Option<Vec<String>>,
 }
 
 impl Workspace {
@@ -317,6 +321,8 @@ impl Workspace {
             focus_handle: cx.focus_handle(),
             #[cfg(test)]
             renders: 0,
+            #[cfg(test)]
+            unspawned_terminals: None,
         };
         if workspace.state.settings.log_panel_open {
             workspace.sync_log_text(window, cx);
@@ -2234,6 +2240,11 @@ impl Workspace {
         persist_history: bool,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(test)]
+        if let Some(unspawned) = &mut self.unspawned_terminals {
+            unspawned.push(id.to_string());
+            return;
+        }
         log::info(format!(
             "terminal {id}: spawning `{} {}` in {}",
             spawn.program,
@@ -5962,9 +5973,7 @@ mod tests {
     /// rather than showing the last one's "done" until its first hook.
     #[gpui::test]
     fn a_stored_activity_means_a_running_session(cx: &mut gpui::TestAppContext) {
-        // A real PTY reports from a thread of its own, which the test
-        // scheduler otherwise takes for a nondeterministic test.
-        cx.executor().allow_parking();
+        let _ptys = crate::terminal::tests::RealPtys::allow(&cx.executor());
         let (workspace, cx) = one_agent(cx);
         set(&workspace, Some(Activity::Done), cx);
         assert_eq!(reported(&workspace, cx).activity, None, "not running");
@@ -5989,9 +5998,7 @@ mod tests {
     /// A session that exits takes its activity with it.
     #[gpui::test]
     fn an_exited_session_has_no_activity(cx: &mut gpui::TestAppContext) {
-        // A real PTY reports from a thread of its own, which the test
-        // scheduler otherwise takes for a nondeterministic test.
-        cx.executor().allow_parking();
+        let _ptys = crate::terminal::tests::RealPtys::allow(&cx.executor());
         let (workspace, cx) = one_agent(cx);
         start(&workspace, "sleep 1", cx);
         set(&workspace, Some(Activity::Done), cx);
@@ -6485,6 +6492,8 @@ mod tests {
             // whole process and the tests run in parallel, so the line to
             // look for has to be one only this agent could have written.
             let name = format!("restart-probe-{ticked}");
+            // Per iteration, so no `sleep` is left for the next one.
+            let _ptys = crate::terminal::tests::RealPtys::allow(&cx.executor());
             let (workspace, cx) = test_window(cx);
             workspace.update(cx, |this, _| {
                 let mut project = ProjectRecord::new(PathBuf::from("/repo"));
@@ -6526,13 +6535,6 @@ mod tests {
                 "with the box {}ticked the session came back on `{used}`",
                 if ticked { "" } else { "un" }
             );
-            // Leave no `sleep` behind for the next iteration or the next
-            // test to inherit.
-            workspace.update(cx, |this, cx| {
-                for terminal in this.live_terminals(cx) {
-                    terminal.update(cx, |terminal, _| terminal.shutdown());
-                }
-            });
         }
     }
 
@@ -6833,9 +6835,7 @@ mod tests {
     /// the new one draws.
     #[gpui::test]
     fn a_restarted_agent_replays_what_was_on_its_screen(cx: &mut gpui::TestAppContext) {
-        // A real PTY reports from a thread of its own, which the test
-        // scheduler otherwise takes for a nondeterministic test.
-        cx.executor().allow_parking();
+        let _ptys = crate::terminal::tests::RealPtys::allow(&cx.executor());
         let id = "replay-agent";
         let path = state::terminal_history_path(id);
         std::fs::create_dir_all(path.parent().expect("a parent directory"))
@@ -6877,7 +6877,6 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         };
-        cx.update(|cx| terminal.read(cx).shutdown());
 
         assert!(
             screen.contains("an earlier session"),
@@ -6925,9 +6924,7 @@ mod tests {
     /// restart happened before it did.
     #[gpui::test]
     fn the_hand_off_ends_with_the_restart_rule(cx: &mut gpui::TestAppContext) {
-        // A real PTY reports from a thread of its own, which the test
-        // scheduler otherwise takes for a nondeterministic test.
-        cx.executor().allow_parking();
+        let _ptys = crate::terminal::tests::RealPtys::allow(&cx.executor());
         let id = "rule-agent";
         let path = state::terminal_history_path(id);
         std::fs::create_dir_all(path.parent().expect("a parent directory"))

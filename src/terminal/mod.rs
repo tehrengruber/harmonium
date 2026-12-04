@@ -282,6 +282,8 @@ impl Terminal {
             drain_on_exit: false,
             env,
         };
+        #[cfg(test)]
+        tests::RealPtys::assert_held();
         let pty = tty::new(&options, size.into(), 0)
             .with_context(|| format!("spawning `{program}` in {}", workdir.display()))?;
         // Taken before the event loop swallows the PTY, which owns the child
@@ -291,7 +293,13 @@ impl Terminal {
         let event_loop = EventLoop::new(term.clone(), proxy, pty, false, false)
             .context("starting terminal event loop")?;
         let sender = event_loop.channel();
-        event_loop.spawn();
+        let reader = event_loop.spawn();
+        // Nothing waits for the reader: a closed terminal's process exits in
+        // its own time. A test can't leave it running, see `tests::RealPtys`.
+        #[cfg(test)]
+        tests::RealPtys::adopt(sender.clone(), reader);
+        #[cfg(not(test))]
+        drop(reader);
 
         Ok(cx.new(|cx: &mut Context<Terminal>| {
             cx.spawn(async move |this, cx| {
@@ -1376,8 +1384,68 @@ pub fn rgb_to_hsla(rgb: AnsiRgb) -> gpui::Hsla {
 
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::cell::RefCell;
+
+    type Reader = std::thread::JoinHandle<(
+        EventLoop<tty::Pty, EventProxy>,
+        alacritty_terminal::event_loop::State,
+    )>;
+
+    thread_local! {
+        static READERS: RefCell<Option<Vec<(EventLoopSender, Reader)>>> = const { RefCell::new(None) };
+    }
+
+    /// Held by any test that runs a real process in a terminal; spawning one
+    /// without it panics. Its PTY reader is a thread of its own, which gpui's
+    /// test scheduler takes for nondeterminism — and, once the test is over,
+    /// aborts the whole test binary for. So this allows parking for the
+    /// test, and when dropped, at the end of the test body, stops every
+    /// reader spawned meanwhile and waits for it: asking the terminal to
+    /// shut down only asks.
+    pub(crate) struct RealPtys(());
+
+    impl RealPtys {
+        pub(crate) fn allow(executor: &gpui::BackgroundExecutor) -> Self {
+            executor.allow_parking();
+            READERS.with_borrow_mut(|readers| {
+                assert!(readers.is_none(), "RealPtys is already held on this thread");
+                *readers = Some(Vec::new());
+            });
+            Self(())
+        }
+
+        /// Before spawning, so a test that fails this leaves no reader behind.
+        pub(super) fn assert_held() {
+            assert!(
+                READERS.with_borrow(Option::is_some),
+                "a test started a real process in a terminal without holding \
+                 RealPtys, so nothing would stop its reader before the test ends"
+            );
+        }
+
+        pub(super) fn adopt(sender: EventLoopSender, reader: Reader) {
+            READERS.with_borrow_mut(|readers| {
+                readers.as_mut().expect("checked before spawning").push((sender, reader));
+            });
+        }
+    }
+
+    impl Drop for RealPtys {
+        fn drop(&mut self) {
+            let readers = READERS.with_borrow_mut(Option::take).unwrap_or_default();
+            for (sender, _) in &readers {
+                // Fails for a reader that has already stopped, which is fine.
+                let _ = sender.send(Msg::Shutdown);
+            }
+            for (_, reader) in readers {
+                // Returns the event loop, whose PTY hangs the process up and
+                // reaps it when dropped here.
+                let _ = reader.join();
+            }
+        }
+    }
 
     /// The tab-restore bug: a restored shell replays a prompt printed in one
     /// directory while standing in another. Fixing it needs the shell's own
@@ -1385,9 +1453,7 @@ mod tests {
     /// one thing that is already known and never the answer.
     #[gpui::test]
     fn cwd_follows_the_shell(cx: &mut gpui::TestAppContext) {
-        // A real PTY reports from a thread of its own, which the test
-        // scheduler otherwise takes for a nondeterministic test.
-        cx.executor().allow_parking();
+        let _ptys = RealPtys::allow(&cx.executor());
         let root = std::env::temp_dir().join(format!("harmonium-cwd-{}", std::process::id()));
         let start = root.join("start");
         let moved = root.join("moved");
@@ -1438,7 +1504,6 @@ mod tests {
             "a deleted working directory is not somewhere to restart"
         );
 
-        cx.update(|cx| terminal.read(cx).shutdown());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1455,9 +1520,7 @@ mod tests {
     fn the_last_assignment_of_a_name_is_the_one_that_reaches_the_process(
         cx: &mut gpui::TestAppContext,
     ) {
-        // A real PTY reports from a thread of its own, which the test
-        // scheduler otherwise takes for a nondeterministic test.
-        cx.executor().allow_parking();
+        let _ptys = RealPtys::allow(&cx.executor());
         let terminal = cx
             .update(|cx| {
                 Terminal::create(
@@ -1487,7 +1550,6 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         };
-        cx.update(|cx| terminal.read(cx).shutdown());
 
         assert!(
             screen.contains("MODE=[child]"),

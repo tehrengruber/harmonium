@@ -121,7 +121,7 @@ pub fn install(workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App)
 /// The variable a command names to get the hooks, and claude-isol's to mount
 /// where they write.
 const FLAGS_VAR: &str = "HARMONIUM_AGENT_STATE_CLAUDE_FLAGS";
-const SANDBOX_VAR: &str = "HARMONIUM_AGENT_STATE_ISOL_FLAGS";
+const SANDBOX_VAR: &str = "HARMONIUM_AGENT_STATE_CLAUDE_ISOL_FLAGS";
 
 fn environment(dir: &Path) -> ProvidedEnvironment {
     let var = |name: &str, value: String, bash: bool| state::EnvVar {

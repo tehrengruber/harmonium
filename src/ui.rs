@@ -14,6 +14,7 @@ use gpui::{
     div, transparent_black, AnyElement, App, Div, ElementId, Entity, InteractiveElement as _,
     IntoElement as _, SharedString, Stateful, Styled as _,
 };
+use gpui_base::SelectableText;
 use gpui_component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_component::Sizable as _;
 
@@ -48,11 +49,19 @@ pub fn field<S: TextState>(state: &Entity<S>) -> AnyElement {
 }
 
 /// A field that shows text rather than taking it: the pointer still selects
-/// and `ctrl-shift-c` still copies, but nothing can be typed into it.
-/// `disabled` on an input stops text being *replaced*, which leaves
-/// selection alone — that is the whole trick here.
+/// and the copy shortcut still copies, but nothing can be typed into it.
+/// `readonly`, not `disabled`: a disabled input never takes focus, so it can
+/// neither be selected in nor copied from.
 pub fn readonly_field<S: TextState>(state: &Entity<S>) -> AnyElement {
     S::readonly_field(state)
+}
+
+/// Text the pointer can select and the copy shortcut copy, for anything
+/// shown that isn't fixed — a message, an error, a name. It wraps, and takes
+/// its font and colour from where it is placed like a plain string does.
+/// `id` has to be unique among its siblings: the selection is kept under it.
+pub fn selectable(id: impl Into<ElementId>, text: impl Into<SharedString>) -> SelectableText {
+    SelectableText::new(id, text)
 }
 
 /// A text state either widget can show: a one-line [`InputState`] or a
@@ -79,7 +88,7 @@ impl TextState for InputState {
         Input::new(state)
             .appearance(false)
             .h_auto()
-            .disabled(true)
+            .readonly(true)
             .into_any_element()
     }
 }
@@ -119,7 +128,7 @@ impl TextState for TextareaState {
             .text_sm()
             .appearance(false)
             .h_auto()
-            .disabled(true)
+            .readonly(true)
             .into_any_element()
     }
 }

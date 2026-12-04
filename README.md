@@ -415,6 +415,11 @@ Details worth knowing:
   outside quotes is one argument, unless bash reads it (it is quoted for
   bash). A line break outside quotes is a space, so a command written over
   several lines is one command. And file name patterns are off (`-f`).
+- Quotes are bash's wherever they are written: in the command, and in a
+  value bash reads, where they group as if typed in the command. In any
+  other value they are plain characters. Inside quotes a reference is left
+  to bash, which has a value it reads as written: `"$FLAGS"` is that text as
+  one argument, `'$FLAGS'` is literal.
 - A variable nobody set is an **error naming it** (`-u`), not nothing: a
   mistyped `$HARMONIUM_TASK_GITROOT` stops the start instead of quietly
   producing `-v :/repo`. Where nothing is fine, say so: `${NAME:-}`.

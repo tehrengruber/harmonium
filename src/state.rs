@@ -16,7 +16,15 @@ pub struct AgentRecord {
     /// Branch checked out in `workdir`, if any. `None` means the agent works
     /// on whatever the base path has checked out.
     pub branch: Option<String>,
-    /// Command line this agent was spawned with (from the preset).
+    /// The preset this agent runs, by name. Its command and environment are
+    /// resolved from the preset — through its whole chain — at every start,
+    /// so editing the preset reaches this agent on its next one; `command`
+    /// and `env` below are then unused. `None` is an agent with its own
+    /// command and environment: one customized away from its preset, and
+    /// every agent spawned before agents referred to presets at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    /// Command line this agent runs when it has no `preset`.
     #[serde(default)]
     pub command: Option<String>,
     /// Legacy: the command line to resume with. Read from old state files
@@ -25,9 +33,8 @@ pub struct AgentRecord {
     /// beside it. See [`AgentRecord::resume_command`].
     #[serde(default, skip_serializing)]
     pub resume_command: Option<String>,
-    /// Variables from the preset, given to every process started for this
-    /// agent. Snapshotted at spawn like the commands above, so editing a
-    /// preset doesn't change the environment of agents already spawned from it.
+    /// Variables given to every process started for this agent, when it has
+    /// no `preset`; one that has takes the preset's instead.
     #[serde(default, skip_serializing_if = "Env::is_empty")]
     pub env: Env,
     /// Extra terminal tabs opened next to the agent tab. Persisted so the
@@ -36,10 +43,13 @@ pub struct AgentRecord {
     #[serde(default)]
     pub terminals: Vec<TerminalTabRecord>,
     /// Environment presets this agent is given, by name. Applied ahead of
-    /// `env` above — in the order they appear in settings, so precedence is
-    /// something you can see and not something that depends on the order
-    /// they were ticked — and resolved at every start rather than
-    /// snapshotted, unlike the command.
+    /// its environment — `env` above, or its preset's — in the order they
+    /// appear in settings, so precedence is something you can see and not
+    /// something that depends on the order they were ticked, and resolved at
+    /// every start, as the preset is. The list itself is the agent's own,
+    /// even for one following a preset: ticked from the preset's when it was
+    /// spawned or linked, and the agent's to change from then on, which a
+    /// list merged with the preset's at every start would not let it do.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env_presets: Vec<String>,
     /// Name of the [`AgentGroup`] this agent sits under in the sidebar.
@@ -544,12 +554,10 @@ impl PresetRecord {
     /// environment in front of its own, and [`PARENT_COMMAND_VAR`] in its
     /// command replaced by the command of the preset it extends.
     ///
-    /// Flattened here, when an agent is spawned or the planner runs, rather
-    /// than each time a command is needed: an agent snapshots the command and
-    /// environment it started with, and by the time it resumes there is no
-    /// preset left to consult — the preset may have been renamed, re-parented
-    /// or deleted. This also keeps editing a parent from silently changing
-    /// what a running agent resumes into.
+    /// Flattened each time an agent that refers to the preset starts (see
+    /// [`AgentRecord::launch`]), so editing any preset in the chain reaches
+    /// it on its next start; and once, into an agent's own command and
+    /// environment, when it is customized away from its preset.
     ///
     /// Environment is merged ancestors first (see [`Env::merge`]): a child's
     /// variable overrides its parent's of the same name, and may build on it.
@@ -850,7 +858,51 @@ impl WorkspaceMode {
     }
 }
 
+/// What an agent's session is started with: its command, with and without
+/// the resume flag, and its own environment — the one laid over the
+/// environments it extends.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Launch {
+    pub start: String,
+    pub resume: String,
+    pub env: Env,
+}
+
 impl AgentRecord {
+    /// How to start this agent: from its preset, resolved now, when it refers
+    /// to one, or from its own command and environment when it does not.
+    ///
+    /// A preset that no longer exists is an error, not a fallback. An agent
+    /// that quietly started on the built-in `claude` — outside the sandbox
+    /// its preset put it in, say — would be running something other than it
+    /// did yesterday with nothing on screen to say so.
+    pub fn launch(&self, presets: &[PresetRecord]) -> Result<Launch, String> {
+        let Some(name) = self.preset.as_deref() else {
+            return Ok(Launch {
+                start: self.start_command(),
+                resume: self.resume_command(),
+                env: self.env.clone(),
+            });
+        };
+        let Some(preset) = presets.iter().find(|preset| preset.name == name) else {
+            return Err(format!(
+                "agent `{}` runs the preset `{name}`, which no longer exists — \
+                 pick a preset for it in Edit agent",
+                self.name
+            ));
+        };
+        let resolved = preset.resolved(presets);
+        let start = match resolved.command.trim() {
+            "" => "claude".to_string(),
+            command => command.to_string(),
+        };
+        Ok(Launch {
+            resume: format!("{start} {RESUME_FLAG}"),
+            start,
+            env: resolved.env,
+        })
+    }
+
     /// The command line that resumes this agent's session: what it was
     /// spawned with, plus the resume flag.
     ///
@@ -927,8 +979,8 @@ pub struct EnvPresetRecord {
 /// many paths led to it. It lands at the earliest point something needed it,
 /// so what is built on it still comes after.
 ///
-/// Unlike an agent preset's lineage, this is resolved at every start rather
-/// than snapshotted onto the agent: fixing a mount in one place and having
+/// Like the preset an agent follows, this is resolved at every start rather
+/// than copied onto the agent: fixing a mount in one place and having
 /// it reach the agents that extend it is the point. A name nothing matches,
 /// or a cycle, is logged and skipped — the alternative is an agent that
 /// either does not start or starts with half an environment and no word
@@ -1259,6 +1311,22 @@ impl AppState {
             changed = true;
         }
         changed
+    }
+
+    /// Every agent following a preset renamed in settings, `(old, new)`,
+    /// made to follow it under its new name. All at once rather than one
+    /// rename after another, so two presets that swapped names in one visit
+    /// do not end up with both sets of agents on one of them.
+    pub fn rename_presets(&mut self, renames: &[(String, String)]) {
+        for agent in self.projects.iter_mut().flat_map(|p| p.agents.iter_mut()) {
+            let renamed = renames
+                .iter()
+                .find(|(old, _)| agent.preset.as_ref() == Some(old))
+                .map(|(_, new)| new.clone());
+            if let Some(new) = renamed {
+                agent.preset = Some(new);
+            }
+        }
     }
 
     /// Every use of the variable `old` made to `new`: in commands, and in
@@ -1660,7 +1728,7 @@ fn parse_state(contents: &str) -> Result<AppState> {
         preset.migrate_resume_command();
         preset.migrate_git_root_mount();
     }
-    // Agents snapshot their preset's command line at spawn, so fixing the
+    // An agent with a command line of its own (no preset) holds a copy of it, so
     // presets alone would leave every agent that already exists resuming into
     // a sandbox with no git. The snapshot is there to keep *preference*
     // changes away from running agents; a missing mount isn't one.
@@ -1708,6 +1776,7 @@ mod tests {
                     description: String::new(),
                     workdir: PathBuf::from("/repo"),
                     branch: None,
+                    preset: None,
                     command: None,
                     resume_command: None,
                     env: Env::default(),
@@ -2344,6 +2413,126 @@ mod tests {
         assert_eq!(resolve_env_presets(&["missing".to_string()], &orphan), "");
     }
 
+    fn record(preset: Option<&str>, command: Option<&str>, env: &str) -> AgentRecord {
+        AgentRecord {
+            id: "a".into(),
+            name: "a".into(),
+            description: String::new(),
+            workdir: PathBuf::from("/w"),
+            branch: None,
+            preset: preset.map(str::to_string),
+            command: command.map(str::to_string),
+            resume_command: None,
+            env: env.into(),
+            terminals: Vec::new(),
+            env_presets: Vec::new(),
+            group: None,
+        }
+    }
+
+    /// The two shapes an agent can have, side by side against the same
+    /// presets, before and after one is edited: an agent following a preset
+    /// starts on what its whole chain says *now*, and one with a command of
+    /// its own — every agent saved before agents followed presets — starts
+    /// on exactly what it stored, whatever happens to the preset it once
+    /// came from. Including when its stored command and the preset it
+    /// followed are both left behind in the record.
+    #[test]
+    fn an_agent_follows_its_preset_and_one_with_its_own_command_does_not() {
+        let mut presets = vec![
+            PresetRecord {
+                name: "base".into(),
+                command: "wrapper".into(),
+                env: "HOST=one".into(),
+                template: true,
+                ..PresetRecord::default()
+            },
+            PresetRecord {
+                name: "sandbox".into(),
+                command: format!("${PARENT_COMMAND_VAR} --"),
+                env: "MODE=sandbox".into(),
+                parent: Some("base".into()),
+                ..PresetRecord::default()
+            },
+        ];
+        // As written by the spawn of yesterday: the preset flattened in.
+        let own = record(None, Some("wrapper --"), "HOST=one MODE=sandbox");
+        let following = record(Some("sandbox"), None, "");
+        // A following agent's own fields are not what it runs, even if
+        // something left them filled in.
+        let following_with_leftovers = record(Some("sandbox"), Some("stale"), "STALE=1");
+
+        let expected = Launch {
+            start: "wrapper --".into(),
+            resume: format!("wrapper -- {RESUME_FLAG}"),
+            env: "HOST=one MODE=sandbox".into(),
+        };
+        assert_eq!(own.launch(&presets).unwrap(), expected);
+        assert_eq!(following.launch(&presets).unwrap(), expected);
+        assert_eq!(following_with_leftovers.launch(&presets).unwrap(), expected);
+
+        // Edited at the root of the chain.
+        presets[0].command = "wrapper --mount /x".into();
+        presets[0].env = "HOST=two".into();
+        assert_eq!(own.launch(&presets).unwrap(), expected, "own command, untouched");
+        assert_eq!(
+            following.launch(&presets).unwrap(),
+            Launch {
+                start: "wrapper --mount /x --".into(),
+                resume: format!("wrapper --mount /x -- {RESUME_FLAG}"),
+                env: "HOST=two MODE=sandbox".into(),
+            },
+            "the edit reaches the agent that follows the preset"
+        );
+
+        // Removed: the one following it refuses, naming what is missing;
+        // the one with its own command does not even notice.
+        presets.remove(1);
+        let refused = following.launch(&presets).unwrap_err();
+        assert!(refused.contains("`sandbox`") && refused.contains("no longer exists"), "{refused}");
+        assert_eq!(own.launch(&presets).unwrap(), expected);
+    }
+
+    /// A preset with an empty command starts the built-in, the way an agent
+    /// with no command of its own does, rather than running the task alone.
+    #[test]
+    fn a_followed_preset_with_no_command_starts_claude() {
+        let presets = vec![PresetRecord { name: "bare".into(), ..PresetRecord::default() }];
+        let launch = record(Some("bare"), None, "").launch(&presets).unwrap();
+        assert_eq!(launch.start, "claude");
+        assert_eq!(launch.resume, format!("claude {RESUME_FLAG}"));
+    }
+
+    /// Absent from every state file written before agents followed presets,
+    /// and absent from what is written for an agent that follows none, so
+    /// those files read and write exactly as they did.
+    #[test]
+    fn the_preset_an_agent_follows_is_only_written_when_there_is_one() {
+        let own = serde_json::to_value(record(None, Some("claude"), "")).unwrap();
+        assert!(own.get("preset").is_none(), "{own}");
+        let following = serde_json::to_value(record(Some("p"), None, "")).unwrap();
+        assert_eq!(following["preset"], "p");
+        let read: AgentRecord = serde_json::from_value(following).unwrap();
+        assert_eq!(read.preset.as_deref(), Some("p"));
+    }
+
+    /// A preset renamed in settings takes the agents following it along —
+    /// all renames at once, so two presets that swapped names keep their
+    /// own agents rather than one of them collecting both.
+    #[test]
+    fn renaming_presets_moves_the_agents_that_follow_them() {
+        let mut state = AppState::default();
+        let mut project = ProjectRecord::new(PathBuf::from("/r"));
+        for (id, preset) in [("1", Some("a")), ("2", Some("b")), ("3", Some("c")), ("4", None)] {
+            project.agents.push(AgentRecord { id: id.into(), ..record(preset, None, "") });
+        }
+        state.projects.push(project);
+        state.rename_presets(&[("a".into(), "b".into()), ("b".into(), "a".into())]);
+        let presets: Vec<Option<&str>> =
+            state.projects[0].agents.iter().map(|agent| agent.preset.as_deref()).collect();
+        assert_eq!(presets, [Some("b"), Some("a"), Some("c"), None]);
+    }
+
     /// Restarting without the flag is the same command line with nothing
     /// appended — not a different command, and not the stored legacy resume
     /// line, which already has the flag baked into it and would defeat the
@@ -2356,6 +2545,7 @@ mod tests {
             description: String::new(),
             workdir: PathBuf::from("/w"),
             branch: None,
+            preset: None,
             command: command.map(str::to_string),
             resume_command: legacy.map(str::to_string),
             env: Env::default(),
@@ -2684,6 +2874,7 @@ mod tests {
             description: String::new(),
             workdir: "/p".into(),
             branch: None,
+            preset: None,
             command: Some("claude $OLD_FLAGS".into()),
             resume_command: None,
             env: Env::from_vars([var("OLD_FLAGS", "$OLD_FLAGS --more")]),

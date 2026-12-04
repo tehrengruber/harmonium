@@ -160,7 +160,11 @@ pub struct AgentInfo {
     pub project: String,
     pub project_path: PathBuf,
     pub branch: Option<String>,
-    /// What a fresh session is started with.
+    /// The preset it runs, by name, if it runs one; `command` and `env` are
+    /// then that preset's, resolved as of now.
+    pub preset: Option<String>,
+    /// What a fresh session is started with. Empty for an agent whose preset
+    /// no longer exists, which cannot be started.
     pub command: String,
     pub env: crate::state::Env,
     pub env_presets: Vec<String>,
@@ -189,6 +193,9 @@ pub struct SpawnRequest {
     pub workspace: WorkspaceMode,
     /// Branch the new worktree forks from; empty leaves it to the planner.
     pub base_branch: String,
+    /// The preset to run, by name. When it names one, the form opens linked
+    /// to it and `command` and `env` are ignored.
+    pub preset: Option<String>,
     pub command: String,
     pub env: crate::state::Env,
     pub env_presets: Vec<String>,

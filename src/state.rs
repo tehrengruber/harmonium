@@ -851,6 +851,11 @@ pub struct EnvPresetRecord {
     /// the whole reason to name one is to put it in more than one place.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extends: Vec<String>,
+    /// Offered to agents, one at a time, but not to the presets and the
+    /// planner, which everyone's agents share. Only what is offered changes:
+    /// a preset that already names it keeps it, and it still applies.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub agents_only: bool,
 }
 
 /// Flatten `names` — environments, by name — into one environment,
@@ -2048,7 +2053,24 @@ mod tests {
             name: name.to_string(),
             env: Env::parse(env),
             extends: extends.iter().map(|name| name.to_string()).collect(),
+            agents_only: false,
         }
+    }
+
+    /// The flag is written only once set, so a state file that never used it
+    /// saves exactly as it did before the flag existed, and loads as off.
+    #[test]
+    fn agents_only_is_stored_only_when_set() {
+        let plain = env_preset("plain", "K=v", &[]);
+        let json = serde_json::to_string(&plain).unwrap();
+        assert!(!json.contains("agents_only"), "{json}");
+        let loaded: EnvPresetRecord = serde_json::from_str(&json).unwrap();
+        assert!(!loaded.agents_only);
+
+        let marked = EnvPresetRecord { agents_only: true, ..plain };
+        let json = serde_json::to_string(&marked).unwrap();
+        assert!(json.contains("\"agents_only\":true"), "{json}");
+        assert_eq!(serde_json::from_str::<EnvPresetRecord>(&json).unwrap(), marked);
     }
 
     /// Several presets at once, each one's ancestors ahead of it, and the

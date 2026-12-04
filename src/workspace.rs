@@ -5411,6 +5411,7 @@ mod tests {
     /// opened by the filter so a match inside it is reachable, and the rows
     /// that survive are exactly the ones asked for.
     #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "debug selectors are only recorded in debug builds")]
     fn the_filter_draws_a_matching_project_whole_and_a_matching_agent_alone(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -5622,6 +5623,7 @@ mod tests {
     }
 
     #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "debug selectors are only recorded in debug builds")]
     fn a_status_message_can_be_dismissed(cx: &mut gpui::TestAppContext) {
         let (workspace, cx) = test_window(cx);
         workspace.update(cx, |this, cx| {
@@ -5728,6 +5730,7 @@ mod tests {
     /// they belong to a group by name and the list is drawn group by group,
     /// so nothing about the agents themselves has to move.
     #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "debug selectors are only recorded in debug builds")]
     fn dragging_a_group_moves_the_run_under_it(cx: &mut gpui::TestAppContext) {
         let (workspace, cx) = test_window(cx);
         workspace.update(cx, |this, cx| {
@@ -5787,6 +5790,7 @@ mod tests {
     /// a drag — without it the rows do not move until the drop, and there is
     /// nothing to aim at.
     #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "debug selectors are only recorded in debug builds")]
     fn dragging_a_header_previews_the_move_before_the_drop(cx: &mut gpui::TestAppContext) {
         let (workspace, cx) = test_window(cx);
         workspace.update(cx, |this, cx| {
@@ -5899,6 +5903,7 @@ mod tests {
     /// over the whole list, so the question is whether what lands on screen
     /// is what was asked for when some of that list is not drawn.
     #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "debug selectors are only recorded in debug builds")]
     fn reordering_across_a_hidden_row_moves_what_is_on_screen(cx: &mut gpui::TestAppContext) {
         let (workspace, cx) = test_window(cx);
         cx.update(|window, cx| {
@@ -6030,6 +6035,7 @@ mod tests {
     /// Opening a dialog has to reach the dialog layer — the layer is the
     /// only owner of "open", and a dialog it never shows does not exist.
     #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "debug selectors are only recorded in debug builds")]
     fn opening_a_dialog_puts_it_in_the_dialog_layer(cx: &mut gpui::TestAppContext) {
         let (workspace, cx) = test_window(cx);
 
@@ -6078,6 +6084,7 @@ mod tests {
     /// its content until the buttons were off the bottom of the screen, with
     /// no way to scroll to them.
     #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "debug selectors are only recorded in debug builds")]
     fn a_dialog_taller_than_the_window_keeps_its_buttons_on_screen(cx: &mut gpui::TestAppContext) {
         let (workspace, cx) = test_window(cx);
 
@@ -6122,6 +6129,7 @@ mod tests {
     /// it collapsed every field towards nothing and put the buttons at the
     /// right-hand edge of the rows out of reach.
     #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "debug selectors are only recorded in debug builds")]
     fn a_dialog_covers_most_of_the_window_but_never_squeezes_its_rows(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -6196,6 +6204,7 @@ mod tests {
     /// it is never visible at once. Measured as the dialog getting taller,
     /// which is the only thing a wrap can be seen as from out here.
     #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "debug selectors are only recorded in debug builds")]
     fn a_long_preset_command_wraps_into_a_taller_row(cx: &mut gpui::TestAppContext) {
         fn row_height(cx: &mut gpui::TestAppContext, command: &str) -> f32 {
             let (workspace, cx) = test_window(cx);
@@ -6261,6 +6270,7 @@ mod tests {
     /// against the window for that reason, and the body scrolls whatever the
     /// cap misjudges. Either way the buttons stay reachable.
     #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "debug selectors are only recorded in debug builds")]
     fn a_long_agent_command_keeps_the_dialog_on_screen(cx: &mut gpui::TestAppContext) {
         let (workspace, cx) = test_window(cx);
 
@@ -6319,6 +6329,9 @@ mod tests {
     /// the new one draws.
     #[gpui::test]
     fn a_restarted_agent_replays_what_was_on_its_screen(cx: &mut gpui::TestAppContext) {
+        // A real PTY reports from a thread of its own, which the test
+        // scheduler otherwise takes for a nondeterministic test.
+        cx.executor().allow_parking();
         let id = "replay-agent";
         let path = state::terminal_history_path(id);
         std::fs::create_dir_all(path.parent().expect("a parent directory"))
@@ -6408,6 +6421,9 @@ mod tests {
     /// restart happened before it did.
     #[gpui::test]
     fn the_hand_off_ends_with_the_restart_rule(cx: &mut gpui::TestAppContext) {
+        // A real PTY reports from a thread of its own, which the test
+        // scheduler otherwise takes for a nondeterministic test.
+        cx.executor().allow_parking();
         let id = "rule-agent";
         let path = state::terminal_history_path(id);
         std::fs::create_dir_all(path.parent().expect("a parent directory"))

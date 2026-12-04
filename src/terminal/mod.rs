@@ -1361,6 +1361,9 @@ mod tests {
     /// one thing that is already known and never the answer.
     #[gpui::test]
     fn cwd_follows_the_shell(cx: &mut gpui::TestAppContext) {
+        // A real PTY reports from a thread of its own, which the test
+        // scheduler otherwise takes for a nondeterministic test.
+        cx.executor().allow_parking();
         let root = std::env::temp_dir().join(format!("harmonium-cwd-{}", std::process::id()));
         let start = root.join("start");
         let moved = root.join("moved");
@@ -1428,6 +1431,9 @@ mod tests {
     fn the_last_assignment_of_a_name_is_the_one_that_reaches_the_process(
         cx: &mut gpui::TestAppContext,
     ) {
+        // A real PTY reports from a thread of its own, which the test
+        // scheduler otherwise takes for a nondeterministic test.
+        cx.executor().allow_parking();
         let terminal = cx
             .update(|cx| {
                 Terminal::create(

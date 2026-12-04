@@ -554,20 +554,14 @@ impl Workspace {
     /// deliberate difference from the command: editing an environment is
     /// meant to reach the agents built on it, on their next start.
     fn agent_env(&self, record: &AgentRecord, cx: &App) -> state::Env {
-        self.environment_with(&record.env_presets, &record.env, cx)
-    }
-
-    /// The environments named in `ticked`, the user's and extensions' alike,
-    /// with `own` laid over them.
-    fn environment_with(&self, ticked: &[String], own: &state::Env, cx: &App) -> state::Env {
         let offered = self.offered_environments(cx);
         let ordered: Vec<String> = offered
             .iter()
             .map(|preset| preset.name.clone())
-            .filter(|name| ticked.contains(name))
+            .filter(|name| record.env_presets.contains(name))
             .collect();
         let mut env = state::resolve_env_presets(&ordered, &offered);
-        env.merge(own);
+        env.merge(&record.env);
         env
     }
 
@@ -1700,6 +1694,11 @@ impl Workspace {
 
     fn planner_settings(&self, repo: &Path, cx: &App) -> planner::PlannerSettings {
         let model = self.state.settings.planner_model.clone();
+        // The planner is no agent, so no extension's environment is its.
+        let preset = self.planner_preset().map(|mut preset| {
+            preset.command = self.without_unprovided_split_vars(&preset.command, cx);
+            preset
+        });
         // The project's own name, not the directory's, so a renamed project
         // is called the same thing while planning as it is once the agent is
         // running — a preset that names a directory after it would otherwise
@@ -1711,38 +1710,31 @@ impl Workspace {
             .find(|project| project.path == repo)
             .map(|project| project.name.clone())
             .unwrap_or_else(|| state::project_name_from_path(repo));
-        let task_vars = planner_task_env(&name, repo);
-        // The planner is a one-shot run of the same agent, so it runs with
-        // the preset's environment the way an agent would — an extension's
-        // included, so that a mount naming one of its variables resolves.
-        // It is no agent, though: what an extension's environment splits into
-        // arguments is meant for an agent's session, and stands for nothing.
-        let (preset_argv, env) = match self.planner_preset() {
-            Some(mut preset) => {
-                let env = self.environment_with(&preset.env_presets, &preset.env, cx);
-                let expanded = expand_env(&env, &task_vars);
-                let mut vars = task_vars.clone();
-                vars.extend(expanded.iter().cloned());
-                let provided: Vec<String> = self
-                    .provided_environments(cx)
-                    .iter()
-                    .flat_map(|provided| provided.env.split_names())
-                    .collect();
-                let split: Vec<String> = env
-                    .split_names()
-                    .into_iter()
-                    .filter(|name| !provided.contains(name))
-                    .collect();
-                preset.command = splice_split_vars(&preset.command, &split, &vars);
-                preset.command = self.without_unprovided_split_vars(&preset.command, cx);
-                (planner_argv(&preset, &model, &vars), expanded)
-            }
-            None => (Vec::new(), Vec::new()),
-        };
         planner::PlannerSettings {
             command: self.state.settings.planner_command.clone(),
-            preset_argv,
-            env,
+            preset_argv: preset
+                .as_ref()
+                .map(|preset| planner_argv(preset, &model, &name, repo))
+                .unwrap_or_default(),
+            // The planner is a one-shot run of the same agent, so it gets the
+            // preset's environment too, expanded against the same variables:
+            // the environments it extends — the user's; it is no agent, so
+            // not an extension's — and its own over them.
+            env: preset
+                .as_ref()
+                .map(|preset| {
+                    let own = &self.state.settings.env_presets;
+                    let names: Vec<String> = preset
+                        .env_presets
+                        .iter()
+                        .filter(|name| own.iter().any(|env| &env.name == *name))
+                        .cloned()
+                        .collect();
+                    let mut env = state::resolve_env_presets(&names, own);
+                    env.merge(&preset.env);
+                    expand_env(&env, &planner_task_env(&name, repo))
+                })
+                .unwrap_or_default(),
             model,
         }
     }
@@ -4354,17 +4346,23 @@ fn filter_project(project: &ProjectRecord, needle: &str) -> Filtered {
 /// The task variables that exist before there is a task: the project is
 /// known, a worktree is not. `WORKDIR` is the repository itself, which is
 /// where the planner runs, so a preset that mounts either still resolves.
-pub fn planner_task_env(project_name: &str, repo: &Path) -> Vec<(String, String)> {
+fn planner_task_env(project_name: &str, repo: &Path) -> Vec<(String, String)> {
     task_env(None, project_name, repo, repo, None)
 }
 
 /// A planner preset's command, split and `$VAR`-expanded the same way an agent
 /// spawn would do it. Without this a mounted preset reaches the wrapper with a
 /// literal `$HARMONIUM_TASK_GIT_ROOT`, which it rejects as an invalid path.
-pub fn planner_argv(preset: &PresetRecord, model: &str, vars: &[(String, String)]) -> Vec<String> {
+pub fn planner_argv(
+    preset: &PresetRecord,
+    model: &str,
+    project_name: &str,
+    repo: &Path,
+) -> Vec<String> {
+    let vars = planner_task_env(project_name, repo);
     planner::split_command(&preset.planner_command(model))
         .iter()
-        .map(|word| expand_vars(word, vars))
+        .map(|word| expand_vars(word, &vars))
         .collect()
 }
 
@@ -5521,8 +5519,7 @@ mod tests {
             this.register_extension(Box::new(Provides));
             this.state.settings.presets.push(PresetRecord {
                 name: "with-flags".into(),
-                command: "isol -v $EXT_DIR:$EXT_DIR -- claude $EXT_FLAGS ${EXT_FLAGS}".into(),
-                env_presets: vec!["provided".into()],
+                command: "claude $EXT_FLAGS ${EXT_FLAGS}".into(),
                 ..PresetRecord::default()
             });
             this.state.settings.planner_preset = Some("with-flags".into());
@@ -5536,12 +5533,8 @@ mod tests {
             );
             let argv = this.planner_settings(Path::new("/repo"), cx).preset_argv;
             assert!(
-                !argv.iter().any(|word| word.contains("EXT_FLAGS") || word.contains("--file")),
+                !argv.iter().any(|word| word.contains("EXT_FLAGS")),
                 "the planner was given {argv:?}"
-            );
-            assert!(
-                argv.contains(&"/x:/x".to_string()),
-                "the extension's other variables reach the planner: {argv:?}"
             );
         });
     }
@@ -5554,11 +5547,6 @@ mod tests {
             vec![state::EnvPresetRecord {
                 name: "provided".into(),
                 env: state::Env::from_vars([
-                    state::EnvVar {
-                        name: "EXT_DIR".into(),
-                        value: "/x".into(),
-                        split: false,
-                    },
                     state::EnvVar {
                         name: "EXT_FILE".into(),
                         value: "/x/$HARMONIUM_TASK_AGENT_ID.json".into(),

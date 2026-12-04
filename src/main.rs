@@ -10,6 +10,8 @@ mod dialogs;
 mod extension;
 mod fatal;
 mod log;
+#[cfg(feature = "mcp")]
+mod mcp;
 mod planner;
 mod state;
 mod terminal;
@@ -166,8 +168,13 @@ fn main() {
             |window, cx| {
                 let workspace =
                     cx.new(|cx| workspace::Workspace::new(state, state_file, window, cx));
+                #[cfg(feature = "mcp")]
+                #[cfg_attr(not(feature = "collab"), allow(unused_variables))]
+                let mcp = mcp::install(&workspace, window, cx);
                 #[cfg(feature = "collab")]
-                collab::install(&workspace, window, cx);
+                if let Some(mcp) = &mcp {
+                    collab::install(&workspace, mcp, cx);
+                }
                 #[cfg(feature = "agent-state")]
                 agent_state::install(&workspace, window, cx);
                 // A window-manager close (e.g. i3 `kill` sending

@@ -1,5 +1,5 @@
 //! `harmonium-mcp`: the MCP server an agent's `claude` spawns to talk to the
-//! harmonium app and, through it, to other agents.
+//! harmonium app. Which tools it has is the app's to say.
 //!
 //! ```text
 //! claude --mcp-config '{"mcpServers":{"harmonium":{"command":"harmonium-mcp",
@@ -17,7 +17,7 @@
 
 mod bridge;
 // Shared with the app, which includes the same file; see its docs.
-#[path = "../../collab/protocol.rs"]
+#[path = "../../mcp/protocol.rs"]
 mod protocol;
 mod server;
 
@@ -90,6 +90,9 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let service = handler.clone().serve(rmcp::transport::stdio()).await?;
 
     let peer = service.peer().clone();
+    let following = handler.clone();
+    let following_peer = peer.clone();
+    tokio::spawn(async move { following.follow_tools(following_peer).await });
     tokio::spawn(async move {
         // Messages that arrive before claude is listening wait in the inbox.
         handler.wait_listening().await;

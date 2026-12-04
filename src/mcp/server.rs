@@ -38,7 +38,7 @@ pub fn listen(path: &Path) -> anyhow::Result<UnboundedReceiver<ServerEvent>> {
     let listener = UnixListener::bind(path)?;
     let (events, receiver) = unbounded();
     std::thread::Builder::new()
-        .name("collab-accept".into())
+        .name("mcp-accept".into())
         .spawn(move || accept(listener, events))?;
     Ok(receiver)
 }
@@ -48,10 +48,10 @@ fn accept(listener: UnixListener, events: UnboundedSender<ServerEvent>) {
         match stream {
             Ok(stream) => {
                 if let Err(error) = serve(conn, stream, events.clone()) {
-                    log::error(format!("collaboration: connection {conn}: {error}"));
+                    log::error(format!("mcp: connection {conn}: {error}"));
                 }
             }
-            Err(error) => log::error(format!("collaboration: accept failed: {error}")),
+            Err(error) => log::error(format!("mcp: accept failed: {error}")),
         }
         if events.is_closed() {
             return;
@@ -63,7 +63,7 @@ fn serve(conn: ConnId, stream: UnixStream, events: UnboundedSender<ServerEvent>)
     let mut write_half = stream.try_clone()?;
     let (writer, outgoing) = mpsc::channel::<AppMessage>();
     std::thread::Builder::new()
-        .name(format!("collab-write-{conn}"))
+        .name(format!("mcp-write-{conn}"))
         .spawn(move || {
             // Ends when the app drops the sender or the peer goes away.
             for message in outgoing {
@@ -78,7 +78,7 @@ fn serve(conn: ConnId, stream: UnixStream, events: UnboundedSender<ServerEvent>)
         })?;
     let _ = events.unbounded_send(ServerEvent::Connected { conn, writer });
     std::thread::Builder::new()
-        .name(format!("collab-read-{conn}"))
+        .name(format!("mcp-read-{conn}"))
         .spawn(move || {
             for line in BufReader::new(stream).lines() {
                 let Ok(line) = line else { break };
@@ -90,7 +90,7 @@ fn serve(conn: ConnId, stream: UnixStream, events: UnboundedSender<ServerEvent>)
                         let _ = events.unbounded_send(ServerEvent::Received { conn, message });
                     }
                     Err(error) => log::error(format!(
-                        "collaboration: connection {conn}: unreadable line ({error}): {line}"
+                        "mcp: connection {conn}: unreadable line ({error}): {line}"
                     )),
                 }
             }

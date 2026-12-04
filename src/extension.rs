@@ -29,6 +29,14 @@ pub trait Extension: 'static {
         Vec::new()
     }
 
+    /// Names this extension's environments and variables went by before,
+    /// old first. What is saved under one — ticked on agents and presets,
+    /// written in commands — is renamed when the extension is registered,
+    /// so renaming one does not quietly take it away from anybody.
+    fn former_names(&self) -> FormerNames {
+        FormerNames::default()
+    }
+
     /// Called as an agent's session is launched, first start and every
     /// resume alike.
     fn launch(&self, _agent: &AgentInfo, _cx: &App) -> LaunchAdditions {
@@ -92,6 +100,12 @@ impl ProvidedEnvironment {
             agents_only: false,
         }
     }
+}
+
+#[derive(Default, Clone, Debug, PartialEq)]
+pub struct FormerNames {
+    pub environments: Vec<(&'static str, &'static str)>,
+    pub variables: Vec<(&'static str, &'static str)>,
 }
 
 #[derive(Default, Clone, Debug, PartialEq)]
@@ -271,11 +285,14 @@ impl Host {
 
 #[cfg(test)]
 mod tests {
-    /// Extensions are compiled out by feature, so nothing in harmonium — nor
-    /// one extension — may name one, except the line in `main.rs` that
-    /// registers it.
+    /// Each extension, and the extensions it builds on. Extensions are
+    /// compiled out by feature, so nothing may name one but those built on
+    /// it — and the line in `main.rs` that registers it.
+    const EXTENSIONS: &[(&str, &[&str])] =
+        &[("mcp", &[]), ("collab", &["mcp"]), ("agent_state", &[])];
+
     #[test]
-    fn harmonium_does_not_name_its_extensions() {
+    fn nothing_names_an_extension_it_is_not_built_on() {
         fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
             for entry in std::fs::read_dir(dir).unwrap().flatten() {
                 let path = entry.path();
@@ -294,15 +311,20 @@ mod tests {
             if relative.starts_with("bin") || relative == std::path::Path::new("main.rs") {
                 continue;
             }
+            // An extension is a directory of its own (`collab/`) or a
+            // single file (`agent_state.rs`); either way that is its home,
+            // and `starts_with` matches whole components, not prefixes.
+            let own = EXTENSIONS.iter().find(|(name, _)| {
+                relative.starts_with(name)
+                    || relative == std::path::Path::new(&format!("{name}.rs"))
+            });
             let text = std::fs::read_to_string(&file).unwrap();
-            // Split so this file does not trip over its own test.
-            for (extension, home, path) in [
-                ("collaboration", "collab", concat!("col", "lab::")),
-                ("agent state", "agent_state.rs", concat!("agent_", "state::")),
-            ] {
+            for (name, _) in EXTENSIONS {
+                let allowed =
+                    own.is_some_and(|(own, built_on)| own == name || built_on.contains(name));
                 assert!(
-                    relative.starts_with(home) || !text.contains(path),
-                    "{} uses {extension} directly; go through src/extension.rs",
+                    allowed || !text.contains(&format!("{name}::")),
+                    "{} uses {name} directly; go through src/extension.rs",
                     relative.display()
                 );
             }

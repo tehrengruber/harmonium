@@ -48,8 +48,24 @@ impl Drop for ShortDir {
 
 type Responder = Box<dyn Fn(&Value) -> Value + Send>;
 
+/// What the fake app says the server is: two tools, one of which waits on
+/// the user.
+fn welcome() -> Value {
+    json!({
+        "type": "welcome",
+        "instructions": "Use greet to greet.",
+        "tools": [
+            {"name": "greet", "description": "Greets.", "input_schema": {
+                "type": "object", "properties": {"who": {"type": "string"}}, "required": ["who"]}},
+            {"name": "list", "description": "Lists.", "input_schema": {"type": "object"},
+             "waits_on_user": true}
+        ]
+    })
+}
+
 /// The app's end of the socket: records every line the client sends,
-/// answers requests with `respond`, and can push lines of its own.
+/// welcomes a hello, answers requests with `respond`, and can push lines of
+/// its own.
 struct FakeApp {
     lines: Receiver<Value>,
     conn: Arc<Mutex<Option<UnixStream>>>,
@@ -69,6 +85,9 @@ impl FakeApp {
             for line in BufReader::new(stream).lines() {
                 let Ok(line) = line else { break };
                 let value: Value = serde_json::from_str(&line).unwrap();
+                if value["type"] == "hello" {
+                    send_line(&shared, &welcome());
+                }
                 if value["type"] == "request" {
                     let mut answer = respond(&value);
                     answer["type"] = "response".into();
@@ -254,7 +273,7 @@ fn says_hello_with_agent_and_token_then_ready_after_initialized() {
 }
 
 #[test]
-fn declares_a_channel_and_lists_the_tools() {
+fn declares_a_channel_and_serves_the_apps_tools_and_instructions() {
     let dir = ShortDir::new();
     let _app = FakeApp::start(&dir.socket(), answer_nothing());
     let mut mcp = Mcp::spawn(&dir.socket());
@@ -264,30 +283,20 @@ fn declares_a_channel_and_lists_the_tools() {
         init["capabilities"]["experimental"]["claude/channel"],
         json!({})
     );
+    assert_eq!(init["capabilities"]["tools"]["listChanged"], true);
     assert_eq!(init["serverInfo"]["name"], "harmonium");
-    assert!(init["instructions"]
-        .as_str()
-        .unwrap()
-        .contains("send_message"));
+    assert_eq!(init["instructions"], "Use greet to greet.");
     assert_ne!(init["protocolVersion"], "2026-07-28");
 
     let tools = mcp.request("tools/list", json!({}))["result"]["tools"].clone();
-    let mut names: Vec<&str> = tools
+    let names: Vec<&str> = tools
         .as_array()
         .unwrap()
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    names.sort();
-    assert_eq!(
-        names,
-        [
-            "list_agents",
-            "list_projects",
-            "send_message",
-            "spawn_agent"
-        ]
-    );
+    assert_eq!(names, ["greet", "list"]);
+    assert_eq!(tools[0]["inputSchema"]["required"], json!(["who"]));
     for tool in tools.as_array().unwrap() {
         assert_eq!(
             tool["_meta"]["anthropic/alwaysLoad"], true,
@@ -295,6 +304,23 @@ fn declares_a_channel_and_lists_the_tools() {
             tool["name"]
         );
     }
+}
+
+#[test]
+fn tools_listed_before_the_app_is_up_are_updated_once_it_is() {
+    let dir = ShortDir::new();
+    let mut mcp = Mcp::spawn(&dir.socket());
+    let init = mcp.handshake();
+    assert!(init["instructions"].as_str().unwrap().contains("not reachable"));
+    let tools = mcp.request("tools/list", json!({}))["result"]["tools"].clone();
+    assert_eq!(tools, json!([]));
+
+    let app = FakeApp::start(&dir.socket(), answer_nothing());
+    assert_eq!(app.next_line()["type"], "hello");
+    mcp.notification("notifications/tools/list_changed", WAIT)
+        .expect("claude told to list again");
+    let tools = mcp.request("tools/list", json!({}))["result"]["tools"].clone();
+    assert_eq!(tools.as_array().unwrap().len(), 2);
 }
 
 #[test]
@@ -323,14 +349,8 @@ fn tool_calls_round_trip_through_the_app() {
     let app = FakeApp::start(
         &dir.socket(),
         Box::new(|request| match request["method"].as_str().unwrap() {
-            "send_message" => json!({"result": {"msg_id": "m-9"}}),
-            "list_agents" => json!({"result": {"agents": [
-                {"id": "agent-2", "name": "fix-login", "project": "harmonium"}
-            ]}}),
-            "list_projects" => json!({"result": {"projects": [
-                {"name": "harmonium", "path": "/src/harmonium", "default_branch": "main", "agent_count": 2}
-            ]}}),
-            "spawn_agent" => json!({"result": {"agent_id": "agent-3", "name": "add-tests"}}),
+            "greet" => json!({"result": {"greeted": request["params"]["who"]}}),
+            "list" => json!({"result": {"items": [1, 2]}}),
             other => json!({"error": format!("unknown method {other}")}),
         }),
     );
@@ -339,43 +359,23 @@ fn tool_calls_round_trip_through_the_app() {
     assert_eq!(app.next_line()["type"], "hello");
     assert_eq!(app.next_line()["type"], "ready");
 
-    let sent = mcp.call(
-        "send_message",
-        json!({"to": "agent-2", "text": "done with the parser", "reply_to": "m-3"}),
-    );
-    assert!(!is_error(&sent), "{sent}");
-    assert!(text(&sent).contains("m-9"));
+    let greeted = mcp.call("greet", json!({"who": "agent-2"}));
+    assert!(!is_error(&greeted), "{greeted}");
+    let answer: Value = serde_json::from_str(text(&greeted)).unwrap();
+    assert_eq!(answer, json!({"greeted": "agent-2"}));
     let request = app.next_line();
-    assert_eq!(request["method"], "send_message");
-    assert_eq!(
-        request["params"],
-        json!({"to": "agent-2", "text": "done with the parser", "reply_to": "m-3"})
-    );
+    assert_eq!(request["method"], "greet");
+    assert_eq!(request["params"], json!({"who": "agent-2"}));
 
-    let agents = mcp.call("list_agents", json!({"scope": "all"}));
-    assert!(text(&agents).contains("fix-login"), "{agents}");
-    assert_eq!(app.next_line()["params"], json!({"scope": "all"}));
-
-    let projects = mcp.call("list_projects", json!({}));
-    let listed: Value = serde_json::from_str(text(&projects)).unwrap();
-    assert_eq!(listed["projects"][0]["default_branch"], "main");
+    let listed = mcp.call("list", json!({}));
+    assert!(text(&listed).contains("items"), "{listed}");
     let request = app.next_line();
-    assert_eq!(request["method"], "list_projects");
-    assert!(request.get("params").is_none());
-
-    let spawned = mcp.call(
-        "spawn_agent",
-        json!({"project": "harmonium", "task": "add tests", "workspace": "new_worktree"}),
-    );
-    assert!(text(&spawned).contains("agent-3"), "{spawned}");
-    assert_eq!(
-        app.next_line()["params"],
-        json!({"project": "harmonium", "task": "add tests", "workspace": "new_worktree"})
-    );
+    assert_eq!(request["method"], "list");
+    assert!(request.get("params").is_none(), "no arguments, no params");
 }
 
 #[test]
-fn a_declined_request_is_a_tool_error() {
+fn an_error_from_the_app_is_a_tool_error() {
     let dir = ShortDir::new();
     let _app = FakeApp::start(
         &dir.socket(),
@@ -384,17 +384,13 @@ fn a_declined_request_is_a_tool_error() {
     let mut mcp = Mcp::spawn(&dir.socket());
     mcp.handshake();
 
-    let spawned = mcp.call("spawn_agent", json!({"project": "harmonium", "task": "x"}));
-    assert!(is_error(&spawned));
-    assert_eq!(text(&spawned), "declined by user");
-
-    let sent = mcp.call("send_message", json!({"to": "agent-2", "text": "hi"}));
-    assert!(is_error(&sent));
-    assert_eq!(text(&sent), "declined by user");
+    let result = mcp.call("list", json!({}));
+    assert!(is_error(&result));
+    assert_eq!(text(&result), "declined by user");
 }
 
 #[test]
-fn bad_arguments_are_a_tool_error_without_asking_the_app() {
+fn a_tool_the_app_does_not_offer_is_an_error_without_asking_it() {
     let dir = ShortDir::new();
     let app = FakeApp::start(&dir.socket(), answer_nothing());
     let mut mcp = Mcp::spawn(&dir.socket());
@@ -402,12 +398,9 @@ fn bad_arguments_are_a_tool_error_without_asking_the_app() {
     assert_eq!(app.next_line()["type"], "hello");
     assert_eq!(app.next_line()["type"], "ready");
 
-    let result = mcp.call(
-        "spawn_agent",
-        json!({"project": "p", "task": "t", "workspace": "elsewhere"}),
-    );
+    let result = mcp.call("spawn_agent", json!({"project": "p"}));
     assert!(is_error(&result));
-    assert!(text(&result).contains("invalid arguments"), "{result}");
+    assert_eq!(text(&result), "unknown tool: spawn_agent");
     assert!(app.lines.recv_timeout(Duration::from_millis(300)).is_err());
 }
 
@@ -480,17 +473,17 @@ fn an_unreachable_app_is_a_tool_error_not_a_crash() {
     let mut mcp = Mcp::spawn(&dir.socket());
     mcp.handshake();
 
-    let result = mcp.call("list_agents", json!({}));
+    let result = mcp.call("list", json!({}));
     assert!(is_error(&result));
     assert!(text(&result).contains("not reachable"), "{result}");
 
     // Still serving, and picks the app up once it appears.
     let app = FakeApp::start(
         &dir.socket(),
-        Box::new(|_| json!({"result": {"projects": []}})),
+        Box::new(|_| json!({"result": {"items": []}})),
     );
     assert_eq!(app.next_line()["type"], "hello");
     assert_eq!(app.next_line()["type"], "ready");
-    let result = mcp.call("list_projects", json!({}));
+    let result = mcp.call("list", json!({}));
     assert!(!is_error(&result), "{result}");
 }

@@ -1,0 +1,950 @@
+//! How harmonium reaches into an agent's claude session: `harmonium-mcp`,
+//! run as a Claude Code channel, connected to the app over a Unix socket
+//! (see [`protocol`]).
+//!
+//! This module owns the socket, the agents' tokens and the environment that
+//! gives an agent the server. What the server *does* belongs to whoever
+//! builds on it: they [register](Mcp::register) tools, which every agent
+//! with the environment then has, and [deliver](Mcp::deliver) messages to an
+//! agent. Nothing here knows what any tool is for.
+
+pub mod protocol;
+mod server;
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::mpsc;
+
+use anyhow::Context as _;
+use futures::StreamExt as _;
+use gpui::{AppContext as _, App, Context, Entity, Window};
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::extension::{
+    AgentInfo, AutoAnswer, Extension, FormerNames, Host, LaunchAdditions, ProvidedEnvironment,
+};
+use crate::log;
+use crate::state::{self, AgentId};
+use crate::workspace::Workspace;
+
+use protocol::{AppMessage, ChannelMessage, ClientMessage, Welcome};
+use server::ServerEvent;
+
+pub use server::ConnId;
+
+/// The MCP server's name, which is also the channel's `source`.
+const SERVER_NAME: &str = "harmonium";
+
+/// Claude asks whether to load a development channel on every start; this is
+/// the option it preselects.
+const CHANNEL_PROMPT: &str = "I am using this for local development";
+
+/// The environment that gives an agent the server. Ticking it does nothing
+/// to the command: the user's command names the variables it provides.
+pub const ENVIRONMENT: &str = "harmonium";
+
+/// Every claude flag a session needs for the server, as one variable that
+/// stands for all of them.
+const FLAGS_VAR: &str = "HARMONIUM_MCP_CLAUDE_FLAGS";
+
+/// claude-isol's flags that mount the control directory.
+const SANDBOX_VAR: &str = "HARMONIUM_CLAUDE_ISOL_FLAGS";
+
+/// What a command needs to say to have the server: claude's flags, and for
+/// claude-isol, its own in front of its `--`.
+pub const AGENT_FLAGS: &str = "$HARMONIUM_MCP_CLAUDE_FLAGS";
+pub const SANDBOX_FLAGS: &str = "$HARMONIUM_CLAUDE_ISOL_FLAGS";
+
+/// What the server tells every model, ahead of what each set of tools adds.
+const INSTRUCTIONS: &str = "\
+This server connects you to harmonium, the app that runs you alongside other coding agents.
+
+Messages arrive as \
+<channel source=\"harmonium\" from=\"<sender id>\" from_name=\"<sender name>\" msg_id=\"<message id>\" reply_to=\"<message id>\" to_name=\"<your name>\">text</channel>. \
+reply_to is present only when the message answers one you sent. \
+to_name is your own name in harmonium: a message mentioning that name is about you.";
+
+/// A set of tools served to every agent with the environment.
+pub trait Tools: 'static {
+    /// What the model should know to use them, for the server's
+    /// instructions.
+    fn instructions(&self) -> String;
+
+    fn tools(&self) -> Vec<protocol::Tool>;
+
+    /// One of [`Self::tools`] was called. Answer it with [`Mcp::answer`],
+    /// exactly once, now or later.
+    fn call(&self, call: Call, window: &mut Window, cx: &mut App);
+
+    /// The connection `conn` is gone, and with it whoever was waiting on the
+    /// answers to calls made over it.
+    fn hung_up(&self, _conn: ConnId, _cx: &mut App) {}
+}
+
+pub struct Call {
+    pub caller: AgentInfo,
+    pub tool: String,
+    /// The arguments, an object.
+    pub params: Value,
+    pub reply: Reply,
+}
+
+/// Where a call's answer goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reply {
+    pub conn: ConnId,
+    id: u64,
+}
+
+/// Hears once whether a message reached its recipient's session.
+pub type Delivered = Box<dyn FnOnce(Result<(), String>, &mut App)>;
+
+/// The handle the server's users hold.
+#[derive(Clone)]
+pub struct Mcp {
+    hub: Entity<Hub>,
+}
+
+impl Mcp {
+    /// Serve `tools` to every agent that connects from now on.
+    pub fn register(&self, tools: Rc<dyn Tools>, cx: &mut App) {
+        self.hub.update(cx, |hub, _| hub.providers.push(tools));
+    }
+
+    pub fn answer<T: Serialize>(&self, reply: Reply, result: Result<T, String>, cx: &mut App) {
+        self.hub.read(cx).answer(reply, result);
+    }
+
+    /// Put `message` in front of `to`'s model: now if its session is
+    /// listening, otherwise once it is, starting it if it is not running.
+    /// `done` hears how that went, once and never from inside this call.
+    pub fn deliver(&self, to: &AgentInfo, message: ChannelMessage, done: Delivered, cx: &mut App) {
+        self.hub
+            .update(cx, |hub, cx| hub.deliver(to, message, done, cx));
+    }
+}
+
+/// Whether `agent` has the server.
+pub fn takes_part(agent: &AgentInfo) -> bool {
+    agent.env_presets.iter().any(|name| name == ENVIRONMENT)
+}
+
+/// Start the server. `None` when it cannot run, which is logged.
+pub fn install(workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App) -> Option<Mcp> {
+    match start(workspace, window, cx) {
+        Ok(mcp) => Some(mcp),
+        Err(error) => {
+            log::error(format!("the harmonium MCP server is off: {error:#}"));
+            None
+        }
+    }
+}
+
+fn start(workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App) -> anyhow::Result<Mcp> {
+    let paths = Paths::new(&state::data_dir());
+    std::fs::create_dir_all(&paths.control)?;
+    install_binary(&paths.binary)?;
+    let mut events = server::listen(&paths.socket)?;
+    let (mcp, extension) = new(workspace, paths, cx);
+    workspace.update(cx, |workspace, _| workspace.register_extension(Box::new(extension)));
+    let hub = mcp.hub.downgrade();
+    window
+        .spawn(cx, async move |cx| {
+            while let Some(event) = events.next().await {
+                let handled = hub.update_in(cx, |hub, window, cx| hub.handle(event, window, cx));
+                if handled.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+    Ok(mcp)
+}
+
+/// The server and its extension, not yet listening or registered.
+fn new(workspace: &Entity<Workspace>, paths: Paths, cx: &mut App) -> (Mcp, McpExtension) {
+    let tokens = Rc::new(RefCell::new(HashMap::new()));
+    let host = Host::new(workspace.downgrade());
+    let hub = cx.new(|_| Hub {
+        host,
+        paths: paths.clone(),
+        tokens: tokens.clone(),
+        conns: HashMap::new(),
+        agents: HashMap::new(),
+        undelivered: HashMap::new(),
+        providers: Vec::new(),
+    });
+    let extension = McpExtension {
+        hub: hub.clone(),
+        environment: environment(&paths),
+        paths,
+        tokens,
+    };
+    (Mcp { hub }, extension)
+}
+
+#[derive(Clone)]
+struct Paths {
+    /// Mounted into sandboxed agents, so it holds everything they need: the
+    /// socket and the binary.
+    control: PathBuf,
+    socket: PathBuf,
+    binary: PathBuf,
+    /// Each agent's MCP config.
+    configs: PathBuf,
+}
+
+impl Paths {
+    fn new(data_dir: &Path) -> Self {
+        let control = data_dir.join("control");
+        Self {
+            socket: control.join("sock"),
+            binary: control.join("harmonium-mcp"),
+            configs: control.join("agents"),
+            control,
+        }
+    }
+
+    fn config(&self, agent: &str) -> PathBuf {
+        self.configs.join(format!("{agent}.json"))
+    }
+}
+
+/// Copy `harmonium-mcp` from beside this executable to where agents can
+/// reach it. Through a rename, because an agent may be running the old one.
+fn install_binary(to: &Path) -> anyhow::Result<()> {
+    let from = std::env::current_exe()?.with_file_name("harmonium-mcp");
+    let partial = to.with_extension("partial");
+    std::fs::copy(&from, &partial)
+        .with_context(|| format!("cannot copy {}", from.display()))?;
+    std::fs::rename(&partial, to)?;
+    Ok(())
+}
+
+/// The environment, the same for every agent: what differs between them is
+/// filled in from their own `$HARMONIUM_TASK_AGENT_ID` when it is applied.
+fn environment(paths: &Paths) -> ProvidedEnvironment {
+    let var = |name: &str, value: String, bash: bool| state::EnvVar {
+        name: name.into(),
+        value,
+        bash,
+    };
+    ProvidedEnvironment {
+        name: ENVIRONMENT.into(),
+        fixed: state::Env::from_vars([
+            var(
+                "HARMONIUM_CONTROL_DIR",
+                paths.control.to_string_lossy().into_owned(),
+                false,
+            ),
+            // Where `launch` writes it.
+            var(
+                "HARMONIUM_MCP_CONFIG",
+                "$HARMONIUM_CONTROL_DIR/agents/$HARMONIUM_TASK_AGENT_ID.json".into(),
+                false,
+            ),
+            // Each flag in `--flag=value` form: claude's options take any
+            // number of values, and spaced out, the task after them would be
+            // read as one more.
+            var(
+                FLAGS_VAR,
+                format!(
+                    "--mcp-config=$HARMONIUM_MCP_CONFIG \
+                     --dangerously-load-development-channels=server:{SERVER_NAME} \
+                     --allowedTools=mcp__{SERVER_NAME}"
+                ),
+                true,
+            ),
+        ]),
+        // An addition rather than fixed: it is claude-isol's, and someone
+        // sandboxing another way says something else.
+        default_additions: state::Env::from_vars([var(
+            SANDBOX_VAR,
+            "-v $HARMONIUM_CONTROL_DIR:$HARMONIUM_CONTROL_DIR".into(),
+            true,
+        )]),
+    }
+}
+
+/// Write the agent's MCP config, token and all, where `$HARMONIUM_MCP_CONFIG`
+/// points: in the control directory, which a sandbox mounts anyway, and
+/// readable by the user alone — the token is the agent's identity.
+fn write_config(agent: &AgentInfo, token: &str, paths: &Paths) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let path = |path: &Path| path.to_string_lossy().into_owned();
+    let config = serde_json::json!({
+        "mcpServers": {
+            SERVER_NAME: {
+                "command": path(&paths.binary),
+                "args": ["--agent", agent.id, "--token", token, "--socket", path(&paths.socket)],
+            }
+        }
+    });
+    std::fs::create_dir_all(&paths.configs)?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(paths.config(&agent.id))?
+        .write_all(config.to_string().as_bytes())
+}
+
+struct McpExtension {
+    hub: Entity<Hub>,
+    /// Held here rather than read off `hub`: harmonium asks for them while
+    /// the hub may be in the middle of an update of its own.
+    paths: Paths,
+    environment: ProvidedEnvironment,
+    /// Shared with [`Hub`]: issued here, at launch, checked there.
+    tokens: Rc<RefCell<HashMap<AgentId, String>>>,
+}
+
+impl Extension for McpExtension {
+    fn environments(&self, _cx: &App) -> Vec<ProvidedEnvironment> {
+        vec![self.environment.clone()]
+    }
+
+    fn former_names(&self) -> FormerNames {
+        FormerNames {
+            environments: vec![("collaboration", ENVIRONMENT)],
+            variables: vec![("HARMONIUM_COLLAB_CLAUDE_FLAGS", FLAGS_VAR)],
+        }
+    }
+
+    fn launch(&self, agent: &AgentInfo, _cx: &App) -> LaunchAdditions {
+        if !takes_part(agent) {
+            return LaunchAdditions::default();
+        }
+        // New with every launch: whatever was running before is gone.
+        let token = uuid::Uuid::new_v4().to_string();
+        if let Err(error) = write_config(agent, &token, &self.paths) {
+            log::error(format!(
+                "mcp: cannot write the config for {}: {error}",
+                agent.name
+            ));
+            return LaunchAdditions::default();
+        }
+        self.tokens.borrow_mut().insert(agent.id.clone(), token);
+        LaunchAdditions {
+            auto_answers: vec![AutoAnswer {
+                screen_contains: CHANNEL_PROMPT.into(),
+                input: "\r".into(),
+            }],
+        }
+    }
+
+    fn agent_removed(&self, agent: &AgentId, cx: &mut App) {
+        self.hub.update(cx, |hub, cx| hub.forget(agent, cx));
+    }
+}
+
+struct Conn {
+    /// Set by a hello whose token checked out.
+    agent: Option<AgentId>,
+    writer: mpsc::Sender<AppMessage>,
+    ready: bool,
+}
+
+struct Hub {
+    host: Host,
+    paths: Paths,
+    tokens: Rc<RefCell<HashMap<AgentId, String>>>,
+    conns: HashMap<ConnId, Conn>,
+    /// Each agent's current connection.
+    agents: HashMap<AgentId, ConnId>,
+    /// Messages waiting for their recipient's session to come up.
+    undelivered: HashMap<AgentId, Vec<(ChannelMessage, Delivered)>>,
+    providers: Vec<Rc<dyn Tools>>,
+}
+
+impl Hub {
+    fn send(&self, conn: ConnId, message: AppMessage) {
+        if let Some(conn) = self.conns.get(&conn) {
+            let _ = conn.writer.send(message);
+        }
+    }
+
+    fn answer<T: Serialize>(&self, reply: Reply, result: Result<T, String>) {
+        let (result, error) = match result.map(serde_json::to_value) {
+            Ok(Ok(value)) => (Some(value), None),
+            Ok(Err(error)) => (None, Some(error.to_string())),
+            Err(error) => (None, Some(error)),
+        };
+        self.send(
+            reply.conn,
+            AppMessage::Response {
+                id: reply.id,
+                result,
+                error,
+            },
+        );
+    }
+
+    fn welcome(&self) -> Welcome {
+        let mut instructions = INSTRUCTIONS.to_string();
+        for provider in &self.providers {
+            instructions.push_str("\n\n");
+            instructions.push_str(&provider.instructions());
+        }
+        Welcome {
+            instructions,
+            tools: self.providers.iter().flat_map(|p| p.tools()).collect(),
+        }
+    }
+
+    fn handle(&mut self, event: ServerEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            ServerEvent::Connected { conn, writer } => {
+                self.conns.insert(
+                    conn,
+                    Conn {
+                        agent: None,
+                        writer,
+                        ready: false,
+                    },
+                );
+            }
+            ServerEvent::Received { conn, message } => self.received(conn, message, window, cx),
+            ServerEvent::Closed { conn } => self.closed(conn, window, cx),
+        }
+    }
+
+    fn received(
+        &mut self,
+        conn: ConnId,
+        message: ClientMessage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let agent = self.conns.get(&conn).and_then(|conn| conn.agent.clone());
+        match (message, agent) {
+            (ClientMessage::Hello { agent, token }, None) => {
+                if self.tokens.borrow().get(&agent) != Some(&token) {
+                    log::error(format!(
+                        "mcp: connection {conn} has no valid token for agent {agent}"
+                    ));
+                    self.conns.remove(&conn);
+                    return;
+                }
+                if let Some(conn) = self.conns.get_mut(&conn) {
+                    conn.agent = Some(agent.clone());
+                }
+                self.agents.insert(agent, conn);
+                self.send(conn, AppMessage::Welcome(self.welcome()));
+            }
+            (ClientMessage::Ready, Some(agent)) => {
+                if let Some(conn) = self.conns.get_mut(&conn) {
+                    conn.ready = true;
+                }
+                for (message, done) in self.undelivered.remove(&agent).unwrap_or_default() {
+                    self.hand_over(&agent, message, done, cx);
+                }
+            }
+            (ClientMessage::Request { id, method, params }, Some(agent)) => {
+                self.call(agent, Reply { conn, id }, method, params, window, cx);
+            }
+            (_, _) => {
+                log::error(format!("mcp: connection {conn}: out of order"));
+            }
+        }
+    }
+
+    fn call(
+        &mut self,
+        agent: AgentId,
+        reply: Reply,
+        tool: String,
+        params: Option<Value>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(caller) = self.host.agents(cx).into_iter().find(|info| info.id == agent) else {
+            return self.answer::<()>(reply, Err("this agent is no longer in harmonium".into()));
+        };
+        let Some(provider) = self
+            .providers
+            .iter()
+            .find(|provider| provider.tools().iter().any(|offered| offered.name == tool))
+            .cloned()
+        else {
+            return self.answer::<()>(reply, Err(format!("unknown tool: {tool}")));
+        };
+        let call = Call {
+            caller,
+            tool,
+            params: params.unwrap_or_else(|| Value::Object(Default::default())),
+            reply,
+        };
+        // Outside this update: the provider answers through the hub.
+        window.defer(cx, move |window, cx| provider.call(call, window, cx));
+    }
+
+    fn closed(&mut self, conn: ConnId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(closed) = self.conns.remove(&conn) else {
+            return;
+        };
+        if let Some(agent) = closed.agent {
+            if self.agents.get(&agent) == Some(&conn) {
+                self.agents.remove(&agent);
+            }
+        }
+        let providers = self.providers.clone();
+        window.defer(cx, move |_, cx| {
+            for provider in providers {
+                provider.hung_up(conn, cx);
+            }
+        });
+    }
+
+    fn deliver(
+        &mut self,
+        to: &AgentInfo,
+        message: ChannelMessage,
+        done: Delivered,
+        cx: &mut Context<Self>,
+    ) {
+        if !takes_part(to) {
+            let error = format!(
+                "{} cannot receive messages: it does not have the {ENVIRONMENT} environment",
+                to.name
+            );
+            cx.defer(move |cx| done(Err(error), cx));
+            return;
+        }
+        let listening = self
+            .agents
+            .get(&to.id)
+            .and_then(|conn| self.conns.get(conn))
+            .is_some_and(|conn| conn.ready);
+        if listening {
+            self.hand_over(&to.id, message, done, cx);
+            return;
+        }
+        self.undelivered
+            .entry(to.id.clone())
+            .or_default()
+            .push((message, done));
+        let host = self.host.clone();
+        let agent = to.id.clone();
+        cx.defer(move |cx| host.start_agent(&agent, cx));
+    }
+
+    fn hand_over(
+        &mut self,
+        to: &AgentId,
+        message: ChannelMessage,
+        done: Delivered,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(conn) = self.agents.get(to).copied() else {
+            return;
+        };
+        self.send(conn, AppMessage::Message(message));
+        cx.defer(move |cx| done(Ok(()), cx));
+    }
+
+    fn forget(&mut self, agent: &AgentId, cx: &mut Context<Self>) {
+        for (_, done) in self.undelivered.remove(agent).unwrap_or_default() {
+            cx.defer(move |cx| done(Err("the agent was removed".into()), cx));
+        }
+        self.tokens.borrow_mut().remove(agent);
+        let _ = std::fs::remove_file(self.paths.config(agent));
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::state::{AgentRecord, ProjectRecord, StateFile};
+    use crate::workspace::WindowRoot;
+    use gpui::{TestAppContext, VisualTestContext};
+
+    pub fn record(id: &str) -> AgentRecord {
+        AgentRecord {
+            id: id.into(),
+            name: format!("agent-{id}"),
+            description: String::new(),
+            workdir: "/repos/p".into(),
+            branch: None,
+            command: Some("claude".into()),
+            resume_command: None,
+            env: state::Env::default(),
+            terminals: Vec::new(),
+            env_presets: vec![ENVIRONMENT.into()],
+            group: None,
+        }
+    }
+
+    /// A workspace with `agents` in one project at `/repos/p`, the server
+    /// on it holding the token `t-<id>` for each — and no socket: events
+    /// go to the hub through [`Fixture::event`].
+    pub struct Fixture {
+        pub workspace: Entity<Workspace>,
+        pub mcp: Mcp,
+    }
+
+    impl Fixture {
+        pub fn new(
+            agents: Vec<AgentRecord>,
+            cx: &mut TestAppContext,
+        ) -> (Self, &mut VisualTestContext) {
+            cx.update(gpui_component::init);
+            let dir = state::data_dir().join(format!("mcp-{}", uuid::Uuid::new_v4().simple()));
+            let (state_file, mut state) =
+                StateFile::load_from(dir.join("state.json")).expect("a state file of its own");
+            let mut project = ProjectRecord::new("/repos/p".into());
+            project.agents = agents;
+            let ids: Vec<AgentId> = project.agents.iter().map(|a| a.id.clone()).collect();
+            state.projects = vec![project];
+            let holder = Rc::new(RefCell::new(None));
+            let keep = holder.clone();
+            let (_root, cx) = cx.add_window_view(move |window, cx| {
+                let workspace = cx.new(|cx| Workspace::new(state, state_file, window, cx));
+                let (mcp, extension) = new(&workspace, Paths::new(&dir), cx);
+                extension
+                    .tokens
+                    .borrow_mut()
+                    .extend(ids.iter().map(|id| (id.clone(), format!("t-{id}"))));
+                workspace.update(cx, |workspace, _| {
+                    workspace.register_extension(Box::new(extension))
+                });
+                *keep.borrow_mut() = Some(Fixture {
+                    workspace: workspace.clone(),
+                    mcp,
+                });
+                let root = cx.new(|_| WindowRoot::new(workspace));
+                gpui_component::Root::new(root, window, cx)
+            });
+            let fixture = holder.borrow_mut().take().expect("built");
+            (fixture, cx)
+        }
+
+        fn event(&self, event: ServerEvent, cx: &mut VisualTestContext) {
+            cx.update(|window, cx| {
+                self.mcp
+                    .hub
+                    .update(cx, |hub, cx| hub.handle(event, window, cx))
+            });
+            cx.run_until_parked();
+        }
+
+        /// Connect as `agent` and say ready, returning what the app sends
+        /// back from then on — the welcome taken off it.
+        pub fn connect(
+            &self,
+            conn: ConnId,
+            agent: &str,
+            token: &str,
+            cx: &mut VisualTestContext,
+        ) -> mpsc::Receiver<AppMessage> {
+            let received = self.hello(conn, agent, token, cx);
+            if let Ok(message) = received.try_recv() {
+                assert!(matches!(message, AppMessage::Welcome(_)), "{message:?}");
+            }
+            self.event(
+                ServerEvent::Received {
+                    conn,
+                    message: ClientMessage::Ready,
+                },
+                cx,
+            );
+            received
+        }
+
+        pub fn hello(
+            &self,
+            conn: ConnId,
+            agent: &str,
+            token: &str,
+            cx: &mut VisualTestContext,
+        ) -> mpsc::Receiver<AppMessage> {
+            let (writer, received) = mpsc::channel();
+            self.event(ServerEvent::Connected { conn, writer }, cx);
+            let hello = ClientMessage::Hello {
+                agent: agent.into(),
+                token: token.into(),
+            };
+            self.event(ServerEvent::Received { conn, message: hello }, cx);
+            received
+        }
+
+        pub fn call(
+            &self,
+            conn: ConnId,
+            id: u64,
+            method: &str,
+            params: Value,
+            cx: &mut VisualTestContext,
+        ) {
+            let message = ClientMessage::Request {
+                id,
+                method: method.into(),
+                params: Some(params),
+            };
+            self.event(ServerEvent::Received { conn, message }, cx);
+        }
+
+        pub fn close(&self, conn: ConnId, cx: &mut VisualTestContext) {
+            self.event(ServerEvent::Closed { conn }, cx);
+        }
+
+        pub fn info(&self, agent: &str, cx: &mut VisualTestContext) -> AgentInfo {
+            self.workspace.read_with(cx, |workspace, cx| {
+                workspace
+                    .agent_infos(cx)
+                    .into_iter()
+                    .find(|info| info.id == agent)
+                    .expect("the agent")
+            })
+        }
+    }
+
+    pub fn response(received: &mpsc::Receiver<AppMessage>) -> (u64, Result<Value, String>) {
+        match received.try_recv().expect("an answer") {
+            AppMessage::Response { id, result, error } => {
+                (id, error.map_or_else(|| Ok(result.unwrap_or_default()), Err))
+            }
+            other => panic!("expected a response, got {other:?}"),
+        }
+    }
+
+    /// Answers `echo` with its arguments, and `later` not at all.
+    struct Echo;
+
+    impl Tools for Echo {
+        fn instructions(&self) -> String {
+            "echo echoes.".into()
+        }
+        fn tools(&self) -> Vec<protocol::Tool> {
+            ["echo", "later"]
+                .map(|name| protocol::Tool {
+                    name: name.into(),
+                    description: String::new(),
+                    input_schema: serde_json::json!({"type": "object"}),
+                    waits_on_user: false,
+                })
+                .into()
+        }
+        fn call(&self, call: Call, _window: &mut Window, cx: &mut App) {
+            let mcp = cx.global::<EchoMcp>().0.clone();
+            if call.tool == "echo" {
+                mcp.answer(call.reply, Ok(call.params), cx);
+            }
+        }
+    }
+
+    struct EchoMcp(Mcp);
+    impl gpui::Global for EchoMcp {}
+
+    fn with_echo(cx: &mut TestAppContext) -> (Fixture, &mut VisualTestContext) {
+        let (fixture, cx) = Fixture::new(vec![record("a"), record("b")], cx);
+        let mcp = fixture.mcp.clone();
+        cx.update(|_, cx| {
+            cx.set_global(EchoMcp(mcp.clone()));
+            mcp.register(Rc::new(Echo), cx);
+        });
+        (fixture, cx)
+    }
+
+    #[gpui::test]
+    fn a_hello_is_welcomed_with_the_registered_tools(cx: &mut TestAppContext) {
+        let (fixture, cx) = with_echo(cx);
+        let received = fixture.hello(1, "a", "t-a", cx);
+        let Ok(AppMessage::Welcome(welcome)) = received.try_recv() else {
+            panic!("no welcome");
+        };
+        let names: Vec<&str> = welcome.tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["echo", "later"]);
+        assert!(welcome.instructions.starts_with(INSTRUCTIONS));
+        assert!(welcome.instructions.ends_with("echo echoes."));
+    }
+
+    #[gpui::test]
+    fn calls_go_to_the_tools_that_offer_them(cx: &mut TestAppContext) {
+        let (fixture, cx) = with_echo(cx);
+        let a = fixture.connect(1, "a", "t-a", cx);
+        fixture.call(1, 7, "echo", serde_json::json!({"x": 1}), cx);
+        assert_eq!(response(&a), (7, Ok(serde_json::json!({"x": 1}))));
+        let message = ClientMessage::Request {
+            id: 8,
+            method: "echo".into(),
+            params: None,
+        };
+        fixture.event(ServerEvent::Received { conn: 1, message }, cx);
+        assert_eq!(response(&a), (8, Ok(serde_json::json!({}))), "no params is {{}}");
+        fixture.call(1, 9, "nope", Value::Null, cx);
+        assert_eq!(response(&a), (9, Err("unknown tool: nope".into())));
+    }
+
+    #[gpui::test]
+    fn a_connection_without_the_agents_token_is_dropped(cx: &mut TestAppContext) {
+        let (fixture, cx) = with_echo(cx);
+        let forged = fixture.hello(1, "a", "t-b", cx);
+        assert!(forged.try_recv().is_err(), "a forged connection was welcomed");
+        fixture.call(1, 1, "echo", serde_json::json!({}), cx);
+        assert!(forged.try_recv().is_err(), "a forged connection was answered");
+        fixture.mcp.hub.read_with(cx, |hub, _| {
+            assert!(!hub.agents.contains_key("a"));
+        });
+    }
+
+    fn message(text: &str) -> ChannelMessage {
+        ChannelMessage {
+            msg_id: "m-1".into(),
+            from: "a".into(),
+            from_name: "agent-a".into(),
+            text: text.into(),
+            reply_to: None,
+            to_name: None,
+        }
+    }
+
+    fn deliver(
+        fixture: &Fixture,
+        to: &str,
+        text: &str,
+        cx: &mut VisualTestContext,
+    ) -> Rc<RefCell<Option<Result<(), String>>>> {
+        let outcome = Rc::new(RefCell::new(None));
+        let heard = outcome.clone();
+        let to = fixture.info(to, cx);
+        let mcp = fixture.mcp.clone();
+        cx.update(|_, cx| {
+            mcp.deliver(
+                &to,
+                message(text),
+                Box::new(move |result, _| *heard.borrow_mut() = Some(result)),
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        outcome
+    }
+
+    #[gpui::test]
+    fn a_message_waits_until_its_recipient_is_ready(cx: &mut TestAppContext) {
+        let (fixture, cx) = with_echo(cx);
+        let b = fixture.hello(2, "b", "t-b", cx);
+        let _welcome = b.try_recv();
+        let outcome = deliver(&fixture, "b", "hello", cx);
+        assert!(b.try_recv().is_err(), "sent before claude listens");
+        assert_eq!(*outcome.borrow(), None);
+        fixture.event(
+            ServerEvent::Received {
+                conn: 2,
+                message: ClientMessage::Ready,
+            },
+            cx,
+        );
+        assert!(matches!(b.try_recv(), Ok(AppMessage::Message(m)) if m.text == "hello"));
+        assert_eq!(*outcome.borrow(), Some(Ok(())));
+    }
+
+    #[gpui::test]
+    fn a_message_for_a_removed_agent_fails(cx: &mut TestAppContext) {
+        let (fixture, cx) = with_echo(cx);
+        let outcome = deliver(&fixture, "b", "hello", cx);
+        let hub = fixture.mcp.hub.clone();
+        cx.update(|_, cx| hub.update(cx, |hub, cx| hub.forget(&"b".to_string(), cx)));
+        cx.run_until_parked();
+        assert_eq!(*outcome.borrow(), Some(Err("the agent was removed".into())));
+    }
+
+    #[gpui::test]
+    fn a_message_for_an_agent_without_the_environment_fails(cx: &mut TestAppContext) {
+        let mut plain = record("c");
+        plain.env_presets.clear();
+        let (fixture, cx) = Fixture::new(vec![record("a"), plain], cx);
+        let outcome = deliver(&fixture, "c", "hello", cx);
+        let error = outcome.borrow().clone().unwrap().unwrap_err();
+        assert!(error.contains(ENVIRONMENT), "{error}");
+    }
+
+    #[test]
+    fn the_environment_points_at_the_config_a_launch_writes() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = state::data_dir().join(format!("mcp-cfg-{}", uuid::Uuid::new_v4().simple()));
+        let paths = Paths::new(&dir);
+        let agent = AgentInfo {
+            id: "1".into(),
+            name: "a".into(),
+            project: "p".into(),
+            project_path: "/p".into(),
+            branch: None,
+            command: "claude".into(),
+            env: state::Env::default(),
+            env_presets: Vec::new(),
+            running: false,
+            activity: None,
+        };
+        assert!(!takes_part(&agent));
+        write_config(&agent, "t", &paths).unwrap();
+        let config = paths.config("1");
+        let mode = std::fs::metadata(&config).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "others can read the token");
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        let socket = paths.socket.to_string_lossy().into_owned();
+        assert_eq!(
+            written["mcpServers"]["harmonium"]["args"],
+            serde_json::json!(["--agent", "1", "--token", "t", "--socket", socket])
+        );
+        let provided = environment(&paths);
+        let env = provided.with_additions(None).env;
+        let names: Vec<&str> = env.vars().iter().map(|var| var.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["HARMONIUM_CONTROL_DIR", "HARMONIUM_MCP_CONFIG", FLAGS_VAR, SANDBOX_VAR]
+        );
+        assert_eq!(provided.fixed.bash_names(), [FLAGS_VAR]);
+        assert_eq!(provided.default_additions.bash_names(), [SANDBOX_VAR]);
+        assert_eq!(AGENT_FLAGS, format!("${FLAGS_VAR}"));
+        assert_eq!(SANDBOX_FLAGS, format!("${SANDBOX_VAR}"));
+        assert_eq!(
+            env.vars()[3].value,
+            "-v $HARMONIUM_CONTROL_DIR:$HARMONIUM_CONTROL_DIR"
+        );
+        // Run as harmonium runs it, with the program printing what it was
+        // given in its place: values filled in against the ones before them
+        // and the agent's own id, the flags written into the command, bash
+        // reading it.
+        let control = paths.control.to_string_lossy().into_owned();
+        let config_path = env.vars()[1]
+            .value
+            .replace("$HARMONIUM_CONTROL_DIR", &control)
+            .replace("$HARMONIUM_TASK_AGENT_ID", "1");
+        assert_eq!(Path::new(&config_path), config, "the environment names another file");
+        let vars: Vec<(String, String)> = vec![
+            ("HARMONIUM_CONTROL_DIR".into(), control),
+            ("HARMONIUM_MCP_CONFIG".into(), config_path),
+            (FLAGS_VAR.into(), env.vars()[2].value.clone()),
+        ];
+        let (program, args) = crate::workspace::bash_command(
+            &format!("printf '%s\\n' {AGENT_FLAGS}"),
+            &[FLAGS_VAR.to_string()],
+            &vars,
+        );
+        let output = std::process::Command::new(program)
+            .args(args)
+            .arg("--continue")
+            .envs(vars)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap().lines().collect::<Vec<_>>(),
+            [
+                format!("--mcp-config={}", config.display()),
+                "--dangerously-load-development-channels=server:harmonium".into(),
+                "--allowedTools=mcp__harmonium".into(),
+                "--continue".to_string(),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

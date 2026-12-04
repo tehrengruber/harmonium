@@ -204,6 +204,24 @@ impl Env {
         }
     }
 
+    /// The variable `old` called `new`, and every value naming it naming
+    /// `new` instead. Whether anything changed.
+    pub fn rename_var(&mut self, old: &str, new: &str) -> bool {
+        let mut changed = false;
+        for var in &mut self.vars {
+            if var.name == old {
+                var.name = new.to_string();
+                changed = true;
+            }
+            let value = rename_var_refs(&var.value, old, new);
+            if value != var.value {
+                var.value = value;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Names of the variables bash reads.
     pub fn bash_names(&self) -> Vec<String> {
         self.vars
@@ -704,6 +722,37 @@ pub(crate) fn with_default(inner: &str) -> Option<(&str, bool, &str)> {
     }
 }
 
+/// `text` with every `$old` and `${old…` in it naming `new` instead.
+/// `$OLD_MORE` names something else and is left alone.
+pub fn rename_var_refs(text: &str, old: &str, new: &str) -> String {
+    let is_name_char = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('$') {
+        out.push_str(&rest[..at + 1]);
+        rest = &rest[at + 1..];
+        if let Some(tail) = rest.strip_prefix('$') {
+            out.push('$');
+            rest = tail;
+            continue;
+        }
+        let braced = rest.starts_with('{');
+        let name_start = usize::from(braced);
+        let name_end = rest[name_start..]
+            .find(|c: char| !is_name_char(c))
+            .map_or(rest.len(), |end| name_start + end);
+        if &rest[name_start..name_end] == old {
+            if braced {
+                out.push('{');
+            }
+            out.push_str(new);
+            rest = &rest[name_end..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// `command` with every reference to the variable `name` replaced by `value`
 /// as text, before the command is split into words — so a value of several
 /// words stays several words, unlike `$VAR` expansion, which happens word by
@@ -1144,6 +1193,70 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Every reference to the environment `old` made to `new`: what agents,
+    /// presets and the planner tick, what environments extend, and what the
+    /// user added to it. Whether anything changed.
+    pub fn rename_environment(&mut self, old: &str, new: &str) -> bool {
+        let mut changed = false;
+        let mut rename = |names: &mut Vec<String>| {
+            for name in names.iter_mut().filter(|name| *name == old) {
+                *name = new.to_string();
+                changed = true;
+            }
+        };
+        for agent in self.projects.iter_mut().flat_map(|p| p.agents.iter_mut()) {
+            rename(&mut agent.env_presets);
+        }
+        let settings = &mut self.settings;
+        for preset in &mut settings.presets {
+            rename(&mut preset.env_presets);
+        }
+        for preset in &mut settings.env_presets {
+            rename(&mut preset.extends);
+        }
+        rename(&mut settings.planner_env_presets);
+        if let Some(additions) = settings.env_additions.remove(old) {
+            settings.env_additions.entry(new.to_string()).or_insert(additions);
+            changed = true;
+        }
+        changed
+    }
+
+    /// Every use of the variable `old` made to `new`: in commands, and in
+    /// environments, by name and in values. Whether anything changed.
+    pub fn rename_variable(&mut self, old: &str, new: &str) -> bool {
+        let mut changed = false;
+        let mut command = |text: &mut String| {
+            let renamed = rename_var_refs(text, old, new);
+            if renamed != *text {
+                *text = renamed;
+                changed = true;
+            }
+        };
+        for agent in self.projects.iter_mut().flat_map(|p| p.agents.iter_mut()) {
+            if let Some(text) = &mut agent.command {
+                command(text);
+            }
+        }
+        let settings = &mut self.settings;
+        for preset in &mut settings.presets {
+            command(&mut preset.command);
+        }
+        command(&mut settings.planner_command);
+        let envs = self
+            .projects
+            .iter_mut()
+            .flat_map(|p| p.agents.iter_mut())
+            .map(|agent| &mut agent.env)
+            .chain(settings.presets.iter_mut().map(|preset| &mut preset.env))
+            .chain(settings.env_presets.iter_mut().map(|preset| &mut preset.env))
+            .chain(settings.env_additions.values_mut());
+        for env in envs {
+            changed |= env.rename_var(old, new);
+        }
+        changed
+    }
+
     pub fn agent_mut(&mut self, id: &str) -> Option<&mut AgentRecord> {
         self.projects
             .iter_mut()
@@ -2450,5 +2563,70 @@ mod tests {
         // And the real list is one of the two, whichever this machine is.
         let shipped = default_presets().len();
         assert!(shipped == seeded_presets(true).len() || shipped == seeded_presets(false).len());
+    }
+
+    #[test]
+    fn variable_references_are_renamed_and_nothing_else() {
+        let rename = |text: &str| rename_var_refs(text, "OLD", "NEW");
+        assert_eq!(rename("claude $OLD --x"), "claude $NEW --x");
+        assert_eq!(rename("a ${OLD} b ${OLD:-d}"), "a ${NEW} b ${NEW:-d}");
+        assert_eq!(rename("$OLD_MORE $OLDER $$OLD"), "$OLD_MORE $OLDER $$OLD");
+        assert_eq!(rename("x$OLD"), "x$NEW");
+        assert_eq!(rename("tail $"), "tail $");
+    }
+
+    #[test]
+    fn an_environment_and_its_variable_are_renamed_wherever_they_are_saved() {
+        let var = |name: &str, value: &str| EnvVar {
+            name: name.into(),
+            value: value.into(),
+            bash: true,
+        };
+        let mut state = AppState::default();
+        let mut project = ProjectRecord::new("/p".into());
+        project.agents.push(AgentRecord {
+            id: "a".into(),
+            name: "a".into(),
+            description: String::new(),
+            workdir: "/p".into(),
+            branch: None,
+            command: Some("claude $OLD_FLAGS".into()),
+            resume_command: None,
+            env: Env::from_vars([var("OLD_FLAGS", "$OLD_FLAGS --more")]),
+            terminals: Vec::new(),
+            env_presets: vec!["gpu".into(), "old".into()],
+            group: None,
+        });
+        state.projects.push(project);
+        state.settings.presets[0].command = "claude ${OLD_FLAGS}".into();
+        state.settings.presets[0].env_presets = vec!["old".into()];
+        state.settings.planner_env_presets = vec!["old".into()];
+        state.settings.env_presets.push(EnvPresetRecord {
+            name: "mine".into(),
+            env: Env::default(),
+            extends: vec!["old".into()],
+            agents_only: false,
+        });
+        state
+            .settings
+            .env_additions
+            .insert("old".into(), Env::from_vars([var("X", "$OLD_FLAGS")]));
+
+        assert!(state.rename_environment("old", "new"));
+        assert!(state.rename_variable("OLD_FLAGS", "NEW_FLAGS"));
+        let agent = &state.projects[0].agents[0];
+        assert_eq!(agent.env_presets, ["gpu", "new"]);
+        assert_eq!(agent.command.as_deref(), Some("claude $NEW_FLAGS"));
+        assert_eq!(agent.env.vars()[0], var("NEW_FLAGS", "$NEW_FLAGS --more"));
+        let settings = &state.settings;
+        assert_eq!(settings.presets[0].command, "claude ${NEW_FLAGS}");
+        assert_eq!(settings.presets[0].env_presets, ["new"]);
+        assert_eq!(settings.planner_env_presets, ["new"]);
+        assert_eq!(settings.env_presets[0].extends, ["new"]);
+        assert!(!settings.env_additions.contains_key("old"));
+        assert_eq!(settings.env_additions["new"].vars()[0].value, "$NEW_FLAGS");
+        // Done once: a second start finds nothing left to rename.
+        assert!(!state.rename_environment("old", "new"));
+        assert!(!state.rename_variable("OLD_FLAGS", "NEW_FLAGS"));
     }
 }

@@ -614,6 +614,8 @@ pub struct NewAgentDialog {
     /// is nothing to pick, which spawns the built-in `claude`.
     pub preset: Option<usize>,
     pub workspace_mode: WorkspaceMode,
+    /// Branch the new worktree forks from; empty leaves it to the planner.
+    base_branch: Entity<InputState>,
     /// Fetch `origin` before planning, so the base branch is measured
     /// against a current remote rather than whenever it was last fetched.
     /// On every time the dialog opens, like the workspace mode: it is about
@@ -698,6 +700,14 @@ impl NewAgentDialog {
             window,
             cx,
         );
+        let base_branch = text_field(
+            "Picked by the planner",
+            "",
+            |_, cx| cx.emit(NewAgentEvent::Spawn),
+            &mut subscriptions,
+            window,
+            cx,
+        );
         let env = cx.new(|cx| {
             EnvEditor::new(
                 "Env",
@@ -727,6 +737,7 @@ impl NewAgentDialog {
             // decision about *one* task, and inheriting it silently would put
             // the next task somewhere it wasn't meant to go.
             workspace_mode: WorkspaceMode::Auto,
+            base_branch,
             error: None,
             _subscriptions: subscriptions,
         }
@@ -743,6 +754,8 @@ impl NewAgentDialog {
     ) {
         self.preset = None;
         self.workspace_mode = request.workspace;
+        self.base_branch
+            .update(cx, |state, cx| state.set_value(request.base_branch.clone(), window, cx));
         self.attached = request.env_presets.clone();
         self.heading = request.heading.clone();
         self.input
@@ -826,6 +839,14 @@ impl NewAgentDialog {
         self.input.focus_handle(cx)
     }
 
+    /// The branch to fork from, if one is given. Never in the repository
+    /// root, which has no branch of its own to fork — the field is greyed
+    /// out there, and what it still holds does not apply.
+    pub fn base_branch(&self, cx: &App) -> Option<String> {
+        let branch = ui::text(&self.base_branch, cx);
+        (!branch.is_empty() && self.workspace_mode != WorkspaceMode::RepoRoot).then_some(branch)
+    }
+
     pub fn task(&self, cx: &App) -> String {
         self.input.read(cx).value().trim().to_string()
     }
@@ -888,6 +909,20 @@ impl Render for NewAgentDialog {
             );
         }
         panel = panel.child(modes);
+        panel = panel.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(setting_label("Base branch"))
+                .child(div().flex_1().min_w_0().child(
+                    if self.workspace_mode == WorkspaceMode::RepoRoot {
+                        ui::disabled_field(&self.base_branch)
+                    } else {
+                        ui::field(&self.base_branch)
+                    },
+                )),
+        );
         panel = panel.child(
             Checkbox::new("new-agent-fetch")
                 .small()

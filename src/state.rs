@@ -782,21 +782,21 @@ pub enum WorkspaceMode {
     /// Always a worktree on its own branch, whatever the task sounds like.
     NewWorktree,
     /// Always the project's own checkout — no worktree, no branch of its own.
-    MainBranch,
+    RepoRoot,
 }
 
 impl WorkspaceMode {
     pub const ALL: [WorkspaceMode; 3] = [
         WorkspaceMode::Auto,
         WorkspaceMode::NewWorktree,
-        WorkspaceMode::MainBranch,
+        WorkspaceMode::RepoRoot,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
             WorkspaceMode::Auto => "Auto",
             WorkspaceMode::NewWorktree => "New worktree",
-            WorkspaceMode::MainBranch => "Main branch",
+            WorkspaceMode::RepoRoot => "Repository root",
         }
     }
 }

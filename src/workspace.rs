@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, px, svg, App, AppContext as _, Bounds, ClickEvent, Context, Div, ElementId, Entity,
+    div, px, svg, AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Div, ElementId, Entity,
     FocusHandle, Focusable, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
     Point, Render, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _,
     Styled as _, Subscription, Task, WeakEntity, Window,
@@ -24,7 +24,7 @@ use crate::dialogs::{
 };
 use crate::dialogs;
 use crate::extension::{
-    self, AgentInfo, Extension, ProjectInfo, ProvidedEnvironment, RowDecoration,
+    self, Activity, AgentInfo, Extension, ProjectInfo, ProvidedEnvironment, RowDecoration,
     SettingsSection, SpawnDone,
     SpawnOutcome, SpawnRequest, TabContribution,
 };
@@ -370,6 +370,7 @@ impl Workspace {
             let more = extension.agent_row(agent, cx);
             row.subtitle = row.subtitle.or(more.subtitle);
             row.attention |= more.attention;
+            row.activity = row.activity.or(more.activity);
         }
         row
     }
@@ -1187,6 +1188,33 @@ impl Workspace {
                     .whitespace_nowrap()
                     .child(text.into()),
             )
+    }
+
+    /// What leads an agent's row: a dot for whether its session is up — dim
+    /// before it is started, red once it has died — and, while it runs, what
+    /// it is doing if an extension can tell.
+    fn session_indicator(started: bool, exited: bool, activity: Option<Activity>) -> AnyElement {
+        let dot = |color: Hsla| div().text_color(color).text_xs().child("●").into_any_element();
+        let indicator = match activity {
+            _ if !started => dot(theme::fg_dim()),
+            _ if exited => dot(theme::error()),
+            None => dot(theme::ok()),
+            Some(Activity::Working) => {
+                Self::row_icon("icons/hourglass.svg", theme::fg_dim()).into_any_element()
+            }
+            Some(Activity::Waiting) => {
+                Self::row_icon("icons/question.svg", theme::warn()).into_any_element()
+            }
+            Some(Activity::Done) => Self::row_icon("icons/check.svg", theme::ok()).into_any_element(),
+        };
+        // As wide as the widest, so the name does not move when it changes.
+        div()
+            .flex_none()
+            .w_3()
+            .flex()
+            .justify_center()
+            .child(indicator)
+            .into_any_element()
     }
 
     /// An agent's name, with what extensions add to it on the same line, so
@@ -3065,11 +3093,12 @@ impl Workspace {
                         .terminals
                         .get(&agent.id)
                         .is_some_and(|view| view.read(cx).terminal.read(cx).exited);
-                    let dot_color = match self.terminals.get(&agent.id) {
-                        Some(_) if exited => theme::error(),
-                        Some(_) => theme::ok(),
-                        None => theme::fg_dim(),
-                    };
+                    let decoration = self.extension_row(&agent.id, cx);
+                    let indicator = Self::session_indicator(
+                        self.terminals.contains_key(&agent.id),
+                        exited,
+                        decoration.activity,
+                    );
                     let resume_id = agent.id.clone();
                     let remove_id = agent.id.clone();
                     let remove_name = agent.name.clone();
@@ -3197,14 +3226,11 @@ impl Workspace {
                                     this.set_hovered_row(row.clone(), *hovered, cx)
                                 }
                             }))
-                            .child(div().text_color(dot_color).text_xs().child("●"))
+                            .child(indicator)
                             // Name only: the branch used to be shown on a
                             // second line, which doubled the row height for
                             // information the agent name already implies.
-                            .child(Self::agent_label(
-                                agent.name.clone(),
-                                self.extension_row(&agent.id, cx),
-                            ))
+                            .child(Self::agent_label(agent.name.clone(), decoration))
                             .when(is_hovered, |row| {
                                 row.child(Self::row_action(
                                     ("edit-agent", project_index * 1000 + agent_index),

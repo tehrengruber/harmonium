@@ -17,6 +17,8 @@ const ICONS: &[(&str, &[u8])] = &[
     ),
     ("icons/rotate.svg", include_bytes!("../assets/icons/rotate.svg")),
     ("icons/split.svg", include_bytes!("../assets/icons/split.svg")),
+    ("icons/hourglass.svg", include_bytes!("../assets/icons/hourglass.svg")),
+    ("icons/question.svg", include_bytes!("../assets/icons/question.svg")),
 ];
 
 pub struct Assets;

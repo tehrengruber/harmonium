@@ -1,6 +1,8 @@
-// Without an extension registered, the API extensions use goes unused.
-#![cfg_attr(not(feature = "collab"), allow(dead_code))]
+// Without every extension registered, part of the API they use goes unused.
+#![cfg_attr(not(all(feature = "collab", feature = "agent-state")), allow(dead_code))]
 
+#[cfg(feature = "agent-state")]
+mod agent_state;
 mod assets;
 #[cfg(feature = "collab")]
 mod collab;
@@ -166,6 +168,8 @@ fn main() {
                     cx.new(|cx| workspace::Workspace::new(state, state_file, window, cx));
                 #[cfg(feature = "collab")]
                 collab::install(&workspace, window, cx);
+                #[cfg(feature = "agent-state")]
+                agent_state::install(&workspace, window, cx);
                 // A window-manager close (e.g. i3 `kill` sending
                 // WM_DELETE_WINDOW) only reaches us through this hook; gpui
                 // removes the window — and drops the workspace — before any

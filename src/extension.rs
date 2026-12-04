@@ -116,6 +116,18 @@ pub struct RowDecoration {
     pub subtitle: Option<SharedString>,
     /// Something here wants the user.
     pub attention: bool,
+    /// What the session is doing, when the extension can tell. Shown only
+    /// while it runs.
+    pub activity: Option<Activity>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Activity {
+    Working,
+    /// Stopped on a question to the user, or a permission.
+    Waiting,
+    /// Finished its turn.
+    Done,
 }
 
 pub struct SettingsSection {

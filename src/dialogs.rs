@@ -3374,6 +3374,7 @@ mod tests {
     /// name — the dialog says it is gone rather than quietly showing another
     /// — and has nothing to customize from.
     #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "debug selectors are only recorded in debug builds")]
     fn a_removed_preset_is_kept_and_cannot_be_customized(cx: &mut gpui::TestAppContext) {
         let (dialog, cx) = agent_over(cx, cscs_presets());
         cx.update(|window, cx| {
@@ -3699,6 +3700,7 @@ mod tests {
     /// choice of what to start from, so they have to show what that one
     /// says. What is typed afterwards is what gets spawned.
     #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "debug selectors are only recorded in debug builds")]
     fn the_spawn_dialog_fills_from_the_preset_and_keeps_edits(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_component::init);
         let preset = |name: &str, command: &str, env: &str| PresetRecord {

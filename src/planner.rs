@@ -15,7 +15,15 @@ use crate::state::{data_dir, WorkspaceMode};
 
 #[derive(Deserialize, Debug, Clone)]
 pub struct TaskPlan {
-    /// "existing_branch" | "new_branch" | "base"
+    /// "existing_branch" | "new_branch" | "base".
+    ///
+    /// Defaulted, because this is a language model's JSON and a missing key
+    /// is one of the ways it comes back. [`parse_reply`] fills an empty one
+    /// in from the rest of the plan rather than refusing it: the reply is
+    /// usable without it, and refusing threw away a whole spawn — including
+    /// ones where the caller had already chosen the mode and the parsed
+    /// value was about to be overwritten unread.
+    #[serde(default)]
     pub mode: String,
     /// Branch to check out (existing_branch) or to create (new_branch).
     #[serde(default)]
@@ -329,6 +337,17 @@ fn parse_reply(text: &str, base: Option<&str>, task: &str) -> Result<TaskPlan> {
         if plan.branch.as_deref().unwrap_or("").trim().is_empty() {
             plan.branch = Some(derived_branch(&plan, task));
         }
+    }
+    if plan.mode.trim().is_empty() {
+        // A named branch is a plan to work on that branch, whether or not it
+        // exists yet — `resolve_workspace` checks out an existing one under
+        // the same mode. With no branch named there is nothing to check out,
+        // which is the repository's own checkout.
+        plan.mode = match plan.branch.as_deref().map(str::trim) {
+            Some(branch) if !branch.is_empty() => "new_branch",
+            _ => "base",
+        }
+        .into();
     }
     Ok(plan)
 }
@@ -926,6 +945,33 @@ mod tests {
     /// names a branch that is not there, or `default_branch` reads
     /// `origin/HEAD` and returns a name no *local* branch has — the usual
     /// shape being a clone whose origin still says `master`.
+    /// The planner is a language model, so a key it was asked for can simply
+    /// be absent. `mode` was the one required field, and a reply without it
+    /// failed the whole spawn — even when a base branch had been given and
+    /// the parsed mode was overwritten on the next line unread. This is the
+    /// reply that did it, verbatim.
+    #[test]
+    fn a_reply_without_a_mode_is_still_a_plan() {
+        let reply = r#"{"branch": "agents-only-environment-flag", "agent_name": "agents-only environment flag"}"#;
+
+        // With a base branch, the caller has already chosen: a new branch
+        // off that base, whatever the planner did or did not say.
+        let chosen = parse_reply(reply, Some("main"), "agents only flag").unwrap();
+        assert_eq!(chosen.mode, "new_branch");
+        assert_eq!(chosen.base_branch.as_deref(), Some("main"));
+        assert_eq!(chosen.branch.as_deref(), Some("agents-only-environment-flag"));
+
+        // Without one, the named branch is what says the mode.
+        let inferred = parse_reply(reply, None, "agents only flag").unwrap();
+        assert_eq!(inferred.mode, "new_branch");
+        assert_eq!(inferred.branch.as_deref(), Some("agents-only-environment-flag"));
+
+        // And a reply naming no branch at all is the checkout itself, not a
+        // mode `resolve_workspace` would refuse as unknown.
+        let bare = parse_reply(r#"{"agent_name": "look around"}"#, None, "look around").unwrap();
+        assert_eq!(bare.mode, "base");
+    }
+
     #[test]
     fn a_base_branch_is_resolved_before_git_sees_it() {
         let base_dir = std::env::temp_dir().join(format!(

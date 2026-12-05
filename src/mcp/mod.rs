@@ -46,17 +46,18 @@ const CHANNEL_PROMPT: &str = "I am using this for local development";
 /// to the command: the user's command names the variables it provides.
 pub const ENVIRONMENT: &str = "harmonium";
 
-/// Every claude flag a session needs for the server, as one variable that
+/// Every claude flag a session needs for the server, as one array that
 /// stands for all of them.
 const FLAGS_VAR: &str = "HARMONIUM_MCP_CLAUDE_FLAGS";
 
-/// claude-isol's flags that mount the control directory.
+/// claude-isol's flags that mount the control directory, an array too.
 const SANDBOX_VAR: &str = "HARMONIUM_CLAUDE_ISOL_FLAGS";
 
 /// What a command needs to say to have the server: claude's flags, and for
-/// claude-isol, its own in front of its `--`.
-pub const AGENT_FLAGS: &str = "$HARMONIUM_MCP_CLAUDE_FLAGS";
-pub const SANDBOX_FLAGS: &str = "$HARMONIUM_CLAUDE_ISOL_FLAGS";
+/// claude-isol, its own in front of its `--` — each array named as
+/// `"${NAME[@]}"`, so every flag is one argument whatever path it holds.
+pub const AGENT_FLAGS: &str = "\"${HARMONIUM_MCP_CLAUDE_FLAGS[@]}\"";
+pub const SANDBOX_FLAGS: &str = "\"${HARMONIUM_CLAUDE_ISOL_FLAGS[@]}\"";
 
 /// What the server tells every model, ahead of what each set of tools adds.
 const INSTRUCTIONS: &str = "\
@@ -227,14 +228,12 @@ fn install_binary(to: &Path) -> anyhow::Result<()> {
 /// The environment, the same for every agent: what differs between them is
 /// filled in from their own `$HARMONIUM_TASK_AGENT_ID` when it is applied.
 fn environment(paths: &Paths) -> ProvidedEnvironment {
-    let var = |name: &str, value: String| state::EnvVar {
-        name: name.into(),
-        value,
-    };
+    let var = |name: &str, value: String| state::EnvVar::expanded(name, value);
     ProvidedEnvironment {
         name: ENVIRONMENT.into(),
         fixed: state::Env::from_vars([
-            var(
+            // A path: used as it is, whatever characters it holds.
+            state::EnvVar::literal(
                 "HARMONIUM_CONTROL_DIR",
                 paths.control.to_string_lossy().into_owned()),
             // Where `launch` writes it.
@@ -243,20 +242,21 @@ fn environment(paths: &Paths) -> ProvidedEnvironment {
                 "$HARMONIUM_CONTROL_DIR/agents/$HARMONIUM_TASK_AGENT_ID.json".into()),
             // Each flag in `--flag=value` form: claude's options take any
             // number of values, and spaced out, the task after them would be
-            // read as one more.
+            // read as one more. An array, so a path with a space in it
+            // stays inside its flag.
             var(
                 FLAGS_VAR,
                 format!(
-                    "--mcp-config=$HARMONIUM_MCP_CONFIG \
+                    "(--mcp-config=\"$HARMONIUM_MCP_CONFIG\" \
                      --dangerously-load-development-channels=server:{SERVER_NAME} \
-                     --allowedTools=mcp__{SERVER_NAME}"
+                     --allowedTools=mcp__{SERVER_NAME})"
                 )),
         ]),
         // An addition rather than fixed: it is claude-isol's, and someone
         // sandboxing another way says something else.
         default_additions: state::Env::from_vars([var(
             SANDBOX_VAR,
-            "-v $HARMONIUM_CONTROL_DIR:$HARMONIUM_CONTROL_DIR".into())]),
+            "(-v \"$HARMONIUM_CONTROL_DIR:$HARMONIUM_CONTROL_DIR\")".into())]),
         // The config and the flags naming it are one agent's.
         agent_only: vec!["HARMONIUM_MCP_CONFIG".into(), FLAGS_VAR.into()],
     }
@@ -910,11 +910,11 @@ pub(crate) mod tests {
             names,
             ["HARMONIUM_CONTROL_DIR", "HARMONIUM_MCP_CONFIG", FLAGS_VAR, SANDBOX_VAR]
         );
-        assert_eq!(AGENT_FLAGS, format!("${FLAGS_VAR}"));
-        assert_eq!(SANDBOX_FLAGS, format!("${SANDBOX_VAR}"));
+        assert_eq!(AGENT_FLAGS, format!("\"${{{FLAGS_VAR}[@]}}\""));
+        assert_eq!(SANDBOX_FLAGS, format!("\"${{{SANDBOX_VAR}[@]}}\""));
         assert_eq!(
             env.vars()[3].value,
-            "-v $HARMONIUM_CONTROL_DIR:$HARMONIUM_CONTROL_DIR"
+            "(-v \"$HARMONIUM_CONTROL_DIR:$HARMONIUM_CONTROL_DIR\")"
         );
         // Run as harmonium runs it, with the program printing what it was
         // given in its place: values filled in against the ones before them
@@ -934,11 +934,11 @@ pub(crate) mod tests {
             &[("HARMONIUM_TASK_AGENT_ID".to_string(), "1".to_string())],
         );
         let (program, args) =
-            crate::workspace::bash_command(&format!("printf '%s\\n' {AGENT_FLAGS}"));
+            crate::workspace::bash_command(&vars.prelude(), &format!("printf '%s\\n' {AGENT_FLAGS}"));
         let output = std::process::Command::new(program)
             .args(args)
             .arg("--continue")
-            .envs(vars)
+            .envs(vars.env())
             .output()
             .unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));

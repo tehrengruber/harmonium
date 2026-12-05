@@ -130,14 +130,48 @@ fn default_true() -> bool {
 pub struct EnvVar {
     pub name: String,
     pub value: String,
+    /// Whether bash evaluates the value — `$NAME`, `${…}`, `$(…)` replaced
+    /// by what they stand for — or a process is given it exactly as written.
+    /// Exactly as written is the default: a value nobody asked to have
+    /// evaluated holds no surprises, whatever characters are in it.
+    pub expand: bool,
+}
+
+impl EnvVar {
+    /// A value given to a process exactly as written.
+    pub fn literal(name: impl Into<String>, value: impl Into<String>) -> Self {
+        Self { name: name.into(), value: value.into(), expand: false }
+    }
+
+    /// A value bash evaluates; see [`EnvVar::expand`].
+    pub fn expanded(name: impl Into<String>, value: impl Into<String>) -> Self {
+        Self { name: name.into(), value: value.into(), expand: true }
+    }
+
+    /// A value saved before a value was the right-hand side of a bash
+    /// assignment, as one: it was read then as the inside of a double-quoted
+    /// string, and wrapping it in double quotes means the same thing now —
+    /// as long as it holds none of the three characters that read
+    /// differently between the two, `"`, `\` and `` ` ``. One that does is
+    /// kept as it is, to be fixed by hand if it no longer resolves; so is
+    /// one without whitespace, which reads the same either way unless it
+    /// has quotes in it.
+    fn from_before_assignments(name: String, value: String) -> Self {
+        let quote = value.contains(char::is_whitespace)
+            && !value.contains(['"', '\\', '`']);
+        let value = if quote { format!("\"{value}\"") } else { value };
+        Self::expanded(name, value)
+    }
 }
 
 /// Variables given to an agent's processes, in order: a value may refer to
 /// any variable before it, its own name included.
 ///
-/// Stored as a JSON object from name to `{"value": …}`. A `bash` or `split`
-/// flag beside a value still reads and is ignored: splitting is decided
-/// where the command names the variable, by whether it is quoted there.
+/// Stored as a JSON list of `{"name": …, "value": …, "expand": …}`. An entry
+/// without `expand` was written before values could be literal, when every
+/// value was evaluated, so it reads as evaluated. The object form harmonium
+/// wrote before that reads too, evaluated for the same reason; a `bash` or
+/// `split` flag beside a value there is ignored.
 ///
 /// There is no text form. An environment is edited as a row of two fields
 /// per variable, so a value is exactly what was typed into it — no word
@@ -190,13 +224,17 @@ impl Env {
     }
 
     /// The variable `old` called `new`, and every value naming it naming
-    /// `new` instead. Whether anything changed.
+    /// `new` instead — every value that is evaluated, that is: in a literal
+    /// one `$old` is text, not a reference. Whether anything changed.
     pub fn rename_var(&mut self, old: &str, new: &str) -> bool {
         let mut changed = false;
         for var in &mut self.vars {
             if var.name == old {
                 var.name = new.to_string();
                 changed = true;
+            }
+            if !var.expand {
+                continue;
             }
             let value = rename_var_refs(&var.value, old, new);
             if value != var.value {
@@ -218,6 +256,7 @@ struct StoredVar {
 struct StoredEntry<'a> {
     name: &'a str,
     value: &'a str,
+    expand: bool,
 }
 
 #[derive(Deserialize)]
@@ -225,6 +264,9 @@ struct ReadEntry {
     name: String,
     #[serde(default)]
     value: String,
+    /// Absent from entries written while every value was evaluated, and
+    /// read differently: see [`EnvVar::from_before_assignments`].
+    expand: Option<bool>,
 }
 
 impl Serialize for Env {
@@ -236,7 +278,11 @@ impl Serialize for Env {
         use serde::ser::SerializeSeq as _;
         let mut seq = serializer.serialize_seq(Some(self.vars.len()))?;
         for var in &self.vars {
-            seq.serialize_element(&StoredEntry { name: &var.name, value: &var.value })?;
+            seq.serialize_element(&StoredEntry {
+                name: &var.name,
+                value: &var.value,
+                expand: var.expand,
+            })?;
         }
         seq.end()
     }
@@ -259,13 +305,10 @@ pub(crate) fn chain_text(chain: &[Env]) -> String {
 
 /// An environment for a test, from name and value as they are: the way to
 /// write a value with a space or a quote in it, which [`test_env`] cannot
-/// split out of one line.
+/// split out of one line. Its values are evaluated, as are [`test_env`]'s.
 #[cfg(test)]
 pub(crate) fn env_of<const N: usize>(vars: [(&str, &str); N]) -> Env {
-    Env::from_vars(vars.map(|(name, value)| EnvVar {
-        name: name.to_string(),
-        value: value.to_string(),
-    }))
+    Env::from_vars(vars.map(|(name, value)| EnvVar::expanded(name, value)))
 }
 
 /// An environment for a test, written as `NAME=value` words split on
@@ -278,7 +321,7 @@ pub(crate) fn env_of<const N: usize>(vars: [(&str, &str); N]) -> Env {
 pub(crate) fn test_env(text: &str) -> Env {
     Env::from_vars(text.split_whitespace().map(|word| {
         let (name, value) = word.split_once('=').expect("a test environment is NAME=value words");
-        EnvVar { name: name.to_string(), value: value.to_string() }
+        EnvVar::expanded(name, value)
     }))
 }
 
@@ -303,7 +346,10 @@ impl<'de> Deserialize<'de> for Env {
             fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Env, A::Error> {
                 let mut vars = Vec::new();
                 while let Some(entry) = seq.next_element::<ReadEntry>()? {
-                    vars.push(EnvVar { name: entry.name, value: entry.value });
+                    vars.push(match entry.expand {
+                        Some(expand) => EnvVar { name: entry.name, value: entry.value, expand },
+                        None => EnvVar::from_before_assignments(entry.name, entry.value),
+                    });
                 }
                 Ok(Env::from_vars(vars))
             }
@@ -314,7 +360,7 @@ impl<'de> Deserialize<'de> for Env {
             fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Env, A::Error> {
                 let mut vars = Vec::new();
                 while let Some((name, stored)) = map.next_entry::<String, StoredVar>()? {
-                    vars.push(EnvVar { name, value: stored.value });
+                    vars.push(EnvVar::from_before_assignments(name, stored.value));
                 }
                 Ok(Env::from_vars(vars))
             }
@@ -2258,10 +2304,7 @@ mod tests {
     /// before, still reads.
     #[test]
     fn an_environment_is_stored_as_a_list_in_order() {
-        let var = |name: &str, value: &str| EnvVar {
-            name: name.into(),
-            value: value.into(),
-        };
+        let var = |name: &str, value: &str| EnvVar::expanded(name, value);
         let env = Env::from_vars([
             var("ZED", "1"),
             var("GREETING", "hello there"),
@@ -2272,9 +2315,30 @@ mod tests {
         let stored = serde_json::to_string(&env).unwrap();
         assert_eq!(
             stored,
-            r#"[{"name":"ZED","value":"1"},{"name":"GREETING","value":"hello there"},{"name":"FLAGS","value":"--a --b=c"}]"#
+            r#"[{"name":"ZED","value":"1","expand":true},{"name":"GREETING","value":"hello there","expand":true},{"name":"FLAGS","value":"--a --b=c","expand":true}]"#
         );
         assert_eq!(serde_json::from_str::<Env>(&stored).unwrap(), env);
+
+        // A literal value keeps saying so; an entry from before there were
+        // literal values was evaluated, and still is.
+        let literal = Env::from_vars([EnvVar::literal("PRICE", "$1")]);
+        let stored = serde_json::to_string(&literal).unwrap();
+        assert_eq!(stored, r#"[{"name":"PRICE","value":"$1","expand":false}]"#);
+        assert_eq!(serde_json::from_str::<Env>(&stored).unwrap(), literal);
+        let unmarked: Env = serde_json::from_str(r#"[{"name":"A","value":"$B"}]"#).unwrap();
+        assert_eq!(unmarked.vars(), [var("A", "$B")]);
+        // Saved when a value read as the inside of double quotes: wrapped in
+        // them where that means the same, left alone where it cannot.
+        let before: Env = serde_json::from_str(
+            r#"[{"name":"M","value":"-v $R:$R"},
+                {"name":"Q","value":"$(echo \"x y\")"},
+                {"name":"S","value":"-e 'A_*'"}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            before.vars(),
+            [var("M", "\"-v $R:$R\""), var("Q", "$(echo \"x y\")"), var("S", "\"-e 'A_*'\"")]
+        );
         // What harmonium wrote before: an object from name to value, and
         // before that with a `bash` or `split` flag beside it. Both read,
         // the flag ignored — whether a value splits is decided by the
@@ -2283,7 +2347,7 @@ mod tests {
             r#"{"ZED":{"value":"1"},"GREETING":{"value":"hello there"}}"#,
         )
         .unwrap();
-        assert_eq!(object.vars(), [var("ZED", "1"), var("GREETING", "hello there")]);
+        assert_eq!(object.vars(), [var("ZED", "1"), var("GREETING", "\"hello there\"")]);
         let older: Env =
             serde_json::from_str(r#"{"FLAGS":{"value":"--a","split":true}}"#).unwrap();
         assert_eq!(older.vars(), [var("FLAGS", "--a")]);
@@ -2916,10 +2980,7 @@ mod tests {
 
     #[test]
     fn an_environment_and_its_variable_are_renamed_wherever_they_are_saved() {
-        let var = |name: &str, value: &str| EnvVar {
-            name: name.into(),
-            value: value.into(),
-        };
+        let var = |name: &str, value: &str| EnvVar::expanded(name, value);
         let mut state = AppState::default();
         let mut project = ProjectRecord::new("/p".into());
         project.agents.push(AgentRecord {
@@ -2950,7 +3011,10 @@ mod tests {
         state
             .settings
             .env_additions
-            .insert("old".into(), Env::from_vars([var("X", "$OLD_FLAGS")]));
+            .insert(
+                "old".into(),
+                Env::from_vars([var("X", "$OLD_FLAGS"), EnvVar::literal("Y", "$OLD_FLAGS")]),
+            );
 
         assert!(state.rename_environment("old", "new"));
         assert!(state.rename_variable("OLD_FLAGS", "NEW_FLAGS"));
@@ -2965,6 +3029,11 @@ mod tests {
         assert_eq!(settings.env_presets[0].extends, ["new"]);
         assert!(!settings.env_additions.contains_key("old"));
         assert_eq!(settings.env_additions["new"].vars()[0].value, "$NEW_FLAGS");
+        assert_eq!(
+            settings.env_additions["new"].vars()[1].value,
+            "$OLD_FLAGS",
+            "a literal value names nothing"
+        );
         // Done once: a second start finds nothing left to rename.
         assert!(!state.rename_environment("old", "new"));
         assert!(!state.rename_variable("OLD_FLAGS", "NEW_FLAGS"));

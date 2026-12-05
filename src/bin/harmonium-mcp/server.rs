@@ -67,7 +67,10 @@ impl HarmoniumServer {
     pub async fn follow_tools(&self, peer: Peer<RoleServer>) {
         let mut welcomes = self.bridge.welcomes();
         while welcomes.changed().await.is_ok() {
-            let offered = welcomes.borrow_and_update().as_ref().map(|w| w.tools.clone());
+            let offered = welcomes
+                .borrow_and_update()
+                .as_ref()
+                .map(|w| w.tools.clone());
             let stale = match &*self.listed.lock().unwrap() {
                 Some(listed) => offered.as_ref() != Some(listed),
                 None => false,
@@ -125,8 +128,12 @@ fn tools(offered: &[protocol::Tool]) -> Vec<Tool> {
                 Value::Object(map) => map.clone(),
                 _ => JsonObject::new(),
             };
-            Tool::new(tool.name.clone(), tool.description.clone(), Arc::new(schema))
-                .with_meta(always_load.clone())
+            Tool::new(
+                tool.name.clone(),
+                tool.description.clone(),
+                Arc::new(schema),
+            )
+            .with_meta(always_load.clone())
         })
         .collect()
 }

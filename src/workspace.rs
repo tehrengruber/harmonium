@@ -28,6 +28,7 @@ use crate::extension::{
     SettingsSection, SpawnDone,
     SpawnOutcome, SpawnRequest, TabContribution,
 };
+use crate::git;
 use crate::log;
 use crate::planner;
 use crate::state::{
@@ -460,7 +461,7 @@ impl Workspace {
             .map(|project| ProjectInfo {
                 name: project.name.clone(),
                 path: project.path.clone(),
-                default_branch: planner::default_branch(&project.path),
+                default_branch: git::default_branch(&project.path),
                 agent_count: project.agents.len(),
             })
             .collect()
@@ -1206,7 +1207,7 @@ impl Workspace {
             self.set_status(format!("Not a directory: {}", path.display()), true, cx);
             return;
         }
-        if !planner::is_git_repo(&path) {
+        if !git::is_git_repo(&path) {
             self.set_status(
                 format!("Not a git repository: {}", path.display()),
                 true,
@@ -1889,12 +1890,12 @@ impl Workspace {
                     // measuring against a stale ref — the box exists for
                     // working offline.
                     if fetch {
-                        planner::fetch_origin(&repo_for_bg)?;
+                        git::fetch_origin(&repo_for_bg)?;
                     }
                     // Checked before the planner is paid for: a typo here
                     // is the user's to fix, not the LLM's to guess around.
                     if let Some(base) = &base {
-                        planner::base_start_point(&repo_for_bg, base)?;
+                        git::base_start_point(&repo_for_bg, base)?;
                     }
                     // No fallback: if the planner fails (e.g. usage limit
                     // reached), report it instead of inventing a branch. It
@@ -2680,7 +2681,7 @@ impl Workspace {
             return;
         };
         if let Some((repo, workdir)) = self.owned_worktree(&id, &record) {
-            match planner::is_dirty(&workdir) {
+            match git::is_dirty(&workdir) {
                 Ok(true) => {
                     self.set_status(
                         format!(
@@ -2705,7 +2706,7 @@ impl Workspace {
             }
             // Before the teardown below: if git refuses, nothing has been
             // killed yet and the agent is left exactly as it was.
-            if let Err(error) = planner::remove_worktree(&repo, &workdir) {
+            if let Err(error) = git::remove_worktree(&repo, &workdir) {
                 self.set_status(
                     format!("{}: cannot remove the worktree: {error:#}", record.name),
                     true,

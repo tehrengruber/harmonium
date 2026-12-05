@@ -10,6 +10,7 @@ mod dialogs;
 mod extension;
 mod fatal;
 mod fsutil;
+mod git;
 mod log;
 #[cfg(feature = "mcp")]
 mod mcp;

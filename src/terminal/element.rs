@@ -52,8 +52,8 @@ fn grid_point_at(
     num_rows: usize,
     num_cols: usize,
 ) -> (GridPoint, Side) {
-    let col_f = f32::from((position.x - origin.x) / cell_width);
-    let row_f = f32::from((position.y - origin.y) / line_height);
+    let col_f = (position.x - origin.x) / cell_width;
+    let row_f = (position.y - origin.y) / line_height;
     let col = (col_f.floor() as i64).clamp(0, num_cols as i64 - 1) as usize;
     let row = (row_f.floor() as i64).clamp(0, num_rows as i64 - 1) as i32;
     let side = if col_f.fract() < 0.5 {
@@ -188,7 +188,7 @@ impl Element for TerminalElement {
                     fg.a = 0.6;
                 }
                 let selected = selection
-                    .map_or(false, |range| range.contains(indexed.point));
+                    .is_some_and(|range| range.contains(indexed.point));
                 if selected {
                     bg = theme::terminal_selection_bg();
                 }

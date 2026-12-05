@@ -182,11 +182,18 @@ fn main() {
                 #[cfg_attr(not(any(feature = "mcp", feature = "agent-state")), allow(unused_variables))]
                 let host = extension::Host::new(workspace.downgrade());
                 #[cfg(feature = "mcp")]
-                #[cfg_attr(not(feature = "collab"), allow(unused_variables))]
+                #[cfg_attr(
+                    not(any(feature = "collab", feature = "review")),
+                    allow(unused_variables)
+                )]
                 let mcp = mcp::install(&host, window, cx);
                 #[cfg(feature = "collab")]
                 if let Some(mcp) = &mcp {
                     collab::install(&host, mcp, cx);
+                }
+                #[cfg(feature = "review")]
+                if let Some(mcp) = &mcp {
+                    review::install(&host, mcp, cx);
                 }
                 #[cfg(feature = "agent-state")]
                 agent_state::install(&host, window, cx);

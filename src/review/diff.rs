@@ -45,9 +45,9 @@ const SYMLINK: i32 = 0o120000;
 
 /// One side of a path: its bytes and git mode.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Content {
-    bytes: Vec<u8>,
-    mode: i32,
+pub(super) struct Content {
+    pub bytes: Vec<u8>,
+    pub mode: i32,
 }
 
 /// Everything about one side of the comparison.
@@ -110,7 +110,7 @@ pub fn diff(repo: &Repository, states: &Path, from: &State, to: &State) -> Resul
         }
         sections.insert(
             new.clone(),
-            section(&old, &new, Some(&before), Some(&after))?,
+            section(&old, &new, Some(&before), Some(&after), None)?,
         );
         done.insert(old);
         done.insert(new);
@@ -145,9 +145,10 @@ pub fn diff(repo: &Repository, states: &Path, from: &State, to: &State) -> Resul
             // A file became a symlink or the other way round: git shows the
             // one going and the other coming.
             (Some(b), Some(a)) if (b.mode == SYMLINK) != (a.mode == SYMLINK) => {
-                section(path, path, Some(b), None)? + &section(path, path, None, Some(a))?
+                section(path, path, Some(b), None, None)?
+                    + &section(path, path, None, Some(a), None)?
             }
-            _ => section(path, path, before.as_ref(), after.as_ref())?,
+            _ => section(path, path, before.as_ref(), after.as_ref(), None)?,
         };
         sections.insert(path.clone(), text);
     }
@@ -157,7 +158,11 @@ pub fn diff(repo: &Repository, states: &Path, from: &State, to: &State) -> Resul
 
 /// The paths that differ between two trees, renames as (old, new) and
 /// everything else as (path, path).
-fn tree_changes(repo: &Repository, from: &str, to: &str) -> Result<Vec<(String, String)>> {
+pub(super) fn tree_changes(
+    repo: &Repository,
+    from: &str,
+    to: &str,
+) -> Result<Vec<(String, String)>> {
     let tree = |id: &str| -> Result<Option<git2::Tree<'_>>> {
         // The empty tree before a first commit is stored nowhere.
         Ok(repo.find_tree(Oid::from_str(id)?).ok())
@@ -181,7 +186,7 @@ fn tree_changes(repo: &Repository, from: &str, to: &str) -> Result<Vec<(String, 
 }
 
 /// The bytes and mode of an entry; `None` when it is absent.
-fn content(repo: &Repository, entry: &Entry) -> Result<Option<Content>> {
+pub(super) fn content(repo: &Repository, entry: &Entry) -> Result<Option<Content>> {
     use std::os::unix::fs::PermissionsExt as _;
     Ok(Some(match entry {
         Entry::Absent | Entry::Unknown(_) => return Ok(None),
@@ -205,12 +210,14 @@ fn content(repo: &Repository, entry: &Entry) -> Result<Option<Content>> {
 }
 
 /// One file's part of the patch, as git writes it; empty when the two sides
-/// are the same.
-fn section(
+/// are the same. With `only`, a range of the old side's lines, just the
+/// hunks that touch it.
+pub(super) fn section(
     old_path: &str,
     new_path: &str,
     before: Option<&Content>,
     after: Option<&Content>,
+    only: Option<(u32, u32)>,
 ) -> Result<String> {
     if old_path == new_path && before == after {
         return Ok(String::new());
@@ -253,6 +260,19 @@ fn section(
     let mut bytes = Vec::new();
     for hunk_index in 0..patch.num_hunks() {
         let (hunk, lines) = patch.hunk(hunk_index)?;
+        if let Some((start, end)) = only {
+            let (first, count) = (hunk.old_start(), hunk.old_lines());
+            // A hunk adding lines only says after which old line, and
+            // touches the range when that is inside it.
+            let touches = if count == 0 {
+                first >= start && first < end
+            } else {
+                first <= end && first + count > start
+            };
+            if !touches {
+                continue;
+            }
+        }
         bytes.extend_from_slice(hunk.header());
         for line_index in 0..lines {
             let line = patch.line_in_hunk(hunk_index, line_index)?;

@@ -1,5 +1,5 @@
 // Without every extension registered, part of the API they use goes unused.
-#![cfg_attr(not(all(feature = "collab", feature = "agent-state")), allow(dead_code))]
+#![cfg_attr(not(all(feature = "collab", feature = "agent-state", feature = "review")), allow(dead_code))]
 
 #[cfg(feature = "agent-state")]
 mod agent_state;
@@ -13,6 +13,8 @@ mod log;
 #[cfg(feature = "mcp")]
 mod mcp;
 mod planner;
+#[cfg(feature = "review")]
+mod review;
 mod state;
 mod terminal;
 mod theme;

@@ -324,7 +324,7 @@ mod tests {
     /// compiled out by feature, so nothing may name one but those built on
     /// it — and the line in `main.rs` that registers it.
     const EXTENSIONS: &[(&str, &[&str])] =
-        &[("mcp", &[]), ("collab", &["mcp"]), ("agent_state", &[])];
+        &[("mcp", &[]), ("collab", &["mcp"]), ("review", &["mcp"]), ("agent_state", &[])];
 
     #[test]
     fn nothing_names_an_extension_it_is_not_built_on() {

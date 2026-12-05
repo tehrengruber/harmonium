@@ -26,7 +26,7 @@ use crate::dialogs::{self, FirstFocus as _};
 use crate::extension::{
     self, Activity, AgentInfo, Extension, ProjectInfo, ProvidedEnvironment, RowDecoration,
     SettingsSection, SpawnDone,
-    SpawnOutcome, SpawnRequest, AgentTabKind, TabLabel,
+    SpawnOutcome, SpawnRequest, AgentTabKind, TabLabel, WorkspaceEvent,
 };
 use crate::git;
 use crate::launch::{self, Spawn};
@@ -284,6 +284,8 @@ pub struct Workspace {
     pub(crate) unspawned_terminals: Option<Vec<String>>,
 }
 
+impl gpui::EventEmitter<WorkspaceEvent> for Workspace {}
+
 impl Workspace {
     /// Takes the loaded state rather than reading it: a state file that can't
     /// be read stops harmonium before the window opens (see `main`), so by
@@ -496,11 +498,17 @@ impl Workspace {
         // Late word from a session that has already gone — a hook that
         // fired on its way out — is not what anything is doing.
         let activity = activity.filter(|_| self.session_running(agent, cx));
+        self.store_activity(agent, activity, cx);
+    }
+
+    /// The one place the activity map changes, so every change is told.
+    fn store_activity(&mut self, agent: &str, activity: Option<Activity>, cx: &mut Context<Self>) {
         let before = match activity {
-            Some(activity) => self.activities.insert(agent.clone(), activity),
+            Some(activity) => self.activities.insert(agent.to_string(), activity),
             None => self.activities.remove(agent),
         };
         if before != activity {
+            cx.emit(WorkspaceEvent::ActivityChanged { agent: agent.to_string(), activity });
             cx.notify();
         }
     }
@@ -605,7 +613,7 @@ impl Workspace {
                     dialog,
                     Some(Box::new(move |outcome, cx| {
                         if let Some(done) = done.borrow_mut().take() {
-                            done(outcome, cx);
+                            cx.defer(move |cx| done(outcome, cx));
                         }
                     })),
                     window,
@@ -613,7 +621,7 @@ impl Workspace {
                 ),
                 NewAgentEvent::Cancel => {
                     if let Some(done) = done.borrow_mut().take() {
-                        done(SpawnOutcome::Cancelled, cx);
+                        cx.defer(move |cx| done(SpawnOutcome::Cancelled, cx));
                     }
                 }
             }
@@ -872,7 +880,7 @@ impl Workspace {
     /// prompts they want answered on its way up.
     fn launch_extensions(&mut self, id: &str, cx: &mut Context<Self>) -> Vec<extension::AutoAnswer> {
         // Whatever the last session was doing, this one has not started on.
-        self.activities.remove(id);
+        self.store_activity(id, None, cx);
         let Some(agent) = self.agent_info(id, cx) else {
             return Vec::new();
         };
@@ -1628,6 +1636,7 @@ impl Workspace {
         ));
         project.agents.push(record);
         project.expanded = true;
+        cx.emit(WorkspaceEvent::AgentAdded { agent: id.clone() });
         // Spawned from a group header: land in that group, unless it was
         // renamed or deleted while the planner was running.
         if let Some(group) = group.filter(|name| project.group_index(name).is_some()) {
@@ -1954,7 +1963,7 @@ impl Workspace {
                         if matches!(event, TerminalEvent::Exited) {
                             log::info(format!("terminal {terminal_id}: process exited"));
                             // An agent's session terminal has the agent's id.
-                            this.activities.remove(&terminal_id);
+                            this.store_activity(&terminal_id, None, cx);
                         }
                         if !matches!(event, TerminalEvent::Output) {
                             cx.notify();
@@ -2100,7 +2109,7 @@ impl Workspace {
         }
         self.active_tabs.remove(id);
         self.restored.remove(id);
-        self.activities.remove(id);
+        self.store_activity(id, None, cx);
         self.auto_answers.remove(id);
         self.starting.remove(id);
         self.agent_envs.remove(id);
@@ -2186,9 +2195,7 @@ impl Workspace {
         self.inline_edit = None;
         self.extension_views.retain(|(agent, _), _| *agent != id);
         self.persist(cx);
-        for extension in &self.extensions {
-            extension.agent_removed(&id, cx);
-        }
+        cx.emit(WorkspaceEvent::AgentRemoved { agent: id });
         cx.notify();
     }
 
@@ -2298,6 +2305,7 @@ impl Workspace {
                         }
                         record.set_runs(values.runs);
                         record.env_presets = values.env_presets;
+                        cx.emit(WorkspaceEvent::AgentChanged { agent: id.clone() });
                     }
                     this.close_dialog(window, cx);
                     this.persist(cx);
@@ -2401,8 +2409,9 @@ impl Workspace {
         match target {
             EditTarget::Agent(id) => {
                 if let Some(record) = self.state.agent_mut(id) {
-                    if !text.is_empty() {
+                    if !text.is_empty() && record.name != text {
                         record.name = text.to_string();
+                        cx.emit(WorkspaceEvent::AgentChanged { agent: id.clone() });
                     }
                 }
             }
@@ -3773,6 +3782,76 @@ mod tests {
             this.teardown_agent(&record, cx)
         });
         assert_eq!(reported(&workspace, cx).activity, None, "torn down");
+    }
+
+    /// Everything `host` delivers, recorded by a handler that also reads
+    /// harmonium through the host, which it may: it runs after the update.
+    fn listen(
+        workspace: &Entity<Workspace>,
+        cx: &mut gpui::VisualTestContext,
+    ) -> (std::rc::Rc<std::cell::RefCell<Vec<WorkspaceEvent>>>, gpui::Subscription) {
+        let heard = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let host = crate::extension::Host::new(workspace.downgrade());
+        let record = heard.clone();
+        let subscription = cx.update(|_, cx| {
+            host.clone().subscribe(cx, move |event, cx| {
+                // What the event says is already what the host reports.
+                if let WorkspaceEvent::ActivityChanged { agent, activity } = event {
+                    let reported = host.agent(agent, cx).and_then(|info| info.activity);
+                    assert_eq!(reported, *activity, "heard before the update was over");
+                }
+                if let WorkspaceEvent::AgentRemoved { agent } = event {
+                    assert!(!host.has_agent(agent, cx), "heard before the agent was gone");
+                }
+                host.agents(cx);
+                record.borrow_mut().push(event.clone());
+            })
+        });
+        (heard, subscription)
+    }
+
+    /// Extensions hear each change once, whoever made it (another
+    /// extension, or the session starting), and nothing that changes
+    /// nothing.
+    #[gpui::test]
+    fn extensions_hear_every_change_of_activity(cx: &mut gpui::TestAppContext) {
+        let _ptys = crate::terminal::tests::RealPtys::allow(&cx.executor());
+        let (workspace, cx) = one_agent(cx);
+        let (heard, _subscription) = listen(&workspace, cx);
+        set(&workspace, Some(Activity::Done), cx);
+        start(&workspace, "sleep 30", cx);
+        set(&workspace, Some(Activity::Working), cx);
+        set(&workspace, Some(Activity::Working), cx);
+        set(&workspace, Some(Activity::Done), cx);
+        start(&workspace, "sleep 30", cx);
+        let changed = |activity| WorkspaceEvent::ActivityChanged { agent: "a1".into(), activity };
+        assert_eq!(
+            *heard.borrow(),
+            [changed(Some(Activity::Working)), changed(Some(Activity::Done)), changed(None)],
+            "not running, then working, done, and cleared by the restart"
+        );
+    }
+
+    /// Removing an agent is heard once it is gone, and so are a rename and
+    /// a new agent.
+    #[gpui::test]
+    fn extensions_hear_agents_come_change_and_go(cx: &mut gpui::TestAppContext) {
+        let (workspace, cx) = one_agent(cx);
+        let (heard, _subscription) = listen(&workspace, cx);
+        let a1: AgentId = "a1".into();
+        workspace.update(cx, |this, cx| {
+            this.commit_inline_edit(&EditTarget::Agent(a1.clone()), "renamed", cx);
+            this.commit_inline_edit(&EditTarget::Agent(a1.clone()), "renamed", cx);
+        });
+        workspace.update(cx, |this, cx| this.remove_agent(a1.clone(), cx));
+        assert_eq!(
+            *heard.borrow(),
+            [
+                WorkspaceEvent::AgentChanged { agent: a1.clone() },
+                WorkspaceEvent::AgentRemoved { agent: a1 },
+            ],
+            "the second rename changed nothing"
+        );
     }
 
     /// A session that exits takes its activity with it.

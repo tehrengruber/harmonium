@@ -16,7 +16,7 @@ use std::time::Duration;
 use gpui::{App, Window};
 
 use crate::extension::{
-    Activity, AgentInfo, Extension, Host, LaunchAdditions, ProvidedEnvironment,
+    Activity, AgentInfo, Extension, Host, LaunchAdditions, ProvidedEnvironment, WorkspaceEvent,
 };
 use crate::log;
 use crate::state::{self, AgentId};
@@ -103,6 +103,13 @@ pub fn install(host: &Host, window: &mut Window, cx: &mut App) {
         },
         cx,
     );
+    let (forget_dir, forget_shared) = (dir.clone(), shared.clone());
+    host.subscribe(cx, move |event, _| {
+        if let WorkspaceEvent::AgentRemoved { agent } = event {
+            forget(&forget_dir, &forget_shared, agent);
+        }
+    })
+    .detach();
     let host = host.clone();
     window
         .spawn(cx, async move |cx| loop {
@@ -240,11 +247,13 @@ impl Extension for AgentStateExtension {
         LaunchAdditions::default()
     }
 
-    fn agent_removed(&self, agent: &AgentId, _cx: &mut App) {
-        self.shared.borrow_mut().words.remove(agent);
-        let _ = std::fs::remove_file(state_path(&self.dir, agent));
-        let _ = std::fs::remove_file(settings_path(&self.dir, agent));
-    }
+}
+
+/// The agent is gone for good: forget what it said and its files.
+fn forget(dir: &Path, shared: &RefCell<Shared>, agent: &AgentId) {
+    shared.borrow_mut().words.remove(agent);
+    let _ = std::fs::remove_file(state_path(dir, agent));
+    let _ = std::fs::remove_file(settings_path(dir, agent));
 }
 
 #[cfg(test)]

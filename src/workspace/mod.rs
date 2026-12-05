@@ -26,7 +26,7 @@ use crate::dialogs::{self, FirstFocus as _};
 use crate::extension::{
     self, Activity, AgentInfo, Extension, ProjectInfo, ProvidedEnvironment, RowDecoration,
     SettingsSection, SpawnDone,
-    SpawnOutcome, SpawnRequest, TabContribution,
+    SpawnOutcome, SpawnRequest, AgentTabKind, TabLabel,
 };
 use crate::git;
 use crate::launch::{self, Spawn};
@@ -260,6 +260,11 @@ pub struct Workspace {
     history_task: Option<Task<()>>,
     /// See [`crate::extension`].
     extensions: Vec<Box<dyn Extension>>,
+    /// The tabs extensions give agents, in the order they were registered.
+    extension_tab_kinds: Vec<AgentTabKind>,
+    /// The views of extension tabs opened so far, by agent and tab kind.
+    /// Kept until the agent is removed.
+    extension_views: HashMap<(AgentId, SharedString), gpui::AnyView>,
     /// What each agent's session is doing, as extensions set it. An entry
     /// means the session is running *now*: [`Self::set_activity`] refuses
     /// one for any other, and it is dropped whenever the session starts,
@@ -341,6 +346,8 @@ impl Workspace {
             log_task: None,
             history_task: None,
             extensions: Vec::new(),
+            extension_tab_kinds: Vec::new(),
+            extension_views: HashMap::new(),
             activities: HashMap::new(),
             auto_answers: HashMap::new(),
             focus_handle: cx.focus_handle(),
@@ -376,6 +383,7 @@ impl Workspace {
                 log::info(format!("renamed ${old} to ${new} in commands and environments"));
             }
         }
+        self.extension_tab_kinds.extend(extension.agent_tab_kinds());
         self.extensions.push(extension);
     }
 
@@ -408,11 +416,64 @@ impl Workspace {
         offered
     }
 
-    fn extension_tabs(&self, agent: &AgentId, cx: &App) -> Vec<TabContribution> {
-        self.extensions
+    /// The extension tabs `agent` has now, with their labels.
+    fn extension_tabs<'a>(
+        &'a self,
+        agent: &'a AgentId,
+        cx: &'a App,
+    ) -> impl Iterator<Item = (&'a AgentTabKind, TabLabel)> + 'a {
+        self.extension_tab_kinds
             .iter()
-            .flat_map(|extension| extension.agent_tabs(agent, cx))
-            .collect()
+            .filter_map(move |kind| Some((kind, (kind.label)(agent, cx)?)))
+    }
+
+    /// The view of the extension tab `kind`, if `agent` has that tab and it
+    /// has been opened.
+    fn extension_view(&self, agent: &AgentId, kind: &str, cx: &App) -> Option<gpui::AnyView> {
+        self.extension_tabs(agent, cx)
+            .find(|(tab, _)| tab.id.as_ref() == kind)?;
+        self.extension_views
+            .get(&(agent.clone(), SharedString::from(kind.to_string())))
+            .cloned()
+    }
+
+    /// Show `agent` with its extension tab `kind`, opening the tab's view
+    /// the first time. Nothing happens for an agent that is gone or does
+    /// not have the tab.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the review extension is its first user"))]
+    pub(crate) fn select_extension_tab(
+        &mut self,
+        agent: &AgentId,
+        kind: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.has_agent(agent) || self.extension_tabs(agent, cx).all(|(tab, _)| tab.id.as_ref() != kind) {
+            return;
+        }
+        if self.selected.as_ref() != Some(agent) {
+            self.select_agent(agent.clone(), window, cx);
+        }
+        self.select_tab(agent.clone(), format!("{EXTENSION_TAB_PREFIX}{kind}"), window, cx);
+    }
+
+    /// Open the extension tab `kind`'s view for `agent` if it has none.
+    fn open_extension_view(
+        &mut self,
+        agent: &AgentId,
+        kind: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (agent.clone(), SharedString::from(kind.to_string()));
+        if self.extension_views.contains_key(&key) {
+            return;
+        }
+        let Some(tab) = self.extension_tab_kinds.iter().find(|tab| tab.id.as_ref() == kind) else {
+            return;
+        };
+        let view = (tab.open)(agent, window, cx);
+        self.extension_views.insert(key, view);
     }
 
     pub(crate) fn extension_row(&self, agent: &AgentId, cx: &App) -> RowDecoration {
@@ -2123,6 +2184,7 @@ impl Workspace {
             project.agents.retain(|a| a.id != id);
         }
         self.inline_edit = None;
+        self.extension_views.retain(|(agent, _), _| *agent != id);
         self.persist(cx);
         for extension in &self.extensions {
             extension.agent_removed(&id, cx);
@@ -2184,6 +2246,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(kind) = tab_id.strip_prefix(EXTENSION_TAB_PREFIX) {
+            self.open_extension_view(&agent_id, kind, window, cx);
+        }
         self.active_tabs.insert(agent_id.clone(), tab_id);
         self.inline_edit = None;
         match self.active_terminal(&agent_id) {
@@ -3727,6 +3792,92 @@ mod tests {
         }
         cx.run_until_parked();
         assert_eq!(reported(&workspace, cx).activity, None);
+    }
+
+    /// An extension giving agents one tab, `notes`: shown while `shown`
+    /// says so, its views counted as they are opened.
+    struct Notes {
+        shown: std::rc::Rc<std::cell::Cell<bool>>,
+        opened: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+    struct Blank;
+    impl Render for Blank {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+    impl Extension for Notes {
+        fn agent_tab_kinds(&self) -> Vec<AgentTabKind> {
+            let (shown, opened) = (self.shown.clone(), self.opened.clone());
+            vec![AgentTabKind {
+                id: "notes".into(),
+                label: Box::new(move |_, _| {
+                    shown.get().then(|| TabLabel { title: "Notes".into(), ..TabLabel::default() })
+                }),
+                open: Box::new(move |_, _, cx| {
+                    opened.set(opened.get() + 1);
+                    cx.new(|_| Blank).into()
+                }),
+            }]
+        }
+    }
+
+    #[gpui::test]
+    fn an_extension_tab_is_opened_when_selected_and_kept_until_its_agent_goes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (workspace, cx) = test_window(cx);
+        let shown = std::rc::Rc::new(std::cell::Cell::new(false));
+        let opened = std::rc::Rc::new(std::cell::Cell::new(0));
+        workspace.update(cx, |this, _| {
+            this.register_extension(Box::new(Notes { shown: shown.clone(), opened: opened.clone() }));
+            let mut project = ProjectRecord::new(PathBuf::from("/repo"));
+            project.agents.push(agent("a1", None));
+            this.state.projects.push(project);
+        });
+        let a1: AgentId = "a1".into();
+        let tabs = |cx: &mut gpui::VisualTestContext| {
+            workspace.read_with(cx, |this, cx| {
+                this.extension_tabs(&"a1".to_string(), cx)
+                    .map(|(kind, _)| kind.id.to_string())
+                    .collect::<Vec<_>>()
+            })
+        };
+
+        // A label that says None is no tab: there is nothing to select.
+        assert!(tabs(cx).is_empty());
+        let host = extension::Host::new(workspace.downgrade());
+        cx.update(|window, cx| host.select_tab(&a1, "notes", window, cx));
+        assert_eq!(opened.get(), 0, "a tab the agent does not have was opened");
+        assert_eq!(workspace.read_with(cx, |this, _| this.selected.clone()), None);
+
+        // Drawing does not open it; selecting it does, once.
+        shown.set(true);
+        assert_eq!(tabs(cx), ["notes"]);
+        cx.run_until_parked();
+        assert_eq!(opened.get(), 0, "opened before it was selected");
+        for _ in 0..2 {
+            cx.update(|window, cx| host.select_tab(&a1, "notes", window, cx));
+        }
+        assert_eq!(opened.get(), 1, "opened again rather than kept");
+        workspace.read_with(cx, |this, cx| {
+            assert_eq!(this.selected.as_ref(), Some(&a1), "the agent is not selected");
+            assert_eq!(this.active_tabs[&a1], format!("{EXTENSION_TAB_PREFIX}notes"));
+            assert!(this.extension_view(&a1, "notes", cx).is_some());
+        });
+
+        // A tab that has gone away while selected leaves the pane to the
+        // session; its view is still kept for when it comes back.
+        shown.set(false);
+        workspace.read_with(cx, |this, cx| {
+            assert!(this.extension_view(&a1, "notes", cx).is_none());
+            assert_eq!(this.extension_views.len(), 1);
+        });
+
+        workspace.update(cx, |this, cx| this.remove_agent(a1.clone(), cx));
+        workspace.read_with(cx, |this, _| {
+            assert!(this.extension_views.is_empty(), "the view outlived its agent")
+        });
     }
 
     /// An extension whose environment, `provided`, sets a directory, a

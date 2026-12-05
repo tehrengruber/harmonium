@@ -60,7 +60,7 @@ impl Workspace {
                 .as_ref()
                 .filter(|edit| edit.target == target)
             {
-                tabs.push(Tab::new().child(Self::render_tab_edit(edit, cx)));
+                tabs.push(Tab::new().px_1p5().child(Self::render_tab_edit(edit, cx)));
                 continue;
             }
             tabs.push(self.render_shell_tab(&agent.id, tab_record, cx));

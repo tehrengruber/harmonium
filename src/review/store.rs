@@ -111,6 +111,8 @@ pub struct SentReview {
     pub from: StateId,
     pub to: StateId,
     pub base_label: String,
+    /// Who sent it, as the agent was told.
+    pub reviewer: String,
     /// The drafts as they were sent.
     pub comments: Vec<Comment>,
 }
@@ -207,9 +209,9 @@ impl Review {
         Ok(())
     }
 
-    /// Record that the drafts were delivered, as compared now: they become
-    /// the next review.
-    pub fn sent(&mut self, now: u64) -> Result<ReviewId> {
+    /// The drafts as the next review, of what is compared now. Nothing
+    /// changes until it is [recorded](Self::record), once delivered.
+    pub fn prepare(&self, reviewer: String, now: u64) -> Result<SentReview> {
         if self.drafts.is_empty() {
             bail!("nothing to send");
         }
@@ -220,16 +222,31 @@ impl Review {
             .as_ref()
             .map(|base| base.label.clone())
             .unwrap_or_default();
-        let id = ReviewId(self.reviews.len() as u32 + 1);
-        self.reviews.push(SentReview {
-            id,
+        Ok(SentReview {
+            id: ReviewId(self.reviews.len() as u32 + 1),
             sent: now,
             from,
             to,
             base_label,
-            comments: std::mem::take(&mut self.drafts),
-        });
-        Ok(id)
+            reviewer,
+            comments: self.drafts.clone(),
+        })
+    }
+
+    /// `sent` was delivered: it is the next review, and its comments are
+    /// drafts no more. Drafts written while it was on its way stay.
+    pub fn record(&mut self, sent: SentReview) -> Result<ReviewId> {
+        let next = ReviewId(self.reviews.len() as u32 + 1);
+        if sent.id != next {
+            bail!("review {} was sent as review {}", next.0, sent.id.0);
+        }
+        for comment in &sent.comments {
+            if let Some(index) = self.drafts.iter().position(|draft| draft == comment) {
+                self.drafts.remove(index);
+            }
+        }
+        self.reviews.push(sent);
+        Ok(next)
     }
 
     /// Pick another base. What the old one was found to be no longer says
@@ -278,14 +295,28 @@ pub struct Refreshed {
 
 /// Bring `review` up to date with the agent's code in `workdir`: drop the
 /// states it no longer names, find the base, capture the code. Blocking,
-/// and for one agent never two at a time: the states one takes are not
-/// in the review the other started from.
+/// and for one agent never two at a time, [`capture`] included: the states
+/// one takes are not in the review the other started from.
 pub fn refresh(
     review: &Review,
     workdir: &Path,
     agent: &str,
     default_branch: &str,
     fetch: bool,
+) -> Result<Refreshed> {
+    update(review, workdir, agent, Some((default_branch, fetch)))
+}
+
+/// [`refresh`] the code only, the base left as it was: nothing fetched.
+pub fn capture(review: &Review, workdir: &Path, agent: &str) -> Result<Refreshed> {
+    update(review, workdir, agent, None)
+}
+
+fn update(
+    review: &Review,
+    workdir: &Path,
+    agent: &str,
+    base: Option<(&str, bool)>,
 ) -> Result<Refreshed> {
     let repo = git::open(workdir)?;
     state::collect(&repo, agent, &review.kept())?;
@@ -297,28 +328,37 @@ pub fn refresh(
         id
     };
 
-    let (resolved, base_error) =
-        match git::resolve_base(workdir, &review.base.base, default_branch, fetch) {
-            Ok(found) => {
-                let unchanged = match &review.base.resolved {
-                    Some(old) => state::load(&states, old.state)?
-                        .filter(|old| old.commit.as_ref().map(|c| &c.id) == Some(&found.commit))
-                        .map(|old| old.id),
-                    None => None,
-                };
-                let state = match unchanged {
-                    Some(id) => id,
-                    None => state::base(&repo, agent, take(), &found.commit)?.id,
-                };
-                let resolved = ResolvedBase {
-                    state,
-                    label: found.label,
-                    note: found.note,
-                };
-                (Some(resolved), None)
-            }
-            Err(error) => (None, Some(format!("{error:#}"))),
-        };
+    let found = match base {
+        Some((default_branch, fetch)) => Some(git::resolve_base(
+            workdir,
+            &review.base.base,
+            default_branch,
+            fetch,
+        )),
+        None => None,
+    };
+    let (resolved, base_error) = match found {
+        None => (review.base.resolved.clone(), None),
+        Some(Ok(found)) => {
+            let unchanged = match &review.base.resolved {
+                Some(old) => state::load(&states, old.state)?
+                    .filter(|old| old.commit.as_ref().map(|c| &c.id) == Some(&found.commit))
+                    .map(|old| old.id),
+                None => None,
+            };
+            let state = match unchanged {
+                Some(id) => id,
+                None => state::base(&repo, agent, take(), &found.commit)?.id,
+            };
+            let resolved = ResolvedBase {
+                state,
+                label: found.label,
+                note: found.note,
+            };
+            (Some(resolved), None)
+        }
+        Some(Err(error)) => (None, Some(format!("{error:#}"))),
+    };
 
     let previous = match review.current {
         Some(id) => state::load(&states, id)?,
@@ -421,6 +461,11 @@ mod tests {
             .unwrap();
     }
 
+    fn send(review: &mut Review, now: u64) -> Result<ReviewId> {
+        let sent = review.prepare("Tester".into(), now)?;
+        review.record(sent)
+    }
+
     fn refreshed(review: &mut Review, repos: &Repos) -> Refreshed {
         let refreshed = refresh(review, &repos.clone, AGENT, "main", false).unwrap();
         review.apply(refreshed.clone());
@@ -451,7 +496,7 @@ mod tests {
         let mut review = compared();
         review.base.base = Base::Ref("v1.2".into());
         draft(&mut review, "first");
-        review.sent(20).unwrap();
+        send(&mut review, 20).unwrap();
         draft(&mut review, "second");
         review
             .comment(Target::Overall, vec![], "overall".into(), 30)
@@ -523,9 +568,9 @@ mod tests {
     #[test]
     fn sending_moves_the_drafts_into_a_numbered_review_of_what_was_compared() {
         let mut review = compared();
-        assert!(review.sent(1).is_err(), "nothing to send");
+        assert!(send(&mut review, 1).is_err(), "nothing to send");
         draft(&mut review, "one");
-        assert_eq!(review.sent(5).unwrap(), ReviewId(1));
+        assert_eq!(send(&mut review, 5).unwrap(), ReviewId(1));
         assert!(review.drafts.is_empty());
         let sent = review.review(ReviewId(1)).unwrap();
         assert_eq!((sent.from, sent.to, sent.sent), (StateId(1), StateId(2), 5));
@@ -535,7 +580,7 @@ mod tests {
         review.current = Some(StateId(3));
         review.set_view(View::ReviewToCurrent(ReviewId(1))).unwrap();
         draft(&mut review, "two");
-        assert_eq!(review.sent(6).unwrap(), ReviewId(2));
+        assert_eq!(send(&mut review, 6).unwrap(), ReviewId(2));
         let second = review.review(ReviewId(2)).unwrap();
         assert_eq!((second.from, second.to), (StateId(2), StateId(3)));
         assert_eq!(review.last_review(), Some(ReviewId(2)));
@@ -544,12 +589,57 @@ mod tests {
     }
 
     #[test]
+    fn drafts_written_while_a_review_is_on_its_way_stay_drafts() {
+        let mut review = compared();
+        draft(&mut review, "sent");
+        let sent = review.prepare("Tester".into(), 0).unwrap();
+        assert_eq!(review.drafts.len(), 1, "nothing changes before delivery");
+        draft(&mut review, "later");
+        review.record(sent).unwrap();
+        let bodies: Vec<_> = review.drafts.iter().map(|c| c.body.as_str()).collect();
+        assert_eq!(bodies, ["later"]);
+        assert_eq!(review.reviews[0].reviewer, "Tester");
+        assert_eq!(review.reviews[0].comments[0].body, "sent");
+    }
+
+    #[test]
+    fn a_review_is_recorded_only_as_the_next_one() {
+        let mut review = compared();
+        draft(&mut review, "one");
+        let first = review.prepare("Tester".into(), 0).unwrap();
+        let again = first.clone();
+        review.record(first).unwrap();
+        assert!(review.record(again).is_err());
+        assert_eq!(review.reviews.len(), 1);
+    }
+
+    #[test]
+    fn capturing_takes_the_code_and_leaves_the_base_alone() {
+        let repos = Repos::new();
+        let mut review = Review::default();
+        review.set_base(Base::Head);
+        refreshed(&mut review, &repos);
+        let base = review.base.resolved.clone();
+        write(&repos.clone, "lib.rs", "captured\n");
+        commit_all(&repos.clone, "moves HEAD, the base");
+        let captured = capture(&review, &repos.clone, AGENT).unwrap();
+        assert_eq!(captured.base_error, None);
+        review.apply(captured);
+        assert_eq!(review.base.resolved, base);
+        let current = load_state(&repos.clone, AGENT, review.current.unwrap()).unwrap();
+        assert_eq!(
+            current.tree,
+            run(&repos.clone, &["rev-parse", "HEAD^{tree}"]).trim()
+        );
+    }
+
+    #[test]
     fn nothing_is_sent_before_there_is_something_to_compare() {
         let mut review = Review::default();
         review
             .comment(Target::Overall, vec![], "hi".into(), 0)
             .unwrap();
-        assert!(review.sent(0).is_err());
+        assert!(send(&mut review, 0).is_err());
         assert_eq!(review.drafts.len(), 1, "the draft is kept");
     }
 
@@ -559,7 +649,7 @@ mod tests {
         assert_eq!(review.compared(), Some((StateId(1), StateId(2))));
         assert!(review.set_view(View::ReviewToCurrent(ReviewId(1))).is_err());
         draft(&mut review, "x");
-        review.sent(0).unwrap();
+        send(&mut review, 0).unwrap();
         review.current = Some(StateId(3));
         review.set_view(View::ReviewToCurrent(ReviewId(1))).unwrap();
         assert_eq!(review.compared(), Some((StateId(2), StateId(3))));
@@ -583,7 +673,7 @@ mod tests {
     fn every_state_named_anywhere_is_kept() {
         let mut review = compared();
         review.comment(lines(1), vec![], "a".into(), 0).unwrap();
-        review.sent(0).unwrap();
+        send(&mut review, 0).unwrap();
         review.current = Some(StateId(5));
         review.set_view(View::ReviewToCurrent(ReviewId(1))).unwrap();
         review.base.resolved.as_mut().unwrap().state = StateId(4);

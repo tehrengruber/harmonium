@@ -10,6 +10,10 @@ mod diff;
 #[allow(dead_code)]
 mod git;
 #[allow(dead_code)]
+mod message;
+#[allow(dead_code)]
 mod state;
 #[allow(dead_code)]
 mod store;
+#[allow(dead_code)]
+mod tools;

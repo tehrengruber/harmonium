@@ -16,7 +16,7 @@ use std::rc::Rc;
 use gpui::{AppContext as _, App, Context, Entity, SharedString, Subscription, Window};
 
 use crate::extension::{
-    self, Activity, AgentInfo, ConfirmDialog, ConfirmEvent, Extension, Host, RowDecoration, SpawnOutcome, SpawnRequest,
+    self, AgentInfo, ConfirmDialog, ConfirmEvent, Extension, Host, RowDecoration, SpawnOutcome, SpawnRequest,
     TabContribution,
 };
 use crate::log;
@@ -165,6 +165,42 @@ pub struct Collab {
     views: HashMap<AgentId, Entity<MessagesView>>,
 }
 
+impl LoggedMessage {
+    /// `message`, from `from_project`, as delivered to `recipient` now.
+    fn new(message: &ChannelMessage, from_project: String, recipient: &AgentInfo) -> Self {
+        Self {
+            at: store::now(),
+            msg_id: message.msg_id.clone(),
+            from: message.from.clone(),
+            from_name: message.from_name.clone(),
+            from_project,
+            to: recipient.id.clone(),
+            to_name: recipient.name.clone(),
+            to_project: recipient.project.clone(),
+            text: message.text.clone(),
+            rejected: false,
+            kind: EntryKind::Message,
+        }
+    }
+
+    /// An entry from `agent` to no one yet, for what is not a message.
+    fn from_agent(agent: &AgentInfo) -> Self {
+        Self {
+            at: store::now(),
+            msg_id: String::new(),
+            from: agent.id.clone(),
+            from_name: agent.name.clone(),
+            from_project: agent.project.clone(),
+            to: AgentId::new(),
+            to_name: String::new(),
+            to_project: String::new(),
+            text: String::new(),
+            rejected: false,
+            kind: EntryKind::Message,
+        }
+    }
+}
+
 impl Collab {
     fn new(host: Host, mcp: Mcp, paths: Paths, cx: &mut Context<Self>) -> Self {
         let store = Store::load(&paths.store);
@@ -225,13 +261,14 @@ impl Collab {
 
     /// Nobody is left to hear the answers to what came in over `conn`.
     fn hung_up(&mut self, conn: ConnId, cx: &mut Context<Self>) {
-        let gone: Vec<u64> = self
-            .pending
-            .iter()
-            .filter(|(_, pending)| pending.reply.conn == conn)
-            .map(|(key, _)| *key)
-            .collect();
-        for key in gone {
+        self.settle_where(|pending| pending.reply.conn == conn, cx);
+    }
+
+    /// Take every request `which` picks off the screen, unanswered.
+    fn settle_where(&mut self, which: impl Fn(&Pending) -> bool, cx: &mut Context<Self>) {
+        let keys: Vec<u64> =
+            self.pending.iter().filter(|(_, pending)| which(pending)).map(|(key, _)| *key).collect();
+        for key in keys {
             self.settle(key, cx);
         }
     }
@@ -247,11 +284,12 @@ impl Collab {
             Ok(request) => request,
             Err(error) => return self.answer::<()>(reply, Err(error), cx),
         };
-        let agents = self.host.agents(cx);
         match request {
             Request::ListAgents(params) => {
                 let all = params.scope == Some(Scope::All);
-                let agents = agents
+                let agents = self
+                    .host
+                    .agents(cx)
                     .iter()
                     .filter(|info| all || info.project_path == caller.project_path)
                     .map(|info| summary(info, &caller))
@@ -259,21 +297,11 @@ impl Collab {
                 self.answer(reply, Ok(ListAgentsResult { agents }), cx);
             }
             Request::ListProjects => {
-                let projects = self
-                    .host
-                    .projects(cx)
-                    .into_iter()
-                    .map(|project| tools::ProjectInfo {
-                        name: project.name,
-                        path: project.path.to_string_lossy().into_owned(),
-                        default_branch: project.default_branch,
-                        agent_count: project.agent_count,
-                    })
-                    .collect();
+                let projects = self.host.projects(cx).into_iter().map(Into::into).collect();
                 self.answer(reply, Ok(ListProjectsResult { projects }), cx);
             }
             Request::SendMessage(params) => {
-                let recipient = match find_agent(&agents, &params.to) {
+                let recipient = match find_agent(&self.host.agents(cx), &params.to) {
                     Ok(recipient) => recipient.clone(),
                     Err(error) => return self.answer::<()>(reply, Err(error), cx),
                 };
@@ -312,11 +340,7 @@ impl Collab {
                         cx,
                     );
                 };
-                let workspace = match params.workspace {
-                    None | Some(tools::WorkspaceMode::Auto) => state::WorkspaceMode::Auto,
-                    Some(tools::WorkspaceMode::NewWorktree) => state::WorkspaceMode::NewWorktree,
-                    Some(tools::WorkspaceMode::RepoRoot) => state::WorkspaceMode::RepoRoot,
-                };
+                let workspace = params.workspace.map(Into::into).unwrap_or_default();
                 let base_branch = params
                     .base_branch
                     .map(|branch| branch.trim().to_string())
@@ -347,33 +371,33 @@ impl Collab {
                 // What the log keeps of it should the user decline: the task
                 // as the agent wrote it, without what is added above.
                 let entry = LoggedMessage {
-                    at: 0,
                     msg_id: format!("s-{}", uuid::Uuid::new_v4().simple()),
-                    from: caller.id.clone(),
-                    from_name: caller.name.clone(),
-                    from_project: caller.project.clone(),
-                    to: AgentId::new(),
-                    to_name: String::new(),
                     to_project: params.project,
                     text: params.task,
                     rejected: true,
                     kind: EntryKind::SpawnRequest,
+                    ..LoggedMessage::from_agent(&caller)
                 };
                 self.ask_to_spawn(spawn, caller, entry, reply, window, cx);
             }
         }
     }
 
+    /// Put a request in the requester's Messages tab until it is settled.
+    /// `build` makes its view, given the key [`Self::settle`] takes it down
+    /// by — reserved here, so the two cannot disagree.
     fn add_request(
         &mut self,
         requester: &AgentId,
         reply: Reply,
-        request: gpui::AnyView,
-        subscription: Option<Subscription>,
+        build: impl FnOnce(u64, &mut Self, &mut Context<Self>) -> Option<(gpui::AnyView, Option<Subscription>)>,
         cx: &mut Context<Self>,
-    ) -> u64 {
+    ) {
         let key = self.next_key;
         self.next_key += 1;
+        let Some((request, subscription)) = build(key, self, cx) else {
+            return;
+        };
         self.pending.insert(
             key,
             Pending {
@@ -387,7 +411,6 @@ impl Collab {
             cx.notify();
         });
         self.refresh(cx);
-        key
     }
 
     /// Take a request off the screen, handing back where its answer goes.
@@ -429,41 +452,38 @@ impl Collab {
                 cx,
             )
         });
-        let key = self.next_key;
         let requester = message.from.clone();
-        let subscription = cx.subscribe(&dialog, move |this, _, event: &ConfirmEvent, cx| {
-            let Some(reply) = this.settle(key, cx) else {
-                return;
-            };
-            match event {
-                ConfirmEvent::Confirm => {
-                    this.store.allow(&message.from, &recipient.id, store::now());
-                    this.save();
-                    this.deliver(message.clone(), from_project.clone(), &recipient, reply, cx);
-                }
-                ConfirmEvent::Cancel => {
-                    this.answer::<()>(reply, Err(DECLINED.into()), cx);
-                    // Kept where the sender's messages are, marked, so it
-                    // does not look as if it had never been written.
-                    let logged = LoggedMessage {
-                        at: store::now(),
-                        msg_id: message.msg_id.clone(),
-                        from: message.from.clone(),
-                        from_name: message.from_name.clone(),
-                        from_project: from_project.clone(),
-                        to: recipient.id.clone(),
-                        to_name: recipient.name.clone(),
-                        to_project: recipient.project.clone(),
-                        text: message.text.clone(),
-                        rejected: true,
-                        kind: EntryKind::Message,
+        self.add_request(
+            &requester,
+            reply,
+            move |key, _, cx| {
+                let subscription = cx.subscribe(&dialog, move |this, _, event: &ConfirmEvent, cx| {
+                    let Some(reply) = this.settle(key, cx) else {
+                        return;
                     };
-                    let sender = logged.from.clone();
-                    this.record(logged, &[sender], cx);
-                }
-            }
-        });
-        self.add_request(&requester, reply, dialog.into(), Some(subscription), cx);
+                    match event {
+                        ConfirmEvent::Confirm => {
+                            this.store.allow(&message.from, &recipient.id, store::now());
+                            this.save();
+                            this.deliver(message.clone(), from_project.clone(), &recipient, reply, cx);
+                        }
+                        ConfirmEvent::Cancel => {
+                            this.answer::<()>(reply, Err(DECLINED.into()), cx);
+                            // Kept where the sender's messages are, marked, so
+                            // it does not look as if it had never been written.
+                            let logged = LoggedMessage {
+                                rejected: true,
+                                ..LoggedMessage::new(&message, from_project.clone(), &recipient)
+                            };
+                            let sender = logged.from.clone();
+                            this.record(logged, &[sender], cx);
+                        }
+                    }
+                });
+                Some((dialog.into(), Some(subscription)))
+            },
+            cx,
+        );
     }
 
     fn ask_to_spawn(
@@ -475,19 +495,26 @@ impl Collab {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let key = self.next_key;
-        let this = cx.entity().downgrade();
-        let parent = Parent {
-            id: caller.id.clone(),
-            name: caller.name.clone(),
-        };
-        let done = Box::new(move |outcome: SpawnOutcome, cx: &mut App| {
-            let _ = this.update(cx, |this, cx| this.spawned(key, parent, declined, outcome, cx));
-        });
-        let Some(form) = self.host.spawn_form(request, done, window, cx) else {
-            return self.answer::<()>(reply, Err("harmonium is shutting down".into()), cx);
-        };
-        self.add_request(&caller.id, reply, form, None, cx);
+        let requester = caller.id.clone();
+        self.add_request(
+            &requester,
+            reply,
+            move |key, this, cx| {
+                let entity = cx.entity().downgrade();
+                let parent = Parent { id: caller.id.clone(), name: caller.name.clone() };
+                let done = Box::new(move |outcome: SpawnOutcome, cx: &mut App| {
+                    let _ = entity.update(cx, |this, cx| this.spawned(key, parent, declined, outcome, cx));
+                });
+                match this.host.spawn_form(request, done, window, cx) {
+                    Some(form) => Some((form, None)),
+                    None => {
+                        this.answer::<()>(reply, Err("harmonium is shutting down".into()), cx);
+                        None
+                    }
+                }
+            },
+            cx,
+        );
     }
 
     fn spawned(
@@ -526,19 +553,7 @@ impl Collab {
         reply: Reply,
         cx: &mut Context<Self>,
     ) {
-        let logged = LoggedMessage {
-            at: 0,
-            msg_id: message.msg_id.clone(),
-            from: message.from.clone(),
-            from_name: message.from_name.clone(),
-            from_project,
-            to: recipient.id.clone(),
-            to_name: recipient.name.clone(),
-            to_project: recipient.project.clone(),
-            text: message.text.clone(),
-            rejected: false,
-            kind: EntryKind::Message,
-        };
+        let logged = LoggedMessage::new(&message, from_project, recipient);
         let this = cx.entity().downgrade();
         let done = Box::new(move |result: Result<(), String>, cx: &mut App| {
             let _ = this.update(cx, |this, cx| this.delivered(logged, reply, result, cx));
@@ -581,15 +596,7 @@ impl Collab {
     }
 
     fn forget(&mut self, agent: &AgentId, cx: &mut Context<Self>) {
-        let theirs: Vec<u64> = self
-            .pending
-            .iter()
-            .filter(|(_, pending)| &pending.requester == agent)
-            .map(|(key, _)| *key)
-            .collect();
-        for key in theirs {
-            self.settle(key, cx);
-        }
+        self.settle_where(|pending| &pending.requester == agent, cx);
         self.views.remove(agent);
         self.log.remove(agent);
         self.store.forget(agent);
@@ -598,7 +605,6 @@ impl Collab {
     }
 }
 
-/// An agent by id, or by a name only one agent has.
 /// An agent as `list_agents` reports it to `caller`.
 fn summary(info: &AgentInfo, caller: &AgentInfo) -> tools::AgentInfo {
     tools::AgentInfo {
@@ -607,15 +613,12 @@ fn summary(info: &AgentInfo, caller: &AgentInfo) -> tools::AgentInfo {
         project: info.project.clone(),
         branch: info.branch.clone(),
         status: Some(if info.running { "running" } else { "stopped" }.into()),
-        activity: info.activity.map(|activity| match activity {
-            Activity::Working => tools::Activity::Working,
-            Activity::Waiting => tools::Activity::Waiting,
-            Activity::Done => tools::Activity::Done,
-        }),
+        activity: info.activity.map(Into::into),
         is_self: info.id == caller.id,
     }
 }
 
+/// An agent by id, or by a name only one agent has.
 fn find_agent<'a>(agents: &'a [AgentInfo], wanted: &str) -> Result<&'a AgentInfo, String> {
     if let Some(agent) = agents.iter().find(|agent| agent.id == wanted) {
         return Ok(agent);
@@ -632,6 +635,7 @@ fn find_agent<'a>(agents: &'a [AgentInfo], wanted: &str) -> Result<&'a AgentInfo
 mod tests {
     use super::*;
     use crate::dialogs::{NewAgentDialog, NewAgentEvent};
+    use crate::extension::Activity;
     use crate::mcp::protocol::AppMessage;
     use crate::mcp::tests::{record, response, Fixture as Server};
     use gpui::{TestAppContext, VisualTestContext};

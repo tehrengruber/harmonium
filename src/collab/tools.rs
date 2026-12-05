@@ -170,6 +170,16 @@ pub enum WorkspaceMode {
     RepoRoot,
 }
 
+impl From<WorkspaceMode> for crate::state::WorkspaceMode {
+    fn from(mode: WorkspaceMode) -> Self {
+        match mode {
+            WorkspaceMode::Auto => Self::Auto,
+            WorkspaceMode::NewWorktree => Self::NewWorktree,
+            WorkspaceMode::RepoRoot => Self::RepoRoot,
+        }
+    }
+}
+
 /// Result of `list_agents`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ListAgentsResult {
@@ -212,6 +222,16 @@ pub enum Activity {
     Done,
 }
 
+impl From<crate::extension::Activity> for Activity {
+    fn from(activity: crate::extension::Activity) -> Self {
+        match activity {
+            crate::extension::Activity::Working => Self::Working,
+            crate::extension::Activity::Waiting => Self::Waiting,
+            crate::extension::Activity::Done => Self::Done,
+        }
+    }
+}
+
 /// Result of `list_projects`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ListProjectsResult {
@@ -228,6 +248,17 @@ pub struct ProjectInfo {
     pub default_branch: String,
     /// Number of agents currently in the project.
     pub agent_count: usize,
+}
+
+impl From<crate::extension::ProjectInfo> for ProjectInfo {
+    fn from(project: crate::extension::ProjectInfo) -> Self {
+        Self {
+            name: project.name,
+            path: project.path.to_string_lossy().into_owned(),
+            default_branch: project.default_branch,
+            agent_count: project.agent_count,
+        }
+    }
 }
 
 /// Result of `send_message`.

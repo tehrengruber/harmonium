@@ -654,7 +654,8 @@ src/
   bin/harmonium-mcp/  the channel server each agent's claude runs; serves
                    whatever tools the app offers
   state.rs         Project/Agent records + JSON persistence
-  planner.rs       LLM task planning + git worktree management
+  planner.rs       LLM task planning
+  git.rs           branches and worktrees
   theme.rs         colors & fonts (also points gpui-component's theme at
                    our light/dark mode)
   terminal/

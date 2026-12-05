@@ -1,10 +1,15 @@
 //! What a review asks of git (and of `gh` for a pull request's base).
 //! Blocking: run it off the UI thread.
+//!
+//! Read through libgit2, so nothing is parsed out of a command's output.
+//! Fetching is the exception: it is the git command's, which has the
+//! user's credentials and configuration.
 
 use std::path::Path;
 use std::process::Command;
 
 use anyhow::{anyhow, bail, Context as _, Result};
+use git2::Repository;
 use serde::{Deserialize, Serialize};
 
 /// A commit the agent's changes can be measured against.
@@ -42,19 +47,20 @@ pub fn resolve_base(
     default_branch: &str,
     fetch: bool,
 ) -> Result<ResolvedBase> {
+    let repo = open(workdir)?;
     let branch = match base {
         Base::Head => {
             return Ok(ResolvedBase {
-                commit: rev_parse(workdir, "HEAD")?,
+                commit: commit_of(&repo, "HEAD")?.to_string(),
                 label: "HEAD".into(),
                 note: None,
             })
         }
         Base::Ref(reference) => {
-            let commit = rev_parse(workdir, reference)
+            let commit = commit_of(&repo, reference)
                 .with_context(|| format!("`{reference}` is not a commit here"))?;
             return Ok(ResolvedBase {
-                commit: merge_base(workdir, &commit)?,
+                commit: merge_base(&repo, commit)?.to_string(),
                 label: reference.clone(),
                 note: None,
             });
@@ -80,7 +86,7 @@ pub fn resolve_base(
 /// is one, brought up to date first with `fetch`.
 fn forked_from(workdir: &Path, branch: &str, fetch: bool) -> Result<ResolvedBase> {
     let mut note = None;
-    if fetch && has_origin(workdir) {
+    if fetch && open(workdir)?.find_remote("origin").is_ok() {
         if let Err(error) = git(workdir, &["fetch", "--quiet", "origin", branch]) {
             note = Some(format!(
                 "could not fetch {branch} from origin, so this compares against the copy from \
@@ -88,13 +94,15 @@ fn forked_from(workdir: &Path, branch: &str, fetch: bool) -> Result<ResolvedBase
             ));
         }
     }
+    // Opened again: the fetch has just moved refs under the last one.
+    let repo = open(workdir)?;
     let remote = format!("origin/{branch}");
-    let label = if rev_parse(workdir, &remote).is_ok() {
+    let label = if commit_of(&repo, &remote).is_ok() {
         remote
     } else {
         branch.to_string()
     };
-    let commit = merge_base(workdir, &rev_parse(workdir, &label)?)?;
+    let commit = merge_base(&repo, commit_of(&repo, &label)?)?.to_string();
     Ok(ResolvedBase {
         commit,
         label,
@@ -122,29 +130,28 @@ fn pull_request_base(workdir: &Path) -> Result<String> {
         .ok_or_else(|| anyhow!("gh did not say what the pull request's base is"))
 }
 
-fn has_origin(workdir: &Path) -> bool {
-    git(workdir, &["remote"]).is_ok_and(|remotes| remotes.lines().any(|r| r.trim() == "origin"))
+/// The repository whose worktree is `workdir`.
+pub(super) fn open(workdir: &Path) -> Result<Repository> {
+    Repository::open(workdir).with_context(|| format!("opening the repository at {}", workdir.display()))
 }
 
-fn rev_parse(workdir: &Path, reference: &str) -> Result<String> {
-    let spec = format!("{reference}^{{commit}}");
-    Ok(git(workdir, &["rev-parse", "--verify", "--quiet", &spec])?
-        .trim()
-        .to_string())
+/// The commit `reference` names: anything `git rev-parse` understands.
+fn commit_of(repo: &Repository, reference: &str) -> Result<git2::Oid> {
+    Ok(repo.revparse_single(reference)?.peel_to_commit()?.id())
 }
 
 /// Where `HEAD` and `commit` part.
-fn merge_base(workdir: &Path, commit: &str) -> Result<String> {
-    Ok(git(workdir, &["merge-base", commit, "HEAD"])
-        .context("the base has no history in common with this branch")?
-        .trim()
-        .to_string())
+fn merge_base(repo: &Repository, commit: git2::Oid) -> Result<git2::Oid> {
+    let head = commit_of(repo, "HEAD")?;
+    repo.merge_base(commit, head)
+        .context("the base has no history in common with this branch")
 }
 
 /// Who is reviewing, as the agent is told: the git `user.name`, and the
 /// GitHub login when `gh` knows it.
 pub fn reviewer(workdir: &Path) -> String {
-    let name = git(workdir, &["config", "user.name"])
+    let name = open(workdir)
+        .and_then(|repo| Ok(repo.config()?.get_string("user.name")?))
         .map(|name| name.trim().to_string())
         .ok()
         .filter(|name| !name.is_empty());
@@ -164,8 +171,8 @@ pub fn reviewer(workdir: &Path) -> String {
     }
 }
 
-/// Run git in `workdir`, never taking a lock it can do without: whatever
-/// the review reads, the agent may be using at the same time.
+/// Run the git command in `workdir`, never taking a lock it can do
+/// without: the agent may be using the repository at the same time.
 pub(super) fn git(workdir: &Path, args: &[&str]) -> Result<String> {
     let out = Command::new("git")
         .arg("--no-optional-locks")

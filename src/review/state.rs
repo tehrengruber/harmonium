@@ -19,9 +19,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context as _, Result};
+use git2::{ObjectType, Oid, Repository, Status, StatusOptions};
 use serde::{Deserialize, Serialize};
-
-use super::git::git;
 
 /// Where trees are pinned, one ref per agent and tree.
 pub const REFS: &str = "refs/harmonium/review";
@@ -107,17 +106,15 @@ pub enum FileSource {
 /// A path as a tree has it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TreeEntry {
-    pub mode: String,
-    pub object: String,
+    /// `0o100644`, `0o100755`, `0o120000` for a symlink, …
+    pub mode: i32,
+    pub object: Oid,
 }
 
-/// Where an agent's states are, for the worktree at `workdir`.
-pub fn states_dir(workdir: &Path, agent: &str) -> Result<PathBuf> {
-    let dir = git(
-        workdir,
-        &["rev-parse", "--path-format=absolute", "--git-path", "harmonium-review/states"],
-    )?;
-    Ok(PathBuf::from(dir.trim()).join(agent))
+/// Where an agent's states are: in the git directory of the worktree,
+/// its own for a linked worktree.
+pub fn states_dir(repo: &Repository, agent: &str) -> PathBuf {
+    repo.path().join("harmonium-review").join("states").join(agent)
 }
 
 impl State {
@@ -170,22 +167,31 @@ impl State {
     }
 }
 
-/// What `path` is in `state`, `tree` being what its tree has.
-pub fn entry(state: &State, states: &Path, tree: Option<&TreeEntry>, workdir: &Path, path: &str) -> Result<Entry> {
+/// What `path` is in `state`, `tree` being what its tree has there.
+pub fn entry(
+    repo: &Repository,
+    state: &State,
+    states: &Path,
+    tree: Option<&TreeEntry>,
+    path: &str,
+) -> Result<Entry> {
     if let Some(entry) = state.overlay(states, path) {
         return Ok(entry);
     }
     let Some(tree) = tree else {
         return Ok(Entry::Absent);
     };
-    Ok(match tree.mode.as_str() {
-        "120000" => Entry::Symlink(git(workdir, &["cat-file", "blob", &tree.object])?),
-        "100755" => Entry::File(FileSource::Tree {
-            blob: tree.object.clone(),
+    Ok(match tree.mode {
+        0o120000 => {
+            let target = repo.find_blob(tree.object)?;
+            Entry::Symlink(String::from_utf8_lossy(target.content()).into_owned())
+        }
+        0o100755 => Entry::File(FileSource::Tree {
+            blob: tree.object.to_string(),
             executable: true,
         }),
-        "100644" => Entry::File(FileSource::Tree {
-            blob: tree.object.clone(),
+        0o100644 => Entry::File(FileSource::Tree {
+            blob: tree.object.to_string(),
             executable: false,
         }),
         // A submodule's commit, or a directory where a file was asked for:
@@ -194,43 +200,38 @@ pub fn entry(state: &State, states: &Path, tree: Option<&TreeEntry>, workdir: &P
     })
 }
 
-/// What `tree` has at each of `paths`.
-pub fn tree_entries(workdir: &Path, tree: &str, paths: &[&str]) -> Result<BTreeMap<String, TreeEntry>> {
+/// What `tree` has at each of `paths` that it has.
+pub fn tree_entries(
+    repo: &Repository,
+    tree: &str,
+    paths: &[&str],
+) -> Result<BTreeMap<String, TreeEntry>> {
     let mut found = BTreeMap::new();
-    if paths.is_empty() {
+    // The empty tree of a repository before its first commit need not be
+    // stored anywhere: it has nothing.
+    let Ok(tree) = repo.find_tree(Oid::from_str(tree)?) else {
         return Ok(found);
-    }
-    let mut args = vec!["ls-tree", "-r", "-z", "--full-tree", tree, "--"];
-    args.extend(paths);
-    for record in git(workdir, &args)?.split('\0').filter(|r| !r.is_empty()) {
-        // `<mode> SP <type> SP <object> TAB <path>`
-        let Some((meta, path)) = record.split_once('\t') else {
-            continue;
-        };
-        let mut meta = meta.split(' ');
-        let (Some(mode), Some(_), Some(object)) = (meta.next(), meta.next(), meta.next()) else {
-            continue;
-        };
-        found.insert(
-            path.to_string(),
-            TreeEntry {
-                mode: mode.to_string(),
-                object: object.to_string(),
-            },
-        );
+    };
+    for path in paths {
+        if let Ok(entry) = tree.get_path(Path::new(path)) {
+            found.insert(
+                path.to_string(),
+                TreeEntry {
+                    mode: entry.filemode(),
+                    object: entry.id(),
+                },
+            );
+        }
     }
     Ok(found)
 }
 
 /// The tree of `commit`, or the empty tree when there is no such commit —
 /// a repository before its first.
-fn tree_of(workdir: &Path, commit: &str) -> Result<String> {
-    let spec = format!("{commit}^{{tree}}");
-    match git(workdir, &["rev-parse", "--verify", "--quiet", &spec]) {
-        Ok(tree) => Ok(tree.trim().to_string()),
-        Err(_) => Ok(git(workdir, &["hash-object", "-t", "tree", "/dev/null"])?
-            .trim()
-            .to_string()),
+fn tree_of(repo: &Repository, commit: &str) -> Result<String> {
+    match repo.revparse_single(commit).and_then(|object| object.peel_to_tree()) {
+        Ok(tree) => Ok(tree.id().to_string()),
+        Err(_) => Ok(Oid::hash_object(ObjectType::Tree, b"")?.to_string()),
     }
 }
 
@@ -241,30 +242,29 @@ fn now() -> u64 {
 }
 
 /// A base: `commit`'s tree and nothing else, stored as state `id`.
-pub fn base(workdir: &Path, agent: &str, id: StateId, commit: &str) -> Result<State> {
+pub fn base(repo: &Repository, agent: &str, id: StateId, commit: &str) -> Result<State> {
     let state = State {
         id,
         taken: now(),
-        tree: tree_of(workdir, commit)?,
-        commit: commit_info(workdir, commit),
+        tree: tree_of(repo, commit)?,
+        commit: commit_info(repo, commit),
         files: Vec::new(),
         symlinks: Vec::new(),
         deleted: Vec::new(),
         omitted: Vec::new(),
     };
-    let states = states_dir(workdir, agent)?;
+    let states = states_dir(repo, agent);
     let partial = states.join(format!("{}.partial", id.0));
     reset_dir(&partial)?;
-    store(&state, &partial, &states, workdir, agent)?;
+    store(repo, &state, &partial, &states, agent)?;
     Ok(state)
 }
 
-fn commit_info(workdir: &Path, commit: &str) -> Option<CommitInfo> {
-    let out = git(workdir, &["log", "-1", "--format=%H%x00%s", commit]).ok()?;
-    let (id, subject) = out.trim_end().split_once('\0')?;
+fn commit_info(repo: &Repository, commit: &str) -> Option<CommitInfo> {
+    let commit = repo.revparse_single(commit).ok()?.peel_to_commit().ok()?;
     Some(CommitInfo {
-        id: id.to_string(),
-        subject: subject.to_string(),
+        id: commit.id().to_string(),
+        subject: commit.summary().unwrap_or_default().to_string(),
     })
 }
 
@@ -273,13 +273,14 @@ fn commit_info(workdir: &Path, commit: &str) -> Option<CommitInfo> {
 /// read. When nothing differs from `previous`, `previous` is handed back and
 /// nothing is kept.
 pub fn capture(
-    workdir: &Path,
+    repo: &Repository,
     agent: &str,
     id: StateId,
     previous: Option<&State>,
 ) -> Result<State> {
-    let tree = tree_of(workdir, "HEAD")?;
-    let states = states_dir(workdir, agent)?;
+    let workdir = repo.workdir().context("a repository without a working tree")?;
+    let tree = tree_of(repo, "HEAD")?;
+    let states = states_dir(repo, agent);
     let partial = states.join(format!("{}.partial", id.0));
     reset_dir(&partial)?;
     let copies = partial.join("files");
@@ -288,7 +289,7 @@ pub fn capture(
         id,
         taken: now(),
         tree: tree.clone(),
-        commit: commit_info(workdir, "HEAD"),
+        commit: commit_info(repo, "HEAD"),
         files: Vec::new(),
         symlinks: Vec::new(),
         deleted: Vec::new(),
@@ -297,7 +298,7 @@ pub fn capture(
     // By path: one can be reported twice, deleted from the index and
     // untracked on disk.
     let mut candidates = BTreeMap::new();
-    for (path, in_head) in changes(workdir)? {
+    for (path, in_head) in changes(repo, &tree)? {
         *candidates.entry(path).or_insert(false) |= in_head;
     }
 
@@ -342,44 +343,41 @@ pub fn capture(
             return Ok(previous.clone());
         }
     }
-    store(&state, &partial, &states, workdir, agent)?;
+    store(repo, &state, &partial, &states, agent)?;
     Ok(state)
 }
 
-/// Every path that may differ from HEAD, and whether HEAD has it.
+/// Every path that may differ from HEAD, whose tree is `head`, and
+/// whether HEAD has it — ignored files left out.
 ///
-/// `git status`, because it is the one command that, told so with
-/// `--no-optional-locks`, refreshes the index's stat data in memory only:
-/// `git diff` writes it back, under the agent's feet. The refresh is what
-/// keeps a file whose stat data changed but whose content did not from
-/// being reported.
-fn changes(workdir: &Path) -> Result<Vec<(String, bool)>> {
-    let status = git(
-        workdir,
-        &["status", "--porcelain=v2", "-z", "--no-renames", "--untracked-files=all"],
-    )?;
+/// Status compares against the index's stat data, so only files whose stat
+/// data changed are read, and refreshes it in memory only: the agent's
+/// index is never written.
+fn changes(repo: &Repository, head: &str) -> Result<Vec<(String, bool)>> {
+    let mut options = StatusOptions::new();
+    options
+        .include_untracked(true)
+        .recurse_untracked_dirs(true)
+        .include_ignored(false)
+        .exclude_submodules(true)
+        .renames_head_to_index(false)
+        .renames_index_to_workdir(false)
+        .update_index(false);
+    let head = repo.find_tree(Oid::from_str(head)?).ok();
     let mut changes = Vec::new();
-    for record in status.split('\0').filter(|r| !r.is_empty()) {
-        // The path is the last field and may hold spaces itself: split off
-        // exactly as many fields as come before it.
-        let fields = |count: usize| record.splitn(count, ' ').collect::<Vec<&str>>();
-        match record.as_bytes()[0] {
-            // `1 XY sub mH mI mW hH hI path`
-            b'1' => {
-                if let [_, _, _, head_mode, _, _, _, _, path] = fields(9).as_slice() {
-                    changes.push((path.to_string(), *head_mode != "000000"));
-                }
-            }
-            // `u XY sub m1 m2 m3 mW h1 h2 h3 path`: a conflict.
-            b'u' => {
-                if let Some(path) = fields(11).get(10) {
-                    changes.push((path.to_string(), true));
-                }
-            }
-            // `? path`
-            b'?' => changes.push((record[2..].to_string(), false)),
-            _ => {}
+    for entry in repo.statuses(Some(&mut options))?.iter() {
+        if entry.status() == Status::CURRENT || entry.status().contains(Status::IGNORED) {
+            continue;
         }
+        // Not a path this review can name: git keeps paths as bytes, and a
+        // review's are text.
+        let Some(path) = entry.path() else {
+            continue;
+        };
+        let in_head = head
+            .as_ref()
+            .is_some_and(|tree| tree.get_path(Path::new(path)).is_ok());
+        changes.push((path.to_string(), in_head));
     }
     Ok(changes)
 }
@@ -398,15 +396,19 @@ fn keep(from: &Path, to: &Path, metadata: &std::fs::Metadata) -> Result<()> {
 }
 
 /// Write `state.json` into `partial`, move it into place, and pin the tree.
-fn store(state: &State, partial: &Path, states: &Path, workdir: &Path, agent: &str) -> Result<()> {
+fn store(repo: &Repository, state: &State, partial: &Path, states: &Path, agent: &str) -> Result<()> {
     std::fs::write(partial.join("state.json"), serde_json::to_vec_pretty(state)?)?;
     let dir = state.dir(states);
     if dir.exists() {
         remove_dir(&dir)?;
     }
     std::fs::rename(partial, &dir)?;
-    let name = format!("{REFS}/{agent}/{}", state.tree);
-    git(workdir, &["update-ref", &name, &state.tree])?;
+    let tree = Oid::from_str(&state.tree)?;
+    // The empty tree before a first commit need not be stored: nothing to pin.
+    if repo.find_tree(tree).is_ok() {
+        let name = format!("{REFS}/{agent}/{}", state.tree);
+        repo.reference(&name, tree, true, "harmonium review state")?;
+    }
     Ok(())
 }
 
@@ -445,12 +447,16 @@ mod tests {
 
     const AGENT: &str = "agent-1";
 
+    fn repo(repos: &Repos) -> Repository {
+        Repository::open(&repos.clone).unwrap()
+    }
+
     fn capture_as(repos: &Repos, id: u32, previous: Option<&State>) -> State {
-        capture(&repos.clone, AGENT, StateId(id), previous).unwrap()
+        capture(&repo(repos), AGENT, StateId(id), previous).unwrap()
     }
 
     fn states(repos: &Repos) -> PathBuf {
-        states_dir(&repos.clone, AGENT).unwrap()
+        states_dir(&repo(repos), AGENT)
     }
 
     #[test]
@@ -629,11 +635,37 @@ mod tests {
     }
 
     #[test]
+    fn in_a_linked_worktree_states_are_its_own_and_pins_are_the_repositorys() {
+        let repos = Repos::new();
+        let linked = repos.clone.parent().unwrap().join("linked");
+        run(&repos.clone, &["worktree", "add", "--quiet", "-b", "other", linked.to_str().unwrap()]);
+        write(&linked, "lib.rs", "in the linked worktree\n");
+        let repo = Repository::open(&linked).unwrap();
+        let state = capture(&repo, AGENT, StateId(1), None).unwrap();
+        assert_eq!(state.files, ["lib.rs"]);
+        let dir = state.dir(&states_dir(&repo, AGENT));
+        assert!(
+            dir.starts_with(repos.clone.join(".git/worktrees/linked")),
+            "{}",
+            dir.display()
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("files/lib.rs")).unwrap(),
+            "in the linked worktree\n"
+        );
+        let pins = run(&repos.clone, &["for-each-ref", "--format=%(refname)", REFS]);
+        assert_eq!(pins.trim(), format!("{REFS}/{AGENT}/{}", state.tree));
+        // Nothing of it in either worktree's status.
+        assert_eq!(run(&repos.clone, &["status", "--porcelain"]), "");
+        assert_eq!(run(&linked, &["status", "--porcelain"]), " M lib.rs\n");
+    }
+
+    #[test]
     fn a_base_is_a_commits_tree_and_nothing_else() {
         let repos = Repos::new();
         let commit = run(&repos.clone, &["rev-parse", "HEAD"]).trim().to_string();
         write(&repos.clone, "lib.rs", "edited\n");
-        let base = base(&repos.clone, AGENT, StateId(1), &commit).unwrap();
+        let base = base(&repo(&repos), AGENT, StateId(1), &commit).unwrap();
         assert_eq!(base.tree, run(&repos.clone, &["rev-parse", "HEAD^{tree}"]).trim());
         assert_eq!(base.listed().count(), 0);
         assert_eq!(load(&states(&repos), StateId(1)).unwrap(), Some(base));
@@ -644,7 +676,7 @@ mod tests {
         let dir = Dir::new();
         run(&dir.0, &["init", "--quiet"]);
         write(&dir.0, "first.rs", "first\n");
-        let state = capture(&dir.0, AGENT, StateId(1), None).unwrap();
+        let state = capture(&Repository::open(&dir.0).unwrap(), AGENT, StateId(1), None).unwrap();
         assert_eq!(state.files, ["first.rs"]);
         assert_eq!(state.commit, None);
     }
@@ -666,8 +698,9 @@ mod tests {
         let states = states(&repos);
 
         let paths = [".gitignore", "lib.rs", "tool.sh", "committed-link", "new-link", "big.bin", "never.rs"];
-        let tree = tree_entries(clone, &state.tree, &paths).unwrap();
-        let at = |path: &str| entry(&state, &states, tree.get(path), clone, path).unwrap();
+        let repo = repo(&repos);
+        let tree = tree_entries(&repo, &state.tree, &paths).unwrap();
+        let at = |path: &str| entry(&repo, &state, &states, tree.get(path), path).unwrap();
         assert_eq!(at("lib.rs"), Entry::File(FileSource::Copy(state.dir(&states).join("files/lib.rs"))));
         assert_eq!(at("tool.sh"), Entry::Absent, "deleted");
         assert_eq!(at("new-link"), Entry::Symlink("elsewhere".into()));
@@ -678,7 +711,7 @@ mod tests {
             at(".gitignore"),
             Entry::File(FileSource::Tree { executable: false, .. })
         ));
-        let committed_tool = tree_entries(clone, &state.tree, &["tool.sh"]).unwrap();
-        assert_eq!(committed_tool["tool.sh"].mode, "100755");
+        let committed_tool = tree_entries(&repo, &state.tree, &["tool.sh"]).unwrap();
+        assert_eq!(committed_tool["tool.sh"].mode, 0o100755);
     }
 }

@@ -25,6 +25,7 @@ use serde_json::Value;
 
 use crate::extension::{
     AgentInfo, AutoAnswer, Extension, FormerNames, Host, LaunchAdditions, ProvidedEnvironment,
+    WorkspaceEvent,
 };
 use crate::log;
 use crate::state::{self, AgentId};
@@ -182,8 +183,14 @@ fn new(host: &Host, paths: Paths, cx: &mut App) -> (Mcp, McpExtension) {
         providers: Vec::new(),
         tool_owners: HashMap::new(),
     });
+    let forgets = hub.clone();
+    host.subscribe(cx, move |event, cx| {
+        if let WorkspaceEvent::AgentRemoved { agent } = event {
+            forgets.update(cx, |hub, cx| hub.forget(agent, cx));
+        }
+    })
+    .detach();
     let extension = McpExtension {
-        hub: hub.clone(),
         environment: environment(&paths),
         paths,
         tokens,
@@ -283,9 +290,8 @@ fn write_config(agent: &AgentInfo, token: &str, paths: &Paths) -> anyhow::Result
 }
 
 struct McpExtension {
-    hub: Entity<Hub>,
-    /// Held here rather than read off `hub`: harmonium asks for them while
-    /// the hub may be in the middle of an update of its own.
+    /// Held here rather than read off the hub: harmonium asks for them
+    /// while the hub may be in the middle of an update of its own.
     paths: Paths,
     environment: ProvidedEnvironment,
     /// Shared with [`Hub`]: issued here, at launch, checked there.
@@ -326,9 +332,6 @@ impl Extension for McpExtension {
         }
     }
 
-    fn agent_removed(&self, agent: &AgentId, cx: &mut App) {
-        self.hub.update(cx, |hub, cx| hub.forget(agent, cx));
-    }
 }
 
 struct Conn {

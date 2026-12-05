@@ -974,7 +974,7 @@ pub fn resolve_env_presets(names: &[String], presets: &[EnvPresetRecord]) -> Env
 /// name appears once, and the order of the chain says which one applies
 /// later. Resolution walks it — environment by environment, variable by
 /// variable, each value evaluated by bash with everything resolved before
-/// it (see `Workspace::resolve_env`) — so a value overriding another can
+/// it (see `launch::resolve_env`) — so a value overriding another can
 /// read it, `PATH=$PATH:/x`, because the earlier value is in the scope
 /// bash is given. Nothing is substituted textually anywhere, and no type
 /// here has to allow one name twice.
@@ -1007,12 +1007,20 @@ pub fn chain_without(chain: EnvChain, names: &[String]) -> EnvChain {
 /// reached twice contributes once, ancestors go before what extends them,
 /// and a script runs in the order its variables are resolved. Environments
 /// with nothing to run are left out rather than returned empty.
-pub fn resolve_env_setups(names: &[String], presets: &[EnvPresetRecord]) -> Vec<(String, String)> {
+pub fn resolve_env_setups(names: &[String], presets: &[EnvPresetRecord]) -> Vec<Setup> {
     env_presets_in_order(names, presets)
         .into_iter()
         .filter(|preset| !preset.setup.trim().is_empty())
-        .map(|preset| (preset.name.clone(), preset.setup.clone()))
+        .map(|preset| Setup { environment: preset.name.clone(), script: preset.setup.clone() })
         .collect()
+}
+
+/// One environment's setup script, as a start runs it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Setup {
+    /// The environment it comes from, to say whose script failed.
+    pub environment: String,
+    pub script: String,
 }
 
 /// `names` and everything they extend, ancestors first, each exactly once.
@@ -2321,11 +2329,10 @@ mod tests {
         let names = vec!["both".to_string()];
         assert_eq!(
             resolve_env_setups(&names, &presets),
-            vec![
-                ("base".to_string(), "mkdir -p base".to_string()),
-                ("left".to_string(), "mkdir -p left".to_string()),
-                ("both".to_string(), "mkdir -p both".to_string()),
-            ],
+            ["base", "left", "both"].map(|name| Setup {
+                environment: name.into(),
+                script: format!("mkdir -p {name}"),
+            }),
             "ancestors first, the diamond's base once, and no empty scripts"
         );
         // The same walk the values take, so the two cannot disagree.

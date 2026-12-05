@@ -1691,7 +1691,7 @@ impl StateFile {
                 rejected: self.write_rejected(&json),
             });
         }
-        write_atomic(&self.path, &json).map_err(SaveError::Io)?;
+        crate::fsutil::write_atomic(&self.path, json.as_bytes(), None).map_err(SaveError::Io)?;
         // Stamping what was just written can only fail if the file went away
         // again underneath us. Keeping the old stamp then makes the next save
         // refuse, which is the safe way round.
@@ -1717,7 +1717,7 @@ impl StateFile {
     /// is worth reconciling.
     fn write_rejected(&self, json: &str) -> Option<PathBuf> {
         let path = self.path.with_file_name(REJECTED_FILE_NAME);
-        match write_atomic(&path, json) {
+        match crate::fsutil::write_atomic(&path, json.as_bytes(), None) {
             Ok(()) => Some(path),
             Err(error) => {
                 crate::log::error(format!("could not write {}: {error:#}", path.display()));
@@ -1758,51 +1758,6 @@ fn claim(path: &Path) -> Result<std::fs::File, LoadError> {
             Ok(file)
         }
     }
-}
-
-/// Write `contents` to `path` by way of a temporary file in the same directory.
-/// A reader then sees either the whole old file or the whole new one, and a
-/// crash mid-write can't leave a half-written session behind — which, now that
-/// an unparseable state file stops harmonium, would be a session that refuses
-/// to start.
-///
-/// The data and the directory entry naming it are both flushed to the disk
-/// before this returns, so the guarantee covers losing power and not just
-/// losing the process. Without the flushes the rename can reach the platter
-/// ahead of the bytes it renames, and the file comes back after a power cut
-/// present, correctly named, and full of zeroes.
-pub(crate) fn write_atomic(path: &Path, contents: &str) -> Result<()> {
-    use std::io::Write as _;
-
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)
-        .with_context(|| format!("creating {}", parent.display()))?;
-    // The pid keeps two harmoniums from writing one temporary file.
-    let mut name = path.as_os_str().to_os_string();
-    name.push(format!(".{}.tmp", std::process::id()));
-    let tmp = PathBuf::from(name);
-    let written = (|| {
-        let mut file = std::fs::File::create(&tmp)
-            .with_context(|| format!("creating {}", tmp.display()))?;
-        file.write_all(contents.as_bytes())
-            .with_context(|| format!("writing {}", tmp.display()))?;
-        file.sync_all()
-            .with_context(|| format!("flushing {}", tmp.display()))?;
-        drop(file);
-        std::fs::rename(&tmp, path)
-            .with_context(|| format!("renaming {} to {}", tmp.display(), path.display()))?;
-        // Flushing the directory is what makes the rename itself durable. Not
-        // every filesystem lets a directory be opened for it; one that refuses
-        // has no rename of its own left in flight, so this isn't an error.
-        if let Ok(dir) = std::fs::File::open(parent) {
-            let _ = dir.sync_all();
-        }
-        Ok(())
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    written
 }
 
 fn parse_state(contents: &str) -> Result<AppState> {
@@ -2842,23 +2797,6 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "the session was not handed on");
             std::thread::yield_now();
         }
-    }
-
-    /// The temporary file a save goes through is an implementation detail of
-    /// the atomic replace, not something the data directory should collect —
-    /// and one left behind would be read back as a stray terminal scrollback.
-    #[test]
-    fn an_atomic_write_leaves_no_temporary_file_behind() {
-        let dir = temp_dir("atomic");
-        let file = dir.join("state.json");
-        write_atomic(&file, "first").unwrap();
-        write_atomic(&file, "second").unwrap();
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "second");
-        let left: Vec<_> = std::fs::read_dir(&dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        assert_eq!(left, vec![std::ffi::OsString::from("state.json")]);
     }
 
     #[test]

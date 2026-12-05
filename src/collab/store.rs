@@ -49,6 +49,10 @@ pub struct Store {
     pub parents: HashMap<AgentId, Parent>,
 }
 
+/// Appended to the name of a store file that could not be read, as it is
+/// moved aside.
+const UNREADABLE_SUFFIX: &str = ".unreadable";
+
 pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -57,18 +61,42 @@ pub fn now() -> u64 {
 }
 
 impl Store {
+    /// What was saved at `path`, or a fresh store when nothing was.
+    ///
+    /// A file that is there but cannot be read is moved aside, named with
+    /// [`UNREADABLE_SUFFIX`], and said so in the log, rather than given up
+    /// for a default: the first save would otherwise write the default over
+    /// it, taking every grant and setting in it along.
     pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+            Err(error) => return Self::set_aside(path, &error.to_string()),
+        };
+        serde_json::from_str(&text).unwrap_or_else(|error| Self::set_aside(path, &error.to_string()))
     }
 
-    pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
-        let partial = path.with_extension("json.partial");
-        std::fs::write(&partial, text)?;
-        std::fs::rename(partial, path)
+    fn set_aside(path: &Path, why: &str) -> Self {
+        let mut aside = path.as_os_str().to_os_string();
+        aside.push(UNREADABLE_SUFFIX);
+        let moved = std::fs::rename(path, &aside);
+        crate::log::error(match moved {
+            Ok(()) => format!(
+                "collaboration: cannot read {} ({why}) — moved it to {} and started afresh",
+                path.display(),
+                Path::new(&aside).display()
+            ),
+            Err(error) => format!(
+                "collaboration: cannot read {} ({why}), nor move it aside ({error})",
+                path.display()
+            ),
+        });
+        Self::default()
+    }
+
+    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
+        let text = serde_json::to_string_pretty(self)?;
+        crate::fsutil::write_atomic(path, text.as_bytes(), None)
     }
 
     pub fn allowed(&self, from: &str, to: &str, now: u64) -> bool {
@@ -192,6 +220,22 @@ impl MessageLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A store that will not parse is kept, beside a fresh one, so the
+    /// grants in it are still there to recover.
+    #[test]
+    fn an_unreadable_store_is_moved_aside_not_overwritten() {
+        let dir = std::env::temp_dir().join(format!("harmonium-store-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        std::fs::write(&path, "{ not json").unwrap();
+        assert_eq!(Store::load(&path), Store::default());
+        assert!(!path.exists());
+        let aside = dir.join(format!("state.json{UNREADABLE_SUFFIX}"));
+        assert_eq!(std::fs::read_to_string(aside).unwrap(), "{ not json");
+        assert_eq!(Store::load(&dir.join("missing.json")), Store::default());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn a_grant_lasts_as_long_as_the_setting_says() {

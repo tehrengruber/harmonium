@@ -79,18 +79,6 @@ const AGENT_DIALOG_CHROME: Pixels = px(150.);
 /// How much of a preset name a chip shows before eliding the rest.
 const CHIP_LABEL_CHARS: usize = 40;
 
-/// Shorten a label for a chip. Chips are pickers, not displays: a preset with
-/// a 200-character name would otherwise widen the row past the dialog, and
-/// layout-level truncation needs a resolved width that a wrapping chip row
-/// doesn't give it.
-fn ellipsize(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_string();
-    }
-    let kept: String = text.chars().take(max_chars.saturating_sub(1)).collect();
-    format!("{}…", kept.trim_end())
-}
-
 /// The label column every settings row shares. One width, so a row holding
 /// chips starts its controls in the same place as a row holding a field;
 /// one size, so neither reads louder than the other. Without it the rows
@@ -864,7 +852,7 @@ impl NewAgentDialog {
                         }
                         cx.notify();
                     }))
-                    .child(ellipsize(&preset.name, CHIP_LABEL_CHARS)),
+                    .child(crate::text::ellipsize(&preset.name, CHIP_LABEL_CHARS)),
             );
         }
         Some(row.into_any_element())
@@ -974,7 +962,7 @@ impl Render for NewAgentDialog {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.pick_preset(index, window, cx);
                     }))
-                    .child(SharedString::from(ellipsize(&preset.name, CHIP_LABEL_CHARS))),
+                    .child(SharedString::from(crate::text::ellipsize(&preset.name, CHIP_LABEL_CHARS))),
             );
         }
         if !self.customized {
@@ -1236,7 +1224,7 @@ impl AgentDialog {
             .iter()
             .enumerate()
             .map(|(row, preset)| PresetOption {
-                label: ellipsize(&preset.name, CHIP_LABEL_CHARS).into(),
+                label: crate::text::ellipsize(&preset.name, CHIP_LABEL_CHARS).into(),
                 row,
             })
             .collect();
@@ -1307,7 +1295,7 @@ impl AgentDialog {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle_env_preset(&name, cx);
                     }))
-                    .child(ellipsize(&preset.name, CHIP_LABEL_CHARS)),
+                    .child(crate::text::ellipsize(&preset.name, CHIP_LABEL_CHARS)),
             );
         }
         Some(row.into_any_element())
@@ -1529,45 +1517,7 @@ impl Render for AgentDialog {
     }
 }
 
-/// What an agent would actually start, shown read-only.
-///
-/// # This holds resolved secrets
-///
-/// `env` is the environment as the process gets it, which means every
-/// `$(…)` has already been **run** to build it: a value defined as
-/// `$(secret-tool lookup …)` is a password in this struct, in plain text,
-/// and the panel puts it on screen. That is the point — an environment you
-/// cannot inspect is one you debug by guessing — but it makes this type
-/// different from everything around it, which deals in the unexpanded text
-/// precisely so secrets stay out of `state.json`.
-///
-/// So: never log it, never write it to disk, never put it in a status line
-/// or an error, and do not hand it to an extension. It is built when the
-/// panel opens and dropped when it closes.
-///
-/// The dialogs show what was typed: a command full of `$VARIABLE`s and an
-/// environment whose values are themselves written in terms of others. This
-/// shows the other end — the argv as it will be handed to bash, the words
-/// the command expands to, every variable with what it resolved to or the
-/// error it failed with, and the setup scripts that run first. Built by the
-/// workspace, which is the only place that knows the preset, the
-/// environments and the task variables at once.
-pub struct ResolvedLaunch {
-    /// The program and its arguments, exactly as they will be spawned.
-    pub argv: Vec<String>,
-    /// The words the command expands to, or why it could not be expanded;
-    /// `None` when there is no command.
-    pub words: Option<Result<Vec<String>, String>>,
-    /// The task variables, which are given rather than resolved.
-    pub task: Vec<(String, String)>,
-    /// Every variable of the environment in the order it is resolved, so a
-    /// later override of an earlier value is visible as both.
-    pub vars: Vec<crate::workspace::ResolvedVar>,
-    /// The setup scripts that run before it, by environment, in order.
-    pub setups: Vec<(String, String)>,
-    /// Why there is nothing to show, when there is not.
-    pub problem: Option<String>,
-}
+pub use crate::launch::ResolvedLaunch;
 
 pub struct ResolvedDialog {
     agent: String,
@@ -1687,12 +1637,12 @@ impl Render for ResolvedDialog {
                 };
                 body = body.child(line(next(), written));
                 match &resolved.result {
-                    Ok(crate::workspace::Resolution::Text(value)) => {
+                    Ok(crate::launch::Resolution::Text(value)) => {
                         if var.expand {
                             body = body.child(result(next(), format!("→ {value}")));
                         }
                     }
-                    Ok(crate::workspace::Resolution::Array { elements, .. }) => {
+                    Ok(crate::launch::Resolution::Array { elements, .. }) => {
                         if elements.is_empty() {
                             body = body.child(result(next(), "→ ( ) no elements".into()));
                         }
@@ -1706,7 +1656,7 @@ impl Render for ResolvedDialog {
                 }
             }
         }
-        for (name, script) in &self.launch.setups {
+        for state::Setup { environment: name, script } in &self.launch.setups {
             body = body.child(heading("Setup"));
             body = body.child(
                 div()
@@ -2669,7 +2619,7 @@ impl SettingsDialog {
                     (true, false) => command,
                     _ => name,
                 };
-                Some(ellipsize(&label, CHIP_LABEL_CHARS).into())
+                Some(crate::text::ellipsize(&label, CHIP_LABEL_CHARS).into())
             })
             .collect();
 
@@ -2932,7 +2882,7 @@ impl SettingsDialog {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle_env_extends(row, other, cx);
                     }))
-                    .child(ellipsize(&name, CHIP_LABEL_CHARS)),
+                    .child(crate::text::ellipsize(&name, CHIP_LABEL_CHARS)),
             );
         }
 
@@ -3217,7 +3167,7 @@ impl SettingsDialog {
                         }
                         cx.notify();
                     }))
-                    .child(ellipsize(&name, CHIP_LABEL_CHARS)),
+                    .child(crate::text::ellipsize(&name, CHIP_LABEL_CHARS)),
             );
         }
         Some(chips.into_any_element())
@@ -3295,7 +3245,7 @@ impl SettingsDialog {
             }
             let label = if name.is_empty() { command } else { name };
             row = row.child(preset_chip(
-                ellipsize(&label, CHIP_LABEL_CHARS).into(),
+                crate::text::ellipsize(&label, CHIP_LABEL_CHARS).into(),
                 Some(index),
                 cx,
             ));
@@ -4319,16 +4269,5 @@ mod tests {
             dialog.read_with(cx, |dialog, cx| dialog.values(cx)).runs,
             own("claude", "HOST=beverin")
         );
-    }
-
-    #[test]
-    fn chip_labels_are_shortened_not_wide() {
-        assert_eq!(ellipsize("short", 10), "short");
-        assert_eq!(ellipsize("exactly-10", 10), "exactly-10");
-        assert_eq!(ellipsize("a-very-long-preset-name", 10), "a-very-lo…");
-        // Multi-byte input must not be split mid-character.
-        assert_eq!(ellipsize("äöüßäöüßäöüß", 5), "äöüß…");
-        // A trailing space before the ellipsis reads as a typo.
-        assert_eq!(ellipsize("word morewords", 6), "word…");
     }
 }

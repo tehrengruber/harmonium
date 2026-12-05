@@ -192,6 +192,78 @@ pub fn splice_var(command: &str, name: &str, value: &str) -> String {
     out
 }
 
+/// The first character in `value` that would end the word of a bash
+/// assignment `NAME=<value>` — unquoted whitespace, `;`, `&`, `|`, `<`, `>`,
+/// `(` or `)` — or `None` when the value is one word, or an array `(…)`.
+///
+/// Past such a character bash does not keep reading the value: `NAME=foo
+/// bar` runs `bar` with `NAME` set for it, and `NAME=a;b` runs `b`. A value
+/// is bash source on purpose, but it is a value, so what would make it a
+/// command is refused before bash sees it rather than run. Quotes, escapes,
+/// `${…}` and `$(…)` are skipped over as bash reads them.
+pub fn assignment_break(value: &str) -> Option<char> {
+    // An array: `(` … `)` and nothing after it. Its elements are
+    // separated by whitespace, which is what the parentheses are for.
+    if let Some(inner) = value.strip_prefix('(') {
+        let mut depth = 0usize;
+        for (at, c) in inner.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' if depth == 0 => {
+                    return inner[at + 1..].chars().next();
+                }
+                ')' => depth -= 1,
+                _ => {}
+            }
+        }
+        return None;
+    }
+    let mut rest = value;
+    while let Some(c) = rest.chars().next() {
+        let skipped = match c {
+            '\\' => rest
+                .chars()
+                .nth(1)
+                .map_or(rest.len(), |next| 1 + next.len_utf8()),
+            '\'' => rest[1..].find('\'').map_or(rest.len(), |end| end + 2),
+            '`' => rest[1..].find('`').map_or(rest.len(), |end| end + 2),
+            '"' => double_quoted_len(rest),
+            '$' if rest.starts_with("$(") => {
+                substitution_end(&rest[2..]).map_or(rest.len(), |end| end + 3)
+            }
+            '$' if rest.starts_with("${") => {
+                braces_end(&rest[2..]).map_or(rest.len(), |end| end + 3)
+            }
+            c if c.is_whitespace() || matches!(c, ';' | '&' | '|' | '<' | '>' | '(' | ')') => {
+                return Some(c);
+            }
+            c => c.len_utf8(),
+        };
+        rest = &rest[skipped.min(rest.len())..];
+    }
+    None
+}
+
+/// How long the double-quoted string `text` starts with is, its quotes
+/// included — all of `text` when it is never closed.
+fn double_quoted_len(text: &str) -> usize {
+    let mut at = 1;
+    while at < text.len() {
+        let rest = &text[at..];
+        let c = rest.chars().next().unwrap_or_default();
+        at += match c {
+            '"' => return at + 1,
+            '\\' => rest.chars().nth(1).map_or(1, |next| 1 + next.len_utf8()),
+            '$' if rest.starts_with("$(") => {
+                substitution_end(&rest[2..]).map_or(rest.len(), |end| end + 3)
+            }
+            '`' => rest[1..].find('`').map_or(rest.len(), |end| end + 2),
+            c => c.len_utf8(),
+        };
+    }
+    text.len()
+}
+
 /// A value saved while values were read as the inside of a double-quoted
 /// string, rewritten as the right-hand side of a bash assignment that means
 /// the same.
@@ -327,6 +399,33 @@ mod tests {
         // Plain values are left alone.
         assert_eq!(legacy_value_as_assignment("$HOME/x"), "$HOME/x");
         assert_eq!(legacy_value_as_assignment("a b"), "\"a b\"");
+    }
+
+    #[test]
+    fn a_value_that_would_run_something_is_found() {
+        for one_word in [
+            "plain",
+            "\"a b\"",
+            "'a b'",
+            "a\\ b",
+            "$(echo a b)",
+            "\"$(echo \"a b\")\"",
+            "${X:-a b}",
+            "pre\"a b\"post",
+            "(a \"b c\" $(d e))",
+            "()",
+            "`echo a b`",
+            "",
+        ] {
+            assert_eq!(assignment_break(one_word), None, "{one_word}");
+        }
+        assert_eq!(assignment_break("foo bar"), Some(' '));
+        assert_eq!(assignment_break("a;b"), Some(';'));
+        assert_eq!(assignment_break("x?a=1&b=2"), Some('&'));
+        assert_eq!(assignment_break("\"a\" b"), Some(' '));
+        assert_eq!(assignment_break("a\nb"), Some('\n'));
+        assert_eq!(assignment_break("(a b) c"), Some(' '));
+        assert_eq!(assignment_break("a>b"), Some('>'));
     }
 
     #[test]

@@ -11,11 +11,14 @@ mod extension;
 mod fatal;
 mod fsutil;
 mod git;
+mod launch;
 mod log;
 #[cfg(feature = "mcp")]
 mod mcp;
 mod planner;
+mod shell;
 mod shell_syntax;
+mod text;
 mod state;
 mod terminal;
 mod theme;
@@ -88,12 +91,12 @@ fn main() {
             .as_deref()
             .and_then(|name| settings.presets.iter().find(|p| p.name == name))
             .map(|preset| preset.resolved(&settings.presets));
-        let vars = workspace::planner_task_env(&state::project_name_from_path(&repo), &repo);
+        let vars = launch::planner_task_env(&state::project_name_from_path(&repo), &repo);
         let planner_settings = planner::PlannerSettings {
             command: settings.planner_command,
             preset_argv: preset
                 .as_ref()
-                .map(|p| workspace::planner_argv("", p, &settings.planner_model))
+                .map(|p| launch::planner_argv("", p, &settings.planner_model))
                 .unwrap_or_default(),
             env: vars.clone(),
             model: settings.planner_model,

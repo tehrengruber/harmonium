@@ -919,14 +919,14 @@ pub(crate) mod tests {
         // Resolved as a launch resolves them: each value evaluated with the
         // ones before it, so the flags carry the config path rather than a
         // reference to it.
-        let vars = crate::workspace::Workspace::resolve_env(
+        let vars = crate::launch::resolve_env(
             std::slice::from_ref(&env),
             &[("HARMONIUM_TASK_AGENT_ID".to_string(), "1".to_string())],
         );
-        let (program, args) =
-            crate::workspace::bash_command(&vars.prelude(), &format!("printf '%s\\n' {AGENT_FLAGS}"));
-        let output = std::process::Command::new(program)
-            .args(args)
+        let argv =
+            crate::shell::bash_command(&vars.prelude(), &format!("printf '%s\\n' {AGENT_FLAGS}"));
+        let output = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
             .arg("--continue")
             .envs(vars.env())
             .output()

@@ -28,7 +28,7 @@ use gpui_component::WindowExt as _;
 use crate::extension::ProvidedEnvironment;
 use crate::planner;
 use crate::state;
-use crate::state::{Env, EnvPresetRecord, PresetRecord, SettingsRecord, WorkspaceMode};
+use crate::state::{Env, EnvPresetRecord, PresetRecord, Runs, SettingsRecord, WorkspaceMode};
 use crate::theme;
 use crate::ui;
 
@@ -544,6 +544,28 @@ pub fn present<V: 'static>(
     });
 }
 
+/// A dialog that knows which of its fields the keyboard belongs in.
+pub trait FirstFocus {
+    /// The field the keyboard belongs in when the dialog opens.
+    fn first_focus(&self, cx: &App) -> FocusHandle;
+}
+
+/// [`present`] `dialog` and put the keyboard in its first field. After
+/// presenting, never before: opening the dialog layer focuses the dialog
+/// itself, which would take the keyboard off the field. Without this a
+/// modal leaves focus in the terminal behind it, and typing goes into the
+/// PTY.
+pub fn present_focused<V: 'static, D: FirstFocus + Render>(
+    dialog: &Entity<D>,
+    width: DialogWidth,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) {
+    let focus = dialog.read(cx).first_focus(cx);
+    present(dialog.clone(), width, window, cx);
+    window.focus(&focus, cx);
+}
+
 /// Put a yes/no in front of something that cannot be undone, and call
 /// `answered` with what was said once the question is off the screen.
 ///
@@ -573,23 +595,28 @@ pub fn confirm<V: 'static>(
         answered(this, answer, window, cx);
     })
     .detach();
-    let focus = dialog.read(cx).first_focus(cx);
-    present(dialog.clone(), CONFIRM_WIDTH, window, cx);
-    window.focus(&focus, cx);
+    present_focused(&dialog, CONFIRM_WIDTH, window, cx);
     dialog
 }
 
 // ---- New agent ----
 
-/// What an agent runs, as a dialog hands it over.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Runs {
-    /// A preset, by name, resolved afresh at every start — so editing the
-    /// preset reaches the agent.
-    Preset(String),
-    /// A command and environment of the agent's own, which no preset edit
-    /// reaches. An empty command is the built-in `claude`.
-    Own { command: String, env: Env },
+
+/// Everything the spawn form says, read off it in one go when it is
+/// submitted.
+pub struct SpawnForm {
+    pub project_path: PathBuf,
+    pub task: String,
+    /// Group the new agent lands in.
+    pub group: Option<String>,
+    /// The preset picked, by name — remembered for the next form whether or
+    /// not the task was customized away from it.
+    pub picked: Option<String>,
+    pub workspace_mode: WorkspaceMode,
+    pub base_branch: Option<String>,
+    pub fetch: bool,
+    pub runs: Runs,
+    pub env_presets: Vec<String>,
 }
 
 pub enum NewAgentEvent {
@@ -679,15 +706,12 @@ impl NewAgentDialog {
             .collect();
         // The last preset used, unless it has since become a template or
         // gone away — then the first one that can still be spawned.
-        let preset = [settings.last_preset]
-            .into_iter()
-            .chain(0..settings.presets.len())
-            .find(|index| {
-                settings
-                    .presets
-                    .get(*index)
-                    .is_some_and(|preset| !preset.template)
-            });
+        let preset = settings
+            .last_spawned_preset
+            .as_deref()
+            .and_then(|name| selectable_presets.iter().find(|(_, preset)| preset.name == name))
+            .or(selectable_presets.first())
+            .map(|(index, _)| *index);
         let picked = preset.and_then(|index| {
             selectable_presets
                 .iter()
@@ -696,7 +720,7 @@ impl NewAgentDialog {
         });
         let command = text_area(
             "Command — the task is appended",
-            picked.map(|preset| preset.command.as_str()).unwrap_or("claude"),
+            picked.map_or(state::DEFAULT_AGENT_COMMAND, |preset| preset.command.as_str()),
             MAX_TASK_ROWS,
             |_, cx| cx.emit(NewAgentEvent::Spawn),
             &mut subscriptions,
@@ -853,28 +877,59 @@ impl NewAgentDialog {
         cx.notify();
     }
 
+    /// Planning has started: the form waits, and an earlier error is gone.
+    pub fn set_planning(&mut self, cx: &mut Context<Self>) {
+        self.planning = true;
+        self.error = None;
+        cx.notify();
+    }
+
+    /// Planning failed: the form is back for another try, saying why.
+    pub fn fail(&mut self, message: String, cx: &mut Context<Self>) {
+        self.planning = false;
+        self.error = Some(message);
+        cx.notify();
+    }
+
+    /// The preset picked, flattened, if there is one.
+    fn picked(&self) -> Option<&state::Resolved> {
+        let index = self.preset?;
+        self.selectable_presets.iter().find(|(at, _)| *at == index).map(|(_, preset)| preset)
+    }
+
     /// What the task about to be spawned runs, and the environments it
-    /// extends. Empty fields mean "nothing", the way the records read them.
+    /// extends. A customized command left empty runs what the picked preset
+    /// would have, and without one the built-in default; an empty
+    /// environment is no environment.
     pub fn overrides(&self, cx: &App) -> (Runs, Vec<String>) {
-        let linked = self.preset.filter(|_| !self.customized).and_then(|index| {
-            self.selectable_presets
-                .iter()
-                .find(|(at, _)| *at == index)
-                .map(|(_, preset)| preset.name.clone())
-        });
-        let runs = match linked {
-            Some(name) => Runs::Preset(name),
-            None => Runs::Own {
-                command: self.command.read(cx).value().trim().to_string(),
-                env: self.env.read(cx).value(cx),
-            },
+        let runs = match self.picked().filter(|_| !self.customized) {
+            Some(preset) => Runs::Preset(preset.name.clone()),
+            None => {
+                let command = self.command.read(cx).value().trim().to_string();
+                let command = match self.picked() {
+                    Some(preset) if command.is_empty() => preset.command.clone(),
+                    _ => state::or_default_command(&command),
+                };
+                Runs::Own { command, env: self.env.read(cx).value(cx) }
+            }
         };
         (runs, self.attached.clone())
     }
 
-    /// The field the keyboard belongs in when the dialog opens.
-    pub fn first_focus(&self, cx: &App) -> FocusHandle {
-        self.input.focus_handle(cx)
+    /// The form as it stands, for spawning.
+    pub fn form(&self, cx: &App) -> SpawnForm {
+        let (runs, env_presets) = self.overrides(cx);
+        SpawnForm {
+            project_path: self.project_path.clone(),
+            task: self.task(cx),
+            group: self.group.clone(),
+            picked: self.picked().map(|preset| preset.name.clone()),
+            workspace_mode: self.workspace_mode,
+            base_branch: self.base_branch(cx),
+            fetch: self.fetch,
+            runs,
+            env_presets,
+        }
     }
 
     /// The branch to fork from, if one is given. Never in the repository
@@ -887,6 +942,13 @@ impl NewAgentDialog {
 
     pub fn task(&self, cx: &App) -> String {
         self.input.read(cx).value().trim().to_string()
+    }
+}
+
+impl FirstFocus for NewAgentDialog {
+    /// The field the keyboard belongs in when the dialog opens.
+    fn first_focus(&self, cx: &App) -> FocusHandle {
+        self.input.focus_handle(cx)
     }
 }
 
@@ -1294,10 +1356,6 @@ impl AgentDialog {
         self.presets.iter().find(|preset| preset.name == name)
     }
 
-    pub fn first_focus(&self, cx: &App) -> FocusHandle {
-        self.name.focus_handle(cx)
-    }
-
     /// Put values into the fields — the counterpart of [`Self::values`].
     pub fn set_values(
         &mut self,
@@ -1343,6 +1401,12 @@ impl AgentDialog {
             },
             env_presets: self.attached.clone(),
         }
+    }
+}
+
+impl FirstFocus for AgentDialog {
+    fn first_focus(&self, cx: &App) -> FocusHandle {
+        self.name.focus_handle(cx)
     }
 }
 
@@ -1731,15 +1795,18 @@ impl ConfirmDialog {
         }
     }
 
-    /// The panel itself: there is no field to type in, and the dialog still
-    /// has to hold the keyboard so escape reaches it rather than the
-    /// terminal behind it.
-    pub fn first_focus(&self, _cx: &App) -> FocusHandle {
-        self.focus_handle.clone()
-    }
 }
 
 impl EventEmitter<ConfirmEvent> for ConfirmDialog {}
+
+impl FirstFocus for ConfirmDialog {
+    /// The panel itself: there is no field to type in, and the dialog still
+    /// has to hold the keyboard so escape reaches it rather than the
+    /// terminal behind it.
+    fn first_focus(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
 
 impl Render for ConfirmDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1822,7 +1889,10 @@ impl SearchDialog {
         }
     }
 
-    pub fn first_focus(&self, cx: &App) -> FocusHandle {
+}
+
+impl FirstFocus for SearchDialog {
+    fn first_focus(&self, cx: &App) -> FocusHandle {
         self.input.focus_handle(cx)
     }
 }
@@ -2622,15 +2692,6 @@ impl SettingsDialog {
         }
     }
 
-    /// The field the keyboard belongs in when the dialog opens: the first
-    /// preset's name, or the panel itself when there are no presets.
-    pub fn first_focus(&self, cx: &App) -> FocusHandle {
-        match self.preset_inputs.first() {
-            Some(first) => first.name.focus_handle(cx),
-            None => self.focus_handle.clone(),
-        }
-    }
-
     /// What the fields hold, ready for the workspace to apply and persist.
     pub fn values(&self, cx: &App) -> SettingsValues {
         // What each row will be saved as, or `None` for a row about to be
@@ -3222,6 +3283,17 @@ impl SettingsDialog {
             ));
         }
         row.into_any_element()
+    }
+}
+
+impl FirstFocus for SettingsDialog {
+    /// The field the keyboard belongs in when the dialog opens: the first
+    /// preset's name, or the panel itself when there are no presets.
+    fn first_focus(&self, cx: &App) -> FocusHandle {
+        match self.preset_inputs.first() {
+            Some(first) => first.name.focus_handle(cx),
+            None => self.focus_handle.clone(),
+        }
     }
 }
 
@@ -3956,7 +4028,8 @@ mod tests {
                 agents_only: false,
                 setup: String::new(),
             }],
-            last_preset: 0,
+            last_spawned_preset: None,
+            legacy_last_preset: None,
             ..SettingsRecord::default()
         };
         let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
@@ -4040,7 +4113,8 @@ mod tests {
                     ..PresetRecord::default()
                 },
             ],
-            last_preset: 0,
+            last_spawned_preset: None,
+            legacy_last_preset: None,
             ..SettingsRecord::default()
         };
         let holder = std::rc::Rc::new(std::cell::RefCell::new(None));

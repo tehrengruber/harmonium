@@ -22,7 +22,7 @@ use crate::dialogs::{
     NewAgentDialog, NewAgentEvent, SearchDialog, SearchEvent, SettingsDialog, SettingsEvent,
     SettingsValues,
 };
-use crate::dialogs;
+use crate::dialogs::{self, FirstFocus as _};
 use crate::extension::{
     self, Activity, AgentInfo, Extension, ProjectInfo, ProvidedEnvironment, RowDecoration,
     SettingsSection, SpawnDone,
@@ -41,14 +41,14 @@ use crate::terminal::{Terminal, TerminalEvent};
 use crate::theme;
 use crate::ui;
 
-/// How often live scrollback is written out. Long enough that a chatty build
-/// log isn't rewriting its file continuously, short enough that a session
-/// killed without warning loses seconds of scrollback rather than all of it.
 /// Lines the log field grows to before it scrolls. The buffer it shows
 /// holds 500 entries, and a wrapped one costs more than a row — so this is
 /// generous rather than exact, and the panel scrolls either way.
 const LOG_MAX_ROWS: usize = 2000;
 
+/// How often live scrollback is written out. Long enough that a chatty build
+/// log isn't rewriting its file continuously, short enough that a session
+/// killed without warning loses seconds of scrollback rather than all of it.
 const HISTORY_AUTOSAVE: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Marks a tab id as one an extension contributed, so it can never collide
@@ -143,6 +143,20 @@ struct Spawn {
     env: Vec<(String, String)>,
 }
 
+/// Prompts an extension asked to have answered on a freshly launched
+/// session, looked for until [`extension::AUTO_ANSWER_WINDOW`] has passed.
+struct PendingAnswers {
+    launched: std::time::Instant,
+    answers: Vec<extension::AutoAnswer>,
+}
+
+/// What the status line says, and how loudly.
+#[derive(Clone, Debug)]
+struct Status {
+    message: String,
+    level: log::Level,
+}
+
 /// What an inline edit is renaming.
 #[derive(Clone, PartialEq, Debug)]
 enum EditTarget {
@@ -208,7 +222,8 @@ pub struct Workspace {
     search_dialog: Option<WeakEntity<SearchDialog>>,
     inline_edit: Option<InlineEdit>,
     resizing_sidebar: bool,
-    status: Option<(String, bool)>,
+    /// The line under the terminal saying what just went wrong.
+    status: Option<Status>,
     /// Pending drag, previewed in the list until the drop lands.
     drag_target: Option<DragTarget>,
     /// The sidebar row the pointer is over, if any. Kept in view state
@@ -246,7 +261,7 @@ pub struct Workspace {
     activities: HashMap<AgentId, Activity>,
     /// Prompts an extension asked to have answered, per freshly launched
     /// agent terminal, with when it was launched.
-    auto_answers: HashMap<String, (std::time::Instant, Vec<extension::AutoAnswer>)>,
+    auto_answers: HashMap<String, PendingAnswers>,
     focus_handle: FocusHandle,
     /// How many times it has rendered, for the test that keeps it cached.
     #[cfg(test)]
@@ -427,31 +442,40 @@ impl Workspace {
     }
 
     pub(crate) fn agent_infos(&self, cx: &App) -> Vec<AgentInfo> {
-        let presets = &self.state.settings.presets;
         self.state
             .projects
             .iter()
-            .flat_map(|project| {
-                project.agents.iter().map(move |agent| {
-                    // One whose preset has gone has no command to report;
-                    // it will not start until it is given one.
-                    let launch = agent.launch(presets).ok();
-                    AgentInfo {
-                        id: agent.id.clone(),
-                        name: agent.name.clone(),
-                        project: project.name.clone(),
-                        project_path: project.path.clone(),
-                        branch: agent.branch.clone(),
-                        preset: agent.preset.clone(),
-                        command: launch.as_ref().map(|l| l.start.clone()).unwrap_or_default(),
-                        env: agent.env.clone(),
-                        env_presets: agent.env_presets.clone(),
-                        running: self.session_running(&agent.id, cx),
-                        activity: self.activities.get(&agent.id).copied(),
-                    }
-                })
-            })
+            .flat_map(|project| project.agents.iter().map(move |agent| (project, agent)))
+            .map(|(project, agent)| self.info_of(project, agent, cx))
             .collect()
+    }
+
+    /// One agent as [`Self::agent_infos`] reports it.
+    pub(crate) fn agent_info(&self, id: &str, cx: &App) -> Option<AgentInfo> {
+        let project = self.state.project_for_agent(id)?;
+        let agent = project.agents.iter().find(|agent| agent.id == id)?;
+        Some(self.info_of(project, agent, cx))
+    }
+
+    fn info_of(&self, project: &ProjectRecord, agent: &AgentRecord, cx: &App) -> AgentInfo {
+        AgentInfo {
+            id: agent.id.clone(),
+            name: agent.name.clone(),
+            project: project.name.clone(),
+            project_path: project.path.clone(),
+            branch: agent.branch.clone(),
+            preset: agent.preset.clone(),
+            // One whose preset has gone has no command to report; it will
+            // not start until it is given one.
+            command: agent
+                .launch(&self.state.settings.presets)
+                .map(|launch| launch.start)
+                .unwrap_or_default(),
+            env: agent.env.clone(),
+            env_presets: agent.env_presets.clone(),
+            running: self.session_running(&agent.id, cx),
+            activity: self.activities.get(&agent.id).copied(),
+        }
     }
 
     pub(crate) fn project_infos(&self) -> Vec<ProjectInfo> {
@@ -535,7 +559,7 @@ impl Workspace {
         else {
             return;
         };
-        let Some((launched, answers)) = self.auto_answers.get_mut(id) else {
+        let Some(PendingAnswers { launched, answers }) = self.auto_answers.get_mut(id) else {
             return;
         };
         if launched.elapsed() <= extension::AUTO_ANSWER_WINDOW {
@@ -735,7 +759,7 @@ impl Workspace {
             }
         })
         .detach();
-        self.present_dialog(dialog, dialogs::AGENT_WIDTH, window, cx);
+        dialogs::present(dialog, dialogs::AGENT_WIDTH, window, cx);
     }
 
     /// The argv an agent is spawned with, the environment it is given, and
@@ -847,8 +871,7 @@ impl Workspace {
                     cx,
                 ),
                 Err(message) => {
-                    log::error(message.clone());
-                    self.set_status(message, true, cx);
+                    self.show_error(message, cx);
                 }
             }
         }
@@ -928,21 +951,23 @@ impl Workspace {
         self.state.settings.font_size = new_size;
         self.persist(cx);
         // Terminals re-measure their cell size on next paint; wake them up.
-        let views: Vec<_> = self.terminals.values().cloned().collect();
-        for view in views {
+        self.redraw_terminals(cx);
+        cx.notify();
+    }
+
+    /// Wake every terminal view: they measure their cells on paint, so a
+    /// change to the font or the theme reaches them only when they redraw.
+    fn redraw_terminals(&self, cx: &mut Context<Self>) {
+        for view in self.terminals.values() {
             view.update(cx, |_, cx| cx.notify());
         }
-        cx.notify();
     }
 
     fn set_theme(&mut self, mode: theme::ThemeMode, cx: &mut Context<Self>) {
         theme::set_mode(mode, cx);
         self.state.settings.theme = mode;
         self.persist(cx);
-        let views: Vec<_> = self.terminals.values().cloned().collect();
-        for view in views {
-            view.update(cx, |_, cx| cx.notify());
-        }
+        self.redraw_terminals(cx);
         cx.notify();
     }
 
@@ -995,27 +1020,26 @@ impl Workspace {
                     self.save_conflict = true;
                     log::error(message.clone());
                 }
-                self.status = Some((message, true));
+                self.status = Some(Status { message, level: log::Level::Error });
                 cx.notify();
             }
-            Err(error) => self.set_status(format!("Failed to save state: {error}"), true, cx),
+            Err(error) => self.show_error(format!("Failed to save state: {error}"), cx),
         }
     }
 
     /// Take the status line down. The message is in the log either way —
-    /// `set_status` writes it there — so dismissing loses nothing.
+    /// `show_error` writes it there — so dismissing loses nothing.
     fn dismiss_status(&mut self, cx: &mut Context<Self>) {
         self.status = None;
         cx.notify();
     }
 
-    fn set_status(&mut self, message: String, is_error: bool, cx: &mut Context<Self>) {
-        if is_error {
-            log::error(message.clone());
-        } else {
-            log::info(message.clone());
-        }
-        self.status = Some((message, is_error));
+    /// Put `message` in the status line, and in the log, where it stays
+    /// after the line is dismissed.
+    fn show_error(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        let message = message.into();
+        log::error(message.clone());
+        self.status = Some(Status { message, level: log::Level::Error });
         cx.notify();
     }
 
@@ -1181,7 +1205,7 @@ impl Workspace {
                 Ok(Ok(None)) => None, // user cancelled
                 Ok(Err(error)) => {
                     this.update(cx, |this, cx| {
-                        this.set_status(format!("File picker failed: {error}"), true, cx);
+                        this.show_error(format!("File picker failed: {error}"), cx);
                     })
                     .ok();
                     None
@@ -1204,19 +1228,15 @@ impl Workspace {
         }
         let path = PathBuf::from(shellexpand_home(&path));
         if !path.is_dir() {
-            self.set_status(format!("Not a directory: {}", path.display()), true, cx);
+            self.show_error(format!("Not a directory: {}", path.display()), cx);
             return;
         }
         if !git::is_git_repo(&path) {
-            self.set_status(
-                format!("Not a git repository: {}", path.display()),
-                true,
-                cx,
-            );
+            self.show_error(format!("Not a git repository: {}", path.display()), cx);
             return;
         }
         if self.state.projects.iter().any(|p| p.path == path) {
-            self.set_status("Project already added".into(), true, cx);
+            self.show_error("Project already added", cx);
             return;
         }
         log::info(format!("project added: {}", path.display()));
@@ -1241,15 +1261,11 @@ impl Workspace {
         let tasks = project.agents.len();
         if tasks > 0 {
             let name = project.name.clone();
-            self.set_status(
-                format!(
+            self.show_error(format!(
                     "{name}: still has {tasks} task{} — remove {} first",
                     if tasks == 1 { "" } else { "s" },
                     if tasks == 1 { "it" } else { "them" }
-                ),
-                true,
-                cx,
-            );
+                ), cx);
             return;
         }
         // An inline edit is positional for groups: the indices behind this
@@ -1257,9 +1273,7 @@ impl Workspace {
         self.inline_edit = None;
         let project = self.state.projects.remove(index);
         for agent in &project.agents {
-            let tab_ids: Vec<String> =
-                agent.terminals.iter().map(|t| t.id.clone()).collect();
-            self.teardown_agent(&agent.id, &tab_ids, cx);
+            self.teardown_agent(agent, cx);
         }
         self.persist(cx);
         cx.notify();
@@ -1268,7 +1282,7 @@ impl Workspace {
     // ---- Reordering ----
 
     /// Move `from` to sit where `to` currently is, the usual list-drag
-    /// behaviour. Returns the moved element's new index.
+    /// behaviour. Indices out of range leave the list as it is.
     fn reorder<T>(items: &mut Vec<T>, from: usize, to: usize) {
         if from == to || from >= items.len() || to >= items.len() {
             return;
@@ -1629,16 +1643,7 @@ impl Workspace {
             NewAgentEvent::Cancel => this.close_dialog(window, cx),
         })
         .detach();
-        let focus = dialog.read(cx).first_focus(cx);
-        self.present_dialog(
-            dialog,
-            dialogs::NEW_AGENT_WIDTH,
-            window,
-            cx,
-        );
-        // After presenting, never before: opening the dialog layer focuses
-        // the dialog itself, which would take the keyboard off the field.
-        window.focus(&focus, cx);
+        dialogs::present_focused(&dialog, dialogs::NEW_AGENT_WIDTH, window, cx);
     }
 
     // ---- Settings ----
@@ -1689,14 +1694,7 @@ impl Workspace {
         // The dialog is modal, so it has to take the keyboard: without this
         // the terminal keeps focus and typing goes into the PTY behind the
         // dialog.
-        let focus = dialog.read(cx).first_focus(cx);
-        self.present_dialog(
-            dialog.clone(),
-            dialogs::SETTINGS_WIDTH,
-            window,
-            cx,
-        );
-        window.focus(&focus, cx);
+        dialogs::present_focused(&dialog, dialogs::SETTINGS_WIDTH, window, cx);
         // Handed back for the focus test; every in-app caller drops it.
         dialog
     }
@@ -1755,37 +1753,37 @@ impl Workspace {
                 None => self.state.settings.env_additions.remove(&name),
             };
         }
-        // Agents and presets hold these by name, so a renamed or deleted one
-        // has to stop being referenced rather than silently resolving to
-        // nothing on the next start.
+        // Agents and presets hold these by name, so a deleted one has to
+        // stop being referenced rather than silently resolving to nothing on
+        // the next start.
         let provided: Vec<String> = self
             .provided_environments(cx)
             .into_iter()
             .map(|provided| provided.name)
             .collect();
-        let kept: Vec<&str> = env_presets
-            .iter()
-            .map(|p| p.name.as_str())
-            .chain(provided.iter().map(String::as_str))
-            .collect();
-        for project in &mut self.state.projects {
-            for agent in &mut project.agents {
-                agent.env_presets.retain(|name| kept.contains(&name.as_str()));
-            }
+        let exists = |name: &String| {
+            env_presets.iter().any(|preset| &preset.name == name) || provided.contains(name)
+        };
+        for agent in self.state.agents_mut() {
+            agent.env_presets.retain(exists);
         }
         for preset in &mut self.state.settings.presets {
-            preset.env_presets.retain(|name| kept.contains(&name.as_str()));
+            preset.env_presets.retain(exists);
         }
         let mut planner_env_presets = planner_env_presets;
-        planner_env_presets.retain(|name| kept.contains(&name.as_str()));
+        planner_env_presets.retain(exists);
         self.state.settings.planner_env_presets = planner_env_presets;
         self.state.settings.env_presets = env_presets;
         self.state.settings.planner_preset = planner_preset;
-        self.state.settings.last_preset = self
-            .state
-            .settings
-            .last_preset
-            .min(self.state.settings.presets.len().saturating_sub(1));
+        // The preset the next spawn form opens on follows a rename too; one
+        // that is gone falls back to the form's own default.
+        let settings = &mut self.state.settings;
+        if let Some(last) = &mut settings.last_spawned_preset {
+            *last = preset_renames
+                .iter()
+                .find(|(old, _)| old == last)
+                .map_or_else(|| last.clone(), |(_, new)| new.clone());
+        }
         self.state.settings.planner_command = planner_command;
         self.state.settings.planner_model = planner_model;
         self.state.settings.terminal_font = terminal_font;
@@ -1803,10 +1801,7 @@ impl Workspace {
             &self.state.settings.ui_font,
             &self.state.settings.terminal_font,
         );
-        let views: Vec<_> = self.terminals.values().cloned().collect();
-        for view in views {
-            view.update(cx, |_, cx| cx.notify());
-        }
+        self.redraw_terminals(cx);
     }
 
     /// Plan and spawn what the form describes. `done` is for a form that
@@ -1819,67 +1814,30 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (project_path, task, group, preset_index, workspace_mode, base, fetch, overrides) = {
-            let dialog = dialog.read(cx);
-            if dialog.planning {
-                return;
-            }
-            (
-                dialog.project_path.clone(),
-                dialog.task(cx),
-                dialog.group.clone(),
-                dialog.preset,
-                dialog.workspace_mode,
-                dialog.base_branch(cx),
-                dialog.fetch,
-                dialog.overrides(cx),
-            )
-        };
-        if task.is_empty() {
+        if dialog.read(cx).planning {
             return;
         }
-        let (runs, env_presets) = overrides;
-        dialog.update(cx, |dialog, cx| {
-            dialog.planning = true;
-            dialog.error = None;
-            cx.notify();
-        });
-        let runs = match runs {
-            // Followed by name, and resolved at every start from then on.
-            dialogs::Runs::Preset(name) => AgentRuns::Preset(name),
-            // A command of its own, held by the agent from here on, so
-            // nothing downstream knows which preset — let alone which chain
-            // of them — it was customized from. The environment is the
-            // dialog's own fields; only an empty command falls back to the
-            // preset's.
-            dialogs::Runs::Own { command, env } => {
-                let followed = || {
-                    preset_index
-                        .and_then(|index| self.state.settings.presets.get(index))
-                        .map(|preset| preset.resolved(&self.state.settings.presets).command)
-                        .unwrap_or_else(|| "claude".to_string())
-                };
-                AgentRuns::Own {
-                    command: if command.is_empty() { followed() } else { command },
-                    env,
-                }
-            }
-        };
-        if let Some(index) = preset_index {
-            self.state.settings.last_preset = index;
+        let form = dialog.read(cx).form(cx);
+        if form.task.is_empty() {
+            return;
+        }
+        dialog.update(cx, |dialog, cx| dialog.set_planning(cx));
+        if form.picked.is_some() {
+            self.state.settings.last_spawned_preset = form.picked.clone();
         }
         self.persist(cx);
         cx.notify();
 
-        let repo = project_path.clone();
-        let planner_settings = self.planner_settings(&project_path, cx);
+        let planner_settings = self.planner_settings(&form.project_path, cx);
         // Weak: escape may close the dialog while the planner runs, and a
         // dead handle is how the completion learns the error has nowhere to
         // go but the status line.
         let dialog = dialog.downgrade();
         cx.spawn_in(window, async move |this, cx| {
-            let repo_for_bg = repo.clone();
-            let task_for_bg = task.clone();
+            let repo_for_bg = form.project_path.clone();
+            let task_for_bg = form.task.clone();
+            let base = form.base_branch.clone();
+            let (fetch, workspace_mode) = (form.fetch, form.workspace_mode);
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -1952,24 +1910,20 @@ impl Workspace {
                         if done.is_none() {
                             window.close_dialog(cx);
                         }
-                        let spawned = this.finish_spawn(
-                            repo, group, task, workspace, runs, env_presets, window, cx,
-                        );
-                        if let (Some(done), Some((agent, name))) = (done, spawned) {
-                            done(SpawnOutcome::Spawned { agent, name }, cx);
+                        let spawned = this.finish_spawn(form, workspace, window, cx);
+                        if let (Some(done), Some(spawned)) = (done, spawned) {
+                            done(spawned, cx);
                         }
                     }
                     Err(message) => {
                         // Keep the dialog open so the task text isn't lost;
                         // show the error inline for a retry.
-                        log::error(message.clone());
                         match dialog.upgrade() {
-                            Some(dialog) => dialog.update(cx, |dialog, cx| {
-                                dialog.planning = false;
-                                dialog.error = Some(message);
-                                cx.notify();
-                            }),
-                            None => this.set_status(message, true, cx),
+                            Some(dialog) => {
+                                log::error(message.clone());
+                                dialog.update(cx, |dialog, cx| dialog.fail(message, cx));
+                            }
+                            None => this.show_error(message, cx),
                         }
                     }
                 }
@@ -2057,24 +2011,19 @@ impl Workspace {
     /// same files is the hazard, and it doesn't get safer just because the
     /// directory happens to be the repository root rather than a worktree.
     fn occupant_of(&self, workspace: &planner::Workspace) -> Option<&AgentRecord> {
-        self.state
-            .projects
-            .iter()
-            .flat_map(|project| project.agents.iter())
-            .find(|agent| agent.workdir == workspace.workdir)
+        self.state.agents().find(|agent| agent.workdir == workspace.workdir)
     }
 
+    /// Add the agent `form` describes in the place the planner found, and
+    /// start it. `None` when its project went away while planning.
     fn finish_spawn(
         &mut self,
-        project_path: PathBuf,
-        group: Option<String>,
-        task: String,
+        form: dialogs::SpawnForm,
         workspace: planner::Workspace,
-        runs: AgentRuns,
-        env_presets: Vec<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<(AgentId, String)> {
+    ) -> Option<SpawnOutcome> {
+        let dialogs::SpawnForm { project_path, task, group, runs, env_presets, .. } = form;
         let id = uuid::Uuid::new_v4().to_string();
         let record = new_agent_record(id.clone(), &task, &workspace, runs, env_presets);
         // Resolved the way every later start resolves it, so the first one
@@ -2086,7 +2035,7 @@ impl Workspace {
             .iter_mut()
             .find(|p| p.path == project_path)
         else {
-            self.set_status("Project disappeared while planning".into(), true, cx);
+            self.show_error("Project disappeared while planning", cx);
             return None;
         };
         log::info(format!(
@@ -2114,8 +2063,7 @@ impl Workspace {
             // The preset was removed while the planner ran. The agent is
             // there, with its worktree; it starts once it is given another.
             Err(message) => {
-                log::error(message.clone());
-                self.set_status(message, true, cx);
+                self.show_error(message, cx);
             }
         }
         // A brand-new agent has nothing saved to restore.
@@ -2125,7 +2073,7 @@ impl Workspace {
             self.status = None;
         }
         self.select_agent(id.clone(), window, cx);
-        Some((id, workspace.agent_name))
+        Some(SpawnOutcome::Spawned { agent: id, name: workspace.agent_name })
     }
 
     /// The `+` in the tab bar, and its ctrl-shift-t binding: append a
@@ -2232,7 +2180,7 @@ impl Workspace {
     fn open_search_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Nothing to search in without a live terminal on screen.
         if self.selected.as_ref().and_then(|id| self.active_terminal(id)).is_none() {
-            self.set_status("No terminal to search".into(), true, cx);
+            self.show_error("No terminal to search", cx);
             return;
         }
         // Reopening keeps the previous query and options; only the focus and
@@ -2258,14 +2206,7 @@ impl Workspace {
             SearchEvent::Close => this.close_dialog(window, cx),
         })
         .detach();
-        let focus = dialog.read(cx).first_focus(cx);
-        self.present_dialog(
-            dialog,
-            dialogs::SEARCH_WIDTH,
-            window,
-            cx,
-        );
-        window.focus(&focus, cx);
+        dialogs::present_focused(&dialog, dialogs::SEARCH_WIDTH, window, cx);
     }
 
     /// Run one search step against the terminal the user is looking at, and
@@ -2371,12 +2312,7 @@ impl Workspace {
         if let Some(record) = self.state.agent_mut(&agent_id) {
             record.terminals.retain(|t| t.id != tab_id);
         }
-        if self
-            .active_tabs
-            .get(&agent_id)
-            .map(|a| a == &tab_id)
-            .unwrap_or(false)
-        {
+        if self.active_tabs.get(&agent_id) == Some(&tab_id) {
             self.active_tabs.insert(agent_id.clone(), agent_id.clone());
         }
         self.persist(cx);
@@ -2397,7 +2333,7 @@ impl Workspace {
         // Whatever the last session was doing, this one has not started on.
         self.activities.remove(id);
         let mut auto_answers = Vec::new();
-        if let Some(agent) = self.agent_infos(cx).into_iter().find(|agent| agent.id == id) {
+        if let Some(agent) = self.agent_info(id, cx) {
             for extension in &self.extensions {
                 auto_answers.extend(extension.launch(&agent, cx).auto_answers);
             }
@@ -2405,12 +2341,12 @@ impl Workspace {
         let AgentSpawn { mut argv, env: task_env, .. } =
             self.agent_argv(id, &command, &extra_args, cx);
         if let Err(error) = self.run_env_setups(id, &task_env, cx) {
-            self.set_status(error, true, cx);
+            self.show_error(error, cx);
             return;
         }
         // An empty command would run the task as one.
         if argv.is_empty() {
-            self.set_status("Empty agent command".into(), true, cx);
+            self.show_error("Empty agent command", cx);
             return;
         }
         let program = argv.remove(0);
@@ -2427,8 +2363,9 @@ impl Workspace {
             if auto_answers.is_empty() {
                 self.auto_answers.remove(id);
             } else {
-                self.auto_answers
-                    .insert(id.to_string(), (std::time::Instant::now(), auto_answers));
+                let launched = std::time::Instant::now();
+                let pending = PendingAnswers { launched, answers: auto_answers };
+                self.auto_answers.insert(id.to_string(), pending);
             }
         }
     }
@@ -2493,7 +2430,7 @@ impl Workspace {
                     .insert(id.to_string(), subscription);
             }
             Err(error) => {
-                self.set_status(format!("Failed to spawn terminal: {error}"), true, cx);
+                self.show_error(format!("Failed to spawn terminal: {error}"), cx);
             }
         }
     }
@@ -2509,11 +2446,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Entity<dialogs::ConfirmDialog>> {
-        let running = self
-            .terminals
-            .get(&id)
-            .is_some_and(|view| !view.read(cx).terminal.read(cx).exited);
-        if !running {
+        if !self.session_running(&id, cx) {
             // Nothing to interrupt and nothing to ask about: a dead session
             // is resumed straight from the row's own button.
             self.resume_agent(id, false, cx);
@@ -2555,8 +2488,7 @@ impl Workspace {
                 // Refused before the old session is touched: one that is
                 // still running is left running, and a dead one stays on
                 // screen with its Resume button for after the fix.
-                log::error(message.clone());
-                self.set_status(message, true, cx);
+                self.show_error(message, cx);
                 return;
             }
         };
@@ -2616,13 +2548,10 @@ impl Workspace {
     /// Shut down and forget every terminal belonging to an agent, along with
     /// its per-agent UI state. History files are deleted: this is the "gone
     /// for good" path, used when an agent or its whole project is removed.
-    fn teardown_agent(
-        &mut self,
-        id: &AgentId,
-        tab_ids: &[String],
-        cx: &mut Context<Self>,
-    ) {
-        for terminal_id in std::iter::once(id.clone()).chain(tab_ids.iter().cloned()) {
+    fn teardown_agent(&mut self, record: &AgentRecord, cx: &mut Context<Self>) {
+        let id = &record.id;
+        let tab_ids = record.terminals.iter().map(|tab| tab.id.clone());
+        for terminal_id in std::iter::once(id.clone()).chain(tab_ids) {
             self.terminal_subscriptions.remove(&terminal_id);
             let views = [
                 self.terminals.remove(&terminal_id),
@@ -2636,6 +2565,7 @@ impl Workspace {
         self.active_tabs.remove(id);
         self.restored.remove(id);
         self.activities.remove(id);
+        self.auto_answers.remove(id);
         if self.selected.as_ref() == Some(id) {
             self.selected = None;
         }
@@ -2656,9 +2586,7 @@ impl Workspace {
         }
         let shared = self
             .state
-            .projects
-            .iter()
-            .flat_map(|project| project.agents.iter())
+            .agents()
             .any(|other| other.id != *id && other.workdir == record.workdir);
         if shared {
             log::info(format!(
@@ -2683,23 +2611,15 @@ impl Workspace {
         if let Some((repo, workdir)) = self.owned_worktree(&id, &record) {
             match git::is_dirty(&workdir) {
                 Ok(true) => {
-                    self.set_status(
-                        format!(
+                    self.show_error(format!(
                             "{}: worktree has uncommitted changes — commit or discard them in {} first",
                             record.name,
                             workdir.display()
-                        ),
-                        true,
-                        cx,
-                    );
+                        ), cx);
                     return;
                 }
                 Err(error) => {
-                    self.set_status(
-                        format!("{}: cannot check the worktree: {error:#}", record.name),
-                        true,
-                        cx,
-                    );
+                    self.show_error(format!("{}: cannot check the worktree: {error:#}", record.name), cx);
                     return;
                 }
                 Ok(false) => {}
@@ -2707,11 +2627,7 @@ impl Workspace {
             // Before the teardown below: if git refuses, nothing has been
             // killed yet and the agent is left exactly as it was.
             if let Err(error) = git::remove_worktree(&repo, &workdir) {
-                self.set_status(
-                    format!("{}: cannot remove the worktree: {error:#}", record.name),
-                    true,
-                    cx,
-                );
+                self.show_error(format!("{}: cannot remove the worktree: {error:#}", record.name), cx);
                 return;
             }
             log::info(format!(
@@ -2725,12 +2641,10 @@ impl Workspace {
         // A refusal from an earlier attempt must not linger next to a delete
         // that just worked.
         self.status = None;
-        let tab_ids: Vec<String> = record.terminals.iter().map(|t| t.id.clone()).collect();
-        self.teardown_agent(&id, &tab_ids, cx);
+        self.teardown_agent(&record, cx);
         for project in &mut self.state.projects {
             project.agents.retain(|a| a.id != id);
         }
-        self.auto_answers.remove(&id);
         self.inline_edit = None;
         self.persist(cx);
         for extension in &self.extensions {
@@ -2740,8 +2654,8 @@ impl Workspace {
     }
 
     fn active_terminal(&self, agent_id: &str) -> Option<&Entity<TerminalView>> {
-        let tab_id = self.active_tabs.get(agent_id).cloned().unwrap_or(agent_id.to_string());
-        self.terminals.get(&tab_id)
+        let tab_id = self.active_tabs.get(agent_id).map_or(agent_id, String::as_str);
+        self.terminals.get(tab_id)
     }
 
     /// Unfold whatever is hiding an agent's row — its project, its group — so
@@ -2820,13 +2734,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<Entity<AgentDialog>> {
         let record = self.state.agent(&id)?;
-        let runs = match &record.preset {
-            Some(preset) => dialogs::Runs::Preset(preset.clone()),
-            None => dialogs::Runs::Own {
-                command: record.command.clone().unwrap_or_default(),
-                env: record.env.clone(),
-            },
-        };
+        let runs = record.runs();
         let (name, attached) = (record.name.clone(), record.env_presets.clone());
         // Cloned because the dialog outlives this borrow of state, and a
         // preset edited later must not change what this dialog offers.
@@ -2846,26 +2754,7 @@ impl Workspace {
                         if !values.name.is_empty() {
                             record.name = values.name;
                         }
-                        match values.runs {
-                            // Following a preset holds nothing of its own:
-                            // a stale command left beside the name would only
-                            // be something to mistake for what runs.
-                            dialogs::Runs::Preset(preset) => {
-                                record.preset = Some(preset);
-                                record.command = None;
-                                record.env = state::Env::default();
-                            }
-                            dialogs::Runs::Own { command, env } => {
-                                record.preset = None;
-                                // An emptied command is a removed one, not a
-                                // blank: the agent falls back to the built-in
-                                // on its next start rather than running nothing.
-                                record.command = (!command.is_empty()).then_some(command);
-                                // Emptied the same way: no variables is the
-                                // absence of an environment, not a blank one.
-                                record.env = env;
-                            }
-                        }
+                        record.set_runs(values.runs);
                         record.env_presets = values.env_presets;
                     }
                     this.close_dialog(window, cx);
@@ -2875,14 +2764,7 @@ impl Workspace {
             }
         })
         .detach();
-        let focus = dialog.read(cx).first_focus(cx);
-        self.present_dialog(
-            dialog.clone(),
-            dialogs::AGENT_WIDTH,
-            window,
-            cx,
-        );
-        window.focus(&focus, cx);
+        dialogs::present_focused(&dialog, dialogs::AGENT_WIDTH, window, cx);
         Some(dialog)
     }
 
@@ -3284,15 +3166,15 @@ impl Workspace {
                 }
                 let mut rows = project.previewed_agents(self.pending_agent_move(project_index));
                 if let Filtered::Agents(kept) = &kept {
-                    rows.retain(|(index, _)| kept.contains(index));
+                    rows.retain(|row| kept.contains(&row.index));
                 }
                 // The ungrouped run comes first and carries no header:
                 // ungrouped is the default state, and naming it would make
                 // every project pay for a label it never asked for.
                 let mut items: Vec<SidebarItem> = rows
                     .iter()
-                    .filter(|(_, group)| group.is_none())
-                    .map(|(index, _)| SidebarItem::Agent(*index))
+                    .filter(|row| row.group.is_none())
+                    .map(|row| SidebarItem::Agent(row.index))
                     .collect();
                 let group_order = {
                     let (from, to) = match &self.drag_target {
@@ -3309,8 +3191,8 @@ impl Workspace {
                     let record = &project.groups[group];
                     let members: Vec<usize> = rows
                         .iter()
-                        .filter(|(_, name)| name.as_deref() == Some(record.name.as_str()))
-                        .map(|(index, _)| *index)
+                        .filter(|row| row.group.as_deref() == Some(record.name.as_str()))
+                        .map(|row| row.index)
                         .collect();
                     // A project that matched shows all of itself, empty
                     // groups included. One that is only lending its name to
@@ -3440,8 +3322,8 @@ impl Workspace {
                                         this.pending_agent_move(project_index),
                                     );
                                     let shown = |id: &AgentId| {
-                                        rows.iter().position(|(index, _)| {
-                                            &project.agents[*index].id == id
+                                        rows.iter().position(|row| {
+                                            &project.agents[row.index].id == id
                                         })
                                     };
                                     let (Some(hovered), Some(dragged)) =
@@ -3461,7 +3343,7 @@ impl Workspace {
                                     // The row adopts the group of whatever it
                                     // is displacing, so one gesture reorders
                                     // and regroups.
-                                    let group = rows[hovered].1.clone();
+                                    let group = rows[hovered].group.clone();
                                     this.set_drag_target(
                                         DragTarget::Agent {
                                             project_index,
@@ -4398,8 +4280,8 @@ impl Workspace {
             pane = pane.child(self.render_log_panel(cx));
         }
 
-        if let Some((message, is_error)) = &self.status {
-            let tint = if *is_error {
+        if let Some(Status { message, level }) = &self.status {
+            let tint = if *level == log::Level::Error {
                 theme::error()
             } else {
                 theme::fg_dim()
@@ -4442,21 +4324,6 @@ impl Workspace {
         }
 
         pane
-    }
-
-    /// Hand a dialog view to gpui-component's dialog layer. From here on
-    /// the layer owns everything about the dialog: the backdrop, the focus
-    /// trap, escape — and, deliberately, the only record that it is open at
-    /// all (its builder keeps the view alive). The builder just wraps the
-    /// view, so re-running it every frame touches nothing of ours.
-    fn present_dialog(
-        &mut self,
-        view: impl Into<gpui::AnyView>,
-        width: dialogs::DialogWidth,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        dialogs::present(view, width, window, cx);
     }
 }
 
@@ -4869,36 +4736,26 @@ fn new_agent_record(
     id: AgentId,
     task: &str,
     workspace: &planner::Workspace,
-    runs: AgentRuns,
+    runs: state::Runs,
     env_presets: Vec<String>,
 ) -> AgentRecord {
-    let (preset, command, env) = match runs {
-        AgentRuns::Preset(name) => (Some(name), None, state::Env::default()),
-        AgentRuns::Own { command, env } => (None, Some(command), env),
-    };
-    AgentRecord {
+    let mut record = AgentRecord {
         id,
         name: workspace.agent_name.clone(),
         description: task.to_string(),
         workdir: workspace.workdir.clone(),
         branch: workspace.branch.clone(),
-        preset,
-        command,
+        preset: None,
+        command: None,
         // Never written: derived from `command` by `resume_command()`.
         resume_command: None,
-        env,
+        env: state::Env::default(),
         env_presets,
         terminals: Vec::new(),
         group: None,
-    }
-}
-
-/// What a new agent runs, as the spawn form decided it.
-enum AgentRuns {
-    /// Follow this preset, by name.
-    Preset(String),
-    /// Run this, flattened from the form.
-    Own { command: String, env: state::Env },
+    };
+    record.set_runs(runs);
+    record
 }
 
 
@@ -5915,7 +5772,7 @@ mod tests {
             dialog.update(cx, |dialog, cx| {
                 dialog.set_values(
                     "after",
-                    &crate::dialogs::Runs::Own {
+                    &crate::state::Runs::Own {
                         command: "claude --x".into(),
                         env: state::test_env("MODE=sandbox"),
                     },
@@ -6075,7 +5932,7 @@ mod tests {
 
     /// A warning sits there until something replaces it, and what it is
     /// reporting is often the last thing to happen for a while — so it can
-    /// be put away. Nothing is lost: `set_status` writes every message to
+    /// be put away. Nothing is lost: `show_error` writes every message to
     /// the log before showing it.
     /// The planner is no agent: from an extension's environment its preset
     /// ticks it gets nothing, and even ticked for the planner itself, not
@@ -6277,8 +6134,8 @@ mod tests {
         start(&workspace, "/bin/true", cx);
 
         workspace.read_with(cx, |this, _| {
-            let (message, is_error) = this.status.clone().expect("the refusal is shown");
-            assert!(is_error, "{message}");
+            let Status { message, level } = this.status.clone().expect("the refusal is shown");
+            assert_eq!(level, log::Level::Error, "{message}");
             assert!(message.contains("needs a mount"), "names the environment: {message}");
             assert!(message.contains("exited 3"), "says how it failed: {message}");
             assert!(
@@ -6312,7 +6169,10 @@ mod tests {
         assert_eq!(reported(&workspace, cx).activity, None, "started again");
 
         set(&workspace, Some(Activity::Done), cx);
-        workspace.update(cx, |this, cx| this.teardown_agent(&"a1".into(), &[], cx));
+        workspace.update(cx, |this, cx| {
+            let record = this.state.agent("a1").unwrap().clone();
+            this.teardown_agent(&record, cx)
+        });
         assert_eq!(reported(&workspace, cx).activity, None, "torn down");
     }
 
@@ -6457,7 +6317,7 @@ mod tests {
     fn a_status_message_can_be_dismissed(cx: &mut gpui::TestAppContext) {
         let (workspace, cx) = test_window(cx);
         workspace.update(cx, |this, cx| {
-            this.set_status("something went wrong".into(), true, cx)
+            this.show_error("something went wrong", cx)
         });
         cx.run_until_parked();
         assert!(
@@ -6533,11 +6393,11 @@ mod tests {
         workspace.read_with(cx, |this, _| {
             assert_eq!(this.state.projects.len(), 2, "the project was removed anyway");
             let status = this.status.as_ref().expect("a refusal is reported");
-            assert!(status.1, "it is an error, not a note");
+            assert_eq!(status.level, log::Level::Error, "it is an error, not a note");
             assert!(
-                status.0.contains("occupied") && status.0.contains("2 tasks"),
+                status.message.contains("occupied") && status.message.contains("2 tasks"),
                 "the message has to name the project and how many are in the way: {}",
-                status.0
+                status.message
             );
             // The tasks are untouched — not torn down on the way to refusing.
             assert_eq!(this.state.projects[0].agents.len(), 2);
@@ -6950,8 +6810,8 @@ mod tests {
             cx.run_until_parked();
             workspace.read_with(cx, |this, _| {
                 assert!(!this.terminals.contains_key("orphan"), "{how} started it anyway");
-                let (message, error) = this.status.clone().expect("nothing said why");
-                assert!(error, "{how}: {message}");
+                let Status { message, level } = this.status.clone().expect("nothing said why");
+                assert_eq!(level, log::Level::Error, "{how}: {message}");
                 assert!(message.contains("`removed`"), "{how}: {message}");
             });
         }
@@ -6969,11 +6829,11 @@ mod tests {
             agent_name: "a".into(),
         };
         let spawn = |runs| new_agent_record("a".into(), "the task", &plan, runs, Vec::new());
-        let followed = spawn(AgentRuns::Preset("probe".into()));
+        let followed = spawn(state::Runs::Preset("probe".into()));
         assert_eq!(followed.preset.as_deref(), Some("probe"));
         assert_eq!(followed.command, None);
         assert_eq!(state::env_text(followed.env.vars()), "");
-        let customized = spawn(AgentRuns::Own { command: "claude --x".into(), env: state::test_env("MODE=own") });
+        let customized = spawn(state::Runs::Own { command: "claude --x".into(), env: state::test_env("MODE=own") });
         assert_eq!(customized.preset, None);
         assert_eq!(customized.command.as_deref(), Some("claude --x"));
         assert_eq!(state::env_text(customized.env.vars()), "MODE=own");
@@ -7001,7 +6861,7 @@ mod tests {
             project.agents.push(record);
             this.state.projects.push(project);
         });
-        let save = |runs: crate::dialogs::Runs, cx: &mut gpui::VisualTestContext| {
+        let save = |runs: crate::state::Runs, cx: &mut gpui::VisualTestContext| {
             let dialog = cx
                 .update(|window, cx| {
                     workspace.update(cx, |this, cx| this.open_agent_dialog("a1".into(), window, cx))
@@ -7016,12 +6876,12 @@ mod tests {
             cx.run_until_parked();
             workspace.read_with(cx, |this, _| this.state.agent("a1").cloned().unwrap())
         };
-        let linked = save(crate::dialogs::Runs::Preset("probe".into()), cx);
+        let linked = save(crate::state::Runs::Preset("probe".into()), cx);
         assert_eq!(linked.preset.as_deref(), Some("probe"));
         assert_eq!(linked.command, None);
         assert_eq!(state::env_text(linked.env.vars()), "");
         let own = save(
-            crate::dialogs::Runs::Own { command: "claude --probe".into(), env: state::test_env("MODE=x") },
+            crate::state::Runs::Own { command: "claude --probe".into(), env: state::test_env("MODE=x") },
             cx,
         );
         assert_eq!(own.preset, None);
@@ -7044,6 +6904,7 @@ mod tests {
                 ..PresetRecord::default()
             };
             this.state.settings.presets = vec![preset("old"), preset("doomed")];
+            this.state.settings.last_spawned_preset = Some("old".into());
             let mut project = ProjectRecord::new(PathBuf::from("/repo"));
             for (id, preset) in [("renamed", "old"), ("orphaned", "doomed")] {
                 let mut record = agent(id, None);
@@ -7077,6 +6938,7 @@ mod tests {
             let preset = |id: &str| this.state.agent(id).unwrap().preset.clone();
             assert_eq!(preset("renamed").as_deref(), Some("new"));
             assert_eq!(preset("orphaned").as_deref(), Some("doomed"));
+            assert_eq!(this.state.settings.last_spawned_preset.as_deref(), Some("new"));
         });
     }
 

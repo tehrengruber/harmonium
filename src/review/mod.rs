@@ -7,3 +7,5 @@
 mod git;
 #[allow(dead_code)]
 mod state;
+#[allow(dead_code)]
+mod diff;

@@ -114,7 +114,10 @@ pub struct TreeEntry {
 /// Where an agent's states are: in the git directory of the worktree,
 /// its own for a linked worktree.
 pub fn states_dir(repo: &Repository, agent: &str) -> PathBuf {
-    repo.path().join("harmonium-review").join("states").join(agent)
+    repo.path()
+        .join("harmonium-review")
+        .join("states")
+        .join(agent)
 }
 
 impl State {
@@ -126,11 +129,21 @@ impl State {
     /// What the state says about `path` without asking its tree: `None`
     /// when the tree has to be asked.
     pub fn overlay(&self, states: &Path, path: &str) -> Option<Entry> {
-        if self.deleted.binary_search_by(|p| p.as_str().cmp(path)).is_ok() {
+        if self
+            .deleted
+            .binary_search_by(|p| p.as_str().cmp(path))
+            .is_ok()
+        {
             return Some(Entry::Absent);
         }
-        if self.files.binary_search_by(|p| p.as_str().cmp(path)).is_ok() {
-            return Some(Entry::File(FileSource::Copy(self.dir(states).join("files").join(path))));
+        if self
+            .files
+            .binary_search_by(|p| p.as_str().cmp(path))
+            .is_ok()
+        {
+            return Some(Entry::File(FileSource::Copy(
+                self.dir(states).join("files").join(path),
+            )));
         }
         if let Some(link) = self.symlinks.iter().find(|link| link.path == path) {
             return Some(Entry::Symlink(link.target.clone()));
@@ -229,7 +242,10 @@ pub fn tree_entries(
 /// The tree of `commit`, or the empty tree when there is no such commit —
 /// a repository before its first.
 fn tree_of(repo: &Repository, commit: &str) -> Result<String> {
-    match repo.revparse_single(commit).and_then(|object| object.peel_to_tree()) {
+    match repo
+        .revparse_single(commit)
+        .and_then(|object| object.peel_to_tree())
+    {
         Ok(tree) => Ok(tree.id().to_string()),
         Err(_) => Ok(Oid::hash_object(ObjectType::Tree, b"")?.to_string()),
     }
@@ -278,7 +294,9 @@ pub fn capture(
     id: StateId,
     previous: Option<&State>,
 ) -> Result<State> {
-    let workdir = repo.workdir().context("a repository without a working tree")?;
+    let workdir = repo
+        .workdir()
+        .context("a repository without a working tree")?;
     let tree = tree_of(repo, "HEAD")?;
     let states = states_dir(repo, agent);
     let partial = states.join(format!("{}.partial", id.0));
@@ -396,8 +414,17 @@ fn keep(from: &Path, to: &Path, metadata: &std::fs::Metadata) -> Result<()> {
 }
 
 /// Write `state.json` into `partial`, move it into place, and pin the tree.
-fn store(repo: &Repository, state: &State, partial: &Path, states: &Path, agent: &str) -> Result<()> {
-    std::fs::write(partial.join("state.json"), serde_json::to_vec_pretty(state)?)?;
+fn store(
+    repo: &Repository,
+    state: &State,
+    partial: &Path,
+    states: &Path,
+    agent: &str,
+) -> Result<()> {
+    std::fs::write(
+        partial.join("state.json"),
+        serde_json::to_vec_pretty(state)?,
+    )?;
     let dir = state.dir(states);
     if dir.exists() {
         remove_dir(&dir)?;
@@ -433,7 +460,10 @@ fn reset_dir(dir: &Path) -> Result<()> {
 /// Remove a state's directory, read-only copies and all — only ever one
 /// inside a review's own.
 fn remove_dir(dir: &Path) -> Result<()> {
-    if !dir.components().any(|part| part.as_os_str() == "harmonium-review") {
+    if !dir
+        .components()
+        .any(|part| part.as_os_str() == "harmonium-review")
+    {
         bail!("not a review directory: {}", dir.display());
     }
     std::fs::remove_dir_all(dir).with_context(|| format!("removing {}", dir.display()))
@@ -463,10 +493,16 @@ mod tests {
     fn a_clean_worktree_is_its_head_tree_alone() {
         let repos = Repos::new();
         let state = capture_as(&repos, 1, None);
-        assert_eq!(state.tree, run(&repos.clone, &["rev-parse", "HEAD^{tree}"]).trim());
+        assert_eq!(
+            state.tree,
+            run(&repos.clone, &["rev-parse", "HEAD^{tree}"]).trim()
+        );
         assert_eq!(state.listed().count(), 0);
         assert_eq!(state.commit.unwrap().subject, "start");
-        assert_eq!(load(&states(&repos), StateId(1)).unwrap().unwrap().tree, state.tree);
+        assert_eq!(
+            load(&states(&repos), StateId(1)).unwrap().unwrap().tree,
+            state.tree
+        );
     }
 
     #[test]
@@ -507,7 +543,12 @@ mod tests {
     fn paths_with_spaces_and_other_awkward_names_come_through_whole() {
         let repos = Repos::new();
         let clone = &repos.clone;
-        let names = ["with space.rs", "dir with space/x y.rs", "ünïcödé.rs", "tab\there.rs"];
+        let names = [
+            "with space.rs",
+            "dir with space/x y.rs",
+            "ünïcödé.rs",
+            "tab\there.rs",
+        ];
         for name in names {
             write(clone, name, "before\n");
         }
@@ -524,7 +565,14 @@ mod tests {
         expected.sort();
         assert_eq!(state.files, expected);
         for path in &state.files {
-            assert!(state.dir(&states(&repos)).join("files").join(path).is_file(), "{path}");
+            assert!(
+                state
+                    .dir(&states(&repos))
+                    .join("files")
+                    .join(path)
+                    .is_file(),
+                "{path}"
+            );
         }
     }
 
@@ -553,12 +601,22 @@ mod tests {
         // Stale stat data, which a refresh would rewrite.
         std::thread::sleep(std::time::Duration::from_millis(1100));
         filetime_touch(&clone.join(".gitignore"));
-        let before = (std::fs::read(&index).unwrap(), std::fs::metadata(&index).unwrap().modified().unwrap());
+        let before = (
+            std::fs::read(&index).unwrap(),
+            std::fs::metadata(&index).unwrap().modified().unwrap(),
+        );
         let objects = run(clone, &["count-objects", "-v"]);
         capture_as(&repos, 1, None);
-        let after = (std::fs::read(&index).unwrap(), std::fs::metadata(&index).unwrap().modified().unwrap());
+        let after = (
+            std::fs::read(&index).unwrap(),
+            std::fs::metadata(&index).unwrap().modified().unwrap(),
+        );
         assert!(before == after, "capturing wrote the agent's index");
-        assert_eq!(run(clone, &["count-objects", "-v"]), objects, "capturing wrote objects");
+        assert_eq!(
+            run(clone, &["count-objects", "-v"]),
+            objects,
+            "capturing wrote objects"
+        );
     }
 
     /// Rewrite a file with the same content, so only its stat data changes.
@@ -572,7 +630,11 @@ mod tests {
         let repos = Repos::new();
         let clone = &repos.clone;
         write(clone, "tool.sh", "#!/bin/sh\n");
-        std::fs::set_permissions(clone.join("tool.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(
+            clone.join("tool.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
         let big = std::fs::File::create(clone.join("big.bin")).unwrap();
         big.set_len(MAX_FILE + 1).unwrap();
         // Git lists no untracked pipe; a tracked file that became one, it does.
@@ -580,13 +642,19 @@ mod tests {
         run(clone, &["add", "pipe"]);
         run(clone, &["commit", "--quiet", "-m", "pipe"]);
         std::fs::remove_file(clone.join("pipe")).unwrap();
-        let fifo = std::process::Command::new("mkfifo").arg(clone.join("pipe")).status().unwrap();
+        let fifo = std::process::Command::new("mkfifo")
+            .arg(clone.join("pipe"))
+            .status()
+            .unwrap();
         assert!(fifo.success());
 
         let state = capture_as(&repos, 1, None);
         assert_eq!(state.files, ["tool.sh"]);
         let copy = state.dir(&states(&repos)).join("files/tool.sh");
-        assert_eq!(std::fs::metadata(copy).unwrap().permissions().mode() & 0o777, 0o555);
+        assert_eq!(
+            std::fs::metadata(copy).unwrap().permissions().mode() & 0o777,
+            0o555
+        );
         assert_eq!(
             state.omitted,
             [
@@ -630,7 +698,11 @@ mod tests {
         run(clone, &["reset", "--quiet", "--hard", "HEAD~1"]);
         run(clone, &["reflog", "expire", "--expire=now", "--all"]);
         run(clone, &["gc", "--quiet", "--prune=now"]);
-        assert_eq!(run(clone, &["cat-file", "-t", &state.tree]).trim(), "tree", "gc took it");
+        assert_eq!(
+            run(clone, &["cat-file", "-t", &state.tree]).trim(),
+            "tree",
+            "gc took it"
+        );
         assert_eq!(run(clone, &["log", "--all", "--oneline"]), log);
     }
 
@@ -638,7 +710,17 @@ mod tests {
     fn in_a_linked_worktree_states_are_its_own_and_pins_are_the_repositorys() {
         let repos = Repos::new();
         let linked = repos.clone.parent().unwrap().join("linked");
-        run(&repos.clone, &["worktree", "add", "--quiet", "-b", "other", linked.to_str().unwrap()]);
+        run(
+            &repos.clone,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                "other",
+                linked.to_str().unwrap(),
+            ],
+        );
         write(&linked, "lib.rs", "in the linked worktree\n");
         let repo = Repository::open(&linked).unwrap();
         let state = capture(&repo, AGENT, StateId(1), None).unwrap();
@@ -666,7 +748,10 @@ mod tests {
         let commit = run(&repos.clone, &["rev-parse", "HEAD"]).trim().to_string();
         write(&repos.clone, "lib.rs", "edited\n");
         let base = base(&repo(&repos), AGENT, StateId(1), &commit).unwrap();
-        assert_eq!(base.tree, run(&repos.clone, &["rev-parse", "HEAD^{tree}"]).trim());
+        assert_eq!(
+            base.tree,
+            run(&repos.clone, &["rev-parse", "HEAD^{tree}"]).trim()
+        );
         assert_eq!(base.listed().count(), 0);
         assert_eq!(load(&states(&repos), StateId(1)).unwrap(), Some(base));
     }
@@ -686,7 +771,11 @@ mod tests {
         let repos = Repos::new();
         let clone = &repos.clone;
         write(clone, "tool.sh", "#!/bin/sh\n");
-        std::fs::set_permissions(clone.join("tool.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(
+            clone.join("tool.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
         std::os::unix::fs::symlink("lib.rs", clone.join("committed-link")).unwrap();
         commit_all(clone, "tools");
         write(clone, "lib.rs", "edited\n");
@@ -697,11 +786,22 @@ mod tests {
         let state = capture_as(&repos, 1, None);
         let states = states(&repos);
 
-        let paths = [".gitignore", "lib.rs", "tool.sh", "committed-link", "new-link", "big.bin", "never.rs"];
+        let paths = [
+            ".gitignore",
+            "lib.rs",
+            "tool.sh",
+            "committed-link",
+            "new-link",
+            "big.bin",
+            "never.rs",
+        ];
         let repo = repo(&repos);
         let tree = tree_entries(&repo, &state.tree, &paths).unwrap();
         let at = |path: &str| entry(&repo, &state, &states, tree.get(path), path).unwrap();
-        assert_eq!(at("lib.rs"), Entry::File(FileSource::Copy(state.dir(&states).join("files/lib.rs"))));
+        assert_eq!(
+            at("lib.rs"),
+            Entry::File(FileSource::Copy(state.dir(&states).join("files/lib.rs")))
+        );
         assert_eq!(at("tool.sh"), Entry::Absent, "deleted");
         assert_eq!(at("new-link"), Entry::Symlink("elsewhere".into()));
         assert_eq!(at("committed-link"), Entry::Symlink("lib.rs".into()));
@@ -709,7 +809,10 @@ mod tests {
         assert_eq!(at("never.rs"), Entry::Absent);
         assert!(matches!(
             at(".gitignore"),
-            Entry::File(FileSource::Tree { executable: false, .. })
+            Entry::File(FileSource::Tree {
+                executable: false,
+                ..
+            })
         ));
         let committed_tool = tree_entries(&repo, &state.tree, &["tool.sh"]).unwrap();
         assert_eq!(committed_tool["tool.sh"].mode, 0o100755);

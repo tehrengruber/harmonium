@@ -132,7 +132,8 @@ fn pull_request_base(workdir: &Path) -> Result<String> {
 
 /// The repository whose worktree is `workdir`.
 pub(super) fn open(workdir: &Path) -> Result<Repository> {
-    Repository::open(workdir).with_context(|| format!("opening the repository at {}", workdir.display()))
+    Repository::open(workdir)
+        .with_context(|| format!("opening the repository at {}", workdir.display()))
 }
 
 /// The commit `reference` names: anything `git rev-parse` understands.
@@ -201,8 +202,10 @@ pub(super) mod tests {
 
     impl Dir {
         pub fn new() -> Self {
-            let path = std::env::temp_dir()
-                .join(format!("harmonium-review-git-{}", uuid::Uuid::new_v4().simple()));
+            let path = std::env::temp_dir().join(format!(
+                "harmonium-review-git-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
             std::fs::create_dir_all(&path).unwrap();
             Self(path)
         }
@@ -256,7 +259,10 @@ pub(super) mod tests {
             write(&seed, ".gitignore", "target/\n");
             commit_all(&seed, "start");
             let path = |p: &Path| p.to_str().unwrap().to_string();
-            run(&dir.0, &["clone", "--quiet", "--bare", &path(&seed), &path(&origin)]);
+            run(
+                &dir.0,
+                &["clone", "--quiet", "--bare", &path(&seed), &path(&origin)],
+            );
             run(&dir.0, &["clone", "--quiet", &path(&origin), &path(&clone)]);
             identify(&clone);
             run(&clone, &["checkout", "--quiet", "-b", "feature"]);
@@ -272,7 +278,10 @@ pub(super) mod tests {
         pub fn upstream(&self, path: &str, text: &str) {
             write(&self.seed, path, text);
             commit_all(&self.seed, path);
-            run(&self.seed, &["push", "--quiet", self.origin.to_str().unwrap(), "main"]);
+            run(
+                &self.seed,
+                &["push", "--quiet", self.origin.to_str().unwrap(), "main"],
+            );
         }
     }
 
@@ -309,19 +318,34 @@ pub(super) mod tests {
         let repos = Repos::new();
         repos.upstream("theirs.rs", "theirs\n");
         // The agent pulls the new main into its branch behind our back…
-        run(&repos.clone, &["pull", "--quiet", "--rebase", "origin", "main"]);
+        run(
+            &repos.clone,
+            &["pull", "--quiet", "--rebase", "origin", "main"],
+        );
         let rebased_on = run(&repos.clone, &["rev-parse", "HEAD"]).trim().to_string();
         // …while the review's copy of origin/main is stale: as far as it
         // knows, theirs.rs is the agent's. A fetch puts that right.
-        run(&repos.clone, &["update-ref", "refs/remotes/origin/main", "HEAD~1"]);
-        assert_ne!(resolve(&repos.clone, &Base::DefaultBranch, false).commit, rebased_on);
-        assert_eq!(resolve(&repos.clone, &Base::DefaultBranch, true).commit, rebased_on);
+        run(
+            &repos.clone,
+            &["update-ref", "refs/remotes/origin/main", "HEAD~1"],
+        );
+        assert_ne!(
+            resolve(&repos.clone, &Base::DefaultBranch, false).commit,
+            rebased_on
+        );
+        assert_eq!(
+            resolve(&repos.clone, &Base::DefaultBranch, true).commit,
+            rebased_on
+        );
     }
 
     #[test]
     fn a_fetch_that_fails_says_so_and_resolves_anyway() {
         let repos = Repos::new();
-        run(&repos.clone, &["remote", "set-url", "origin", "/nowhere/at/all"]);
+        run(
+            &repos.clone,
+            &["remote", "set-url", "origin", "/nowhere/at/all"],
+        );
         let found = resolve(&repos.clone, &Base::DefaultBranch, true);
         assert!(found.note.unwrap().contains("could not fetch main"));
         assert_eq!(found.label, "origin/main");
@@ -335,7 +359,11 @@ pub(super) mod tests {
         let found = resolve(&repos.clone, &Base::PullRequest, false);
         assert_eq!(found.label, "origin/main");
         assert!(
-            found.note.as_deref().unwrap_or_default().contains("comparing against main instead"),
+            found
+                .note
+                .as_deref()
+                .unwrap_or_default()
+                .contains("comparing against main instead"),
             "{found:?}"
         );
     }
@@ -354,9 +382,12 @@ pub(super) mod tests {
         assert_eq!(head.commit, run(clone, &["rev-parse", "HEAD"]).trim());
         assert_eq!(head.label, "HEAD");
         let from_marker = resolve(clone, &Base::Ref("marker".into()), false);
-        assert_eq!((from_marker.commit, from_marker.label), (marker, "marker".into()));
-        let error = resolve_base(clone, &Base::Ref("no-such-thing".into()), "main", false)
-            .unwrap_err();
+        assert_eq!(
+            (from_marker.commit, from_marker.label),
+            (marker, "marker".into())
+        );
+        let error =
+            resolve_base(clone, &Base::Ref("no-such-thing".into()), "main", false).unwrap_err();
         assert!(format!("{error:#}").contains("no-such-thing"));
     }
 

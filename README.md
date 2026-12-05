@@ -131,17 +131,20 @@ Environments, exactly as it is applied). That environment only provides
 variables, so the preset's command has to use them:
 
 ```
-claude $HARMONIUM_MCP_CLAUDE_FLAGS
-claude-isol … $HARMONIUM_CLAUDE_ISOL_FLAGS -- $HARMONIUM_MCP_CLAUDE_FLAGS
+claude "${HARMONIUM_MCP_CLAUDE_FLAGS[@]}"
+claude-isol … "${HARMONIUM_CLAUDE_ISOL_FLAGS[@]}" -- "${HARMONIUM_MCP_CLAUDE_FLAGS[@]}"
 ```
+
+Both are **arrays** (see [Values](#values-what-you-write-and-what-the-command-gets)),
+so each flag is one argument even where a path in it has a space — name them
+exactly as above. A bare `$HARMONIUM_MCP_CLAUDE_FLAGS` is only the first flag.
 
 Its first three variables are harmonium's and read-only; below them you can
 add your own. Until you change them, the additions are
 `HARMONIUM_CLAUDE_ISOL_FLAGS`, set to
-`-v $HARMONIUM_CONTROL_DIR:$HARMONIUM_CONTROL_DIR` — name it unquoted in a
-command, so its two words stay two arguments.
+`(-v "$HARMONIUM_CONTROL_DIR:$HARMONIUM_CONTROL_DIR")`.
 
-`$HARMONIUM_MCP_CLAUDE_FLAGS` stands for
+`HARMONIUM_MCP_CLAUDE_FLAGS` holds
 `--mcp-config=$HARMONIUM_MCP_CONFIG`,
 `--dangerously-load-development-channels=server:harmonium` and
 `--allowedTools=mcp__harmonium`. Write them out yourself instead to leave one
@@ -346,8 +349,9 @@ provides — the planner is no agent. Settings → Planner ▸ Environments tick
 more for the planner alone, those harmonium provides included; from one of
 those it gets everything but the variables an extension marks as one
 agent's, which set up that agent's session. A command used where a variable may be missing says
-what it stands for then, the way bash does: `${HARMONIUM_CLAUDE_ISOL_FLAGS:-}`
-is nothing for an agent without the harmonium environment. Env values
+what it stands for then, the way bash does: `${NAME:-}` is nothing where
+`NAME` is not set. An array needs no such care: `"${HARMONIUM_MCP_CLAUDE_FLAGS[@]}"`
+is no arguments at all where it is not set, as for the planner. Env values
 understand the same `${NAME:-default}` and `${NAME-default}`.
 
 ### An agent preset's own Env
@@ -358,11 +362,15 @@ another, `×` removes one after asking.
 
 ```
 CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN   1
-CLAUDE_CONFIG_DIR                      $HARMONIUM_TASK_WORKDIR/.claude
+CLAUDE_CONFIG_DIR                      $HARMONIUM_TASK_WORKDIR/.claude    [x] Expand
 ```
 
+Each variable has an **Expand** box. Unticked — the default for a new one —
+the value is given to the process exactly as typed. Ticked, bash evaluates
+it; see [Values](#values-what-you-write-and-what-the-command-gets).
+
 In `state.json` it is the list of assignments it is, in order:
-`[{"name": "CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN", "value": "1"}]` — a list
+`[{"name": "CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN", "value": "1", "expand": false}]` — a list
 rather than an object keyed by name, because a name may appear twice and mean
 two assignments, the second reading the first. Whitespace around a value is
 dropped. An object keyed by name, which harmonium wrote before, still reads.
@@ -397,12 +405,66 @@ names it later (the command, a setup script) and not what was already
 resolved. Where that matters, override the flags themselves, or have the
 command name both.
 
-Whether a value becomes one argument or several is decided **where the
-command names it**, by bash's own rule: `claude $FLAGS` splits the value on
-spaces, `claude "$FLAGS"` passes it whole. There is nothing to configure on
-the variable — harmonium hands the command to bash untouched, so the quoting
-you write is the quoting that applies. A file written when a variable carried
-a `bash` or `split` flag still reads; the flag is ignored.
+### Values: what you write and what the command gets
+
+An expanded value is the **right-hand side of a bash assignment**: harmonium
+runs `NAME=<what you typed>` with bash, the variables before it in scope, and
+takes what bash assigned. Quoting, `$NAME`, `${NAME:-default}`, `$(…)` and
+arrays are bash's own — harmonium neither escapes nor parses any of it. With
+`HOME=/home/u` and `ROOT=/repo`:
+
+| Value typed | Becomes | Why |
+| --- | --- | --- |
+| `sandbox` | `sandbox` | |
+| `$HOME/.claude` | `/home/u/.claude` | |
+| `"hello there"` | `hello there` | spaces need quotes |
+| `hello there` | **error**: `there: command not found` | an unquoted space ends the assignment; bash runs the rest as a command |
+| `"-v $ROOT:$ROOT"` | `-v /repo:/repo` | double quotes: one string, `$` expanded |
+| `'$1 and \$2'` | `$1 and \$2` | single quotes: nothing expanded |
+| `\$1` | `$1` | a backslash keeps a `$` a `$` |
+| `$MODE-remote` | `sandbox-remote` | extends a `MODE` set earlier in the chain |
+| `"$(pass show anthropic)"` | the password | quoted, the output is kept exactly |
+| `(-v "$ROOT:$ROOT" -e 'CARGO_*')` | array: `-v` · `/repo:/repo` · `-e` · `CARGO_*` | parentheses make an array; quotes group and are removed |
+| `(-v '/a b:/w')` | array: `-v` · `/a b:/w` | an element may hold a space |
+| `("${FLAGS[@]}" --x)` | `FLAGS`'s elements, then `--x` | extends an array set earlier |
+| `()` | empty array | |
+
+A **literal** value (Expand unticked) never goes through bash: `$1`, `\$1`,
+`'quotes'` and `$(…)` are characters in it.
+
+**How the command names a value decides how many arguments it is.** The
+command is bash's too, and bash never re-reads quotes inside a value — they
+were dealt with when the value was assigned:
+
+| The command writes | `GREETING="hello there"` | `FLAGS=(-v '/a b:/w')` |
+| --- | --- | --- |
+| `"$GREETING"` | `hello there` — one argument | |
+| `$GREETING` | `hello` · `there` — split on spaces | |
+| `"${FLAGS[@]}"` | | `-v` · `/a b:/w` — one argument per element |
+| `${FLAGS[@]}` | | `-v` · `/a` · `b:/w` — elements split again |
+| `$FLAGS` | | `-v` — only the first element |
+
+So: quote a text value where it should stay whole, leave it bare where its
+words are separate arguments, and use an array, named as `"${NAME[@]}"`,
+for a list of arguments any of which may contain a space. Globbing is off
+everywhere, so an unquoted `*` stays a `*`.
+
+**Arrays belong to the command.** A process environment holds strings, so an
+array reaches the agent's command — harmonium declares it ahead of the
+command, in bash's own `declare -a` form — and later values, but not the
+agent's own environment, its shell tabs or setup scripts; bash does not
+export arrays either. Since it is part of the command line, an array is also
+visible to `ps`, where an environment is not: keep secrets in text values.
+
+**A value that fails** — a syntax error, an unset name (`-u`), a `$(…)` that
+fails or runs longer than a minute — is logged and left out, and "Show
+resolved" shows bash's error in red under it. The command naming it then
+stops on the unset name, rather than running with a guess.
+
+Values saved before the Expand box existed were read like the inside of a
+double-quoted string. Where wrapping one in `"…"` means the same thing — it
+has whitespace in it and no `"`, `\` or `` ` `` — it is wrapped when it is
+read; any other is kept as it was, and shows in red if it no longer works.
 
 A preset *command* may also start with `KEY=value` words, as in a shell:
 
@@ -463,12 +525,9 @@ Details worth knowing:
   `${NAME:-default}` and leading `KEY=value` words mean exactly what they
   mean in a shell. File name patterns are off (`-f`), so an unquoted value
   splits into words without a `*` in it reaching the filesystem.
-- A value is bash's too, and is resolved where it is **defined**, each one
-  evaluated with the variables before it. So `$NAME`, `$(…)` and a default
-  work in a value as they do anywhere, a value may extend what it overrides
-  by naming it, and what reaches the command is a finished string. Quotes
-  *inside* a value are characters by the time the command runs: nothing
-  re-reads them.
+- A value is bash's too, resolved where it is **defined** — see
+  [Values](#values-what-you-write-and-what-the-command-gets) for what that
+  means for quoting and arrays.
 - A variable nobody set is an **error naming it** (`-u`), not nothing: a
   mistyped `$HARMONIUM_TASK_GITROOT` stops the start instead of quietly
   producing `-v :/repo`. Where nothing is fine, say so: `${NAME:-}`.
@@ -476,14 +535,12 @@ Details worth knowing:
   preset's own Env entries, then harmonium's environment — so `$HOME` and
   friends work too, and a command can reuse a value defined once in Env.
 - **`$(command)` in an Env value is run by bash** and replaced with what it
-  printed, trailing newlines dropped. It runs at spawn with the variables
-  resolved so far as its environment and the agent's workdir as its working
-  directory, so `$(git rev-parse --abbrev-ref HEAD)` and `$(nproc)` do the
-  obvious thing, and a substitution can use an entry above it. Nesting and
-  quoted parens are handled; `$$(` is a literal. One that fails, cannot be
-  started, or runs longer than five seconds is **left as written** and
-  logged — it runs on the thread drawing the window, so it cannot be allowed
-  to hang. In a command, `$(…)` is bash's own, with no time limit.
+  printed, trailing newlines dropped, with the variables resolved so far as
+  its environment — so a substitution can use an entry above it. It does not
+  run in the agent's workdir; say where: `$(git -C "$HARMONIUM_TASK_WORKDIR"
+  rev-parse --abbrev-ref HEAD)`. It runs on the thread drawing the window, so
+  one that takes longer than a minute is stopped and the value fails. In a
+  command, `$(…)` is bash's own, with no time limit.
 - **What a command prints is inserted verbatim.** A `$` in its output is a
   character the command produced, not something to expand again — which is
   what makes `$(secret-tool lookup …)` safe for a secret containing `$`. The
@@ -494,15 +551,16 @@ Details worth knowing:
   environment of the agent and its shell tabs, where anything running as you
   can read it from `/proc`.
 - **"Show resolved" runs the substitutions and shows what they returned.**
-  The panel in the agent dialog resolves the launch the same way starting it
-  does, so a `$(secret-tool lookup …)` runs when the panel opens — prompting
+  The panel in the agent dialog shows the script bash is started with, the
+  arguments the command expands to, and every variable as written with what
+  it came to below it — each element of an array on its own line, and bash's
+  error in red where it failed. It resolves the launch the same way starting
+  it does, so a `$(secret-tool lookup …)` runs when the panel opens — prompting
   if your keyring is locked — and the secret it fetched is then on screen in
   plain text until the panel is closed. Nothing is written to disk, and the
   setup scripts are listed rather than run, but a resolved Env is as
   sensitive as the values in it: do not open it while sharing a screen or
   recording, and remember a screenshot keeps what the panel only displays.
-- **In an Env value, unknown names are left literal**, and `$$` is a literal
-  `$`. In a command, `$$` is bash's.
 - Expansion happens per spawn against current values, so `state.json` keeps
   the unexpanded command and stays portable.
 - A `KEY=value` prefix wins over a preset Env entry, which wins over a task

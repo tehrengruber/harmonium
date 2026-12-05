@@ -90,7 +90,7 @@ fn main() {
             command: settings.planner_command,
             preset_argv: preset
                 .as_ref()
-                .map(|p| workspace::planner_argv(p, &settings.planner_model))
+                .map(|p| workspace::planner_argv("", p, &settings.planner_model))
                 .unwrap_or_default(),
             env: vars.clone(),
             model: settings.planner_model,

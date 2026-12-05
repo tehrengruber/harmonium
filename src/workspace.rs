@@ -1082,29 +1082,27 @@ impl Workspace {
     /// Writers to the log have no handle to the UI, so while the panel is
     /// open we poll its version and repaint when it changes.
     fn start_log_polling(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.log_task = Some(cx.spawn_in(window, async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(400))
-                    .await;
-                let keep_polling = this
-                    .update_in(cx, |this, window, cx| {
-                        if !this.state.settings.log_panel_open {
-                            return false;
-                        }
-                        let version = log::version();
-                        if version != this.log_version {
-                            this.log_version = version;
-                            this.sync_log_text(window, cx);
-                            this.log_scroll.scroll_to_bottom();
-                            cx.notify();
-                        }
-                        true
-                    })
-                    .unwrap_or(false);
-                if !keep_polling {
-                    break;
-                }
+        self.log_task = Some(cx.spawn_in(window, async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(400))
+                .await;
+            let keep_polling = this
+                .update_in(cx, |this, window, cx| {
+                    if !this.state.settings.log_panel_open {
+                        return false;
+                    }
+                    let version = log::version();
+                    if version != this.log_version {
+                        this.log_version = version;
+                        this.sync_log_text(window, cx);
+                        this.log_scroll.scroll_to_bottom();
+                        cx.notify();
+                    }
+                    true
+                })
+                .unwrap_or(false);
+            if !keep_polling {
+                break;
             }
         }));
     }
@@ -1116,7 +1114,8 @@ impl Workspace {
             .font_family(theme::terminal_font().family.clone())
             .text_size(px(theme::base_font_size(cx) - 1.))
             .when(empty, |body| {
-                body.text_color(theme::fg_dim()).child("Nothing logged yet.")
+                body.text_color(theme::fg_dim())
+                    .child("Nothing logged yet.")
             })
             // One field holding the whole log, so a selection can run across
             // entries and `ctrl-shift-c` takes the lot. The cost is colour:
@@ -1424,24 +1423,26 @@ impl Workspace {
     /// The name a sidebar row carries: one line, taking whatever width the
     /// actions leave it and clipping rather than wrapping.
     fn row_label(text: impl Into<SharedString>, color: Hsla) -> Div {
-        div()
-            .flex_1()
-            .min_w_0()
-            .overflow_hidden()
-            .child(
-                div()
-                    .text_color(color)
-                    .text_sm()
-                    .whitespace_nowrap()
-                    .child(text.into()),
-            )
+        div().flex_1().min_w_0().overflow_hidden().child(
+            div()
+                .text_color(color)
+                .text_sm()
+                .whitespace_nowrap()
+                .child(text.into()),
+        )
     }
 
     /// What leads an agent's row: a dot for whether its session is up — dim
     /// before it is started, red once it has died — and, while it runs, what
     /// it is doing if an extension can tell.
     fn session_indicator(started: bool, exited: bool, activity: Option<Activity>) -> AnyElement {
-        let dot = |color: Hsla| div().text_color(color).text_xs().child("●").into_any_element();
+        let dot = |color: Hsla| {
+            div()
+                .text_color(color)
+                .text_xs()
+                .child("●")
+                .into_any_element()
+        };
         let indicator = match activity {
             _ if !started => dot(theme::fg_dim()),
             _ if exited => dot(theme::error()),
@@ -1452,7 +1453,9 @@ impl Workspace {
             Some(Activity::Waiting) => {
                 Self::row_icon("icons/question.svg", theme::warn()).into_any_element()
             }
-            Some(Activity::Done) => Self::row_icon("icons/check.svg", theme::ok()).into_any_element(),
+            Some(Activity::Done) => {
+                Self::row_icon("icons/check.svg", theme::ok()).into_any_element()
+            }
         };
         // As wide as the widest, so the name does not move when it changes.
         div()
@@ -1492,7 +1495,13 @@ impl Workspace {
                     .child(SharedString::from(format!("↳ {subtitle}")))
             }))
             .when(decoration.attention, |label| {
-                label.child(div().flex_none().text_color(theme::accent()).text_xs().child("●"))
+                label.child(
+                    div()
+                        .flex_none()
+                        .text_color(theme::accent())
+                        .text_xs()
+                        .child("●"),
+                )
             })
     }
 
@@ -1554,9 +1563,8 @@ impl Workspace {
         let Some(project) = self.state.projects.get_mut(project_index) else {
             return;
         };
-        let index = |agents: &[AgentRecord], id: &AgentId| {
-            agents.iter().position(|agent| &agent.id == id)
-        };
+        let index =
+            |agents: &[AgentRecord], id: &AgentId| agents.iter().position(|agent| &agent.id == id);
         let Some(from) = index(&project.agents, from) else {
             return;
         };
@@ -3072,9 +3080,12 @@ impl Workspace {
                             this.set_hovered_row(row.clone(), *hovered, cx)
                         }
                     }))
-                    .on_drag(ProjectDrag { index: project_index }, |_, _, _, cx| {
-                        cx.new(|_| DragGhost)
-                    })
+                    .on_drag(
+                        ProjectDrag {
+                            index: project_index,
+                        },
+                        |_, _, _, cx| cx.new(|_| DragGhost),
+                    )
                     .on_drag_move(cx.listener(
                         move |this, event: &gpui::DragMoveEvent<ProjectDrag>, _, cx| {
                             // gpui delivers drag moves to every listener of
@@ -3100,8 +3111,7 @@ impl Workspace {
                                 project_index,
                                 from,
                             );
-                            let middle =
-                                event.bounds.origin.y + event.bounds.size.height / 2.;
+                            let middle = event.bounds.origin.y + event.bounds.size.height / 2.;
                             if !Self::past_middle(shown_before, middle, event.event.position.y) {
                                 return;
                             }
@@ -3221,8 +3231,7 @@ impl Workspace {
                     let agent_index = match item {
                         SidebarItem::Agent(index) => index,
                         SidebarItem::Header(group) => {
-                            list = list
-                                .child(self.render_group_header(project_index, group, cx));
+                            list = list.child(self.render_group_header(project_index, group, cx));
                             continue;
                         }
                         SidebarItem::NewGroup => {
@@ -3233,9 +3242,11 @@ impl Workspace {
                     let agent = &project.agents[agent_index];
                     // Inline description editing initiated from the sidebar
                     // replaces the whole row with the input.
-                    if let Some(edit) = self.inline_edit.as_ref().filter(|edit| {
-                        edit.target == EditTarget::Agent(agent.id.clone())
-                    }) {
+                    if let Some(edit) = self
+                        .inline_edit
+                        .as_ref()
+                        .filter(|edit| edit.target == EditTarget::Agent(agent.id.clone()))
+                    {
                         list = list.child(
                             div()
                                 .ml_4()
@@ -3311,8 +3322,7 @@ impl Workspace {
                                     if from == target {
                                         return;
                                     }
-                                    let Some(project) =
-                                        this.state.projects.get(project_index)
+                                    let Some(project) = this.state.projects.get(project_index)
                                     else {
                                         return;
                                     };
@@ -3321,13 +3331,11 @@ impl Workspace {
                                     // pointer is travelling over, and with
                                     // groups a pending move can have changed
                                     // which run the row is in.
-                                    let rows = project.previewed_agents(
-                                        this.pending_agent_move(project_index),
-                                    );
+                                    let rows = project
+                                        .previewed_agents(this.pending_agent_move(project_index));
                                     let shown = |id: &AgentId| {
-                                        rows.iter().position(|row| {
-                                            &project.agents[row.index].id == id
-                                        })
+                                        rows.iter()
+                                            .position(|row| &project.agents[row.index].id == id)
                                     };
                                     let (Some(hovered), Some(dragged)) =
                                         (shown(&target), shown(&from))
@@ -3367,17 +3375,15 @@ impl Workspace {
                                     if drag.project != project_index {
                                         return;
                                     }
-                                    let group = this
-                                        .state
-                                        .projects
-                                        .get(project_index)
-                                        .and_then(|project| {
+                                    let group = this.state.projects.get(project_index).and_then(
+                                        |project| {
                                             let agent = project
                                                 .agents
                                                 .iter()
                                                 .find(|agent| agent.id == target)?;
                                             project.group_of(agent).map(str::to_string)
-                                        });
+                                        },
+                                    );
                                     this.move_agent(
                                         project_index,
                                         &drag.id,
@@ -3387,13 +3393,15 @@ impl Workspace {
                                     );
                                 }
                             }))
-                            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
-                                if event.click_count() >= 2 {
-                                    this.start_inline_edit(dbl_id.clone(), window, cx);
-                                } else {
-                                    this.select_agent(id.clone(), window, cx);
-                                }
-                            }))
+                            .on_click(cx.listener(
+                                move |this, event: &gpui::ClickEvent, window, cx| {
+                                    if event.click_count() >= 2 {
+                                        this.start_inline_edit(dbl_id.clone(), window, cx);
+                                    } else {
+                                        this.select_agent(id.clone(), window, cx);
+                                    }
+                                },
+                            ))
                             .on_hover(cx.listener({
                                 let row = hovered_row.clone();
                                 move |this, hovered: &bool, _window, cx| {
@@ -3476,23 +3484,18 @@ impl Workspace {
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.add_project_via_picker(cx);
                 }))
-                .child(
-                    div()
-                        .text_color(theme::accent())
-                        .text_sm()
-                        .w_4()
-                        .child("+"),
-                )
+                .child(div().text_color(theme::accent()).text_sm().w_4().child("+"))
                 .child(Self::row_label("New project", theme::fg_dim())),
         );
 
         div()
             .flex()
             .flex_col()
-            .w(px(self.state.settings.sidebar_width.clamp(
-                MIN_SIDEBAR_WIDTH,
-                MAX_SIDEBAR_WIDTH,
-            )))
+            .w(px(self
+                .state
+                .settings
+                .sidebar_width
+                .clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH)))
             .h_full()
             .flex_none()
             .bg(theme::panel_bg())
@@ -3540,27 +3543,23 @@ impl Workspace {
                     .border_t_1()
                     .border_color(theme::border())
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .id("collapse-sidebar")
-                                    .px_1()
-                                    .py_0p5()
-                                    .rounded(theme::CORNER_RADIUS)
-                                    .text_color(theme::fg_dim())
-                                    .text_sm()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(theme::hover_bg()).text_color(theme::fg()))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.settings.sidebar_collapsed = true;
-                                        this.persist(cx);
-                                        cx.notify();
-                                    }))
-                                    .child("◂"),
-                            )
+                        div().flex().items_center().gap_1().child(
+                            div()
+                                .id("collapse-sidebar")
+                                .px_1()
+                                .py_0p5()
+                                .rounded(theme::CORNER_RADIUS)
+                                .text_color(theme::fg_dim())
+                                .text_sm()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme::hover_bg()).text_color(theme::fg()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.state.settings.sidebar_collapsed = true;
+                                    this.persist(cx);
+                                    cx.notify();
+                                }))
+                                .child("◂"),
+                        ),
                     )
                     .child(
                         div()
@@ -3587,18 +3586,18 @@ impl Workspace {
                                     .child("Log"),
                             )
                             .child(
-                        div()
-                            .id("open-settings")
-                            .px_2()
-                            .py_0p5()
-                            .rounded(theme::CORNER_RADIUS)
-                            .text_color(theme::fg_dim())
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme::hover_bg()).text_color(theme::fg()))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_settings_dialog(window, cx);
-                            }))
-                            .child("⚙"),
+                                div()
+                                    .id("open-settings")
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded(theme::CORNER_RADIUS)
+                                    .text_color(theme::fg_dim())
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme::hover_bg()).text_color(theme::fg()))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_settings_dialog(window, cx);
+                                    }))
+                                    .child("⚙"),
                             ),
                     ),
             )
@@ -3631,14 +3630,14 @@ impl Workspace {
             return div()
                 .ml_4()
                 .my_0p5()
-                .on_key_down(cx.listener(
-                    |this, event: &gpui::KeyDownEvent, _window, cx| {
+                .on_key_down(
+                    cx.listener(|this, event: &gpui::KeyDownEvent, _window, cx| {
                         if event.keystroke.key == "escape" {
                             this.cancel_inline_edit(cx);
                             cx.stop_propagation();
                         }
-                    },
-                ))
+                    }),
+                )
                 .child(ui::field(&edit.input))
                 .into_any_element();
         }
@@ -3698,13 +3697,14 @@ impl Workspace {
                         .map(|project| project.groups.len())
                         .unwrap_or_default();
                     let pending = match &this.drag_target {
-                        Some(DragTarget::Group { project, from, to }) if *project == project_index => {
+                        Some(DragTarget::Group { project, from, to })
+                            if *project == project_index =>
+                        {
                             Some((*from, *to))
                         }
                         _ => None,
                     };
-                    let shown_before =
-                        Self::shown_before(groups, pending, group_index, drag.index);
+                    let shown_before = Self::shown_before(groups, pending, group_index, drag.index);
                     let middle = event.bounds.origin.y + event.bounds.size.height / 2.;
                     if !Self::past_middle(shown_before, middle, event.event.position.y) {
                         return;
@@ -3719,16 +3719,14 @@ impl Workspace {
                     );
                 },
             ))
-            .on_drop(cx.listener(
-                move |this, drag: &GroupDrag, _, cx| {
-                    if this.apply_drag_target(cx) {
-                        return;
-                    }
-                    if drag.project == project_index {
-                        this.move_group(project_index, drag.index, group_index, cx);
-                    }
-                },
-            ))
+            .on_drop(cx.listener(move |this, drag: &GroupDrag, _, cx| {
+                if this.apply_drag_target(cx) {
+                    return;
+                }
+                if drag.project == project_index {
+                    this.move_group(project_index, drag.index, group_index, cx);
+                }
+            }))
             // A header is an unambiguous target — there is no "which half"
             // to resolve — so it claims the drag as soon as it is hovered.
             .on_drag_move(cx.listener({
@@ -3763,15 +3761,15 @@ impl Workspace {
                     }
                 }
             }))
-            .on_click(cx.listener(
-                move |this, event: &gpui::ClickEvent, window, cx| {
+            .on_click(
+                cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                     if event.click_count() >= 2 {
                         this.start_group_edit(project_index, group_index, window, cx);
                     } else {
                         this.toggle_group(project_index, group_index, cx);
                     }
-                },
-            ))
+                }),
+            )
             .child(
                 div()
                     .w_4()
@@ -3876,157 +3874,147 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn render_tabs(
-        &self,
-        agent: &AgentRecord,
-        cx: &Context<Self>,
-    ) -> gpui::AnyElement {
+    fn render_tabs(&self, agent: &AgentRecord, cx: &Context<Self>) -> gpui::AnyElement {
         let active_id = self
             .active_tabs
             .get(&agent.id)
             .cloned()
             .unwrap_or_else(|| agent.id.clone());
 
-        let tab =
-            |id: &str,
-             label: String,
-             active: bool,
-             shell_tab: bool,
-             agent_id: AgentId,
-             on_click: Box<dyn Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static>,
-             cx: &Context<Self>| {
-                let tab_id: SharedString = format!("tab-{id}").into();
-                let tab_id_for_close = id.to_string();
-                let close_label = label.clone();
-                let owner_id = agent_id.clone();
-                let mut tab = div()
-                    .id(tab_id)
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .px_2()
-                    .py_1()
-                    .cursor_pointer()
-                    .border_r_1()
-                    .border_color(theme::border())
-                    .text_color(if active {
-                        theme::accent()
-                    } else {
-                        theme::fg()
-                    })
-                    .hover(|s| s.bg(theme::hover_bg()))
-                    .on_click(cx.listener(on_click))
-                    .child(
-                        div()
-                            .max_w(px(140.))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_sm()
-                            .child(SharedString::from(label)),
-                    );
+        let tab = |id: &str,
+                   label: String,
+                   active: bool,
+                   shell_tab: bool,
+                   agent_id: AgentId,
+                   on_click: Box<
+            dyn Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
+        >,
+                   cx: &Context<Self>| {
+            let tab_id: SharedString = format!("tab-{id}").into();
+            let tab_id_for_close = id.to_string();
+            let close_label = label.clone();
+            let owner_id = agent_id.clone();
+            let mut tab = div()
+                .id(tab_id)
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .py_1()
+                .cursor_pointer()
+                .border_r_1()
+                .border_color(theme::border())
+                .text_color(if active { theme::accent() } else { theme::fg() })
+                .hover(|s| s.bg(theme::hover_bg()))
+                .on_click(cx.listener(on_click))
+                .child(
+                    div()
+                        .max_w(px(140.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_sm()
+                        .child(SharedString::from(label)),
+                );
 
-                if shell_tab {
-                    // Only shell tabs move; the agent tab is the session
-                    // itself and stays first.
-                    let drag_agent = agent_id.clone();
-                    let drag_id = id.to_string();
-                    let drop_agent = agent_id.clone();
-                    let drop_id = id.to_string();
-                    let move_agent = agent_id.clone();
-                    let move_id = id.to_string();
-                    tab = tab
-                        .on_drag(
-                            TabDrag {
-                                agent: drag_agent,
-                                id: drag_id,
-                            },
-                            |_, _, _, cx| cx.new(|_| DragGhost),
-                        )
-                        .on_drag_move(cx.listener(
-                            move |this, event: &gpui::DragMoveEvent<TabDrag>, _, cx| {
-                                if !Self::spans_column(event.bounds, event.event.position) {
-                                    return;
-                                }
-                                let drag = event.drag(cx);
-                                if drag.agent != move_agent {
-                                    return;
-                                }
-                                if drag.id == move_id {
-                                    return;
-                                }
-                                let Some(record) = this.state.agent(&move_agent) else {
-                                    return;
-                                };
-                                let index = |id: &str| {
-                                    record.terminals.iter().position(|tab| tab.id == id)
-                                };
-                                let (Some(hovered), Some(dragged)) =
-                                    (index(&move_id), index(&drag.id))
-                                else {
-                                    return;
-                                };
-                                let pending = match &this.drag_target {
-                                    Some(DragTarget::Tab { from, to, .. }) => {
-                                        index(from).zip(index(to))
-                                    }
-                                    _ => None,
-                                };
-                                let shown_before = Self::shown_before(
-                                    record.terminals.len(),
-                                    pending,
-                                    hovered,
-                                    dragged,
-                                );
-                                let middle = event.bounds.origin.x + event.bounds.size.width / 2.;
-                                if !Self::past_middle(shown_before, middle, event.event.position.x)
-                                {
-                                    return;
-                                }
-                                this.set_drag_target(
-                                    DragTarget::Tab {
-                                        agent: move_agent.clone(),
-                                        from: drag.id.clone(),
-                                        to: move_id.clone(),
-                                    },
-                                    cx,
-                                );
-                            },
-                        ))
-                        .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
-                            if this.apply_drag_target(cx) {
+            if shell_tab {
+                // Only shell tabs move; the agent tab is the session
+                // itself and stays first.
+                let drag_agent = agent_id.clone();
+                let drag_id = id.to_string();
+                let drop_agent = agent_id.clone();
+                let drop_id = id.to_string();
+                let move_agent = agent_id.clone();
+                let move_id = id.to_string();
+                tab = tab
+                    .on_drag(
+                        TabDrag {
+                            agent: drag_agent,
+                            id: drag_id,
+                        },
+                        |_, _, _, cx| cx.new(|_| DragGhost),
+                    )
+                    .on_drag_move(cx.listener(
+                        move |this, event: &gpui::DragMoveEvent<TabDrag>, _, cx| {
+                            if !Self::spans_column(event.bounds, event.event.position) {
                                 return;
                             }
-                            if drag.agent == drop_agent {
-                                this.move_tab(&drop_agent, &drag.id, &drop_id, cx);
+                            let drag = event.drag(cx);
+                            if drag.agent != move_agent {
+                                return;
                             }
-                        }));
-                    tab = tab.child(
-                        div()
-                            .id(SharedString::from(format!("close-{tab_id_for_close}")))
-                            .ml_1()
-                            .text_color(theme::fg_dim())
-                            .hover(|s| s.text_color(theme::error()))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                let owner = owner_id.clone();
-                                let tab = tab_id_for_close.clone();
-                                this.confirm(
-                                    format!("Close terminal “{close_label}”?"),
-                                    Some("Its scrollback is discarded.".into()),
-                                    "Close",
-                                    move |this, _, cx| {
-                                        this.remove_terminal_tab(owner.clone(), tab.clone(), cx)
-                                    },
-                                    window,
-                                    cx,
-                                );
-                            }))
-                            .child("×"),
-                    );
-                }
+                            if drag.id == move_id {
+                                return;
+                            }
+                            let Some(record) = this.state.agent(&move_agent) else {
+                                return;
+                            };
+                            let index =
+                                |id: &str| record.terminals.iter().position(|tab| tab.id == id);
+                            let (Some(hovered), Some(dragged)) = (index(&move_id), index(&drag.id))
+                            else {
+                                return;
+                            };
+                            let pending = match &this.drag_target {
+                                Some(DragTarget::Tab { from, to, .. }) => {
+                                    index(from).zip(index(to))
+                                }
+                                _ => None,
+                            };
+                            let shown_before = Self::shown_before(
+                                record.terminals.len(),
+                                pending,
+                                hovered,
+                                dragged,
+                            );
+                            let middle = event.bounds.origin.x + event.bounds.size.width / 2.;
+                            if !Self::past_middle(shown_before, middle, event.event.position.x) {
+                                return;
+                            }
+                            this.set_drag_target(
+                                DragTarget::Tab {
+                                    agent: move_agent.clone(),
+                                    from: drag.id.clone(),
+                                    to: move_id.clone(),
+                                },
+                                cx,
+                            );
+                        },
+                    ))
+                    .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
+                        if this.apply_drag_target(cx) {
+                            return;
+                        }
+                        if drag.agent == drop_agent {
+                            this.move_tab(&drop_agent, &drag.id, &drop_id, cx);
+                        }
+                    }));
+                tab = tab.child(
+                    div()
+                        .id(SharedString::from(format!("close-{tab_id_for_close}")))
+                        .ml_1()
+                        .text_color(theme::fg_dim())
+                        .hover(|s| s.text_color(theme::error()))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            let owner = owner_id.clone();
+                            let tab = tab_id_for_close.clone();
+                            this.confirm(
+                                format!("Close terminal “{close_label}”?"),
+                                Some("Its scrollback is discarded.".into()),
+                                "Close",
+                                move |this, _, cx| {
+                                    this.remove_terminal_tab(owner.clone(), tab.clone(), cx)
+                                },
+                                window,
+                                cx,
+                            );
+                        }))
+                        .child("×"),
+                );
+            }
 
-                tab.into_any_element()
-            };
+            tab.into_any_element()
+        };
 
         let mut row = div()
             .flex()
@@ -4092,12 +4080,7 @@ impl Workspace {
                 agent.id.clone(),
                 Box::new(move |this, event: &ClickEvent, window, cx| {
                     if event.click_count() >= 2 {
-                        this.start_tab_edit(
-                            rename_agent.clone(),
-                            rename_tab.clone(),
-                            window,
-                            cx,
-                        );
+                        this.start_tab_edit(rename_agent.clone(), rename_tab.clone(), window, cx);
                     } else {
                         this.select_tab(owner_id.clone(), tab_id.clone(), window, cx);
                     }
@@ -4155,14 +4138,14 @@ impl Workspace {
             .border_color(theme::border())
             // Escape abandons the rename. A dialog gets this from its
             // overlay; an inline edit has no overlay, so the tab owns the key.
-            .on_key_down(cx.listener(
-                |this, event: &gpui::KeyDownEvent, _window, cx| {
+            .on_key_down(
+                cx.listener(|this, event: &gpui::KeyDownEvent, _window, cx| {
                     if event.keystroke.key == "escape" {
                         this.cancel_inline_edit(cx);
                         cx.stop_propagation();
                     }
-                },
-            ))
+                }),
+            )
             // As wide as a tab label is ever allowed to get, rather than as
             // wide as this one happens to be: a field that shrink-wrapped a
             // short name would leave nowhere to type a longer one. The tabs
@@ -4222,19 +4205,16 @@ impl Workspace {
                     .get(&id)
                     .cloned()
                     .unwrap_or_else(|| id.clone());
-                let contributed = active_tab_id
-                    .strip_prefix(EXTENSION_TAB_PREFIX)
-                    .map(|tab| {
-                        self.extension_tabs(&id, cx)
-                            .into_iter()
-                            .find(|contribution| contribution.id.as_ref() == tab)
-                            .map(|contribution| contribution.view)
-                    });
+                let contributed = active_tab_id.strip_prefix(EXTENSION_TAB_PREFIX).map(|tab| {
+                    self.extension_tabs(&id, cx)
+                        .into_iter()
+                        .find(|contribution| contribution.id.as_ref() == tab)
+                        .map(|contribution| contribution.view)
+                });
                 if let Some(contributed) = contributed {
                     // A tab that has since gone away shows the session.
-                    let view = contributed.or_else(|| {
-                        self.terminals.get(&id).map(|view| view.clone().into())
-                    });
+                    let view = contributed
+                        .or_else(|| self.terminals.get(&id).map(|view| view.clone().into()));
                     pane = pane.child(div().flex_1().min_h_0().overflow_hidden().children(view));
                 } else if let Some(outgoing) = self.outgoing_terminals.get(&active_tab_id) {
                     // A resume is in progress: show the superseded terminal's

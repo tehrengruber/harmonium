@@ -5,13 +5,16 @@
 //! names anything the other implements, so a feature built this way can be
 //! compiled out without the rest of harmonium noticing.
 //!
-//! Hooks are called while harmonium is in the middle of updating itself. An
-//! extension must not call back into the [`Host`] from inside one: defer it
-//! (`cx.defer`) or do it from its own task.
+//! harmonium talks to an extension in two ways. It asks questions through
+//! [`Extension`]: those are called while harmonium is in the middle of
+//! updating itself, so they only compute an answer and must not call back
+//! into the [`Host`]. It tells what happened through [`WorkspaceEvent`]s,
+//! which [`Host::subscribe`] delivers after harmonium's update is over, so
+//! a handler may do anything, the [`Host`] included.
 
 use std::path::PathBuf;
 
-use gpui::{AnyView, App, SharedString, WeakEntity, Window};
+use gpui::{AnyView, App, SharedString, Subscription, WeakEntity, Window};
 
 use crate::state::{AgentId, Env, EnvPresetRecord, WorkspaceMode};
 use crate::workspace::Workspace;
@@ -48,9 +51,6 @@ pub trait Extension: 'static {
     fn launch(&self, _agent: &AgentInfo, _cx: &App) -> LaunchAdditions {
         LaunchAdditions::default()
     }
-
-    /// The agent is gone for good: forget whatever is kept about it.
-    fn agent_removed(&self, _agent: &AgentId, _cx: &mut App) {}
 
     /// The kinds of tab this extension adds after an agent's shell tabs.
     /// Asked once, when the extension is registered.
@@ -172,6 +172,21 @@ pub struct RowDecoration {
     pub attention: bool,
 }
 
+/// Something that happened in harmonium, as [`Host::subscribe`] delivers it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum WorkspaceEvent {
+    /// A new agent was spawned; its session is starting.
+    AgentAdded { agent: AgentId },
+    /// The user edited the agent: its name, command or environments.
+    AgentChanged { agent: AgentId },
+    /// The agent is gone for good: forget whatever is kept about it.
+    AgentRemoved { agent: AgentId },
+    /// What the agent's session is doing changed, as [`AgentInfo::activity`]
+    /// reports it: set through [`Host::set_activity`], or cleared because
+    /// the session started, exited or was torn down. Only real changes.
+    ActivityChanged { agent: AgentId, activity: Option<Activity> },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Activity {
     Working,
@@ -254,6 +269,7 @@ pub enum SpawnOutcome {
     Cancelled,
 }
 
+/// Called once, after harmonium's update, so it may use the [`Host`].
 pub type SpawnDone = Box<dyn FnOnce(SpawnOutcome, &mut App)>;
 
 /// The extension's handle on harmonium.
@@ -273,6 +289,20 @@ impl Host {
     pub fn register(&self, extension: impl Extension, cx: &mut App) {
         if let Some(workspace) = self.workspace.upgrade() {
             workspace.update(cx, |workspace, _| workspace.register_extension(Box::new(extension)));
+        }
+    }
+
+    /// Hear every [`WorkspaceEvent`], each after the update that caused it.
+    /// Dropping the subscription stops it; an extension that listens for
+    /// as long as harmonium runs detaches it.
+    pub fn subscribe(
+        &self,
+        cx: &mut App,
+        handler: impl Fn(&WorkspaceEvent, &mut App) + 'static,
+    ) -> Subscription {
+        match self.workspace.upgrade() {
+            Some(workspace) => cx.subscribe(&workspace, move |_, event, cx| handler(event, cx)),
+            None => Subscription::new(|| {}),
         }
     }
 

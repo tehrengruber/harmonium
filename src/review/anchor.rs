@@ -85,11 +85,21 @@ pub fn anchor(
         start,
         end,
     };
-    // On a state shown: as written, on the side it is shown on.
+    // On the state shown after: as written.
     if state == to.id {
         return Ok(lines(Side::New));
     }
+    // On the state shown before: in the code after when the lines are
+    // there untouched, else where they were written, which the side
+    // before shows as they were.
     if state == from.id {
+        if side == Side::New {
+            if let found @ Anchor::Lines { .. } =
+                follow(repo, states, from, to, Side::New, path, start, end)?
+            {
+                return Ok(found);
+            }
+        }
         return Ok(lines(Side::Old));
     }
     let written = written.filter(|written| written.id == state);
@@ -103,7 +113,22 @@ pub fn anchor(
         Side::New => to,
         Side::Old => from,
     };
+    follow(repo, states, written, there, side, path, start, end)
+}
 
+/// Lines `start..=end` of `path` in `written`, looked for in `there`, shown
+/// on `side`.
+#[allow(clippy::too_many_arguments)]
+fn follow(
+    repo: &Repository,
+    states: &Path,
+    written: &State,
+    there: &State,
+    side: Side,
+    path: &str,
+    start: u32,
+    end: u32,
+) -> Result<Anchor> {
     let before = at(repo, states, written, path)?;
     let Some(before) = content(repo, &before)? else {
         return Ok(outdated(Outdated::NotComparable, None));
@@ -134,7 +159,8 @@ pub fn anchor(
         Some(&before),
         Some(&after),
         Some((start, end)),
-    )?;
+    )?
+    .text;
     Ok(Anchor::Outdated {
         reason: Outdated::Changed,
         near: Some(Near {
@@ -351,10 +377,28 @@ mod tests {
             f.anchor(&target, &first, &second, &first),
             attached(Side::New, "lib.rs", 4, 6)
         );
-        // "Since the last review": what was the code after is now before.
+        // "Since the last review": what was the code after is now before,
+        // and the lines are not in the code after.
         assert_eq!(
             f.anchor(&target, &first, &first, &second),
             attached(Side::Old, "lib.rs", 4, 6)
+        );
+        let removed = lines(&first, Side::Old, 4, 6);
+        assert_eq!(
+            f.anchor(&removed, &first, &first, &second),
+            attached(Side::Old, "lib.rs", 4, 6)
+        );
+    }
+
+    #[test]
+    fn on_the_state_before_lines_still_in_the_code_after_are_shown_there() {
+        let mut f = Fixture::new();
+        let first = f.capture();
+        edit(&f, &format!("0\n{TEN}"));
+        let second = f.capture();
+        assert_eq!(
+            f.anchor(&lines(&first, Side::New, 4, 6), &first, &first, &second),
+            attached(Side::New, "lib.rs", 5, 7)
         );
     }
 

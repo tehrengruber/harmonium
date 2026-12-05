@@ -12,6 +12,7 @@ use std::path::Path;
 
 use anyhow::{Context as _, Result};
 use git2::{DiffFindOptions, DiffOptions, Oid, Patch, Repository};
+use serde::Serialize;
 
 use super::state::{entry, tree_entries, Entry, FileSource, OmitReason, State, TreeEntry};
 
@@ -20,11 +21,24 @@ use super::state::{entry, tree_entries, Entry, FileSource, OmitReason, State, Tr
 pub struct Diff {
     /// git-style patch text, files in path order.
     pub patch: String,
+    /// The files in it, in the same order.
+    pub files: Vec<FileChange>,
     /// Paths that differ, or may, but whose content one side did not keep.
     pub not_comparable: Vec<NotComparable>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct FileChange {
+    pub path: String,
+    /// Where it was before, when git saw it renamed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub renamed_from: Option<String>,
+    /// Lines; none for a binary file.
+    pub added: usize,
+    pub removed: usize,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct NotComparable {
     pub path: String,
     /// Which side did not keep it.
@@ -32,7 +46,8 @@ pub struct NotComparable {
     pub reason: OmitReason,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub enum Missing {
     From,
     To,
@@ -59,14 +74,31 @@ struct Side<'a> {
 /// What changed from `from` to `to`, both states of the repository `repo`
 /// kept under `states`.
 pub fn diff(repo: &Repository, states: &Path, from: &State, to: &State) -> Result<Diff> {
+    diff_paths(repo, states, from, to, None)
+}
+
+/// [`diff`], of only the paths in `only` when it is given: a rename is in
+/// when either end is.
+pub fn diff_paths(
+    repo: &Repository,
+    states: &Path,
+    from: &State,
+    to: &State,
+    only: Option<&BTreeSet<String>>,
+) -> Result<Diff> {
+    let wanted = |path: &str| only.is_none_or(|only| only.contains(path));
     let mut candidates: BTreeSet<String> = from
         .listed()
         .chain(to.listed())
+        .filter(|path| wanted(path))
         .map(str::to_string)
         .collect();
     let mut renames = Vec::new();
     if from.tree != to.tree {
         for (old, new) in tree_changes(repo, &from.tree, &to.tree)? {
+            if !wanted(&old) && !wanted(&new) {
+                continue;
+            }
             if old != new {
                 renames.push((old.clone(), new.clone()));
             }
@@ -108,10 +140,9 @@ pub fn diff(repo: &Repository, states: &Path, from: &State, to: &State) -> Resul
         if (before.mode == SYMLINK) != (after.mode == SYMLINK) {
             continue;
         }
-        sections.insert(
-            new.clone(),
-            section(&old, &new, Some(&before), Some(&after), None)?,
-        );
+        let mut change = section(&old, &new, Some(&before), Some(&after), None)?;
+        change.renamed_from = Some(old.clone());
+        sections.insert(new.clone(), change);
         done.insert(old);
         done.insert(new);
     }
@@ -140,19 +171,36 @@ pub fn diff(repo: &Repository, states: &Path, from: &State, to: &State) -> Resul
             continue;
         }
         let (before, after) = (content(repo, &before)?, content(repo, &after)?);
-        let text = match (&before, &after) {
+        let change = match (&before, &after) {
             (None, None) => continue,
             // A file became a symlink or the other way round: git shows the
             // one going and the other coming.
             (Some(b), Some(a)) if (b.mode == SYMLINK) != (a.mode == SYMLINK) => {
-                section(path, path, Some(b), None, None)?
-                    + &section(path, path, None, Some(a), None)?
+                let going = section(path, path, Some(b), None, None)?;
+                let coming = section(path, path, None, Some(a), None)?;
+                Section {
+                    text: going.text + &coming.text,
+                    added: going.added + coming.added,
+                    removed: going.removed + coming.removed,
+                    renamed_from: None,
+                }
             }
             _ => section(path, path, before.as_ref(), after.as_ref(), None)?,
         };
-        sections.insert(path.clone(), text);
+        sections.insert(path.clone(), change);
     }
-    result.patch = sections.into_values().collect();
+    for (path, change) in sections {
+        if change.text.is_empty() {
+            continue;
+        }
+        result.patch += &change.text;
+        result.files.push(FileChange {
+            path,
+            renamed_from: change.renamed_from,
+            added: change.added,
+            removed: change.removed,
+        });
+    }
     Ok(result)
 }
 
@@ -209,18 +257,28 @@ pub(super) fn content(repo: &Repository, entry: &Entry) -> Result<Option<Content
     }))
 }
 
-/// One file's part of the patch, as git writes it; empty when the two sides
-/// are the same. With `only`, a range of the old side's lines, just the
-/// hunks that touch it.
+/// One file's part of the patch.
+#[derive(Debug, Default)]
+pub(super) struct Section {
+    /// As git writes it; empty when the two sides are the same.
+    pub text: String,
+    pub added: usize,
+    pub removed: usize,
+    pub renamed_from: Option<String>,
+}
+
+/// One file's part of the patch. With `only`, a range of the old side's
+/// lines, just the hunks that touch it.
 pub(super) fn section(
     old_path: &str,
     new_path: &str,
     before: Option<&Content>,
     after: Option<&Content>,
     only: Option<(u32, u32)>,
-) -> Result<String> {
+) -> Result<Section> {
+    let mut section = Section::default();
     if old_path == new_path && before == after {
-        return Ok(String::new());
+        return Ok(section);
     }
     let mut out = format!("diff --git a/{old_path} b/{new_path}\n");
     match (before, after) {
@@ -239,7 +297,8 @@ pub(super) fn section(
     let new_bytes = after.map_or(&empty, |c| &c.bytes);
     if old_bytes == new_bytes {
         // Only the mode, or only the name.
-        return Ok(out);
+        section.text = out;
+        return Ok(section);
     }
     let mut options = DiffOptions::new();
     options.context_lines(3).indent_heuristic(true);
@@ -254,7 +313,8 @@ pub(super) fn section(
     let new_name = after.map_or("/dev/null".to_string(), |_| format!("b/{new_path}"));
     if patch.delta().flags().is_binary() {
         out += &format!("Binary files {old_name} and {new_name} differ\n");
-        return Ok(out);
+        section.text = out;
+        return Ok(section);
     }
     out += &format!("--- {old_name}\n+++ {new_name}\n");
     let mut bytes = Vec::new();
@@ -278,6 +338,11 @@ pub(super) fn section(
             let line = patch.line_in_hunk(hunk_index, line_index)?;
             match line.origin() {
                 origin @ (' ' | '+' | '-') => {
+                    match origin {
+                        '+' => section.added += 1,
+                        '-' => section.removed += 1,
+                        _ => {}
+                    }
                     bytes.push(origin as u8);
                     bytes.extend_from_slice(line.content());
                 }
@@ -289,7 +354,8 @@ pub(super) fn section(
         }
     }
     out += &String::from_utf8_lossy(&bytes);
-    Ok(out)
+    section.text = out;
+    Ok(section)
 }
 
 #[cfg(test)]

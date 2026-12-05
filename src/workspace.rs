@@ -3871,7 +3871,7 @@ impl Workspace {
                    active: bool,
                    shell_tab: bool,
                    agent_id: AgentId,
-                   on_click: Box<dyn Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static>,
+                   on_click: TabClick,
                    cx: &Context<Self>| {
             let tab_id: SharedString = format!("tab-{id}").into();
             let tab_id_for_close = id.to_string();
@@ -4303,6 +4303,10 @@ impl Workspace {
         pane
     }
 }
+
+/// What clicking a tab does.
+type TabClick =
+    Box<dyn Fn(&mut Workspace, &ClickEvent, &mut Window, &mut Context<Workspace>) + 'static>;
 
 /// What the sidebar filter leaves of one project: nothing, the whole thing,
 /// or some of its agents.
@@ -5055,7 +5059,7 @@ mod tests {
     fn test_window(
         cx: &mut gpui::TestAppContext,
     ) -> (Entity<Workspace>, &mut gpui::VisualTestContext) {
-        cx.update(|cx| gpui_component::init(cx));
+        cx.update(gpui_component::init);
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let session = state::data_dir()
             .join(format!(

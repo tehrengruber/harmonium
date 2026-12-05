@@ -4,6 +4,8 @@
 
 // Grows into the extension; until then only its tests use it.
 #[allow(dead_code)]
+mod anchor;
+#[allow(dead_code)]
 mod diff;
 #[allow(dead_code)]
 mod git;

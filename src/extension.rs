@@ -16,6 +16,12 @@ use gpui::{AnyView, App, SharedString, WeakEntity, Window};
 use crate::state::{AgentId, Env, EnvPresetRecord, WorkspaceMode};
 use crate::workspace::Workspace;
 
+/// A yes/no an extension can put in front of the user, in a tab of its own
+/// or wherever it shows views: harmonium's own, so it looks like every
+/// other question harmonium asks.
+#[cfg_attr(not(feature = "collab"), allow(unused_imports))]
+pub use crate::dialogs::{ConfirmDialog, ConfirmEvent};
+
 pub trait Extension: 'static {
     /// Environments offered beside the user's own: listed with them in the
     /// settings, and ticked onto an agent the same way. They are the only
@@ -178,7 +184,7 @@ pub struct AgentInfo {
     /// Its own variables — empty while it follows a preset, which carries
     /// them instead. Not the environments it is given: those are composed
     /// at every start, and composing is where values are resolved.
-    pub env: crate::state::Env,
+    pub env: Env,
     pub env_presets: Vec<String>,
     /// Its session has been started in this run of harmonium and not exited.
     pub running: bool,
@@ -186,6 +192,13 @@ pub struct AgentInfo {
     /// [`Host::set_activity`]. `None` while it is not running, and while no
     /// extension has said.
     pub activity: Option<Activity>,
+}
+
+impl AgentInfo {
+    /// Whether it is given the environment `name`.
+    pub fn has_environment(&self, name: &str) -> bool {
+        self.env_presets.iter().any(|held| held == name)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -209,7 +222,7 @@ pub struct SpawnRequest {
     /// to it and `command` and `env` are ignored.
     pub preset: Option<String>,
     pub command: String,
-    pub env: crate::state::Env,
+    pub env: Env,
     pub env_presets: Vec<String>,
     /// Replaces the form's title.
     pub heading: Option<String>,
@@ -234,11 +247,31 @@ impl Host {
         Self { workspace }
     }
 
+    /// Hook `extension` into harmonium, once, at startup. Names it went by
+    /// before are renamed in the saved state as it is registered — see
+    /// [`Extension::former_names`].
+    pub fn register(&self, extension: impl Extension, cx: &mut App) {
+        if let Some(workspace) = self.workspace.upgrade() {
+            workspace.update(cx, |workspace, _| workspace.register_extension(Box::new(extension)));
+        }
+    }
+
+    /// Whether harmonium is still there: false once its window has closed,
+    /// which is when an extension's own tasks should end.
+    pub fn is_open(&self) -> bool {
+        self.workspace.upgrade().is_some()
+    }
+
     pub fn agents(&self, cx: &App) -> Vec<AgentInfo> {
         self.workspace
             .upgrade()
             .map(|workspace| workspace.read(cx).agent_infos(cx))
             .unwrap_or_default()
+    }
+
+    /// One agent, if it is still there.
+    pub fn agent(&self, agent: &AgentId, cx: &App) -> Option<AgentInfo> {
+        self.workspace.upgrade()?.read(cx).agent_info(agent, cx)
     }
 
     /// Asks git for each project's default branch, so not for every frame.
@@ -319,8 +352,12 @@ mod tests {
     const EXTENSIONS: &[(&str, &[&str])] =
         &[("mcp", &[]), ("collab", &["mcp"]), ("agent_state", &[])];
 
+    /// What harmonium is made of besides the extensions and what they may
+    /// use: its model (`state`), the log, the theme and shared widgets.
+    const CORE: &[&str] = &["workspace", "dialogs", "planner", "terminal", "launch", "git"];
+
     #[test]
-    fn nothing_names_an_extension_it_is_not_built_on() {
+    fn extensions_and_core_meet_only_in_this_file() {
         fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
             let listing = std::fs::read_dir(dir)
                 .unwrap_or_else(|error| panic!("reading {}: {error}", dir.display()));
@@ -350,6 +387,19 @@ mod tests {
             });
             let text = std::fs::read_to_string(&file)
                 .unwrap_or_else(|error| panic!("reading {}: {error}", file.display()));
+            // And the other way round: an extension reaches harmonium's
+            // core through this file, never around it. Its tests may build
+            // a workspace to run in, so they are not held to it.
+            if let Some((own, _)) = own {
+                let code = text.split("#[cfg(test)]").next().unwrap_or_default();
+                for core in CORE {
+                    assert!(
+                        !code.contains(&format!("{core}::")),
+                        "{} (part of {own}) uses {core} directly; go through src/extension.rs",
+                        relative.display()
+                    );
+                }
+            }
             for (name, _) in EXTENSIONS {
                 let allowed =
                     own.is_some_and(|(own, built_on)| own == name || built_on.contains(name));

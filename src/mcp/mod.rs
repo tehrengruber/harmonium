@@ -28,7 +28,6 @@ use crate::extension::{
 };
 use crate::log;
 use crate::state::{self, AgentId};
-use crate::workspace::Workspace;
 
 use protocol::{AppMessage, ChannelMessage, ClientMessage, Welcome};
 use server::ServerEvent;
@@ -112,7 +111,12 @@ pub struct Mcp {
 impl Mcp {
     /// Serve `tools` to every agent that connects from now on.
     pub fn register(&self, tools: Rc<dyn Tools>, cx: &mut App) {
-        self.hub.update(cx, |hub, _| hub.providers.push(tools));
+        self.hub.update(cx, |hub, _| {
+            for tool in tools.tools() {
+                hub.tool_owners.insert(tool.name, tools.clone());
+            }
+            hub.providers.push(tools);
+        });
     }
 
     pub fn answer<T: Serialize>(&self, reply: Reply, result: Result<T, String>, cx: &mut App) {
@@ -130,12 +134,12 @@ impl Mcp {
 
 /// Whether `agent` has the server.
 pub fn takes_part(agent: &AgentInfo) -> bool {
-    agent.env_presets.iter().any(|name| name == ENVIRONMENT)
+    agent.has_environment(ENVIRONMENT)
 }
 
 /// Start the server. `None` when it cannot run, which is logged.
-pub fn install(workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App) -> Option<Mcp> {
-    match start(workspace, window, cx) {
+pub fn install(host: &Host, window: &mut Window, cx: &mut App) -> Option<Mcp> {
+    match start(host, window, cx) {
         Ok(mcp) => Some(mcp),
         Err(error) => {
             log::error(format!("the harmonium MCP server is off: {error:#}"));
@@ -144,13 +148,13 @@ pub fn install(workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App)
     }
 }
 
-fn start(workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App) -> anyhow::Result<Mcp> {
+fn start(host: &Host, window: &mut Window, cx: &mut App) -> anyhow::Result<Mcp> {
     let paths = Paths::new(&state::data_dir());
     std::fs::create_dir_all(&paths.control)?;
     install_binary(&paths.binary)?;
     let mut events = server::listen(&paths.socket)?;
-    let (mcp, extension) = new(workspace, paths, cx);
-    workspace.update(cx, |workspace, _| workspace.register_extension(Box::new(extension)));
+    let (mcp, extension) = new(host, paths, cx);
+    host.register(extension, cx);
     let hub = mcp.hub.downgrade();
     window
         .spawn(cx, async move |cx| {
@@ -166,17 +170,17 @@ fn start(workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App) -> an
 }
 
 /// The server and its extension, not yet listening or registered.
-fn new(workspace: &Entity<Workspace>, paths: Paths, cx: &mut App) -> (Mcp, McpExtension) {
+fn new(host: &Host, paths: Paths, cx: &mut App) -> (Mcp, McpExtension) {
     let tokens = Rc::new(RefCell::new(HashMap::new()));
-    let host = Host::new(workspace.downgrade());
     let hub = cx.new(|_| Hub {
-        host,
+        host: host.clone(),
         paths: paths.clone(),
         tokens: tokens.clone(),
         conns: HashMap::new(),
         agents: HashMap::new(),
         undelivered: HashMap::new(),
         providers: Vec::new(),
+        tool_owners: HashMap::new(),
     });
     let extension = McpExtension {
         hub: hub.clone(),
@@ -344,6 +348,8 @@ struct Hub {
     /// Messages waiting for their recipient's session to come up.
     undelivered: HashMap<AgentId, Vec<(ChannelMessage, Delivered)>>,
     providers: Vec<Rc<dyn Tools>>,
+    /// Which provider serves each tool, by name, as they were registered.
+    tool_owners: HashMap<String, Rc<dyn Tools>>,
 }
 
 impl Hub {
@@ -447,15 +453,10 @@ impl Hub {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(caller) = self.host.agents(cx).into_iter().find(|info| info.id == agent) else {
+        let Some(caller) = self.host.agent(&agent, cx) else {
             return self.answer::<()>(reply, Err("this agent is no longer in harmonium".into()));
         };
-        let Some(provider) = self
-            .providers
-            .iter()
-            .find(|provider| provider.tools().iter().any(|offered| offered.name == tool))
-            .cloned()
-        else {
+        let Some(provider) = self.tool_owners.get(&tool).cloned() else {
             return self.answer::<()>(reply, Err(format!("unknown tool: {tool}")));
         };
         let call = Call {
@@ -545,7 +546,7 @@ impl Hub {
 pub(crate) mod tests {
     use super::*;
     use crate::state::{AgentRecord, ProjectRecord, StateFile};
-    use crate::workspace::WindowRoot;
+    use crate::workspace::{WindowRoot, Workspace};
     use gpui::{TestAppContext, VisualTestContext};
 
     pub fn record(id: &str) -> AgentRecord {
@@ -596,14 +597,13 @@ pub(crate) mod tests {
                     workspace.unspawned_terminals = Some(Vec::new());
                     workspace
                 });
-                let (mcp, extension) = new(&workspace, Paths::new(&dir), cx);
+                let host = Host::new(workspace.downgrade());
+                let (mcp, extension) = new(&host, Paths::new(&dir), cx);
                 extension
                     .tokens
                     .borrow_mut()
                     .extend(ids.iter().map(|id| (id.clone(), format!("t-{id}"))));
-                workspace.update(cx, |workspace, _| {
-                    workspace.register_extension(Box::new(extension))
-                });
+                host.register(extension, cx);
                 *keep.borrow_mut() = Some(Fixture {
                     workspace: workspace.clone(),
                     mcp,

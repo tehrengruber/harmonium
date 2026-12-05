@@ -6,25 +6,52 @@
 
 use anyhow::{anyhow, bail, Context as _, Result};
 use serde::Deserialize;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::state::{data_dir, WorkspaceMode};
+use crate::git::{
+    base_start_point, branch_exists_locally, commits_behind_origin, default_branch,
+    existing_worktree_for_branch, git, local_branches, remote_branches, remote_ref_for_branch,
+    sanitize_for_path, worktrees_dir,
+};
+use crate::shell;
+use crate::state::WorkspaceMode;
+
+/// Where a plan puts the agent.
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanMode {
+    /// A worktree on a branch that exists, locally or on a remote.
+    ExistingBranch,
+    /// A worktree on a branch made for the task.
+    NewBranch,
+    /// The repository's own checkout.
+    Base,
+}
+
+/// A plan's mode as the planner wrote it: missing and empty alike are
+/// `None`, an unknown one is an error.
+fn plan_mode<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<PlanMode>, D::Error> {
+    use serde::de::IntoDeserializer as _;
+    let Some(text) = Option::<String>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    match text.trim() {
+        "" => Ok(None),
+        text => PlanMode::deserialize(text.into_deserializer()).map(Some),
+    }
+}
 
 #[derive(Deserialize, Debug, Clone)]
 pub struct TaskPlan {
-    /// "existing_branch" | "new_branch" | "base".
-    ///
     /// Defaulted, because this is a language model's JSON and a missing key
     /// is one of the ways it comes back. [`parse_reply`] fills an empty one
     /// in from the rest of the plan rather than refusing it: the reply is
     /// usable without it, and refusing threw away a whole spawn — including
     /// ones where the caller had already chosen the mode and the parsed
     /// value was about to be overwritten unread.
-    #[serde(default)]
-    pub mode: String,
+    #[serde(default, deserialize_with = "plan_mode")]
+    pub mode: Option<PlanMode>,
     /// Branch to check out (existing_branch) or to create (new_branch).
     #[serde(default)]
     pub branch: Option<String>,
@@ -36,67 +63,26 @@ pub struct TaskPlan {
     pub agent_name: Option<String>,
 }
 
+impl TaskPlan {
+    /// The mode, or what an unnamed one means. A named branch is a plan to
+    /// work on that branch, whether or not it exists yet —
+    /// `resolve_workspace` checks out an existing one under the same mode.
+    /// With no branch named there is nothing to check out, which is the
+    /// repository's own checkout.
+    pub fn mode(&self) -> PlanMode {
+        self.mode.unwrap_or(match self.branch.as_deref().map(str::trim) {
+            Some(branch) if !branch.is_empty() => PlanMode::NewBranch,
+            _ => PlanMode::Base,
+        })
+    }
+}
+
 /// The resolved workspace for an agent.
 #[derive(Debug, Clone)]
 pub struct Workspace {
     pub workdir: PathBuf,
     pub branch: Option<String>,
     pub agent_name: String,
-}
-
-fn git(repo: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .output()
-        .with_context(|| format!("running git {args:?} in {}", repo.display()))?;
-    if !out.status.success() {
-        bail!(
-            "git {} failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-pub fn is_git_repo(path: &Path) -> bool {
-    git(path, &["rev-parse", "--git-dir"]).is_ok()
-}
-
-fn local_branches(repo: &Path) -> Vec<String> {
-    git(repo, &["branch", "--format=%(refname:short)"])
-        .map(|s| s.lines().map(|l| l.trim().to_string()).collect())
-        .unwrap_or_default()
-}
-
-fn remote_branches(repo: &Path) -> Vec<String> {
-    git(repo, &["branch", "-r", "--format=%(refname:short)"])
-        .map(|s| {
-            s.lines()
-                .map(|l| l.trim().to_string())
-                .filter(|l| !l.contains("HEAD"))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-pub fn default_branch(repo: &Path) -> String {
-    if let Ok(head) = git(repo, &["symbolic-ref", "refs/remotes/origin/HEAD"]) {
-        if let Some(name) = head.trim().strip_prefix("refs/remotes/origin/") {
-            return name.to_string();
-        }
-    }
-    let locals = local_branches(repo);
-    for candidate in ["main", "master"] {
-        if locals.iter().any(|b| b == candidate) {
-            return candidate.to_string();
-        }
-    }
-    git(repo, &["rev-parse", "--abbrev-ref", "HEAD"])
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|_| "main".to_string())
 }
 
 fn slugify(text: &str, max_words: usize) -> String {
@@ -144,15 +130,17 @@ pub const DEFAULT_MODEL: &str = "haiku";
 /// for one-off runs.
 #[derive(Clone, Debug, Default)]
 pub struct PlannerSettings {
-    /// Full command line; when set, `preset_command` and `model` are unused.
+    /// Full command line; when set, `preset_argv` and `model` are unused.
     pub command: String,
-    /// Argv derived from the selected agent preset, already split, already
-    /// `$VAR`-expanded, and already carrying the print-mode flags and the
-    /// model. Empty when no preset is selected.
+    /// The selected agent preset's command as bash runs it (see
+    /// `launch::planner_argv`): its arrays declared ahead of it, the
+    /// print-mode flags and the model on it. Empty when no preset is
+    /// selected.
     pub preset_argv: Vec<String>,
-    /// Environment from that preset, so planning runs with the same settings
-    /// as the work — a sandbox preset plans inside the sandbox — and the
-    /// task variables, which bash fills in where the command names them.
+    /// The task variables, which bash fills in wherever a command names
+    /// them, and with a preset its environment's text values — so planning
+    /// runs with the same settings as the work, and a sandbox preset plans
+    /// inside the sandbox.
     pub env: Vec<(String, String)>,
     /// Model for the default `claude -p --model <model>` command.
     pub model: String,
@@ -199,17 +187,17 @@ pub fn plan_task(
     };
     // Env first (one-off overrides), then the settings, then the default. A
     // configured command wins over a configured model, which is what the
-    // settings dialog says it does.
-    // The selected agent preset arrives already split and expanded; the other
-    // sources are command *lines* and are split here.
+    // settings dialog says it does. Every one of them is a command line, run
+    // by bash the way an agent's is — the selected preset's arrives already
+    // as that argv, with its environment's arrays ahead of it.
     let (command, mut parts) = match (cmd_override, model_override) {
-        (Some(command), _) => (command.clone(), split_command(&command)),
+        (Some(command), _) => (command.clone(), shell::bash_command("", &command)),
         (None, Some(model)) => {
             let command = planner_command_for(&model)?;
-            (command.clone(), split_command(&command))
+            (command.clone(), shell::bash_command("", &command))
         }
         (None, None) => match non_empty(&settings.command) {
-            Some(command) => (command.clone(), split_command(&command)),
+            Some(command) => (command.clone(), shell::bash_command("", &command)),
             None if !settings.preset_argv.is_empty() => {
                 (settings.preset_argv.join(" "), settings.preset_argv.clone())
             }
@@ -217,14 +205,13 @@ pub fn plan_task(
                 let command = planner_command_for(
                     &non_empty(&settings.model).unwrap_or_else(|| DEFAULT_MODEL.to_string()),
                 )?;
-                (command.clone(), split_command(&command))
+                (command.clone(), shell::bash_command("", &command))
             }
         },
     };
-    if parts.is_empty() {
+    if command.trim().is_empty() {
         bail!("empty planner command");
     }
-    crate::log::info(format!("planner: running `{command}` for task: {task}"));
     let program = parts.remove(0);
     let out = Command::new(&program)
         .args(&parts)
@@ -332,23 +319,13 @@ without a worktree.
 fn parse_reply(text: &str, base: Option<&str>, task: &str) -> Result<TaskPlan> {
     let mut plan = parse_plan_json(text)?;
     if let Some(base) = base {
-        plan.mode = "new_branch".into();
+        plan.mode = Some(PlanMode::NewBranch);
         plan.base_branch = Some(base.to_string());
         if plan.branch.as_deref().unwrap_or("").trim().is_empty() {
             plan.branch = Some(derived_branch(&plan, task));
         }
     }
-    if plan.mode.trim().is_empty() {
-        // A named branch is a plan to work on that branch, whether or not it
-        // exists yet — `resolve_workspace` checks out an existing one under
-        // the same mode. With no branch named there is nothing to check out,
-        // which is the repository's own checkout.
-        plan.mode = match plan.branch.as_deref().map(str::trim) {
-            Some(branch) if !branch.is_empty() => "new_branch",
-            _ => "base",
-        }
-        .into();
-    }
+    plan.mode = Some(plan.mode());
     Ok(plan)
 }
 
@@ -372,21 +349,9 @@ fn planner_command_for(model: &str) -> Result<String> {
     Ok(format!("claude -p --model {model}"))
 }
 
-/// First ~200 chars of a message, for error reporting.
+/// What a planner said, for a log line or an error.
 fn snippet(text: &str) -> String {
-    let text = text.trim();
-    if text.is_empty() {
-        return "(no output)".into();
-    }
-    let mut end = text.len().min(200);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    if end < text.len() {
-        format!("{}…", &text[..end])
-    } else {
-        text.to_string()
-    }
+    crate::text::excerpt(text, 200)
 }
 
 fn parse_plan_json(text: &str) -> Result<TaskPlan> {
@@ -434,15 +399,15 @@ pub fn apply_workspace_mode(plan: &mut TaskPlan, mode: WorkspaceMode, task: &str
     match mode {
         WorkspaceMode::Auto => {}
         WorkspaceMode::NewWorktree => {
-            if plan.mode == "base" {
-                plan.mode = "new_branch".into();
+            if plan.mode == Some(PlanMode::Base) {
+                plan.mode = Some(PlanMode::NewBranch);
             }
             if plan.branch.as_deref().unwrap_or("").trim().is_empty() {
                 plan.branch = Some(derived_branch(plan, task));
             }
         }
         WorkspaceMode::RepoRoot => {
-            plan.mode = "base".into();
+            plan.mode = Some(PlanMode::Base);
             plan.branch = None;
             plan.base_branch = None;
         }
@@ -452,241 +417,11 @@ pub fn apply_workspace_mode(plan: &mut TaskPlan, mode: WorkspaceMode, task: &str
 /// Fallback plan when the LLM is unavailable: new branch off the default branch.
 pub fn fallback_plan(repo: &Path, task: &str) -> TaskPlan {
     TaskPlan {
-        mode: "new_branch".into(),
+        mode: Some(PlanMode::NewBranch),
         branch: Some(format!("harmonium/{}", slugify(task, 4))),
         base_branch: Some(default_branch(repo)),
         agent_name: Some(slugify(task, 3).replace('-', " ")),
     }
-}
-
-/// Split a command line into program + args, honoring quotes and backslash
-/// escapes (a small subset of shell word splitting).
-/// Where the `$(` opened immediately before `rest` is closed, as a byte
-/// offset into `rest` — or `None` when it never is.
-///
-/// One function, because the rule is needed in two places that must agree:
-/// the splitter keeps a substitution inside a single word, and the
-/// expansion finds the command to run. Two copies of it is how a value
-/// comes to be split one way and expanded another.
-///
-/// Quoting follows a shell. A single-quoted run ends only at the next
-/// quote — a backslash in there is a backslash. Inside double quotes, and
-/// outside quotes, a backslash escapes whatever follows. Parentheses are
-/// counted, so a nested `$(…)` is part of this one, and a `)` inside quotes
-/// is text.
-pub(crate) fn substitution_end(rest: &str) -> Option<usize> {
-    #[derive(Clone, Copy, PartialEq)]
-    enum Quote {
-        None,
-        Single,
-        Double,
-    }
-    let mut depth = 0usize;
-    let mut quote = Quote::None;
-    let mut chars = rest.char_indices();
-    while let Some((index, c)) = chars.next() {
-        match (quote, c) {
-            (Quote::Single, '\'') => quote = Quote::None,
-            (Quote::Single, _) => {}
-            (Quote::Double, '\\') | (Quote::None, '\\') => {
-                chars.next();
-            }
-            (Quote::Double, '"') => quote = Quote::None,
-            (Quote::Double, _) => {}
-            (Quote::None, '\'') => quote = Quote::Single,
-            (Quote::None, '"') => quote = Quote::Double,
-            (Quote::None, '(') => depth += 1,
-            (Quote::None, ')') if depth == 0 => return Some(index),
-            (Quote::None, ')') => depth -= 1,
-            (Quote::None, _) => {}
-        }
-    }
-    None
-}
-
-pub fn split_command(input: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    let mut current = String::new();
-    let mut chars = input.chars();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut had_quotes = false;
-    while let Some(c) = chars.next() {
-        match c {
-            '\'' if !in_double => {
-                in_single = !in_single;
-                had_quotes = true;
-            }
-            '"' if !in_single => {
-                in_double = !in_double;
-                had_quotes = true;
-            }
-            '\\' if !in_single => {
-                match chars.next() {
-                    // A backslash at the end of a line continues it, as in a
-                    // shell: both characters disappear and the command carries
-                    // on. Only reachable now that a command can be written
-                    // over several lines — before this it produced an argument
-                    // consisting of a newline.
-                    Some('\n') => {}
-                    Some(next) => current.push(next),
-                    None => {}
-                }
-            }
-            // `$(…)` is one piece of a word, spaces and all, the way a
-            // shell keeps a substitution together before deciding what to
-            // do with it. Without this a value like `$(git rev-parse HEAD)`
-            // is three words and nothing can put it back together.
-            '$' if !in_single && chars.as_str().starts_with('(') => {
-                chars.next();
-                let rest = chars.as_str();
-                match substitution_end(rest) {
-                    Some(end) => {
-                        current.push_str("$(");
-                        current.push_str(&rest[..=end]);
-                        chars = rest[end + 1..].chars();
-                    }
-                    // Never closed. Everything after it belongs to the
-                    // unterminated substitution, as it does for a shell
-                    // hitting EOF while looking for the `)` — so the word
-                    // keeps the text whole and the expansion reports it,
-                    // rather than the value being truncated at the next
-                    // space and a stray word turning into a second error.
-                    None => {
-                        current.push_str("$(");
-                        current.push_str(rest);
-                        chars = "".chars();
-                    }
-                }
-            }
-            c if c.is_whitespace() && !in_single && !in_double => {
-                if !current.is_empty() || had_quotes {
-                    parts.push(std::mem::take(&mut current));
-                }
-                had_quotes = false;
-            }
-            c => current.push(c),
-        }
-    }
-    if !current.is_empty() || had_quotes {
-        parts.push(current);
-    }
-    parts
-}
-
-fn sanitize_for_path(branch: &str) -> String {
-    branch
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
-        .collect()
-}
-
-/// Directory under which harmonium places worktrees for `repo`.
-fn worktrees_dir(repo: &Path) -> PathBuf {
-    let mut hasher = DefaultHasher::new();
-    repo.hash(&mut hasher);
-    let name = repo
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "repo".into());
-    data_dir()
-        .join("worktrees")
-        .join(format!("{name}-{:08x}", hasher.finish() as u32))
-}
-
-/// Find an existing worktree that has `branch` checked out. Git enforces one
-/// worktree per branch, so if one exists we must reuse it.
-fn existing_worktree_for_branch(repo: &Path, branch: &str) -> Option<PathBuf> {
-    let out = git(repo, &["worktree", "list", "--porcelain"]).ok()?;
-    let mut current_path: Option<PathBuf> = None;
-    for line in out.lines() {
-        if let Some(p) = line.strip_prefix("worktree ") {
-            current_path = Some(PathBuf::from(p));
-        } else if let Some(b) = line.strip_prefix("branch ") {
-            let short = b.strip_prefix("refs/heads/").unwrap_or(b);
-            if short == branch {
-                return current_path.clone();
-            }
-        }
-    }
-    None
-}
-
-/// Whether `workdir` has uncommitted work: staged, modified or untracked
-/// files. Ignored files don't count — build output shouldn't pin a worktree
-/// down. This is the same question `git worktree remove` asks before it
-/// refuses, asked early so the refusal can be explained.
-pub fn is_dirty(workdir: &Path) -> Result<bool> {
-    Ok(!git(workdir, &["status", "--porcelain"])?.trim().is_empty())
-}
-
-/// Delete the worktree at `workdir`, both its directory and the metadata
-/// `repo` keeps for it. The **branch is left alone**: its commits are what the
-/// work actually is, and they stay reachable once the checkout is gone.
-pub fn remove_worktree(repo: &Path, workdir: &Path) -> Result<()> {
-    git(
-        repo,
-        &["worktree", "remove", &workdir.to_string_lossy()],
-    )?;
-    Ok(())
-}
-
-fn branch_exists_locally(repo: &Path, branch: &str) -> bool {
-    git(repo, &["rev-parse", "--verify", &format!("refs/heads/{branch}")]).is_ok()
-}
-
-fn remote_ref_for_branch(repo: &Path, branch: &str) -> Option<String> {
-    let remotes = remote_branches(repo);
-    remotes
-        .into_iter()
-        .find(|r| r.split_once('/').map(|(_, b)| b == branch).unwrap_or(false))
-}
-
-/// Bring `origin` up to date, so what the base branch is measured against
-/// is current rather than whenever it was last fetched.
-///
-/// A repository with no `origin` is nothing to do rather than a failure —
-/// a worktree off a purely local branch cannot be behind anything.
-pub fn fetch_origin(repo: &Path) -> Result<()> {
-    let remotes = git(repo, &["remote"]).unwrap_or_default();
-    if !remotes.lines().any(|remote| remote.trim() == "origin") {
-        return Ok(());
-    }
-    git(repo, &["fetch", "--quiet", "origin"])
-        .map(|_| ())
-        .context("fetching origin")
-}
-
-/// How many commits `origin/<branch>` has that `branch` does not.
-///
-/// `None` when there is nothing to compare against — no such remote branch,
-/// or no remote at all. Zero and `None` are deliberately different: one
-/// means up to date, the other means unknowable, and only the first is
-/// something to report as fine.
-pub fn commits_behind_origin(repo: &Path, branch: &str) -> Option<usize> {
-    let remote = format!("refs/remotes/origin/{branch}");
-    git(repo, &["rev-parse", "--verify", "--quiet", &remote]).ok()?;
-    let range = format!("{branch}..origin/{branch}");
-    git(repo, &["rev-list", "--count", &range])
-        .ok()?
-        .trim()
-        .parse()
-        .ok()
-}
-
-/// What a new branch off `base` starts from: the local branch, or else the
-/// remote one of that name (`origin/x`, or `x` found on a remote), which a
-/// fetch has just brought up to date.
-pub fn base_start_point(repo: &Path, base: &str) -> Result<String> {
-    if branch_exists_locally(repo, base) {
-        return Ok(base.to_string());
-    }
-    let remotes = remote_branches(repo);
-    if remotes.iter().any(|remote| remote == base) {
-        return Ok(base.to_string());
-    }
-    remote_ref_for_branch(repo, base)
-        .ok_or_else(|| anyhow!("base branch `{base}` not found locally or on any remote"))
 }
 
 /// Resolve a plan into an actual directory, creating a worktree if necessary.
@@ -697,18 +432,19 @@ pub fn resolve_workspace(repo: &Path, plan: &TaskPlan, task: &str) -> Result<Wor
         .filter(|n| !n.trim().is_empty())
         .unwrap_or_else(|| slugify(task, 3).replace('-', " "));
 
-    match plan.mode.as_str() {
-        "base" => Ok(Workspace {
+    let mode = plan.mode();
+    match mode {
+        PlanMode::Base => Ok(Workspace {
             workdir: repo.to_path_buf(),
             branch: None,
             agent_name,
         }),
-        "existing_branch" | "new_branch" => {
+        PlanMode::ExistingBranch | PlanMode::NewBranch => {
             let branch = plan
                 .branch
                 .clone()
                 .filter(|b| !b.trim().is_empty())
-                .ok_or_else(|| anyhow!("plan mode {} requires a branch", plan.mode))?;
+                .ok_or_else(|| anyhow!("plan mode {mode:?} requires a branch"))?;
 
             // One worktree per branch: reuse if it already exists.
             if let Some(path) = existing_worktree_for_branch(repo, &branch) {
@@ -723,7 +459,7 @@ pub fn resolve_workspace(repo: &Path, plan: &TaskPlan, task: &str) -> Result<Wor
             std::fs::create_dir_all(dir.parent().unwrap())?;
             let dir_str = dir.to_string_lossy().into_owned();
 
-            if plan.mode == "existing_branch" {
+            if mode == PlanMode::ExistingBranch {
                 if branch_exists_locally(repo, &branch) {
                     git(repo, &["worktree", "add", &dir_str, &branch])?;
                 } else if let Some(remote_ref) = remote_ref_for_branch(repo, &branch) {
@@ -770,97 +506,13 @@ pub fn resolve_workspace(repo: &Path, plan: &TaskPlan, task: &str) -> Result<Wor
                 agent_name,
             })
         }
-        other => bail!("unknown plan mode `{other}`"),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A command is edited in a field that grows to several lines, so it
-    /// arrives here with newlines in it — both as plain separators and as
-    /// shell-style continuations.
-    #[test]
-    fn a_command_written_over_several_lines_splits_the_same() {
-        let one_line = split_command("claude-isol -v /r:/r -- --continue");
-
-        // Newlines are whitespace, like any other separator.
-        assert_eq!(split_command("claude-isol -v /r:/r\n  -- --continue"), one_line);
-
-        // And a trailing backslash continues the line rather than becoming an
-        // argument of its own.
-        assert_eq!(
-            split_command("claude-isol -v /r:/r \\\n  -- --continue"),
-            one_line
-        );
-
-        // A backslash still escapes anything else, including a space.
-        assert_eq!(
-            split_command("cmd a\\ b"),
-            vec!["cmd".to_string(), "a b".to_string()]
-        );
-    }
-
-    /// The one rule two places depend on: the splitter keeps a substitution
-    /// inside a word, and the expansion finds the command inside it. They
-    /// were separate scanners that already disagreed about backslashes,
-    /// which is a value that splits one way and expands another.
-    #[test]
-    fn a_substitution_ends_where_a_shell_would_end_it() {
-        // `rest` is what follows the opening `$(`; the offset is the `)`.
-        fn end(rest: &str) -> Option<&str> {
-            substitution_end(rest).map(|at| &rest[..at])
-        }
-
-        assert_eq!(end("echo hi)"), Some("echo hi"));
-        assert_eq!(end("echo hi) trailing"), Some("echo hi"));
-        // Nested substitutions and bare subshells are counted, not ended at.
-        assert_eq!(end("echo $(echo in))"), Some("echo $(echo in)"));
-        assert_eq!(end("(cd /tmp && pwd))"), Some("(cd /tmp && pwd)"));
-        // A paren inside quotes is text.
-        assert_eq!(end("echo 'a)b')"), Some("echo 'a)b'"));
-        assert_eq!(end("echo \"a)b\")"), Some("echo \"a)b\""));
-        // A quote inside the other kind of quote does not open a run.
-        assert_eq!(end("echo \"it's )\")"), Some("echo \"it's )\""));
-        // Backslash escapes the next character outside quotes and inside
-        // double quotes — this is where the two old copies differed.
-        assert_eq!(end("echo \\))"), Some("echo \\)"));
-        assert_eq!(end("echo \"\\\"\" )"), Some("echo \"\\\"\" "));
-        // ...but not inside single quotes, where a backslash is a backslash.
-        assert_eq!(end("echo '\\')"), Some("echo '\\'"));
-        // Never closed.
-        assert_eq!(end("echo unterminated"), None);
-        assert_eq!(end("echo 'unclosed quote)"), None);
-        assert_eq!(end("echo $(nested unclosed)"), None);
-        // Empty is closed immediately.
-        assert_eq!(end(")"), Some(""));
-    }
-
-    /// And the splitter applies it: a substitution is one word however much
-    /// whitespace is inside it.
-    #[test]
-    fn a_substitution_stays_in_one_word() {
-        assert_eq!(
-            split_command("V=$(git rev-parse --abbrev-ref HEAD) W=2"),
-            vec!["V=$(git rev-parse --abbrev-ref HEAD)".to_string(), "W=2".to_string()]
-        );
-        assert_eq!(
-            split_command("a $(echo 'x y') b"),
-            vec!["a".to_string(), "$(echo 'x y')".to_string(), "b".to_string()]
-        );
-        // Unterminated: the rest of the input belongs to it, rather than the
-        // word being cut at the next space.
-        assert_eq!(
-            split_command("V=$(echo oops and more"),
-            vec!["V=$(echo oops and more".to_string()]
-        );
-        // Inside single quotes `$(` is text, and the quotes still group.
-        assert_eq!(
-            split_command("'$(not a substitution)'"),
-            vec!["$(not a substitution)".to_string()]
-        );
-    }
+    use crate::git::{fetch_origin, is_dirty, remove_worktree};
 
     #[test]
     fn parses_plain_json() {
@@ -868,7 +520,7 @@ mod tests {
             r#"{"mode":"new_branch","branch":"fix-login","base_branch":"main","agent_name":"fix login"}"#,
         )
         .unwrap();
-        assert_eq!(plan.mode, "new_branch");
+        assert_eq!(plan.mode, Some(PlanMode::NewBranch));
         assert_eq!(plan.branch.as_deref(), Some("fix-login"));
     }
 
@@ -904,7 +556,7 @@ mod tests {
     fn a_reply_without_a_base_is_taken_as_it_is() {
         let reply = r#"{"mode":"existing_branch","branch":"feature/login","base_branch":null,"agent_name":"login"}"#;
         let plan = parse_reply(reply, None, "continue the login work").unwrap();
-        assert_eq!(plan.mode, "existing_branch");
+        assert_eq!(plan.mode, Some(PlanMode::ExistingBranch));
         assert_eq!(plan.branch.as_deref(), Some("feature/login"));
         assert_eq!(plan.base_branch, None);
     }
@@ -914,14 +566,14 @@ mod tests {
     fn a_reply_with_a_base_keeps_only_the_names() {
         let reply = r#"{"mode":"existing_branch","branch":"fix-login","base_branch":"main","agent_name":"fix login"}"#;
         let plan = parse_reply(reply, Some("release-2"), "fix the login crash").unwrap();
-        assert_eq!(plan.mode, "new_branch");
+        assert_eq!(plan.mode, Some(PlanMode::NewBranch));
         assert_eq!(plan.base_branch.as_deref(), Some("release-2"));
         assert_eq!(plan.branch.as_deref(), Some("fix-login"));
         assert_eq!(plan.agent_name.as_deref(), Some("fix login"));
 
         let reply = r#"{"mode":"base","agent_name":"fix login"}"#;
         let plan = parse_reply(reply, Some("release-2"), "fix the login crash").unwrap();
-        assert_eq!(plan.mode, "new_branch");
+        assert_eq!(plan.mode, Some(PlanMode::NewBranch));
         assert_eq!(plan.base_branch.as_deref(), Some("release-2"));
         assert_eq!(plan.branch.as_deref(), Some("harmonium/fix-login"));
     }
@@ -932,7 +584,7 @@ mod tests {
             "Sure! Here is the plan:\n```json\n{\"mode\": \"base\", \"branch\": null, \"agent_name\": \"quick fix\"}\n```\n",
         )
         .unwrap();
-        assert_eq!(plan.mode, "base");
+        assert_eq!(plan.mode, Some(PlanMode::Base));
         assert!(plan.branch.is_none());
     }
 
@@ -957,19 +609,19 @@ mod tests {
         // With a base branch, the caller has already chosen: a new branch
         // off that base, whatever the planner did or did not say.
         let chosen = parse_reply(reply, Some("main"), "agents only flag").unwrap();
-        assert_eq!(chosen.mode, "new_branch");
+        assert_eq!(chosen.mode, Some(PlanMode::NewBranch));
         assert_eq!(chosen.base_branch.as_deref(), Some("main"));
         assert_eq!(chosen.branch.as_deref(), Some("agents-only-environment-flag"));
 
         // Without one, the named branch is what says the mode.
         let inferred = parse_reply(reply, None, "agents only flag").unwrap();
-        assert_eq!(inferred.mode, "new_branch");
+        assert_eq!(inferred.mode, Some(PlanMode::NewBranch));
         assert_eq!(inferred.branch.as_deref(), Some("agents-only-environment-flag"));
 
         // And a reply naming no branch at all is the checkout itself, not a
         // mode `resolve_workspace` would refuse as unknown.
         let bare = parse_reply(r#"{"agent_name": "look around"}"#, None, "look around").unwrap();
-        assert_eq!(bare.mode, "base");
+        assert_eq!(bare.mode, Some(PlanMode::Base));
     }
 
     #[test]
@@ -1027,7 +679,7 @@ mod tests {
         );
 
         let plan = TaskPlan {
-            mode: "new_branch".into(),
+            mode: Some(PlanMode::NewBranch),
             branch: Some("harmonium/off-master".into()),
             base_branch: Some("master".into()),
             agent_name: Some("off master".into()),
@@ -1056,7 +708,7 @@ mod tests {
         // A base that is nowhere says so, instead of leaving git to report a
         // branch name the user never typed.
         let nowhere = TaskPlan {
-            mode: "new_branch".into(),
+            mode: Some(PlanMode::NewBranch),
             branch: Some("harmonium/nowhere".into()),
             base_branch: Some("no-such-branch".into()),
             agent_name: Some("nowhere".into()),
@@ -1143,7 +795,7 @@ mod tests {
         assert_eq!(commits_behind_origin(&repo, "main"), Some(1));
 
         let plan = TaskPlan {
-            mode: "new_branch".into(),
+            mode: Some(PlanMode::NewBranch),
             branch: Some("harmonium/stale-base".into()),
             base_branch: Some("main".into()),
             agent_name: Some("stale base".into()),
@@ -1198,7 +850,7 @@ mod tests {
 
         // New branch off main.
         let plan = TaskPlan {
-            mode: "new_branch".into(),
+            mode: Some(PlanMode::NewBranch),
             branch: Some("harmonium/test-task".into()),
             base_branch: Some("main".into()),
             agent_name: Some("test task".into()),
@@ -1213,7 +865,7 @@ mod tests {
 
         // Existing branch.
         let plan = TaskPlan {
-            mode: "existing_branch".into(),
+            mode: Some(PlanMode::ExistingBranch),
             branch: Some("feature/existing".into()),
             base_branch: None,
             agent_name: None,
@@ -1246,7 +898,7 @@ mod tests {
 
         // Base mode: work directly in the repo.
         let plan = TaskPlan {
-            mode: "base".into(),
+            mode: Some(PlanMode::Base),
             branch: None,
             base_branch: None,
             agent_name: Some("quick".into()),
@@ -1273,23 +925,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// A configured planner command is a command line like an agent's:
+    /// read by bash, with the task variables in its environment and the
+    /// prompt appended as its last argument.
     #[test]
-    fn split_command_words() {
-        assert_eq!(split_command("claude"), vec!["claude"]);
-        assert_eq!(
-            split_command("claude-isol --local -- --continue"),
-            vec!["claude-isol", "--local", "--", "--continue"]
-        );
-        assert_eq!(
-            split_command(r#"claude-isol -v "/my data:/data" --local"#),
-            vec!["claude-isol", "-v", "/my data:/data", "--local"]
-        );
-        assert_eq!(split_command("  "), Vec::<String>::new());
+    fn a_planner_command_is_run_by_bash() {
+        if std::env::var_os("HARMONIUM_PLANNER_CMD").is_some()
+            || std::env::var_os("HARMONIUM_PLANNER_MODEL").is_some()
+        {
+            return;
+        }
+        let repo = std::env::temp_dir();
+        let settings = PlannerSettings {
+            command: r#"printf '{"mode":"base","agent_name":"%s %s"}' "$NAME" ; : "#.into(),
+            env: vec![("NAME".into(), "from bash".into())],
+            ..PlannerSettings::default()
+        };
+        let plan = plan_task(&repo, "the task", None, &settings).unwrap();
+        assert_eq!(plan.agent_name.as_deref(), Some("from bash "));
+        // The prompt arrives as one argument, however it is quoted.
+        let settings = PlannerSettings {
+            command: r#"printf '{"mode":"base","agent_name":"%s"}' "$#""#.into(),
+            ..PlannerSettings::default()
+        };
+        let plan = plan_task(&repo, "it's a \"task\"", None, &settings).unwrap();
+        assert_eq!(plan.agent_name.as_deref(), Some("1"));
     }
 
-    fn plan(mode: &str, branch: Option<&str>) -> TaskPlan {
+    fn plan(mode: PlanMode, branch: Option<&str>) -> TaskPlan {
         TaskPlan {
-            mode: mode.into(),
+            mode: Some(mode),
             branch: branch.map(str::to_string),
             base_branch: Some("main".into()),
             agent_name: Some("fix login crash".into()),
@@ -1298,9 +963,9 @@ mod tests {
 
     #[test]
     fn workspace_mode_auto_changes_nothing() {
-        let mut p = plan("base", None);
+        let mut p = plan(PlanMode::Base, None);
         apply_workspace_mode(&mut p, WorkspaceMode::Auto, "work on the checkout");
-        assert_eq!(p.mode, "base");
+        assert_eq!(p.mode, Some(PlanMode::Base));
         assert_eq!(p.branch, None);
     }
 
@@ -1308,20 +973,20 @@ mod tests {
     fn workspace_mode_forces_a_worktree() {
         // The planner wanted the base checkout and named no branch, so one is
         // derived from the name it *did* give.
-        let mut p = plan("base", None);
+        let mut p = plan(PlanMode::Base, None);
         apply_workspace_mode(&mut p, WorkspaceMode::NewWorktree, "just look around");
-        assert_eq!(p.mode, "new_branch");
+        assert_eq!(p.mode, Some(PlanMode::NewBranch));
         assert_eq!(p.branch.as_deref(), Some("harmonium/fix-login-crash"));
 
         // A branch the planner chose is kept, existing ones included.
-        let mut p = plan("existing_branch", Some("feature/login"));
+        let mut p = plan(PlanMode::ExistingBranch, Some("feature/login"));
         apply_workspace_mode(&mut p, WorkspaceMode::NewWorktree, "continue the login work");
-        assert_eq!(p.mode, "existing_branch");
+        assert_eq!(p.mode, Some(PlanMode::ExistingBranch));
         assert_eq!(p.branch.as_deref(), Some("feature/login"));
 
         // No agent name to derive from: fall back to the task text.
         let mut p = TaskPlan {
-            mode: "base".into(),
+            mode: Some(PlanMode::Base),
             branch: Some("  ".into()),
             base_branch: None,
             agent_name: None,
@@ -1332,9 +997,9 @@ mod tests {
 
     #[test]
     fn workspace_mode_forces_the_repo_root() {
-        let mut p = plan("new_branch", Some("harmonium/whatever"));
+        let mut p = plan(PlanMode::NewBranch, Some("harmonium/whatever"));
         apply_workspace_mode(&mut p, WorkspaceMode::RepoRoot, "fix the login crash");
-        assert_eq!(p.mode, "base");
+        assert_eq!(p.mode, Some(PlanMode::Base));
         assert_eq!(p.branch, None);
         assert_eq!(p.base_branch, None);
         // The name is the planner's in every mode.

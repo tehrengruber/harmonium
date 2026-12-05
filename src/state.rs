@@ -1,4 +1,6 @@
 use anyhow::{Context as _, Result};
+
+use crate::shell_syntax::rename_var_refs;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -148,18 +150,11 @@ impl EnvVar {
         Self { name: name.into(), value: value.into(), expand: true }
     }
 
-    /// A value saved before a value was the right-hand side of a bash
-    /// assignment, as one: it was read then as the inside of a double-quoted
-    /// string, and wrapping it in double quotes means the same thing now —
-    /// as long as it holds none of the three characters that read
-    /// differently between the two, `"`, `\` and `` ` ``. One that does is
-    /// kept as it is, to be fixed by hand if it no longer resolves; so is
-    /// one without whitespace, which reads the same either way unless it
-    /// has quotes in it.
+    /// A value saved while every value was read as the inside of a
+    /// double-quoted string: rewritten as the assignment that means the same
+    /// (see [`crate::shell_syntax::legacy_value_as_assignment`]).
     fn from_before_assignments(name: String, value: String) -> Self {
-        let quote = value.contains(char::is_whitespace)
-            && !value.contains(['"', '\\', '`']);
-        let value = if quote { format!("\"{value}\"") } else { value };
+        let value = crate::shell_syntax::legacy_value_as_assignment(&value);
         Self::expanded(name, value)
     }
 }
@@ -493,46 +488,49 @@ impl ProjectRecord {
         self.normalize_agent_order();
     }
 
-    /// The agents in display order with a pending drag applied, as
-    /// `(index into `agents`, the group that row renders under)`. The sidebar
+    /// The agents in display order with a pending drag applied. The sidebar
     /// draws from this so a drag shows its result — new position *and* new
     /// group — before the drop lands.
-    pub fn previewed_agents(
-        &self,
-        pending: Option<PendingAgentMove<'_>>,
-    ) -> Vec<(usize, Option<String>)> {
-        let mut rows: Vec<(usize, Option<String>)> = self
+    pub fn previewed_agents(&self, pending: Option<PendingAgentMove<'_>>) -> Vec<AgentRow> {
+        let mut rows: Vec<AgentRow> = self
             .agents
             .iter()
             .enumerate()
-            .map(|(index, agent)| (index, self.group_of(agent).map(str::to_string)))
+            .map(|(index, agent)| AgentRow { index, group: self.group_of(agent).map(str::to_string) })
             .collect();
         let Some(pending) = pending else {
             return rows;
         };
-        let id_at = |rows: &[(usize, Option<String>)], id: &AgentId| {
-            rows.iter()
-                .position(|(index, _)| &self.agents[*index].id == id)
+        let id_at = |rows: &[AgentRow], id: &AgentId| {
+            rows.iter().position(|row| &self.agents[row.index].id == id)
         };
         let Some(at) = id_at(&rows, pending.from) else {
             return rows;
         };
         let mut moved = rows.remove(at);
-        moved.1 = pending.group.map(str::to_string);
+        moved.group = pending.group.map(str::to_string);
         let insert = match pending.to {
             Some(to) => id_at(&rows, to),
             // Dropped on a header: the top of that group's run. An empty
             // group has no run to find, and the index then doesn't matter —
             // rows are drawn per group, so it lands under that header either
             // way.
-            None => rows
-                .iter()
-                .position(|(_, group)| group.as_deref() == pending.group),
+            None => rows.iter().position(|row| row.group.as_deref() == pending.group),
         }
         .unwrap_or(rows.len());
         rows.insert(insert, moved);
         rows
     }
+}
+
+/// One agent's row in the sidebar, as [`ProjectRecord::previewed_agents`]
+/// lays them out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentRow {
+    /// Index into the project's `agents`.
+    pub index: usize,
+    /// The group it renders under.
+    pub group: Option<String>,
 }
 
 impl PresetRecord {
@@ -620,14 +618,16 @@ impl PresetRecord {
         while let Some(parent) = current.parent.as_deref() {
             if seen.contains(&parent) {
                 crate::log::error(format!(
-                    "preset `{}`: `{parent}` extends itself through this chain —                      everything above it is ignored",
+                    "preset `{}`: `{parent}` extends itself through this chain — \
+                     everything above it is ignored",
                     self.name
                 ));
                 break;
             }
             let Some(found) = presets.iter().find(|preset| preset.name == parent) else {
                 crate::log::error(format!(
-                    "preset `{}`: extends `{parent}`, which no preset is named —                      running it as though it extended nothing",
+                    "preset `{}`: extends `{parent}`, which no preset is named — \
+                     running it as though it extended nothing",
                     self.name
                 ));
                 break;
@@ -708,134 +708,7 @@ fn with_git_root_mount(command: &str) -> Option<String> {
 /// `$$` is passed through untouched too: to bash that is its own process
 /// id, so it is not a reference to anything this step should replace.
 fn splice_parent_command(command: &str, parent: &str) -> String {
-    splice_var(command, PARENT_COMMAND_VAR, parent)
-}
-
-/// Where the `}` closing a `${` is, as an offset into `rest`, the text after
-/// the `${`. A `${…}` nested in a default is skipped over whole.
-pub(crate) fn braces_end(rest: &str) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut chars = rest.char_indices().peekable();
-    while let Some((at, c)) = chars.next() {
-        match c {
-            '$' if chars.peek().is_some_and(|(_, next)| *next == '{') => {
-                chars.next();
-                depth += 1;
-            }
-            '}' if depth == 0 => return Some(at),
-            '}' => depth -= 1,
-            _ => {}
-        }
-    }
-    None
-}
-
-/// What is inside `${…}` when it gives a default, as bash has it:
-/// `NAME:-default` takes the default when `NAME` is unset or empty,
-/// `NAME-default` only when it is unset. Its name, whether an empty value
-/// counts as unset, and the default.
-pub(crate) fn with_default(inner: &str) -> Option<(&str, bool, &str)> {
-    let end = inner.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))?;
-    let (name, rest) = inner.split_at(end);
-    if name.is_empty() || name.starts_with(|c: char| c.is_ascii_digit()) {
-        return None;
-    }
-    match rest.strip_prefix(":-") {
-        Some(default) => Some((name, true, default)),
-        None => rest.strip_prefix('-').map(|default| (name, false, default)),
-    }
-}
-
-/// `text` with every `$old` and `${old…` in it naming `new` instead.
-/// `$OLD_MORE` names something else and is left alone.
-pub fn rename_var_refs(text: &str, old: &str, new: &str) -> String {
-    let is_name_char = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find('$') {
-        out.push_str(&rest[..at + 1]);
-        rest = &rest[at + 1..];
-        if let Some(tail) = rest.strip_prefix('$') {
-            out.push('$');
-            rest = tail;
-            continue;
-        }
-        let braced = rest.starts_with('{');
-        let name_start = usize::from(braced);
-        let name_end = rest[name_start..]
-            .find(|c: char| !is_name_char(c))
-            .map_or(rest.len(), |end| name_start + end);
-        if &rest[name_start..name_end] == old {
-            if braced {
-                out.push('{');
-            }
-            out.push_str(new);
-            rest = &rest[name_end..];
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-/// `command` with every reference to the variable `name` replaced by `value`
-/// as text, before bash reads the command — so a `value` of several words
-/// contributes several words, and the quoting in it is read by bash as if it
-/// had been typed there.
-///
-/// The one thing left that substitutes anything, and only because its one
-/// caller has nothing else to work with: a parent preset's command is not a
-/// variable any process holds, so there is nothing for bash to read. Values
-/// are a different matter — they are resolved by bash, in one place
-/// (`Workspace::resolve_env`), and never substituted by hand.
-///
-/// A reference giving a default, `${NAME:-default}`, becomes the default
-/// where bash would use it — `value` empty — and is otherwise `value` too.
-/// `$$` is left alone: that is bash's process id, not a reference.
-fn splice_var(command: &str, name: &str, value: &str) -> String {
-    let braced = format!("${{{name}}}");
-    let bare = format!("${name}");
-    let mut out = String::with_capacity(command.len());
-    let mut rest = command;
-    while let Some(at) = rest.find('$') {
-        out.push_str(&rest[..at]);
-        rest = &rest[at..];
-        if let Some(tail) = rest.strip_prefix("$$") {
-            out.push_str("$$");
-            rest = tail;
-            continue;
-        }
-        let defaulted = rest.strip_prefix("${").and_then(|inner| {
-            let end = braces_end(inner)?;
-            let (named, unset_if_empty, default) = with_default(&inner[..end])?;
-            (named == name).then(|| {
-                let used = if unset_if_empty && value.is_empty() { default } else { value };
-                (used, &inner[end + 1..])
-            })
-        });
-        if let Some((used, tail)) = defaulted {
-            out.push_str(used);
-            rest = tail;
-            continue;
-        }
-        let matched = rest.strip_prefix(&braced).or_else(|| {
-            rest.strip_prefix(&bare).filter(|tail| {
-                // `$HARMONIUM_PARENT_PRESET_CMD_2` names something else.
-                !tail.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-            })
-        });
-        match matched {
-            Some(tail) => {
-                out.push_str(value);
-                rest = tail;
-            }
-            None => {
-                out.push('$');
-                rest = &rest[1..];
-            }
-        }
-    }
-    out.push_str(rest);
-    out
+    crate::shell_syntax::splice_var(command, PARENT_COMMAND_VAR, parent)
 }
 
 /// Appended to a preset's command to resume its session instead of starting a
@@ -941,13 +814,9 @@ impl AgentRecord {
                 self.name
             ));
         };
-        let resolved = preset.resolved(presets);
-        let start = match resolved.command.trim() {
-            "" => "claude".to_string(),
-            command => command.to_string(),
-        };
+        let start = or_default_command(&preset.resolved(presets).command);
         Ok(Launch {
-            resume: format!("{start} {RESUME_FLAG}"),
+            resume: with_resume_flag(&start),
             start,
             // The chain, uncollapsed: a value of the preset's that overrides
             // one of its parent's reads it from the entry above, the way it
@@ -966,11 +835,11 @@ impl AgentRecord {
     /// only when the spawn command is missing, and dropped on the next save.
     pub fn resume_command(&self) -> String {
         match self.command.as_deref().map(str::trim) {
-            Some(command) if !command.is_empty() => format!("{command} {RESUME_FLAG}"),
+            Some(command) if !command.is_empty() => with_resume_flag(command),
             _ => self
                 .resume_command
                 .clone()
-                .unwrap_or_else(|| format!("claude {RESUME_FLAG}")),
+                .unwrap_or_else(|| with_resume_flag(DEFAULT_AGENT_COMMAND)),
         }
     }
 
@@ -981,11 +850,68 @@ impl AgentRecord {
         // The legacy stored resume line is a command *plus* the flag, so it
         // is no use here; a record with no command of its own falls back to
         // the same built-in the resume path does.
-        match self.command.as_deref().map(str::trim) {
-            Some(command) if !command.is_empty() => command.to_string(),
-            _ => "claude".to_string(),
+        or_default_command(self.command.as_deref().unwrap_or_default())
+    }
+
+    /// What this agent runs, as the dialogs edit it.
+    pub fn runs(&self) -> Runs {
+        match &self.preset {
+            Some(preset) => Runs::Preset(preset.clone()),
+            None => Runs::Own {
+                command: self.command.clone().unwrap_or_default(),
+                env: self.env.clone(),
+            },
         }
     }
+
+    /// Make this agent run `runs`. Following a preset holds nothing of its
+    /// own: a stale command left beside the name would only be something to
+    /// mistake for what runs. An emptied command is a removed one, not a
+    /// blank — the agent falls back to [`DEFAULT_AGENT_COMMAND`] rather than
+    /// running nothing.
+    pub fn set_runs(&mut self, runs: Runs) {
+        match runs {
+            Runs::Preset(preset) => {
+                self.preset = Some(preset);
+                self.command = None;
+                self.env = Env::default();
+            }
+            Runs::Own { command, env } => {
+                self.preset = None;
+                self.command = (!command.trim().is_empty()).then_some(command);
+                self.env = env;
+            }
+        }
+    }
+}
+
+/// What an agent runs: the stored shape of [`AgentRecord`]'s `preset`,
+/// `command` and `env`, as one choice.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Runs {
+    /// A preset, by name, resolved afresh at every start — so editing the
+    /// preset reaches the agent.
+    Preset(String),
+    /// A command and environment of the agent's own, which no preset edit
+    /// reaches. An empty command is [`DEFAULT_AGENT_COMMAND`].
+    Own { command: String, env: Env },
+}
+
+/// What an agent runs when nothing says otherwise: no preset, or a preset
+/// or command that is empty.
+pub const DEFAULT_AGENT_COMMAND: &str = "claude";
+
+/// `command`, or [`DEFAULT_AGENT_COMMAND`] when it is blank.
+pub fn or_default_command(command: &str) -> String {
+    match command.trim() {
+        "" => DEFAULT_AGENT_COMMAND.to_string(),
+        command => command.to_string(),
+    }
+}
+
+/// `command` resuming its session rather than starting a new one.
+pub fn with_resume_flag(command: &str) -> String {
+    format!("{} {RESUME_FLAG}", command.trim())
 }
 
 /// A named bundle of environment variables, extendable and attachable.
@@ -1048,7 +974,7 @@ pub fn resolve_env_presets(names: &[String], presets: &[EnvPresetRecord]) -> Env
 /// name appears once, and the order of the chain says which one applies
 /// later. Resolution walks it — environment by environment, variable by
 /// variable, each value evaluated by bash with everything resolved before
-/// it (see `Workspace::resolve_env`) — so a value overriding another can
+/// it (see `launch::resolve_env`) — so a value overriding another can
 /// read it, `PATH=$PATH:/x`, because the earlier value is in the scope
 /// bash is given. Nothing is substituted textually anywhere, and no type
 /// here has to allow one name twice.
@@ -1081,12 +1007,20 @@ pub fn chain_without(chain: EnvChain, names: &[String]) -> EnvChain {
 /// reached twice contributes once, ancestors go before what extends them,
 /// and a script runs in the order its variables are resolved. Environments
 /// with nothing to run are left out rather than returned empty.
-pub fn resolve_env_setups(names: &[String], presets: &[EnvPresetRecord]) -> Vec<(String, String)> {
+pub fn resolve_env_setups(names: &[String], presets: &[EnvPresetRecord]) -> Vec<Setup> {
     env_presets_in_order(names, presets)
         .into_iter()
         .filter(|preset| !preset.setup.trim().is_empty())
-        .map(|preset| (preset.name.clone(), preset.setup.clone()))
+        .map(|preset| Setup { environment: preset.name.clone(), script: preset.setup.clone() })
         .collect()
+}
+
+/// One environment's setup script, as a start runs it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Setup {
+    /// The environment it comes from, to say whose script failed.
+    pub environment: String,
+    pub script: String,
 }
 
 /// `names` and everything they extend, ancestors first, each exactly once.
@@ -1244,7 +1178,7 @@ fn seeded_presets(isolation_available: bool) -> Vec<PresetRecord> {
     // claude-isol, which rejects options it doesn't know.
     let mut presets = vec![PresetRecord {
         name: "claude-code".into(),
-        command: "claude".into(),
+        command: DEFAULT_AGENT_COMMAND.into(),
         resume_command: None,
         env: Env::default(),
         parent: None,
@@ -1300,14 +1234,20 @@ pub struct SettingsRecord {
     pub sidebar_width: f32,
     pub sidebar_collapsed: bool,
     pub presets: Vec<PresetRecord>,
-    /// Index of the preset last used to spawn an agent (preselected in the
-    /// spawn dialog).
-    pub last_preset: usize,
+    /// Name of the preset last used to spawn an agent, preselected in the
+    /// spawn dialog. By name, like every other reference to a preset, so
+    /// reordering or removing presets cannot repoint it at another one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_spawned_preset: Option<String>,
+    /// Legacy: the same as an index into `presets`, as files before
+    /// `last_spawned_preset` hold it. Read, turned into a name on load, and
+    /// never written back.
+    #[serde(rename = "last_preset", skip_serializing)]
+    pub legacy_last_preset: Option<usize>,
     pub theme: crate::theme::ThemeMode,
     /// Name of the agent preset the planner runs through, so planning happens
     /// with the same binary, wrapper and environment as the work itself.
     /// `None` — or a name no preset has — means plain `claude`.
-    #[serde(default)]
     pub planner_preset: Option<String>,
     /// Full planner command line; when set it replaces both the preset and
     /// the default, and the model is unused.
@@ -1321,7 +1261,6 @@ pub struct SettingsRecord {
     pub log_panel_open: bool,
     /// Named environment bundles an agent can be given several of. Absent
     /// from state files written before they existed.
-    #[serde(default)]
     pub env_presets: Vec<EnvPresetRecord>,
     /// What the user added to environments extensions provide, by name. One
     /// not in here has the extension's default additions.
@@ -1342,7 +1281,8 @@ impl Default for SettingsRecord {
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             sidebar_collapsed: false,
             presets: default_presets(),
-            last_preset: 0,
+            last_spawned_preset: None,
+            legacy_last_preset: None,
             theme: crate::theme::ThemeMode::default(),
             planner_preset: None,
             planner_command: String::new(),
@@ -1376,7 +1316,7 @@ impl AppState {
                 changed = true;
             }
         };
-        for agent in self.projects.iter_mut().flat_map(|p| p.agents.iter_mut()) {
+        for agent in self.agents_mut() {
             rename(&mut agent.env_presets);
         }
         let settings = &mut self.settings;
@@ -1399,15 +1339,33 @@ impl AppState {
     /// rename after another, so two presets that swapped names in one visit
     /// do not end up with both sets of agents on one of them.
     pub fn rename_presets(&mut self, renames: &[(String, String)]) {
-        for agent in self.projects.iter_mut().flat_map(|p| p.agents.iter_mut()) {
-            let renamed = renames
-                .iter()
-                .find(|(old, _)| agent.preset.as_ref() == Some(old))
-                .map(|(_, new)| new.clone());
-            if let Some(new) = renamed {
-                agent.preset = Some(new);
+        for agent in self.agents_mut() {
+            if let Some(preset) = &mut agent.preset {
+                *preset = renamed(preset, renames);
             }
         }
+    }
+
+    /// Every agent given an environment renamed in settings, `(old, new)`,
+    /// given it under its new name — all at once, like
+    /// [`Self::rename_presets`]. The settings themselves come out of the
+    /// dialog already renamed; agents are the one place outside it that
+    /// names environments.
+    pub fn rename_agent_environments(&mut self, renames: &[(String, String)]) {
+        for agent in self.agents_mut() {
+            for name in &mut agent.env_presets {
+                *name = renamed(name, renames);
+            }
+        }
+    }
+
+    /// Every agent, project by project.
+    pub fn agents(&self) -> impl Iterator<Item = &AgentRecord> {
+        self.projects.iter().flat_map(|project| project.agents.iter())
+    }
+
+    pub fn agents_mut(&mut self) -> impl Iterator<Item = &mut AgentRecord> {
+        self.projects.iter_mut().flat_map(|project| project.agents.iter_mut())
     }
 
     /// Every use of the variable `old` made to `new`: in commands, and in
@@ -1421,7 +1379,7 @@ impl AppState {
                 changed = true;
             }
         };
-        for agent in self.projects.iter_mut().flat_map(|p| p.agents.iter_mut()) {
+        for agent in self.agents_mut() {
             if let Some(text) = &mut agent.command {
                 command(text);
             }
@@ -1446,17 +1404,11 @@ impl AppState {
     }
 
     pub fn agent_mut(&mut self, id: &str) -> Option<&mut AgentRecord> {
-        self.projects
-            .iter_mut()
-            .flat_map(|p| p.agents.iter_mut())
-            .find(|a| a.id == id)
+        self.agents_mut().find(|agent| agent.id == id)
     }
 
     pub fn agent(&self, id: &str) -> Option<&AgentRecord> {
-        self.projects
-            .iter()
-            .flat_map(|p| p.agents.iter())
-            .find(|a| a.id == id)
+        self.agents().find(|agent| agent.id == id)
     }
 
     /// The project an agent belongs to. Agents don't store their project, but
@@ -1467,6 +1419,15 @@ impl AppState {
             .iter()
             .find(|p| p.agents.iter().any(|a| a.id == id))
     }
+}
+
+/// `name` under its new name if `renames` renames it, `(old, new)`.
+fn renamed(name: &str, renames: &[(String, String)]) -> String {
+    renames
+        .iter()
+        .find(|(old, _)| old == name)
+        .map_or(name, |(_, new)| new.as_str())
+        .to_string()
 }
 
 /// Root directory for harmonium's own data (state file, managed worktrees).
@@ -1689,7 +1650,7 @@ impl StateFile {
                 rejected: self.write_rejected(&json),
             });
         }
-        write_atomic(&self.path, &json).map_err(SaveError::Io)?;
+        crate::fsutil::write_atomic(&self.path, json.as_bytes(), None).map_err(SaveError::Io)?;
         // Stamping what was just written can only fail if the file went away
         // again underneath us. Keeping the old stamp then makes the next save
         // refuse, which is the safe way round.
@@ -1715,7 +1676,7 @@ impl StateFile {
     /// is worth reconciling.
     fn write_rejected(&self, json: &str) -> Option<PathBuf> {
         let path = self.path.with_file_name(REJECTED_FILE_NAME);
-        match write_atomic(&path, json) {
+        match crate::fsutil::write_atomic(&path, json.as_bytes(), None) {
             Ok(()) => Some(path),
             Err(error) => {
                 crate::log::error(format!("could not write {}: {error:#}", path.display()));
@@ -1758,53 +1719,14 @@ fn claim(path: &Path) -> Result<std::fs::File, LoadError> {
     }
 }
 
-/// Write `contents` to `path` by way of a temporary file in the same directory.
-/// A reader then sees either the whole old file or the whole new one, and a
-/// crash mid-write can't leave a half-written session behind — which, now that
-/// an unparseable state file stops harmonium, would be a session that refuses
-/// to start.
-///
-/// The data and the directory entry naming it are both flushed to the disk
-/// before this returns, so the guarantee covers losing power and not just
-/// losing the process. Without the flushes the rename can reach the platter
-/// ahead of the bytes it renames, and the file comes back after a power cut
-/// present, correctly named, and full of zeroes.
-pub(crate) fn write_atomic(path: &Path, contents: &str) -> Result<()> {
-    use std::io::Write as _;
-
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)
-        .with_context(|| format!("creating {}", parent.display()))?;
-    // The pid keeps two harmoniums from writing one temporary file.
-    let mut name = path.as_os_str().to_os_string();
-    name.push(format!(".{}.tmp", std::process::id()));
-    let tmp = PathBuf::from(name);
-    let written = (|| {
-        let mut file = std::fs::File::create(&tmp)
-            .with_context(|| format!("creating {}", tmp.display()))?;
-        file.write_all(contents.as_bytes())
-            .with_context(|| format!("writing {}", tmp.display()))?;
-        file.sync_all()
-            .with_context(|| format!("flushing {}", tmp.display()))?;
-        drop(file);
-        std::fs::rename(&tmp, path)
-            .with_context(|| format!("renaming {} to {}", tmp.display(), path.display()))?;
-        // Flushing the directory is what makes the rename itself durable. Not
-        // every filesystem lets a directory be opened for it; one that refuses
-        // has no rename of its own left in flight, so this isn't an error.
-        if let Ok(dir) = std::fs::File::open(parent) {
-            let _ = dir.sync_all();
-        }
-        Ok(())
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    written
-}
-
 fn parse_state(contents: &str) -> Result<AppState> {
     let mut state: AppState = serde_json::from_str(contents)?;
+    let settings = &mut state.settings;
+    if let Some(index) = settings.legacy_last_preset.take() {
+        if settings.last_spawned_preset.is_none() {
+            settings.last_spawned_preset = settings.presets.get(index).map(|p| p.name.clone());
+        }
+    }
     for preset in &mut state.settings.presets {
         preset.migrate_resume_command();
         preset.migrate_git_root_mount();
@@ -1813,7 +1735,7 @@ fn parse_state(contents: &str) -> Result<AppState> {
     // presets alone would leave every agent that already exists resuming into
     // a sandbox with no git. The snapshot is there to keep *preference*
     // changes away from running agents; a missing mount isn't one.
-    for agent in state.projects.iter_mut().flat_map(|p| p.agents.iter_mut()) {
+    for agent in state.agents_mut() {
         // Only the spawn command: the resume line is derived from it.
         let Some(command) = agent.command.as_mut() else {
             continue;
@@ -1876,7 +1798,7 @@ mod tests {
         project
             .previewed_agents(pending)
             .into_iter()
-            .map(|(index, group)| match group {
+            .map(|AgentRow { index, group }| match group {
                 Some(group) => format!("{}@{group}", project.agents[index].name),
                 None => project.agents[index].name.clone(),
             })
@@ -2327,8 +2249,8 @@ mod tests {
         assert_eq!(serde_json::from_str::<Env>(&stored).unwrap(), literal);
         let unmarked: Env = serde_json::from_str(r#"[{"name":"A","value":"$B"}]"#).unwrap();
         assert_eq!(unmarked.vars(), [var("A", "$B")]);
-        // Saved when a value read as the inside of double quotes: wrapped in
-        // them where that means the same, left alone where it cannot.
+        // Saved when a value read as the inside of double quotes: rewritten
+        // as the assignment that means the same.
         let before: Env = serde_json::from_str(
             r#"[{"name":"M","value":"-v $R:$R"},
                 {"name":"Q","value":"$(echo \"x y\")"},
@@ -2337,7 +2259,11 @@ mod tests {
         .unwrap();
         assert_eq!(
             before.vars(),
-            [var("M", "\"-v $R:$R\""), var("Q", "$(echo \"x y\")"), var("S", "\"-e 'A_*'\"")]
+            [
+                var("M", "\"-v $R:$R\""),
+                var("Q", "\"$(echo \"x y\")\""),
+                var("S", "\"-e 'A_*'\"")
+            ]
         );
         // What harmonium wrote before: an object from name to value, and
         // before that with a `bash` or `split` flag beside it. Both read,
@@ -2403,11 +2329,10 @@ mod tests {
         let names = vec!["both".to_string()];
         assert_eq!(
             resolve_env_setups(&names, &presets),
-            vec![
-                ("base".to_string(), "mkdir -p base".to_string()),
-                ("left".to_string(), "mkdir -p left".to_string()),
-                ("both".to_string(), "mkdir -p both".to_string()),
-            ],
+            ["base", "left", "both"].map(|name| Setup {
+                environment: name.into(),
+                script: format!("mkdir -p {name}"),
+            }),
             "ancestors first, the diamond's base once, and no empty scripts"
         );
         // The same walk the values take, so the two cannot disagree.
@@ -2842,23 +2767,6 @@ mod tests {
         }
     }
 
-    /// The temporary file a save goes through is an implementation detail of
-    /// the atomic replace, not something the data directory should collect —
-    /// and one left behind would be read back as a stray terminal scrollback.
-    #[test]
-    fn an_atomic_write_leaves_no_temporary_file_behind() {
-        let dir = temp_dir("atomic");
-        let file = dir.join("state.json");
-        write_atomic(&file, "first").unwrap();
-        write_atomic(&file, "second").unwrap();
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "second");
-        let left: Vec<_> = std::fs::read_dir(&dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        assert_eq!(left, vec![std::ffi::OsString::from("state.json")]);
-    }
-
     #[test]
     fn a_foreign_write_is_parked_not_overwritten() {
         let dir = temp_dir("conflict");
@@ -2968,14 +2876,23 @@ mod tests {
         assert!(shipped == seeded_presets(true).len() || shipped == seeded_presets(false).len());
     }
 
+    /// The preset the spawn form opens on used to be saved by position;
+    /// read now, it becomes the name at that position, and is written back
+    /// as the name.
     #[test]
-    fn variable_references_are_renamed_and_nothing_else() {
-        let rename = |text: &str| rename_var_refs(text, "OLD", "NEW");
-        assert_eq!(rename("claude $OLD --x"), "claude $NEW --x");
-        assert_eq!(rename("a ${OLD} b ${OLD:-d}"), "a ${NEW} b ${NEW:-d}");
-        assert_eq!(rename("$OLD_MORE $OLDER $$OLD"), "$OLD_MORE $OLDER $$OLD");
-        assert_eq!(rename("x$OLD"), "x$NEW");
-        assert_eq!(rename("tail $"), "tail $");
+    fn a_last_preset_saved_by_index_is_read_as_its_name() {
+        let state = parse_state(
+            r#"{"projects":[],"settings":{"last_preset":1,
+                "presets":[{"name":"a","command":"x"},{"name":"b","command":"y"}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(state.settings.last_spawned_preset.as_deref(), Some("b"));
+        let written = serde_json::to_value(&state).unwrap();
+        assert_eq!(written["settings"]["last_spawned_preset"], "b");
+        assert!(written["settings"].get("last_preset").is_none());
+        // An index past the end names nothing, rather than failing the load.
+        let state = parse_state(r#"{"projects":[],"settings":{"last_preset":9}}"#).unwrap();
+        assert_eq!(state.settings.last_spawned_preset, None);
     }
 
     #[test]

@@ -361,7 +361,7 @@ pub(super) fn section(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::review::git::tests::{commit_all, run, write, Repos};
+    use crate::review::repo::tests::{commit_all, run, write, Repos};
     use crate::review::state::{base, capture, states_dir, StateId, MAX_FILE};
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -681,7 +681,7 @@ mod tests {
 
     #[test]
     fn the_empty_tree_of_a_repository_without_commits_compares_like_any_other() {
-        let dir = crate::review::git::tests::Dir::new();
+        let dir = crate::review::repo::tests::Dir::new();
         run(&dir.0, &["init", "--quiet"]);
         write(&dir.0, "first.rs", "first\n");
         let repo = Repository::open(&dir.0).unwrap();

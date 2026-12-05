@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context as _, Result};
 use serde::{Deserialize, Serialize};
 
-use super::git::{self, Base};
+use super::repo::{self, Base};
 use super::state::{self, State, StateId};
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -318,7 +318,7 @@ fn update(
     agent: &str,
     base: Option<(&str, bool)>,
 ) -> Result<Refreshed> {
-    let repo = git::open(workdir)?;
+    let repo = repo::open(workdir)?;
     state::collect(&repo, agent, &review.kept())?;
     let states = state::states_dir(&repo, agent);
     let mut next_state = review.next_state.max(1);
@@ -329,7 +329,7 @@ fn update(
     };
 
     let found = match base {
-        Some((default_branch, fetch)) => Some(git::resolve_base(
+        Some((default_branch, fetch)) => Some(repo::resolve_base(
             workdir,
             &review.base.base,
             default_branch,
@@ -397,7 +397,11 @@ pub fn load(dir: &Path, agent: &str) -> Result<Review> {
 }
 
 pub fn save(dir: &Path, agent: &str, review: &Review) -> Result<()> {
-    crate::state::write_atomic(&file(dir, agent), &serde_json::to_string_pretty(review)?)
+    crate::fsutil::write_atomic(
+        &file(dir, agent),
+        serde_json::to_string_pretty(review)?.as_bytes(),
+        None,
+    )
 }
 
 /// Remove everything kept for reviewing `agent`: the saved review, and the
@@ -408,7 +412,7 @@ pub fn forget(dir: &Path, agent: &str, workdir: &Path) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    if let Ok(repo) = git::open(workdir) {
+    if let Ok(repo) = repo::open(workdir) {
         state::forget(&repo, agent)?;
     }
     Ok(())
@@ -416,7 +420,7 @@ pub fn forget(dir: &Path, agent: &str, workdir: &Path) -> Result<()> {
 
 /// What `id` is, as stored for `agent` in the repository at `workdir`.
 pub fn load_state(workdir: &Path, agent: &str, id: StateId) -> Result<State> {
-    let repo = git::open(workdir)?;
+    let repo = repo::open(workdir)?;
     state::load(&state::states_dir(&repo, agent), id)?
         .with_context(|| format!("state {} is gone", id.0))
 }
@@ -424,7 +428,7 @@ pub fn load_state(workdir: &Path, agent: &str, id: StateId) -> Result<State> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::review::git::tests::{commit_all, run, write, Dir, Repos};
+    use crate::review::repo::tests::{commit_all, run, write, Dir, Repos};
 
     const AGENT: &str = "agent-1";
 
@@ -473,7 +477,7 @@ mod tests {
     }
 
     fn stored(repos: &Repos) -> BTreeSet<u32> {
-        let states = state::states_dir(&git::open(&repos.clone).unwrap(), AGENT);
+        let states = state::states_dir(&repo::open(&repos.clone).unwrap(), AGENT);
         std::fs::read_dir(states)
             .map(|entries| {
                 entries
@@ -771,7 +775,10 @@ mod tests {
         assert_eq!(stored(&repos).len(), 3, "base, commented and current");
         let state = load_state(&repos.clone, AGENT, commented).unwrap();
         let copy = state
-            .dir(&state::states_dir(&git::open(&repos.clone).unwrap(), AGENT))
+            .dir(&state::states_dir(
+                &repo::open(&repos.clone).unwrap(),
+                AGENT,
+            ))
             .join("files/lib.rs");
         assert_eq!(std::fs::read_to_string(copy).unwrap(), "one\nTWO\nthree\n");
     }

@@ -2300,6 +2300,8 @@ struct ProvidedInputs {
 /// One named-environment row in the settings dialog.
 struct EnvPresetInputs {
     name: Entity<InputState>,
+    /// The name this row was opened with, to tell a rename from a new one.
+    saved_as: Option<String>,
     env: Entity<EnvEditor>,
     /// Rows this one extends, held as indices so renaming one in the same
     /// visit still points at it — the same reason an agent preset's parent
@@ -2330,6 +2332,10 @@ pub struct SettingsValues {
     /// `(old, new)`. A preset whose row was removed is not in here: what
     /// followed it is left naming it, and says so when it is started.
     pub preset_renames: Vec<(String, String)>,
+    /// Environments saved under another name than they were opened with,
+    /// as `(old, new)`, for what refers to them outside this dialog — the
+    /// agents. A removed one is not in here: it is dropped from them.
+    pub env_renames: Vec<(String, String)>,
     /// What was added to each environment an extension provides; `None`
     /// where that is still the default, so a later default reaches it.
     pub env_additions: Vec<(String, Option<Env>)>,
@@ -2410,6 +2416,7 @@ impl SettingsDialog {
             .iter()
             .map(|preset| EnvPresetInputs {
                 name: Self::make_input("Name", &preset.name, &mut subscriptions, window, cx),
+                saved_as: (!preset.name.is_empty()).then(|| preset.name.clone()),
                 env: Self::make_env_editor("Env", preset.env.vars(), &mut subscriptions, window, cx),
                 extends: Vec::new(),
                 agents_only: preset.agents_only,
@@ -2720,6 +2727,15 @@ impl SettingsDialog {
                 (!name.is_empty()).then_some(name)
             })
             .collect();
+        let env_renames: Vec<(String, String)> = self
+            .env_preset_inputs
+            .iter()
+            .zip(&env_names)
+            .filter_map(|(inputs, name)| {
+                let (old, new) = (inputs.saved_as.as_ref()?, name.as_ref()?);
+                (old != new).then(|| (old.clone(), new.clone()))
+            })
+            .collect();
         // One whose row was left nameless is dropped with it.
         let env_name = |choice: &EnvChoice| match choice {
             EnvChoice::Row(row) => env_names.get(*row).cloned().flatten(),
@@ -2784,6 +2800,7 @@ impl SettingsDialog {
             planner_preset,
             planner_env_presets: self.planner_environments.iter().filter_map(env_name).collect(),
             preset_renames,
+            env_renames,
             env_additions: self
                 .provided_environments
                 .iter()
@@ -3053,6 +3070,7 @@ impl SettingsDialog {
         let mut subscriptions = Vec::new();
         let inputs = EnvPresetInputs {
             name: Self::make_input("Name", "", &mut subscriptions, window, cx),
+            saved_as: None,
             env: Self::make_env_editor("Env", &[], &mut subscriptions, window, cx),
             extends: Vec::new(),
             agents_only: false,

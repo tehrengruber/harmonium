@@ -1740,6 +1740,7 @@ impl Workspace {
             planner_preset,
             planner_env_presets,
             preset_renames,
+            env_renames,
         } = values;
         self.state.settings.presets = presets;
         // Agents follow presets by name, so a renamed one takes its agents
@@ -1753,9 +1754,11 @@ impl Workspace {
                 None => self.state.settings.env_additions.remove(&name),
             };
         }
-        // Agents and presets hold these by name, so a deleted one has to
-        // stop being referenced rather than silently resolving to nothing on
-        // the next start.
+        // Agents hold environments by name as well: a renamed one is
+        // followed, and one that is gone has to stop being referenced
+        // rather than silently resolving to nothing on the next start. The
+        // presets and the planner come out of the dialog already renamed.
+        self.state.rename_agent_environments(&env_renames);
         let provided: Vec<String> = self
             .provided_environments(cx)
             .into_iter()
@@ -6891,7 +6894,8 @@ mod tests {
 
     /// Renaming a preset in settings takes the agents following it along;
     /// removing one leaves them naming it, to be refused and fixed, rather
-    /// than quietly following something else.
+    /// than quietly following something else. A renamed environment stays
+    /// on the agents given it; a removed one is taken off them.
     #[gpui::test]
     fn saving_settings_follows_a_renamed_preset_and_keeps_a_removed_one(
         cx: &mut gpui::TestAppContext,
@@ -6905,10 +6909,14 @@ mod tests {
             };
             this.state.settings.presets = vec![preset("old"), preset("doomed")];
             this.state.settings.last_spawned_preset = Some("old".into());
+            this.state.settings.env_presets = ["cluster", "scratch", "gone"]
+                .map(|name| state::EnvPresetRecord { name: name.into(), ..Default::default() })
+                .into();
             let mut project = ProjectRecord::new(PathBuf::from("/repo"));
             for (id, preset) in [("renamed", "old"), ("orphaned", "doomed")] {
                 let mut record = agent(id, None);
                 record.preset = Some(preset.into());
+                record.env_presets = vec!["cluster".into(), "scratch".into(), "gone".into()];
                 project.agents.push(record);
             }
             this.state.projects.push(project);
@@ -6925,10 +6933,20 @@ mod tests {
                         command: "claude".into(),
                         ..PresetRecord::default()
                     }],
-                    env_presets: Vec::new(),
+                    // Two swapped names, and one removed.
+                    env_presets: ["scratch", "cluster"]
+                        .map(|name| state::EnvPresetRecord {
+                            name: name.into(),
+                            ..Default::default()
+                        })
+                        .into(),
                     planner_preset: None,
                     planner_env_presets: Vec::new(),
                     preset_renames: vec![("old".into(), "new".into())],
+                    env_renames: vec![
+                        ("cluster".into(), "scratch".into()),
+                        ("scratch".into(), "cluster".into()),
+                    ],
                     env_additions: Vec::new(),
                 };
                 this.save_settings(values, window, cx);
@@ -6939,6 +6957,7 @@ mod tests {
             assert_eq!(preset("renamed").as_deref(), Some("new"));
             assert_eq!(preset("orphaned").as_deref(), Some("doomed"));
             assert_eq!(this.state.settings.last_spawned_preset.as_deref(), Some("new"));
+            assert_eq!(this.state.agent("renamed").unwrap().env_presets, ["scratch", "cluster"]);
         });
     }
 

@@ -15,7 +15,7 @@
 //! refs/harmonium/review/<agent>/<tree>
 //! ```
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context as _, Result};
@@ -449,6 +449,71 @@ pub fn load(states: &Path, id: StateId) -> Result<Option<State>> {
     }
 }
 
+/// Remove every state of `agent` not in `kept`, and every pin no kept state
+/// needs. Must not run while a state is being taken for `agent`: one not
+/// stored yet is not known to be kept.
+pub fn collect(repo: &Repository, agent: &str, kept: &BTreeSet<StateId>) -> Result<()> {
+    let states = states_dir(repo, agent);
+    let mut trees = BTreeSet::new();
+    match std::fs::read_dir(&states) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?;
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                let (number, partial) = match name.strip_suffix(".partial") {
+                    Some(number) => (number, true),
+                    None => (name, false),
+                };
+                // Not a state's: left alone.
+                let Ok(number) = number.parse() else {
+                    continue;
+                };
+                let id = StateId(number);
+                if !partial && kept.contains(&id) {
+                    if let Some(state) = load(&states, id)? {
+                        trees.insert(state.tree);
+                    }
+                    continue;
+                }
+                remove_dir(&entry.path())?;
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).with_context(|| format!("reading {}", states.display())),
+    }
+    unpin(repo, agent, |tree| !trees.contains(tree))
+}
+
+/// Remove all of `agent`'s states and pins.
+pub fn forget(repo: &Repository, agent: &str) -> Result<()> {
+    let states = states_dir(repo, agent);
+    if states.exists() {
+        remove_dir(&states)?;
+    }
+    unpin(repo, agent, |_| true)
+}
+
+/// Delete `agent`'s pins on the trees `unwanted` picks.
+fn unpin(repo: &Repository, agent: &str, unwanted: impl Fn(&str) -> bool) -> Result<()> {
+    let prefix = format!("{REFS}/{agent}/");
+    let mut doomed = Vec::new();
+    for reference in repo.references_glob(&format!("{prefix}*"))? {
+        let reference = reference?;
+        if let Some(tree) = reference.name().and_then(|name| name.strip_prefix(&prefix)) {
+            if unwanted(tree) {
+                doomed.push(reference);
+            }
+        }
+    }
+    for mut reference in doomed {
+        reference.delete()?;
+    }
+    Ok(())
+}
+
 fn reset_dir(dir: &Path) -> Result<()> {
     if dir.exists() {
         remove_dir(dir)?;
@@ -816,5 +881,96 @@ mod tests {
         ));
         let committed_tool = tree_entries(&repo, &state.tree, &["tool.sh"]).unwrap();
         assert_eq!(committed_tool["tool.sh"].mode, 0o100755);
+    }
+
+    fn pins(repos: &Repos) -> Vec<String> {
+        let out = run(
+            &repos.clone,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                &format!("{REFS}/{AGENT}/"),
+            ],
+        );
+        out.lines()
+            .map(|line| line.rsplit('/').next().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn collecting_removes_what_is_not_kept_and_unpins_trees_only_it_had() {
+        let repos = Repos::new();
+        let clone = &repos.clone;
+        capture_as(&repos, 1, None);
+        write(clone, "lib.rs", "edited\n");
+        let edited = capture_as(&repos, 2, None);
+        commit_all(clone, "edited");
+        let committed = capture_as(&repos, 3, None);
+        write(clone, "lib.rs", "later\n");
+        commit_all(clone, "later");
+        let dropped = capture_as(&repos, 6, None);
+        run(clone, &["reset", "--quiet", "--soft", "HEAD~1"]);
+        // Same tree as state 3: kept because state 4 is.
+        let again = capture_as(&repos, 4, None);
+        assert_eq!(committed.tree, again.tree);
+        // Left by a capture that never finished.
+        std::fs::create_dir_all(states(&repos).join("5.partial/files")).unwrap();
+        // Not a state's.
+        std::fs::create_dir_all(states(&repos).join("notes")).unwrap();
+
+        let kept = BTreeSet::from([StateId(2), StateId(4)]);
+        collect(&repo(&repos), AGENT, &kept).unwrap();
+
+        let mut left: Vec<_> = std::fs::read_dir(states(&repos))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["2", "4", "notes"]);
+        let mut expected = vec![edited.tree.clone(), again.tree.clone()];
+        expected.sort();
+        let mut pinned = pins(&repos);
+        pinned.sort();
+        assert_eq!(pinned, expected);
+        assert!(!pinned.contains(&dropped.tree));
+        assert_eq!(
+            load(&states(&repos), StateId(2)).unwrap().unwrap(),
+            edited,
+            "a kept state is untouched"
+        );
+    }
+
+    #[test]
+    fn collecting_an_agent_without_states_is_nothing_to_do() {
+        let repos = Repos::new();
+        collect(&repo(&repos), AGENT, &BTreeSet::new()).unwrap();
+        assert!(!states(&repos).exists());
+    }
+
+    #[test]
+    fn collecting_leaves_other_agents_alone() {
+        let repos = Repos::new();
+        capture_as(&repos, 1, None);
+        let other = capture(&repo(&repos), "agent-2", StateId(1), None).unwrap();
+        collect(&repo(&repos), AGENT, &BTreeSet::new()).unwrap();
+        assert!(pins(&repos).is_empty());
+        let repo = repo(&repos);
+        assert!(load(&states_dir(&repo, "agent-2"), StateId(1))
+            .unwrap()
+            .is_some());
+        assert!(repo
+            .find_reference(&format!("{REFS}/agent-2/{}", other.tree))
+            .is_ok());
+    }
+
+    #[test]
+    fn forgetting_an_agent_removes_its_states_and_pins() {
+        let repos = Repos::new();
+        write(&repos.clone, "lib.rs", "edited\n");
+        capture_as(&repos, 1, None);
+        forget(&repo(&repos), AGENT).unwrap();
+        assert!(!states(&repos).exists());
+        assert!(pins(&repos).is_empty());
+        forget(&repo(&repos), AGENT).unwrap();
     }
 }

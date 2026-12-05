@@ -52,8 +52,9 @@ pub trait Extension: 'static {
     /// The agent is gone for good: forget whatever is kept about it.
     fn agent_removed(&self, _agent: &AgentId, _cx: &mut App) {}
 
-    /// Tabs to show after an agent's shell tabs.
-    fn agent_tabs(&self, _agent: &AgentId, _cx: &App) -> Vec<TabContribution> {
+    /// The kinds of tab this extension adds after an agent's shell tabs.
+    /// Asked once, when the extension is registered.
+    fn agent_tab_kinds(&self) -> Vec<AgentTabKind> {
         Vec::new()
     }
 
@@ -142,11 +143,30 @@ pub struct AutoAnswer {
 /// How long after a launch an [`AutoAnswer`] is still looked for.
 pub const AUTO_ANSWER_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
 
-pub struct TabContribution {
-    /// Unique among one agent's contributed tabs.
+/// A tab an extension may give every agent. Whether an agent has it is
+/// asked while drawing; its view is made only once the tab is selected, and
+/// kept until the agent is removed.
+pub struct AgentTabKind {
+    /// Unique among all extensions' tab kinds.
     pub id: SharedString,
+    /// Whether the agent has this tab now, and how it is labelled. Called
+    /// while drawing, so it must be cheap.
+    pub label: TabLabelFn,
+    /// The tab's view, made the first time the tab is selected. Called
+    /// while harmonium is updating, like a hook: it must not use the [`Host`].
+    pub open: TabOpenFn,
+}
+
+pub type TabLabelFn = Box<dyn Fn(&AgentId, &App) -> Option<TabLabel>>;
+pub type TabOpenFn = Box<dyn Fn(&AgentId, &mut Window, &mut App) -> AnyView>;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TabLabel {
     pub title: SharedString,
-    pub view: AnyView,
+    /// A count shown beside the title.
+    pub badge: Option<u32>,
+    /// Something in the tab wants the user.
+    pub attention: bool,
 }
 
 #[derive(Default, Clone, Debug, PartialEq)]
@@ -329,6 +349,18 @@ impl Host {
         Some(workspace.update(cx, |workspace, cx| {
             workspace.spawn_form(request, done, window, cx)
         }))
+    }
+
+    /// Show the agent with one of its extension tabs, by its
+    /// [`AgentTabKind::id`], opening the tab's view if it has none yet.
+    /// Nothing happens for an agent that is gone or does not have the tab.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the review extension is its first user"))]
+    pub fn select_tab(&self, agent: &AgentId, tab: &str, window: &mut Window, cx: &mut App) {
+        if let Some(workspace) = self.workspace.upgrade() {
+            workspace.update(cx, |workspace, cx| {
+                workspace.select_extension_tab(agent, tab, window, cx);
+            });
+        }
     }
 
     /// Say what the agent's session is doing; `None` when it can no longer

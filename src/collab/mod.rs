@@ -17,7 +17,7 @@ use gpui::{AppContext as _, App, Context, Entity, SharedString, Subscription, Wi
 
 use crate::extension::{
     self, AgentInfo, AgentTabKind, ConfirmDialog, ConfirmEvent, Extension, Host, RowDecoration,
-    SpawnOutcome, SpawnRequest, TabLabel,
+    SpawnOutcome, SpawnRequest, TabLabel, WorkspaceEvent,
 };
 use crate::log;
 use crate::mcp::{self, protocol::ChannelMessage, Call, ConnId, Mcp, Reply};
@@ -41,6 +41,13 @@ pub fn install(host: &Host, mcp: &Mcp, cx: &mut App) {
 
 fn new(host: &Host, mcp: &Mcp, paths: Paths, cx: &mut App) -> Entity<Collab> {
     let collab = cx.new(|cx| Collab::new(host.clone(), mcp.clone(), paths, cx));
+    let forgets = collab.clone();
+    host.subscribe(cx, move |event, cx| {
+        if let WorkspaceEvent::AgentRemoved { agent } = event {
+            forgets.update(cx, |collab, cx| collab.forget(agent, cx));
+        }
+    })
+    .detach();
     mcp.register(
         Rc::new(CollabTools {
             collab: collab.clone(),
@@ -94,10 +101,6 @@ struct CollabExtension {
 }
 
 impl Extension for CollabExtension {
-    fn agent_removed(&self, agent: &AgentId, cx: &mut App) {
-        self.collab.update(cx, |collab, cx| collab.forget(agent, cx));
-    }
-
     fn agent_tab_kinds(&self) -> Vec<AgentTabKind> {
         let (labels, opens) = (self.collab.clone(), self.collab.clone());
         vec![AgentTabKind {
@@ -240,11 +243,9 @@ impl Collab {
         }
     }
 
-    /// Redraw harmonium: the tabs and rows read what changed here. Deferred,
-    /// because this may run inside one of harmonium's own updates.
+    /// Redraw harmonium: the tabs and rows read what changed here.
     fn refresh(&self, cx: &mut Context<Self>) {
-        let host = self.host.clone();
-        cx.defer(move |cx| host.notify(cx));
+        self.host.notify(cx);
         cx.notify();
     }
 

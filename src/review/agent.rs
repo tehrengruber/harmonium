@@ -16,7 +16,7 @@ use super::diff::{self, Diff};
 use super::message;
 use super::repo::{self, Base};
 use super::state::{self, State, StateId};
-use super::store::{self, Review, ReviewId, Target, View};
+use super::store::{self, Review, ReviewId, Target, Verdict, View};
 use super::tools::{self, Request, FROM};
 use crate::extension::{AgentInfo, Host};
 use crate::mcp::protocol::ChannelMessage;
@@ -298,7 +298,15 @@ impl AgentReview {
                 self.error = None;
                 let shown = match done {
                     Done::Refreshed { refreshed, shown } => {
-                        self.base_error = refreshed.base_error.clone();
+                        // The base's trouble, and any ref compared at that
+                        // is not a commit, together.
+                        let problems: Vec<String> = refreshed
+                            .base_error
+                            .iter()
+                            .cloned()
+                            .chain(refreshed.ref_errors.iter().cloned())
+                            .collect();
+                        self.base_error = (!problems.is_empty()).then(|| problems.join("; "));
                         self.take(refreshed);
                         shown
                     }
@@ -375,9 +383,18 @@ impl AgentReview {
         };
         if let Err(error) = review.set_view(view) {
             self.error = Some(format!("{error:#}"));
-        } else {
-            self.changed(cx);
+            cx.notify();
+            return;
         }
+        // A ref not found yet is found by a refresh, which shows it too.
+        if review
+            .view_refs()
+            .iter()
+            .any(|name| !review.refs.contains_key(name))
+        {
+            self.pending.refresh = true;
+        }
+        self.changed(cx);
     }
 
     /// Add a draft on `target`. One on lines quotes them, read off the
@@ -440,8 +457,8 @@ impl AgentReview {
         let review = self.review.as_ref()?;
         if self.sending {
             Some("sending")
-        } else if review.drafts.is_empty() {
-            Some("no comments to send")
+        } else if !review.commenting() {
+            Some("only a comparison to the current code can be sent")
         } else if self.shown.is_none() {
             Some("nothing is compared yet")
         } else if !self.connected(cx) {
@@ -451,8 +468,9 @@ impl AgentReview {
         }
     }
 
-    /// Send the drafts as the next review.
-    pub fn send(&mut self, cx: &mut Context<Self>) {
+    /// Send the drafts as the next review, with `verdict` and `summary`,
+    /// the message on the review as a whole.
+    pub fn send(&mut self, verdict: Verdict, summary: String, cx: &mut Context<Self>) {
         if self.cannot_send(cx).is_some() {
             return;
         }
@@ -489,7 +507,7 @@ impl AgentReview {
                     .context("no review")
                     .and_then(|review| {
                         Ok((
-                            review.prepare(reviewer, state_now())?,
+                            review.prepare(reviewer, verdict, summary, state_now())?,
                             review.reviews.clone(),
                         ))
                     });

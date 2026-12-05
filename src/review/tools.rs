@@ -25,8 +25,10 @@ const SNIFF: usize = 8000;
 pub fn instructions() -> String {
     format!(
         "A message from=\"{FROM}\" is the user's code review of your changes. Work through \
-         every comment in it. There is no way to reply to a review yet: put questions and \
-         objections in your session, where the user reads them.\n\n\
+         every comment in it. A review either approves, and you may then commit, or requests \
+         changes, and you work on them without committing until a later review approves. \
+         There is no way to reply to a review yet: put questions and objections in your \
+         session, where the user reads them.\n\n\
          A review names your code at points in time as states, by id, and files by their path \
          in the repository. review_states lists the states and reviews. review_file reads a \
          file as a state has it. review_diff compares two states, or a state with your code as \
@@ -460,7 +462,14 @@ mod tests {
                 0,
             )
             .unwrap();
-        let sent = review.prepare("Till".into(), 0).unwrap();
+        let sent = review
+            .prepare(
+                "Till".into(),
+                crate::review::store::Verdict::RequestChanges,
+                String::new(),
+                0,
+            )
+            .unwrap();
         review.record(sent).unwrap();
         let listed = ask(&review, &repos, "review_states", json!({})).unwrap();
         assert_eq!(listed["states"][0]["id"], 1);
@@ -614,7 +623,14 @@ mod tests {
         review
             .comment(Target::Overall, vec![], "Looks good.".into(), 0)
             .unwrap();
-        let sent = review.prepare("Till".into(), 0).unwrap();
+        let sent = review
+            .prepare(
+                "Till".into(),
+                crate::review::store::Verdict::RequestChanges,
+                String::new(),
+                0,
+            )
+            .unwrap();
         review.record(sent).unwrap();
         let shown = ask(&review, &repos, "get_review", json!({ "review": 1 })).unwrap();
         let text = shown["text"].as_str().unwrap();

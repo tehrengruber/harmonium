@@ -82,11 +82,23 @@ pub fn resolve_base(
     forked_from(workdir, &branch, fetch)
 }
 
-/// Where the branch forked from `branch` — `origin`'s copy of it when there
-/// is one, brought up to date first with `fetch`.
+/// Where the branch forked from `branch`: the local branch of that name,
+/// or without one `origin`'s copy, brought up to date first with `fetch`.
 fn forked_from(workdir: &Path, branch: &str, fetch: bool) -> Result<ResolvedBase> {
+    // The branch as it is here: what the user means by `main`, whatever
+    // origin has since.
+    let repo = open(workdir)?;
+    if commit_of(&repo, &format!("refs/heads/{branch}")).is_ok() {
+        let commit = merge_base(&repo, commit_of(&repo, &format!("refs/heads/{branch}"))?)?;
+        return Ok(ResolvedBase {
+            commit: commit.to_string(),
+            label: branch.to_string(),
+            note: None,
+        });
+    }
+    // Without one, origin's copy, brought up to date first.
     let mut note = None;
-    if fetch && open(workdir)?.find_remote("origin").is_ok() {
+    if fetch && repo.find_remote("origin").is_ok() {
         if let Err(error) = git(workdir, &["fetch", "--quiet", "origin", branch]) {
             note = Some(format!(
                 "could not fetch {branch} from origin, so this compares against the copy from \
@@ -97,15 +109,11 @@ fn forked_from(workdir: &Path, branch: &str, fetch: bool) -> Result<ResolvedBase
     // Opened again: the fetch has just moved refs under the last one.
     let repo = open(workdir)?;
     let remote = format!("origin/{branch}");
-    let label = if commit_of(&repo, &remote).is_ok() {
-        remote
-    } else {
-        branch.to_string()
-    };
-    let commit = merge_base(&repo, commit_of(&repo, &label)?)?.to_string();
+    let commit = commit_of(&repo, &remote)
+        .with_context(|| format!("there is no branch {branch} here or on origin"))?;
     Ok(ResolvedBase {
-        commit,
-        label,
+        commit: merge_base(&repo, commit)?.to_string(),
+        label: remote,
         note,
     })
 }
@@ -137,7 +145,7 @@ pub(super) fn open(workdir: &Path) -> Result<Repository> {
 }
 
 /// The commit `reference` names: anything `git rev-parse` understands.
-fn commit_of(repo: &Repository, reference: &str) -> Result<git2::Oid> {
+pub(super) fn commit_of(repo: &Repository, reference: &str) -> Result<git2::Oid> {
     Ok(repo.revparse_single(reference)?.peel_to_commit()?.id())
 }
 
@@ -314,20 +322,22 @@ pub(super) mod tests {
         commit_all(&repos.clone, "mine");
         repos.upstream("theirs.rs", "theirs\n");
 
-        let found = resolve(&repos.clone, &Base::DefaultBranch, true);
-        assert_eq!(found.label, "origin/main");
-        assert_eq!(found.note, None);
-        assert_eq!(found.commit, forked);
+        run(&repos.clone, &["fetch", "--quiet", "origin"]);
         assert_ne!(
             run(&repos.clone, &["rev-parse", "origin/main"]).trim(),
             forked,
-            "the fetch brought nothing, so this proves nothing"
+            "upstream did not move, so this proves nothing"
         );
+        let found = resolve(&repos.clone, &Base::DefaultBranch, true);
+        assert_eq!(found.label, "main", "the branch here, not origin's");
+        assert_eq!(found.note, None);
+        assert_eq!(found.commit, forked);
     }
 
     #[test]
-    fn a_branch_rebased_on_a_newer_base_is_measured_from_it_once_fetched() {
+    fn without_the_branch_here_origins_copy_is_fetched_and_used() {
         let repos = Repos::new();
+        run(&repos.clone, &["branch", "--quiet", "-D", "main"]);
         repos.upstream("theirs.rs", "theirs\n");
         // The agent pulls the new main into its branch behind our back…
         run(
@@ -354,6 +364,7 @@ pub(super) mod tests {
     #[test]
     fn a_fetch_that_fails_says_so_and_resolves_anyway() {
         let repos = Repos::new();
+        run(&repos.clone, &["branch", "--quiet", "-D", "main"]);
         run(
             &repos.clone,
             &["remote", "set-url", "origin", "/nowhere/at/all"],
@@ -369,7 +380,7 @@ pub(super) mod tests {
         // the same when gh is not installed at all.
         let repos = Repos::new();
         let found = resolve(&repos.clone, &Base::PullRequest, false);
-        assert_eq!(found.label, "origin/main");
+        assert_eq!(found.label, "main");
         assert!(
             found
                 .note

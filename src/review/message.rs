@@ -15,7 +15,7 @@ use git2::Repository;
 
 use super::anchor::{anchor, Anchor, Outdated};
 use super::state::{self, State};
-use super::store::{Comment, SentReview, Side, Target};
+use super::store::{Comment, SentReview, Side, Target, Verdict};
 
 /// Lines of quoted code kept, and of a change since.
 const QUOTE: usize = 20;
@@ -82,8 +82,26 @@ pub fn render(earlier: &[SentReview], sent: &SentReview, anchors: &[Anchor], to:
         sent.to.0,
         utc(to.taken)
     );
+    match sent.verdict {
+        Some(Verdict::Approve) => {
+            out += "\n**Approved.** You may commit this work, \
+                                          taking in whatever is said below first.\n"
+        }
+        Some(Verdict::RequestChanges) => {
+            out += "\n**Changes requested.** Work through \
+                                                 what is said below and do not commit yet: \
+                                                 the user reviews again.\n"
+        }
+        None => {}
+    }
 
-    let mut overall = Vec::new();
+    // What the reviewer said of the review as a whole, then the comments
+    // on it as a whole.
+    let mut overall: Vec<String> = Some(sent.summary.trim())
+        .filter(|summary| !summary.is_empty())
+        .map(str::to_string)
+        .into_iter()
+        .collect();
     // By file, then by where in it: the whole file, lines, and comments
     // with nowhere left to be.
     let mut files: BTreeMap<&str, Vec<((u8, u32), String)>> = BTreeMap::new();
@@ -371,6 +389,8 @@ mod tests {
             to: StateId(to),
             base_label: "origin/main".into(),
             reviewer: "Till (@till)".into(),
+            verdict: None,
+            summary: String::new(),
             comments,
         }
     }
@@ -395,6 +415,32 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("\"parse headers\".\n"), "{text}");
+    }
+
+    #[test]
+    fn the_verdict_and_the_overall_message_come_first() {
+        let mut sent = review(1, 1, 2, vec![comment(Target::Overall, &[], "And a test.")]);
+        sent.verdict = Some(Verdict::RequestChanges);
+        sent.summary = "Close, but the parser panics.".into();
+        let text = render(&[], &sent, &[Anchor::Overall], &state(2, false));
+        assert!(
+            text.contains("\n**Changes requested.** Work through"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("## Overall\n\nClose, but the parser panics.\n\nAnd a test.\n"),
+            "{text}"
+        );
+        sent.verdict = Some(Verdict::Approve);
+        sent.summary = String::new();
+        let text = render(&[], &sent, &[Anchor::Overall], &state(2, false));
+        assert!(text.contains("\n**Approved.** You may commit"), "{text}");
+        sent.verdict = None;
+        let text = render(&[], &sent, &[Anchor::Overall], &state(2, false));
+        assert!(
+            !text.contains("**"),
+            "an earlier review says neither: {text}"
+        );
     }
 
     #[test]
@@ -594,7 +640,14 @@ mod tests {
                 0,
             )
             .unwrap();
-        let sent = review.prepare("Till".into(), 0).unwrap();
+        let sent = review
+            .prepare(
+                "Till".into(),
+                crate::review::store::Verdict::RequestChanges,
+                String::new(),
+                0,
+            )
+            .unwrap();
         let text = compose(&repo, &states, &review.reviews, &sent).unwrap();
         // Written on the state compared from, its line still there after.
         assert!(

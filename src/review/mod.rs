@@ -390,7 +390,11 @@ mod tests {
 
         let a = fixture.server.connect(1, "a", "t-a", cx);
         assert_eq!(cx.update(|_, cx| review.read(cx).cannot_send(cx)), None);
-        cx.update(|_, cx| review.update(cx, |review, cx| review.send(cx)));
+        cx.update(|_, cx| {
+            review.update(cx, |review, cx| {
+                review.send(store::Verdict::RequestChanges, String::new(), cx)
+            })
+        });
         cx.run_until_parked();
         let Ok(AppMessage::Message(message)) = a.try_recv() else {
             panic!("no review delivered");

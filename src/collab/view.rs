@@ -45,8 +45,9 @@ impl Render for MessagesView {
             .size_full()
             .flex()
             .flex_col()
-            .gap_2()
-            .p_3()
+            .gap_1()
+            .px_2()
+            .py_1()
             .overflow_y_scroll();
         for request in &self.requests {
             column = column.child(

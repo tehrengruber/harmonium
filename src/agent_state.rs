@@ -230,12 +230,12 @@ impl Extension for AgentStateExtension {
             return LaunchAdditions::default();
         }
         let path = settings_path(&self.dir, &agent.id);
-        match std::fs::write(&path, settings(&state).to_string()) {
+        match crate::fsutil::write_atomic(&path, settings(&state).to_string().as_bytes(), None) {
             Ok(()) => {
                 shared.words.insert(agent.id.clone(), None);
             }
             Err(error) => log::error(format!(
-                "agent state: cannot write {} for {}: {error}",
+                "agent state: cannot write {} for {}: {error:#}",
                 path.display(),
                 agent.name
             )),

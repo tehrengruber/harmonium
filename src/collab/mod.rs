@@ -197,11 +197,8 @@ impl Collab {
     }
 
     fn save(&self) {
-        if let Some(dir) = self.paths.store.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
         if let Err(error) = self.store.save(&self.paths.store) {
-            log::error(format!("collaboration: cannot save its state: {error}"));
+            log::error(format!("collaboration: cannot save its state: {error:#}"));
         }
     }
 

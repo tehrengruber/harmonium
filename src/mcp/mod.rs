@@ -265,9 +265,7 @@ fn environment(paths: &Paths) -> ProvidedEnvironment {
 /// Write the agent's MCP config, token and all, where `$HARMONIUM_MCP_CONFIG`
 /// points: in the control directory, which a sandbox mounts anyway, and
 /// readable by the user alone — the token is the agent's identity.
-fn write_config(agent: &AgentInfo, token: &str, paths: &Paths) -> std::io::Result<()> {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
+fn write_config(agent: &AgentInfo, token: &str, paths: &Paths) -> anyhow::Result<()> {
     let path = |path: &Path| path.to_string_lossy().into_owned();
     let config = serde_json::json!({
         "mcpServers": {
@@ -277,14 +275,7 @@ fn write_config(agent: &AgentInfo, token: &str, paths: &Paths) -> std::io::Resul
             }
         }
     });
-    std::fs::create_dir_all(&paths.configs)?;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(paths.config(&agent.id))?
-        .write_all(config.to_string().as_bytes())
+    crate::fsutil::write_atomic(&paths.config(&agent.id), config.to_string().as_bytes(), Some(0o600))
 }
 
 struct McpExtension {
@@ -317,7 +308,7 @@ impl Extension for McpExtension {
         let token = uuid::Uuid::new_v4().to_string();
         if let Err(error) = write_config(agent, &token, &self.paths) {
             log::error(format!(
-                "mcp: cannot write the config for {}: {error}",
+                "mcp: cannot write the config for {}: {error:#}",
                 agent.name
             ));
             return LaunchAdditions::default();

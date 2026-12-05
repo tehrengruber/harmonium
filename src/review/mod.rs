@@ -8,9 +8,9 @@ mod anchor;
 #[allow(dead_code)]
 mod diff;
 #[allow(dead_code)]
-mod git;
-#[allow(dead_code)]
 mod message;
+#[allow(dead_code)]
+mod repo;
 #[allow(dead_code)]
 mod state;
 #[allow(dead_code)]

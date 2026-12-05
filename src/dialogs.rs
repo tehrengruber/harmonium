@@ -28,7 +28,7 @@ use gpui_component::WindowExt as _;
 use crate::extension::ProvidedEnvironment;
 use crate::planner;
 use crate::state;
-use crate::state::{Env, EnvPresetRecord, PresetRecord, SettingsRecord, WorkspaceMode};
+use crate::state::{Env, EnvPresetRecord, PresetRecord, Runs, SettingsRecord, WorkspaceMode};
 use crate::theme;
 use crate::ui;
 
@@ -78,18 +78,6 @@ const AGENT_DIALOG_CHROME: Pixels = px(150.);
 
 /// How much of a preset name a chip shows before eliding the rest.
 const CHIP_LABEL_CHARS: usize = 40;
-
-/// Shorten a label for a chip. Chips are pickers, not displays: a preset with
-/// a 200-character name would otherwise widen the row past the dialog, and
-/// layout-level truncation needs a resolved width that a wrapping chip row
-/// doesn't give it.
-fn ellipsize(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_string();
-    }
-    let kept: String = text.chars().take(max_chars.saturating_sub(1)).collect();
-    format!("{}…", kept.trim_end())
-}
 
 /// The label column every settings row shares. One width, so a row holding
 /// chips starts its controls in the same place as a row holding a field;
@@ -544,6 +532,28 @@ pub fn present<V: 'static>(
     });
 }
 
+/// A dialog that knows which of its fields the keyboard belongs in.
+pub trait FirstFocus {
+    /// The field the keyboard belongs in when the dialog opens.
+    fn first_focus(&self, cx: &App) -> FocusHandle;
+}
+
+/// [`present`] `dialog` and put the keyboard in its first field. After
+/// presenting, never before: opening the dialog layer focuses the dialog
+/// itself, which would take the keyboard off the field. Without this a
+/// modal leaves focus in the terminal behind it, and typing goes into the
+/// PTY.
+pub fn present_focused<V: 'static, D: FirstFocus + Render>(
+    dialog: &Entity<D>,
+    width: DialogWidth,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) {
+    let focus = dialog.read(cx).first_focus(cx);
+    present(dialog.clone(), width, window, cx);
+    window.focus(&focus, cx);
+}
+
 /// Put a yes/no in front of something that cannot be undone, and call
 /// `answered` with what was said once the question is off the screen.
 ///
@@ -573,23 +583,28 @@ pub fn confirm<V: 'static>(
         answered(this, answer, window, cx);
     })
     .detach();
-    let focus = dialog.read(cx).first_focus(cx);
-    present(dialog.clone(), CONFIRM_WIDTH, window, cx);
-    window.focus(&focus, cx);
+    present_focused(&dialog, CONFIRM_WIDTH, window, cx);
     dialog
 }
 
 // ---- New agent ----
 
-/// What an agent runs, as a dialog hands it over.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Runs {
-    /// A preset, by name, resolved afresh at every start — so editing the
-    /// preset reaches the agent.
-    Preset(String),
-    /// A command and environment of the agent's own, which no preset edit
-    /// reaches. An empty command is the built-in `claude`.
-    Own { command: String, env: Env },
+
+/// Everything the spawn form says, read off it in one go when it is
+/// submitted.
+pub struct SpawnForm {
+    pub project_path: PathBuf,
+    pub task: String,
+    /// Group the new agent lands in.
+    pub group: Option<String>,
+    /// The preset picked, by name — remembered for the next form whether or
+    /// not the task was customized away from it.
+    pub picked: Option<String>,
+    pub workspace_mode: WorkspaceMode,
+    pub base_branch: Option<String>,
+    pub fetch: bool,
+    pub runs: Runs,
+    pub env_presets: Vec<String>,
 }
 
 pub enum NewAgentEvent {
@@ -679,15 +694,12 @@ impl NewAgentDialog {
             .collect();
         // The last preset used, unless it has since become a template or
         // gone away — then the first one that can still be spawned.
-        let preset = [settings.last_preset]
-            .into_iter()
-            .chain(0..settings.presets.len())
-            .find(|index| {
-                settings
-                    .presets
-                    .get(*index)
-                    .is_some_and(|preset| !preset.template)
-            });
+        let preset = settings
+            .last_spawned_preset
+            .as_deref()
+            .and_then(|name| selectable_presets.iter().find(|(_, preset)| preset.name == name))
+            .or(selectable_presets.first())
+            .map(|(index, _)| *index);
         let picked = preset.and_then(|index| {
             selectable_presets
                 .iter()
@@ -696,7 +708,7 @@ impl NewAgentDialog {
         });
         let command = text_area(
             "Command — the task is appended",
-            picked.map(|preset| preset.command.as_str()).unwrap_or("claude"),
+            picked.map_or(state::DEFAULT_AGENT_COMMAND, |preset| preset.command.as_str()),
             MAX_TASK_ROWS,
             |_, cx| cx.emit(NewAgentEvent::Spawn),
             &mut subscriptions,
@@ -840,7 +852,7 @@ impl NewAgentDialog {
                         }
                         cx.notify();
                     }))
-                    .child(ellipsize(&preset.name, CHIP_LABEL_CHARS)),
+                    .child(crate::text::ellipsize(&preset.name, CHIP_LABEL_CHARS)),
             );
         }
         Some(row.into_any_element())
@@ -853,28 +865,59 @@ impl NewAgentDialog {
         cx.notify();
     }
 
+    /// Planning has started: the form waits, and an earlier error is gone.
+    pub fn set_planning(&mut self, cx: &mut Context<Self>) {
+        self.planning = true;
+        self.error = None;
+        cx.notify();
+    }
+
+    /// Planning failed: the form is back for another try, saying why.
+    pub fn fail(&mut self, message: String, cx: &mut Context<Self>) {
+        self.planning = false;
+        self.error = Some(message);
+        cx.notify();
+    }
+
+    /// The preset picked, flattened, if there is one.
+    fn picked(&self) -> Option<&state::Resolved> {
+        let index = self.preset?;
+        self.selectable_presets.iter().find(|(at, _)| *at == index).map(|(_, preset)| preset)
+    }
+
     /// What the task about to be spawned runs, and the environments it
-    /// extends. Empty fields mean "nothing", the way the records read them.
+    /// extends. A customized command left empty runs what the picked preset
+    /// would have, and without one the built-in default; an empty
+    /// environment is no environment.
     pub fn overrides(&self, cx: &App) -> (Runs, Vec<String>) {
-        let linked = self.preset.filter(|_| !self.customized).and_then(|index| {
-            self.selectable_presets
-                .iter()
-                .find(|(at, _)| *at == index)
-                .map(|(_, preset)| preset.name.clone())
-        });
-        let runs = match linked {
-            Some(name) => Runs::Preset(name),
-            None => Runs::Own {
-                command: self.command.read(cx).value().trim().to_string(),
-                env: self.env.read(cx).value(cx),
-            },
+        let runs = match self.picked().filter(|_| !self.customized) {
+            Some(preset) => Runs::Preset(preset.name.clone()),
+            None => {
+                let command = self.command.read(cx).value().trim().to_string();
+                let command = match self.picked() {
+                    Some(preset) if command.is_empty() => preset.command.clone(),
+                    _ => state::or_default_command(&command),
+                };
+                Runs::Own { command, env: self.env.read(cx).value(cx) }
+            }
         };
         (runs, self.attached.clone())
     }
 
-    /// The field the keyboard belongs in when the dialog opens.
-    pub fn first_focus(&self, cx: &App) -> FocusHandle {
-        self.input.focus_handle(cx)
+    /// The form as it stands, for spawning.
+    pub fn form(&self, cx: &App) -> SpawnForm {
+        let (runs, env_presets) = self.overrides(cx);
+        SpawnForm {
+            project_path: self.project_path.clone(),
+            task: self.task(cx),
+            group: self.group.clone(),
+            picked: self.picked().map(|preset| preset.name.clone()),
+            workspace_mode: self.workspace_mode,
+            base_branch: self.base_branch(cx),
+            fetch: self.fetch,
+            runs,
+            env_presets,
+        }
     }
 
     /// The branch to fork from, if one is given. Never in the repository
@@ -887,6 +930,13 @@ impl NewAgentDialog {
 
     pub fn task(&self, cx: &App) -> String {
         self.input.read(cx).value().trim().to_string()
+    }
+}
+
+impl FirstFocus for NewAgentDialog {
+    /// The field the keyboard belongs in when the dialog opens.
+    fn first_focus(&self, cx: &App) -> FocusHandle {
+        self.input.focus_handle(cx)
     }
 }
 
@@ -912,7 +962,7 @@ impl Render for NewAgentDialog {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.pick_preset(index, window, cx);
                     }))
-                    .child(SharedString::from(ellipsize(&preset.name, CHIP_LABEL_CHARS))),
+                    .child(SharedString::from(crate::text::ellipsize(&preset.name, CHIP_LABEL_CHARS))),
             );
         }
         if !self.customized {
@@ -1174,7 +1224,7 @@ impl AgentDialog {
             .iter()
             .enumerate()
             .map(|(row, preset)| PresetOption {
-                label: ellipsize(&preset.name, CHIP_LABEL_CHARS).into(),
+                label: crate::text::ellipsize(&preset.name, CHIP_LABEL_CHARS).into(),
                 row,
             })
             .collect();
@@ -1245,7 +1295,7 @@ impl AgentDialog {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle_env_preset(&name, cx);
                     }))
-                    .child(ellipsize(&preset.name, CHIP_LABEL_CHARS)),
+                    .child(crate::text::ellipsize(&preset.name, CHIP_LABEL_CHARS)),
             );
         }
         Some(row.into_any_element())
@@ -1294,10 +1344,6 @@ impl AgentDialog {
         self.presets.iter().find(|preset| preset.name == name)
     }
 
-    pub fn first_focus(&self, cx: &App) -> FocusHandle {
-        self.name.focus_handle(cx)
-    }
-
     /// Put values into the fields — the counterpart of [`Self::values`].
     pub fn set_values(
         &mut self,
@@ -1343,6 +1389,12 @@ impl AgentDialog {
             },
             env_presets: self.attached.clone(),
         }
+    }
+}
+
+impl FirstFocus for AgentDialog {
+    fn first_focus(&self, cx: &App) -> FocusHandle {
+        self.name.focus_handle(cx)
     }
 }
 
@@ -1465,45 +1517,7 @@ impl Render for AgentDialog {
     }
 }
 
-/// What an agent would actually start, shown read-only.
-///
-/// # This holds resolved secrets
-///
-/// `env` is the environment as the process gets it, which means every
-/// `$(…)` has already been **run** to build it: a value defined as
-/// `$(secret-tool lookup …)` is a password in this struct, in plain text,
-/// and the panel puts it on screen. That is the point — an environment you
-/// cannot inspect is one you debug by guessing — but it makes this type
-/// different from everything around it, which deals in the unexpanded text
-/// precisely so secrets stay out of `state.json`.
-///
-/// So: never log it, never write it to disk, never put it in a status line
-/// or an error, and do not hand it to an extension. It is built when the
-/// panel opens and dropped when it closes.
-///
-/// The dialogs show what was typed: a command full of `$VARIABLE`s and an
-/// environment whose values are themselves written in terms of others. This
-/// shows the other end — the argv as it will be handed to bash, the words
-/// the command expands to, every variable with what it resolved to or the
-/// error it failed with, and the setup scripts that run first. Built by the
-/// workspace, which is the only place that knows the preset, the
-/// environments and the task variables at once.
-pub struct ResolvedLaunch {
-    /// The program and its arguments, exactly as they will be spawned.
-    pub argv: Vec<String>,
-    /// The words the command expands to, or why it could not be expanded;
-    /// `None` when there is no command.
-    pub words: Option<Result<Vec<String>, String>>,
-    /// The task variables, which are given rather than resolved.
-    pub task: Vec<(String, String)>,
-    /// Every variable of the environment in the order it is resolved, so a
-    /// later override of an earlier value is visible as both.
-    pub vars: Vec<crate::workspace::ResolvedVar>,
-    /// The setup scripts that run before it, by environment, in order.
-    pub setups: Vec<(String, String)>,
-    /// Why there is nothing to show, when there is not.
-    pub problem: Option<String>,
-}
+pub use crate::launch::ResolvedLaunch;
 
 pub struct ResolvedDialog {
     agent: String,
@@ -1623,12 +1637,12 @@ impl Render for ResolvedDialog {
                 };
                 body = body.child(line(next(), written));
                 match &resolved.result {
-                    Ok(crate::workspace::Resolution::Text(value)) => {
+                    Ok(crate::launch::Resolution::Text(value)) => {
                         if var.expand {
                             body = body.child(result(next(), format!("→ {value}")));
                         }
                     }
-                    Ok(crate::workspace::Resolution::Array { elements, .. }) => {
+                    Ok(crate::launch::Resolution::Array { elements, .. }) => {
                         if elements.is_empty() {
                             body = body.child(result(next(), "→ ( ) no elements".into()));
                         }
@@ -1642,7 +1656,7 @@ impl Render for ResolvedDialog {
                 }
             }
         }
-        for (name, script) in &self.launch.setups {
+        for state::Setup { environment: name, script } in &self.launch.setups {
             body = body.child(heading("Setup"));
             body = body.child(
                 div()
@@ -1731,15 +1745,18 @@ impl ConfirmDialog {
         }
     }
 
-    /// The panel itself: there is no field to type in, and the dialog still
-    /// has to hold the keyboard so escape reaches it rather than the
-    /// terminal behind it.
-    pub fn first_focus(&self, _cx: &App) -> FocusHandle {
-        self.focus_handle.clone()
-    }
 }
 
 impl EventEmitter<ConfirmEvent> for ConfirmDialog {}
+
+impl FirstFocus for ConfirmDialog {
+    /// The panel itself: there is no field to type in, and the dialog still
+    /// has to hold the keyboard so escape reaches it rather than the
+    /// terminal behind it.
+    fn first_focus(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
 
 impl Render for ConfirmDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1822,7 +1839,10 @@ impl SearchDialog {
         }
     }
 
-    pub fn first_focus(&self, cx: &App) -> FocusHandle {
+}
+
+impl FirstFocus for SearchDialog {
+    fn first_focus(&self, cx: &App) -> FocusHandle {
         self.input.focus_handle(cx)
     }
 }
@@ -2230,6 +2250,8 @@ struct ProvidedInputs {
 /// One named-environment row in the settings dialog.
 struct EnvPresetInputs {
     name: Entity<InputState>,
+    /// The name this row was opened with, to tell a rename from a new one.
+    saved_as: Option<String>,
     env: Entity<EnvEditor>,
     /// Rows this one extends, held as indices so renaming one in the same
     /// visit still points at it — the same reason an agent preset's parent
@@ -2260,6 +2282,10 @@ pub struct SettingsValues {
     /// `(old, new)`. A preset whose row was removed is not in here: what
     /// followed it is left naming it, and says so when it is started.
     pub preset_renames: Vec<(String, String)>,
+    /// Environments saved under another name than they were opened with,
+    /// as `(old, new)`, for what refers to them outside this dialog — the
+    /// agents. A removed one is not in here: it is dropped from them.
+    pub env_renames: Vec<(String, String)>,
     /// What was added to each environment an extension provides; `None`
     /// where that is still the default, so a later default reaches it.
     pub env_additions: Vec<(String, Option<Env>)>,
@@ -2340,6 +2366,7 @@ impl SettingsDialog {
             .iter()
             .map(|preset| EnvPresetInputs {
                 name: Self::make_input("Name", &preset.name, &mut subscriptions, window, cx),
+                saved_as: (!preset.name.is_empty()).then(|| preset.name.clone()),
                 env: Self::make_env_editor("Env", preset.env.vars(), &mut subscriptions, window, cx),
                 extends: Vec::new(),
                 agents_only: preset.agents_only,
@@ -2592,7 +2619,7 @@ impl SettingsDialog {
                     (true, false) => command,
                     _ => name,
                 };
-                Some(ellipsize(&label, CHIP_LABEL_CHARS).into())
+                Some(crate::text::ellipsize(&label, CHIP_LABEL_CHARS).into())
             })
             .collect();
 
@@ -2622,15 +2649,6 @@ impl SettingsDialog {
         }
     }
 
-    /// The field the keyboard belongs in when the dialog opens: the first
-    /// preset's name, or the panel itself when there are no presets.
-    pub fn first_focus(&self, cx: &App) -> FocusHandle {
-        match self.preset_inputs.first() {
-            Some(first) => first.name.focus_handle(cx),
-            None => self.focus_handle.clone(),
-        }
-    }
-
     /// What the fields hold, ready for the workspace to apply and persist.
     pub fn values(&self, cx: &App) -> SettingsValues {
         // What each row will be saved as, or `None` for a row about to be
@@ -2657,6 +2675,15 @@ impl SettingsDialog {
             .map(|inputs| {
                 let name = ui::text(&inputs.name, cx);
                 (!name.is_empty()).then_some(name)
+            })
+            .collect();
+        let env_renames: Vec<(String, String)> = self
+            .env_preset_inputs
+            .iter()
+            .zip(&env_names)
+            .filter_map(|(inputs, name)| {
+                let (old, new) = (inputs.saved_as.as_ref()?, name.as_ref()?);
+                (old != new).then(|| (old.clone(), new.clone()))
             })
             .collect();
         // One whose row was left nameless is dropped with it.
@@ -2723,6 +2750,7 @@ impl SettingsDialog {
             planner_preset,
             planner_env_presets: self.planner_environments.iter().filter_map(env_name).collect(),
             preset_renames,
+            env_renames,
             env_additions: self
                 .provided_environments
                 .iter()
@@ -2854,7 +2882,7 @@ impl SettingsDialog {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle_env_extends(row, other, cx);
                     }))
-                    .child(ellipsize(&name, CHIP_LABEL_CHARS)),
+                    .child(crate::text::ellipsize(&name, CHIP_LABEL_CHARS)),
             );
         }
 
@@ -2992,6 +3020,7 @@ impl SettingsDialog {
         let mut subscriptions = Vec::new();
         let inputs = EnvPresetInputs {
             name: Self::make_input("Name", "", &mut subscriptions, window, cx),
+            saved_as: None,
             env: Self::make_env_editor("Env", &[], &mut subscriptions, window, cx),
             extends: Vec::new(),
             agents_only: false,
@@ -3138,7 +3167,7 @@ impl SettingsDialog {
                         }
                         cx.notify();
                     }))
-                    .child(ellipsize(&name, CHIP_LABEL_CHARS)),
+                    .child(crate::text::ellipsize(&name, CHIP_LABEL_CHARS)),
             );
         }
         Some(chips.into_any_element())
@@ -3216,12 +3245,23 @@ impl SettingsDialog {
             }
             let label = if name.is_empty() { command } else { name };
             row = row.child(preset_chip(
-                ellipsize(&label, CHIP_LABEL_CHARS).into(),
+                crate::text::ellipsize(&label, CHIP_LABEL_CHARS).into(),
                 Some(index),
                 cx,
             ));
         }
         row.into_any_element()
+    }
+}
+
+impl FirstFocus for SettingsDialog {
+    /// The field the keyboard belongs in when the dialog opens: the first
+    /// preset's name, or the panel itself when there are no presets.
+    fn first_focus(&self, cx: &App) -> FocusHandle {
+        match self.preset_inputs.first() {
+            Some(first) => first.name.focus_handle(cx),
+            None => self.focus_handle.clone(),
+        }
     }
 }
 
@@ -3956,7 +3996,8 @@ mod tests {
                 agents_only: false,
                 setup: String::new(),
             }],
-            last_preset: 0,
+            last_spawned_preset: None,
+            legacy_last_preset: None,
             ..SettingsRecord::default()
         };
         let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
@@ -4040,7 +4081,8 @@ mod tests {
                     ..PresetRecord::default()
                 },
             ],
-            last_preset: 0,
+            last_spawned_preset: None,
+            legacy_last_preset: None,
             ..SettingsRecord::default()
         };
         let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
@@ -4227,16 +4269,5 @@ mod tests {
             dialog.read_with(cx, |dialog, cx| dialog.values(cx)).runs,
             own("claude", "HOST=gpu01")
         );
-    }
-
-    #[test]
-    fn chip_labels_are_shortened_not_wide() {
-        assert_eq!(ellipsize("short", 10), "short");
-        assert_eq!(ellipsize("exactly-10", 10), "exactly-10");
-        assert_eq!(ellipsize("a-very-long-preset-name", 10), "a-very-lo…");
-        // Multi-byte input must not be split mid-character.
-        assert_eq!(ellipsize("äöüßäöüßäöüß", 5), "äöüß…");
-        // A trailing space before the ellipsis reads as a typo.
-        assert_eq!(ellipsize("word morewords", 6), "word…");
     }
 }

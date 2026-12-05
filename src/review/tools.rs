@@ -195,7 +195,7 @@ pub fn answer(
     workdir: &Path,
     agent: &str,
 ) -> Result<Value> {
-    let repo = super::git::open(workdir)?;
+    let repo = super::repo::open(workdir)?;
     let states = state::states_dir(&repo, agent);
     let kept = review.kept();
     let load = |id: StateId| -> Result<State> {
@@ -356,8 +356,8 @@ fn file(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::review::git::tests::{commit_all, write, Repos};
-    use crate::review::git::Base;
+    use crate::review::repo::tests::{commit_all, write, Repos};
+    use crate::review::repo::Base;
     use crate::review::store::{self, Side};
 
     const AGENT: &str = "agent-1";
@@ -524,7 +524,7 @@ mod tests {
         let review = reviewed(&repos);
         // Stored, but not the review's.
         state::capture(
-            &crate::review::git::open(&repos.clone).unwrap(),
+            &crate::review::repo::open(&repos.clone).unwrap(),
             AGENT,
             StateId(9),
             None,

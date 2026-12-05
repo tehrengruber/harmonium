@@ -320,7 +320,7 @@ pub(super) fn utc(secs: u64) -> String {
 mod tests {
     use super::*;
     use crate::review::anchor::Near;
-    use crate::review::git::tests::{commit_all, write, Repos};
+    use crate::review::repo::tests::{commit_all, write, Repos};
     use crate::review::state::{capture, states_dir, CommitInfo, StateId};
     use crate::review::store::{BaseChoice, ResolvedBase, Review, ReviewId, View};
 

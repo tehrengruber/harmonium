@@ -537,7 +537,7 @@ fn remove_dir(dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::review::git::tests::{commit_all, run, write, Dir, Repos};
+    use crate::review::repo::tests::{commit_all, run, write, Dir, Repos};
     use std::os::unix::fs::PermissionsExt as _;
 
     const AGENT: &str = "agent-1";

@@ -434,7 +434,7 @@ impl Terminal {
         // Atomically, because this now runs while the session is live: a tab
         // interrupted mid-write would otherwise keep a torn file, and a torn
         // capture replays a half-finished escape sequence into the next shell.
-        if let Err(error) = state::write_atomic(&path, &text) {
+        if let Err(error) = crate::fsutil::write_atomic(&path, text.as_bytes(), None) {
             crate::log::error(format!(
                 "could not write scrollback {}: {error:#}",
                 path.display()

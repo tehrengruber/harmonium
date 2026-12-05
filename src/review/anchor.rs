@@ -273,7 +273,7 @@ fn map(before: &Content, after: &Content, start: u32, end: u32) -> Result<Mapped
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::review::git::tests::{commit_all, run, write, Repos};
+    use crate::review::repo::tests::{commit_all, run, write, Repos};
     use crate::review::state::{capture, states_dir, StateId, MAX_FILE};
 
     const AGENT: &str = "agent-1";

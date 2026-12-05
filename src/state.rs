@@ -1,4 +1,6 @@
 use anyhow::{Context as _, Result};
+
+use crate::shell_syntax::rename_var_refs;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -148,18 +150,11 @@ impl EnvVar {
         Self { name: name.into(), value: value.into(), expand: true }
     }
 
-    /// A value saved before a value was the right-hand side of a bash
-    /// assignment, as one: it was read then as the inside of a double-quoted
-    /// string, and wrapping it in double quotes means the same thing now —
-    /// as long as it holds none of the three characters that read
-    /// differently between the two, `"`, `\` and `` ` ``. One that does is
-    /// kept as it is, to be fixed by hand if it no longer resolves; so is
-    /// one without whitespace, which reads the same either way unless it
-    /// has quotes in it.
+    /// A value saved while every value was read as the inside of a
+    /// double-quoted string: rewritten as the assignment that means the same
+    /// (see [`crate::shell_syntax::legacy_value_as_assignment`]).
     fn from_before_assignments(name: String, value: String) -> Self {
-        let quote = value.contains(char::is_whitespace)
-            && !value.contains(['"', '\\', '`']);
-        let value = if quote { format!("\"{value}\"") } else { value };
+        let value = crate::shell_syntax::legacy_value_as_assignment(&value);
         Self::expanded(name, value)
     }
 }
@@ -710,134 +705,7 @@ fn with_git_root_mount(command: &str) -> Option<String> {
 /// `$$` is passed through untouched too: to bash that is its own process
 /// id, so it is not a reference to anything this step should replace.
 fn splice_parent_command(command: &str, parent: &str) -> String {
-    splice_var(command, PARENT_COMMAND_VAR, parent)
-}
-
-/// Where the `}` closing a `${` is, as an offset into `rest`, the text after
-/// the `${`. A `${…}` nested in a default is skipped over whole.
-pub(crate) fn braces_end(rest: &str) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut chars = rest.char_indices().peekable();
-    while let Some((at, c)) = chars.next() {
-        match c {
-            '$' if chars.peek().is_some_and(|(_, next)| *next == '{') => {
-                chars.next();
-                depth += 1;
-            }
-            '}' if depth == 0 => return Some(at),
-            '}' => depth -= 1,
-            _ => {}
-        }
-    }
-    None
-}
-
-/// What is inside `${…}` when it gives a default, as bash has it:
-/// `NAME:-default` takes the default when `NAME` is unset or empty,
-/// `NAME-default` only when it is unset. Its name, whether an empty value
-/// counts as unset, and the default.
-pub(crate) fn with_default(inner: &str) -> Option<(&str, bool, &str)> {
-    let end = inner.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))?;
-    let (name, rest) = inner.split_at(end);
-    if name.is_empty() || name.starts_with(|c: char| c.is_ascii_digit()) {
-        return None;
-    }
-    match rest.strip_prefix(":-") {
-        Some(default) => Some((name, true, default)),
-        None => rest.strip_prefix('-').map(|default| (name, false, default)),
-    }
-}
-
-/// `text` with every `$old` and `${old…` in it naming `new` instead.
-/// `$OLD_MORE` names something else and is left alone.
-pub fn rename_var_refs(text: &str, old: &str, new: &str) -> String {
-    let is_name_char = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find('$') {
-        out.push_str(&rest[..at + 1]);
-        rest = &rest[at + 1..];
-        if let Some(tail) = rest.strip_prefix('$') {
-            out.push('$');
-            rest = tail;
-            continue;
-        }
-        let braced = rest.starts_with('{');
-        let name_start = usize::from(braced);
-        let name_end = rest[name_start..]
-            .find(|c: char| !is_name_char(c))
-            .map_or(rest.len(), |end| name_start + end);
-        if &rest[name_start..name_end] == old {
-            if braced {
-                out.push('{');
-            }
-            out.push_str(new);
-            rest = &rest[name_end..];
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-/// `command` with every reference to the variable `name` replaced by `value`
-/// as text, before bash reads the command — so a `value` of several words
-/// contributes several words, and the quoting in it is read by bash as if it
-/// had been typed there.
-///
-/// The one thing left that substitutes anything, and only because its one
-/// caller has nothing else to work with: a parent preset's command is not a
-/// variable any process holds, so there is nothing for bash to read. Values
-/// are a different matter — they are resolved by bash, in one place
-/// (`Workspace::resolve_env`), and never substituted by hand.
-///
-/// A reference giving a default, `${NAME:-default}`, becomes the default
-/// where bash would use it — `value` empty — and is otherwise `value` too.
-/// `$$` is left alone: that is bash's process id, not a reference.
-fn splice_var(command: &str, name: &str, value: &str) -> String {
-    let braced = format!("${{{name}}}");
-    let bare = format!("${name}");
-    let mut out = String::with_capacity(command.len());
-    let mut rest = command;
-    while let Some(at) = rest.find('$') {
-        out.push_str(&rest[..at]);
-        rest = &rest[at..];
-        if let Some(tail) = rest.strip_prefix("$$") {
-            out.push_str("$$");
-            rest = tail;
-            continue;
-        }
-        let defaulted = rest.strip_prefix("${").and_then(|inner| {
-            let end = braces_end(inner)?;
-            let (named, unset_if_empty, default) = with_default(&inner[..end])?;
-            (named == name).then(|| {
-                let used = if unset_if_empty && value.is_empty() { default } else { value };
-                (used, &inner[end + 1..])
-            })
-        });
-        if let Some((used, tail)) = defaulted {
-            out.push_str(used);
-            rest = tail;
-            continue;
-        }
-        let matched = rest.strip_prefix(&braced).or_else(|| {
-            rest.strip_prefix(&bare).filter(|tail| {
-                // `$HARMONIUM_PARENT_PRESET_CMD_2` names something else.
-                !tail.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-            })
-        });
-        match matched {
-            Some(tail) => {
-                out.push_str(value);
-                rest = tail;
-            }
-            None => {
-                out.push('$');
-                rest = &rest[1..];
-            }
-        }
-    }
-    out.push_str(rest);
-    out
+    crate::shell_syntax::splice_var(command, PARENT_COMMAND_VAR, parent)
 }
 
 /// Appended to a preset's command to resume its session instead of starting a
@@ -2284,8 +2152,8 @@ mod tests {
         assert_eq!(serde_json::from_str::<Env>(&stored).unwrap(), literal);
         let unmarked: Env = serde_json::from_str(r#"[{"name":"A","value":"$B"}]"#).unwrap();
         assert_eq!(unmarked.vars(), [var("A", "$B")]);
-        // Saved when a value read as the inside of double quotes: wrapped in
-        // them where that means the same, left alone where it cannot.
+        // Saved when a value read as the inside of double quotes: rewritten
+        // as the assignment that means the same.
         let before: Env = serde_json::from_str(
             r#"[{"name":"M","value":"-v $R:$R"},
                 {"name":"Q","value":"$(echo \"x y\")"},
@@ -2294,7 +2162,11 @@ mod tests {
         .unwrap();
         assert_eq!(
             before.vars(),
-            [var("M", "\"-v $R:$R\""), var("Q", "$(echo \"x y\")"), var("S", "\"-e 'A_*'\"")]
+            [
+                var("M", "\"-v $R:$R\""),
+                var("Q", "\"$(echo \"x y\")\""),
+                var("S", "\"-e 'A_*'\"")
+            ]
         );
         // What harmonium wrote before: an object from name to value, and
         // before that with a `bash` or `split` flag beside it. Both read,
@@ -2906,16 +2778,6 @@ mod tests {
         // And the real list is one of the two, whichever this machine is.
         let shipped = default_presets().len();
         assert!(shipped == seeded_presets(true).len() || shipped == seeded_presets(false).len());
-    }
-
-    #[test]
-    fn variable_references_are_renamed_and_nothing_else() {
-        let rename = |text: &str| rename_var_refs(text, "OLD", "NEW");
-        assert_eq!(rename("claude $OLD --x"), "claude $NEW --x");
-        assert_eq!(rename("a ${OLD} b ${OLD:-d}"), "a ${NEW} b ${NEW:-d}");
-        assert_eq!(rename("$OLD_MORE $OLDER $$OLD"), "$OLD_MORE $OLDER $$OLD");
-        assert_eq!(rename("x$OLD"), "x$NEW");
-        assert_eq!(rename("tail $"), "tail $");
     }
 
     #[test]

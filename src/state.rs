@@ -1338,6 +1338,19 @@ impl AppState {
         }
     }
 
+    /// Every agent given an environment renamed in settings, `(old, new)`,
+    /// given it under its new name — all at once, like
+    /// [`Self::rename_presets`]. The settings themselves come out of the
+    /// dialog already renamed; agents are the one place outside it that
+    /// names environments.
+    pub fn rename_agent_environments(&mut self, renames: &[(String, String)]) {
+        for agent in self.agents_mut() {
+            for name in &mut agent.env_presets {
+                *name = renamed(name, renames);
+            }
+        }
+    }
+
     /// Every agent, project by project.
     pub fn agents(&self) -> impl Iterator<Item = &AgentRecord> {
         self.projects.iter().flat_map(|project| project.agents.iter())

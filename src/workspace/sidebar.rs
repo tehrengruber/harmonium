@@ -801,7 +801,7 @@ impl Workspace {
                                     if event.click_count() >= 2 {
                                         this.start_inline_edit(dbl_id.clone(), window, cx);
                                     } else {
-                                        this.select_agent(id.clone(), window, cx);
+                                        this.select_agent(&id, window, cx);
                                     }
                                 },
                             ))

@@ -95,7 +95,7 @@ pub fn install(host: &Host, window: &mut Window, cx: &mut App) {
         return;
     }
     let shared = Rc::new(RefCell::new(Shared::default()));
-    host.register(
+    host.register_extension(
         AgentStateExtension {
             environment: environment(&dir),
             dir: dir.clone(),

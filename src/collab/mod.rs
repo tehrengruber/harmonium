@@ -16,8 +16,8 @@ use std::rc::Rc;
 use gpui::{AppContext as _, App, Context, Entity, SharedString, Subscription, Window};
 
 use crate::extension::{
-    self, AgentInfo, ConfirmDialog, ConfirmEvent, Extension, Host, RowDecoration, SpawnOutcome, SpawnRequest,
-    TabContribution,
+    self, AgentInfo, AgentTabKind, ConfirmDialog, ConfirmEvent, Extension, Host, RowDecoration,
+    SpawnOutcome, SpawnRequest, TabLabel,
 };
 use crate::log;
 use crate::mcp::{self, protocol::ChannelMessage, Call, ConnId, Mcp, Reply};
@@ -30,6 +30,9 @@ use tools::{
 use view::MessagesView;
 
 const DECLINED: &str = "declined by user";
+
+/// The id of the Messages tab, see [`Host::select_tab`].
+const MESSAGES_TAB: &str = "messages";
 
 pub fn install(host: &Host, mcp: &Mcp, cx: &mut App) {
     let collab = new(host, mcp, Paths::new(&state::data_dir()), cx);
@@ -95,19 +98,23 @@ impl Extension for CollabExtension {
         self.collab.update(cx, |collab, cx| collab.forget(agent, cx));
     }
 
-    fn agent_tabs(&self, agent: &AgentId, cx: &App) -> Vec<TabContribution> {
-        let Some(view) = self.collab.read(cx).views.get(agent) else {
-            return Vec::new();
-        };
-        let waiting = view.read(cx).requests.len();
-        vec![TabContribution {
-            id: "messages".into(),
-            title: if waiting == 0 {
-                "Messages".into()
-            } else {
-                format!("Messages ({waiting})").into()
-            },
-            view: view.clone().into(),
+    fn agent_tab_kinds(&self) -> Vec<AgentTabKind> {
+        let (labels, opens) = (self.collab.clone(), self.collab.clone());
+        vec![AgentTabKind {
+            id: MESSAGES_TAB.into(),
+            // Only an agent that has sent or received something, or has a
+            // request waiting, has the tab.
+            label: Box::new(move |agent, cx| {
+                let waiting = labels.read(cx).views.get(agent)?.read(cx).requests.len();
+                Some(TabLabel {
+                    title: "Messages".into(),
+                    badge: (waiting > 0).then(|| u32::try_from(waiting).unwrap_or(u32::MAX)),
+                    attention: waiting > 0,
+                })
+            }),
+            open: Box::new(move |agent, _window, cx| {
+                opens.update(cx, |collab, cx| collab.view(agent, cx)).into()
+            }),
         }]
     }
 
@@ -730,6 +737,31 @@ mod tests {
         fixture.collab.read_with(cx, |collab, cx| {
             assert_eq!(collab.views["b"].read(cx).log.len(), 2, "b's log has both of a's");
         });
+    }
+
+    /// The Messages tab of `agent`, as the tab row would label it.
+    fn messages_tab(fixture: &Fixture, agent: &str, cx: &mut VisualTestContext) -> Option<TabLabel> {
+        let kinds = CollabExtension { collab: fixture.collab.clone() }.agent_tab_kinds();
+        assert_eq!(kinds.len(), 1);
+        cx.update(|_, cx| (kinds[0].label)(&agent.to_string(), cx))
+    }
+
+    #[gpui::test]
+    fn the_messages_tab_shows_waiting_requests_as_its_badge(cx: &mut TestAppContext) {
+        let (fixture, cx) = fixture(cx);
+        let server = &fixture.server;
+        let _a = server.connect(1, "a", "t-a", cx);
+        let _b = server.connect(2, "b", "t-b", cx);
+        assert_eq!(messages_tab(&fixture, "a", cx), None, "a tab before anything was sent");
+
+        server.call(1, 7, "send_message", say("b", "hello"), cx);
+        let waiting_label = TabLabel { title: "Messages".into(), badge: Some(1), attention: true };
+        assert_eq!(messages_tab(&fixture, "a", cx), Some(waiting_label));
+
+        answer(&fixture, "a", true, cx);
+        let quiet = TabLabel { title: "Messages".into(), badge: None, attention: false };
+        assert_eq!(messages_tab(&fixture, "a", cx), Some(quiet.clone()));
+        assert_eq!(messages_tab(&fixture, "b", cx), Some(quiet), "the recipient has a log now");
     }
 
     #[gpui::test]

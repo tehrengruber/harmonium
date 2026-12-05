@@ -6,7 +6,7 @@
 //! Everything that follows from these — the diff, where each comment is
 //! now — is worked out again, never saved.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context as _, Result};
@@ -29,6 +29,9 @@ pub struct Review {
     /// The id the next state is taken as. Ids are never used twice: a sent
     /// review hands the agent paths with them in.
     pub next_state: u32,
+    /// The refs the view compares at, each as the state of its commit when
+    /// last refreshed.
+    pub refs: BTreeMap<String, StateId>,
 }
 
 /// The base picked, and what it was found to be.
@@ -43,7 +46,7 @@ pub struct BaseChoice {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedBase {
     pub state: StateId,
-    /// The base as people say it: `origin/main`, `HEAD`, a ref as typed.
+    /// The base as people say it: `main`, `HEAD`, a ref as typed.
     pub label: String,
     /// Something the user should know about how it was found.
     pub note: Option<String>,
@@ -51,20 +54,28 @@ pub struct ResolvedBase {
 
 /// What the review compares: the code at one point with the code at
 /// another.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(from = "SavedView")]
 pub struct View {
     pub from: Point,
     pub to: Point,
 }
 
-/// A point the review can compare at.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// A point the review can compare at, in order: the base or a ref, each
+/// review sent, the current code. (`review` names a point's content in
+/// what is saved, whatever kind it is.)
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case", tag = "kind", content = "review")]
 pub enum Point {
     Base,
+    /// Any commit git can name, as it is: not where the branch forked from
+    /// it, as the base is.
+    Ref(String),
     /// The code the review was sent on.
     Review(ReviewId),
+    /// The code the newest review was sent on, whichever that is: with
+    /// every review sent, a comparison from here moves on with it.
+    LastReview,
     /// The code as last captured.
     Current,
 }
@@ -167,23 +178,74 @@ pub struct SentReview {
     pub base_label: String,
     /// Who sent it, as the agent was told.
     pub reviewer: String,
+    /// What the reviewer decided; none for reviews sent before there was
+    /// a choice.
+    #[serde(default)]
+    pub verdict: Option<Verdict>,
+    /// The message on the review as a whole.
+    #[serde(default)]
+    pub summary: String,
     /// The drafts as they were sent.
     pub comments: Vec<Comment>,
+}
+
+/// What a review decides.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    /// The agent may commit.
+    Approve,
+    /// Another round: the agent works on the comments, and is reviewed
+    /// again.
+    RequestChanges,
 }
 
 impl Review {
     /// The states the view compares, `from` and `to`, once both are known.
     pub fn compared(&self) -> Option<(StateId, StateId)> {
-        Some((self.state_at(self.view.from)?, self.state_at(self.view.to)?))
+        Some((
+            self.state_at(&self.view.from)?,
+            self.state_at(&self.view.to)?,
+        ))
     }
 
     /// The state `point` is, once known.
-    pub fn state_at(&self, point: Point) -> Option<StateId> {
+    pub fn state_at(&self, point: &Point) -> Option<StateId> {
         match point {
             Point::Base => Some(self.base.resolved.as_ref()?.state),
-            Point::Review(id) => Some(self.review(id)?.to),
+            Point::Ref(name) => self.refs.get(name).copied(),
+            Point::Review(id) => Some(self.review(*id)?.to),
+            Point::LastReview => Some(self.reviews.last()?.to),
             Point::Current => self.current,
         }
+    }
+
+    /// Where `point` comes in the order a comparison runs: one can only be
+    /// compared to a later one.
+    pub fn order(&self, point: &Point) -> u32 {
+        match point {
+            Point::Base | Point::Ref(_) => 0,
+            Point::Review(id) => id.0,
+            Point::LastReview => self.reviews.last().map_or(0, |last| last.id.0),
+            Point::Current => u32::MAX,
+        }
+    }
+
+    /// Whether comments can be written and sent: only on a comparison to
+    /// the current code, which is what the agent is working on.
+    pub fn commenting(&self) -> bool {
+        self.view.to == Point::Current
+    }
+
+    /// The refs the view compares at.
+    pub fn view_refs(&self) -> Vec<String> {
+        [&self.view.from, &self.view.to]
+            .into_iter()
+            .filter_map(|point| match point {
+                Point::Ref(name) => Some(name.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     pub fn review(&self, id: ReviewId) -> Option<&SentReview> {
@@ -225,6 +287,9 @@ impl Review {
         body: String,
         now: u64,
     ) -> Result<()> {
+        if !self.commenting() {
+            bail!("comments are written on a comparison to the current code");
+        }
         if let Target::Lines {
             state, start, end, ..
         } = &target
@@ -266,9 +331,20 @@ impl Review {
 
     /// The drafts as the next review, of what is compared now. Nothing
     /// changes until it is [recorded](Self::record), once delivered.
-    pub fn prepare(&self, reviewer: String, now: u64) -> Result<SentReview> {
-        if self.drafts.is_empty() {
-            bail!("nothing to send");
+    pub fn prepare(
+        &self,
+        reviewer: String,
+        verdict: Verdict,
+        summary: String,
+        now: u64,
+    ) -> Result<SentReview> {
+        // An approval needs nothing more said; asking for changes does.
+        if verdict == Verdict::RequestChanges && self.drafts.is_empty() && summary.trim().is_empty()
+        {
+            bail!("nothing to send: say what to change");
+        }
+        if !self.commenting() {
+            bail!("reviews are sent on a comparison to the current code");
         }
         let (from, to) = self.compared().context("nothing is being compared")?;
         let base_label = self
@@ -284,6 +360,8 @@ impl Review {
             to,
             base_label,
             reviewer,
+            verdict: Some(verdict),
+            summary: summary.trim().to_string(),
             comments: self.drafts.clone(),
         })
     }
@@ -316,12 +394,23 @@ impl Review {
     }
 
     pub fn set_view(&mut self, view: View) -> Result<()> {
-        for point in [view.from, view.to] {
-            if let Point::Review(id) = point {
-                if self.review(id).is_none() {
-                    bail!("there is no review {}", id.0);
+        for point in [&view.from, &view.to] {
+            match point {
+                Point::Review(id) if self.review(*id).is_none() => {
+                    bail!("there is no review {}", id.0)
                 }
+                Point::Ref(name) if name.trim().is_empty() => bail!("an empty ref"),
+                _ => {}
             }
+        }
+        // Later than what it is compared from; the base and refs, which
+        // have no order among each other, only differ.
+        if view.from == Point::LastReview && self.reviews.is_empty() {
+            bail!("no review has been sent yet");
+        }
+        let (from, to) = (self.order(&view.from), self.order(&view.to));
+        if !(to > from || (to == 0 && from == 0 && view.from != view.to)) {
+            bail!("the code compared to does not come after the code compared from");
         }
         self.view = view;
         Ok(())
@@ -335,6 +424,15 @@ impl Review {
         if self.base.base == refreshed.base {
             self.base.resolved = refreshed.resolved;
         }
+        // Only the refs the view still compares at; those picked since are
+        // found by the next refresh.
+        let wanted = self.view_refs();
+        let mut refs = std::mem::take(&mut self.refs);
+        refs.extend(refreshed.refs);
+        self.refs = refs
+            .into_iter()
+            .filter(|(name, _)| wanted.contains(name))
+            .collect();
     }
 }
 
@@ -346,6 +444,10 @@ pub struct Refreshed {
     pub resolved: Option<ResolvedBase>,
     /// Why there is none, when there is none.
     pub base_error: Option<String>,
+    /// The refs the view compares at, as found.
+    pub refs: BTreeMap<String, StateId>,
+    /// Those that could not be.
+    pub ref_errors: Vec<String>,
     pub current: StateId,
     pub next_state: u32,
 }
@@ -417,6 +519,29 @@ fn update(
         Some(Err(error)) => (None, Some(format!("{error:#}"))),
     };
 
+    let mut refs = BTreeMap::new();
+    let mut ref_errors = Vec::new();
+    for name in review.view_refs() {
+        let commit = match repo::commit_of(&repo, &name) {
+            Ok(commit) => commit.to_string(),
+            Err(error) => {
+                ref_errors.push(format!("`{name}` is not a commit here: {error:#}"));
+                continue;
+            }
+        };
+        let unchanged = match review.refs.get(&name) {
+            Some(id) => state::load(&states, *id)?
+                .filter(|old| old.commit.as_ref().map(|c| &c.id) == Some(&commit))
+                .map(|old| old.id),
+            None => None,
+        };
+        let state = match unchanged {
+            Some(id) => id,
+            None => state::base(&repo, agent, take(), &commit)?.id,
+        };
+        refs.insert(name, state);
+    }
+
     let previous = match review.current {
         Some(id) => state::load(&states, id)?,
         None => None,
@@ -426,6 +551,8 @@ fn update(
         base: review.base.base.clone(),
         resolved,
         base_error,
+        refs,
+        ref_errors,
         current,
         next_state,
     })
@@ -529,7 +656,7 @@ mod tests {
     }
 
     fn send(review: &mut Review, now: u64) -> Result<ReviewId> {
-        let sent = review.prepare("Tester".into(), now)?;
+        let sent = review.prepare("Tester".into(), Verdict::RequestChanges, String::new(), now)?;
         review.record(sent)
     }
 
@@ -658,7 +785,9 @@ mod tests {
     fn drafts_written_while_a_review_is_on_its_way_stay_drafts() {
         let mut review = compared();
         draft(&mut review, "sent");
-        let sent = review.prepare("Tester".into(), 0).unwrap();
+        let sent = review
+            .prepare("Tester".into(), Verdict::RequestChanges, String::new(), 0)
+            .unwrap();
         assert_eq!(review.drafts.len(), 1, "nothing changes before delivery");
         draft(&mut review, "later");
         review.record(sent).unwrap();
@@ -672,7 +801,9 @@ mod tests {
     fn a_review_is_recorded_only_as_the_next_one() {
         let mut review = compared();
         draft(&mut review, "one");
-        let first = review.prepare("Tester".into(), 0).unwrap();
+        let first = review
+            .prepare("Tester".into(), Verdict::RequestChanges, String::new(), 0)
+            .unwrap();
         let again = first.clone();
         review.record(first).unwrap();
         assert!(review.record(again).is_err());
@@ -772,6 +903,158 @@ mod tests {
     }
 
     #[test]
+    fn the_code_compared_to_comes_after_the_code_compared_from() {
+        let mut review = compared();
+        draft(&mut review, "x");
+        send(&mut review, 0).unwrap();
+        let between = |from, to| View { from, to };
+        for (from, to) in [
+            (Point::Current, Point::Base),
+            (Point::Review(ReviewId(1)), Point::Base),
+            (Point::Base, Point::Base),
+            (Point::Current, Point::Current),
+        ] {
+            assert!(
+                review.set_view(between(from.clone(), to.clone())).is_err(),
+                "{from:?} → {to:?}"
+            );
+        }
+        for (from, to) in [
+            (Point::Ref("v1".into()), Point::Base),
+            (Point::Base, Point::Ref("v1".into())),
+            (Point::Ref("v1".into()), Point::Review(ReviewId(1))),
+        ] {
+            review.set_view(between(from, to)).unwrap();
+        }
+        assert!(review
+            .set_view(between(Point::Ref(" ".into()), Point::Current))
+            .is_err());
+    }
+
+    #[test]
+    fn a_comparison_from_the_last_review_moves_on_with_every_review_sent() {
+        let mut review = compared();
+        let since_last = View {
+            from: Point::LastReview,
+            to: Point::Current,
+        };
+        assert!(
+            review.set_view(since_last.clone()).is_err(),
+            "none sent yet"
+        );
+        draft(&mut review, "x");
+        send(&mut review, 0).unwrap();
+        review.set_view(since_last).unwrap();
+        review.current = Some(StateId(3));
+        assert_eq!(review.compared(), Some((StateId(2), StateId(3))));
+        draft(&mut review, "y");
+        send(&mut review, 0).unwrap();
+        review.current = Some(StateId(4));
+        assert_eq!(
+            review.compared(),
+            Some((StateId(3), StateId(4))),
+            "from review 2 now"
+        );
+        assert!(review
+            .set_view(View {
+                from: Point::LastReview,
+                to: Point::Review(ReviewId(1)),
+            })
+            .is_err());
+    }
+
+    #[test]
+    fn comments_are_written_only_comparing_to_the_current_code() {
+        let mut review = compared();
+        draft(&mut review, "x");
+        send(&mut review, 0).unwrap();
+        review
+            .set_view(View {
+                from: Point::Base,
+                to: Point::Review(ReviewId(1)),
+            })
+            .unwrap();
+        assert!(!review.commenting());
+        assert!(review
+            .comment(Target::Overall, vec![], "no".into(), 0)
+            .is_err());
+    }
+
+    #[test]
+    fn a_ref_compared_at_is_its_commit_as_it_is() {
+        let repos = Repos::new();
+        let mut review = Review::default();
+        review.set_base(Base::Head);
+        let first = run(&repos.clone, &["rev-parse", "HEAD"]).trim().to_string();
+        write(&repos.clone, "lib.rs", "moved\n");
+        commit_all(&repos.clone, "moved");
+        review
+            .set_view(View {
+                from: Point::Ref(first.clone()),
+                to: Point::Current,
+            })
+            .unwrap();
+        refreshed(&mut review, &repos);
+        let (from, _) = review.compared().expect("both found");
+        let state = load_state(&repos.clone, AGENT, from).unwrap();
+        assert_eq!(
+            state.commit.unwrap().id,
+            first,
+            "the commit, not a merge base"
+        );
+
+        review
+            .set_view(View {
+                from: Point::Ref("no-such-ref".into()),
+                to: Point::Current,
+            })
+            .unwrap();
+        let found = refreshed(&mut review, &repos);
+        assert_eq!(found.ref_errors.len(), 1);
+        assert!(review.compared().is_none());
+        assert!(review.refs.is_empty(), "only the refs the view compares at");
+    }
+
+    #[test]
+    fn an_approval_needs_nothing_more_said_and_a_request_for_changes_does() {
+        let mut review = compared();
+        assert!(review
+            .prepare("T".into(), Verdict::RequestChanges, "  ".into(), 0)
+            .is_err());
+        let approved = review
+            .prepare("T".into(), Verdict::Approve, String::new(), 0)
+            .unwrap();
+        assert_eq!(approved.verdict, Some(Verdict::Approve));
+        assert!(approved.comments.is_empty());
+        let asked = review
+            .prepare(
+                "T".into(),
+                Verdict::RequestChanges,
+                " Split parse(). ".into(),
+                0,
+            )
+            .unwrap();
+        assert_eq!(asked.summary, "Split parse().");
+        review.record(asked).unwrap();
+        let saved: Review = serde_json::from_str(&serde_json::to_string(&review).unwrap()).unwrap();
+        assert_eq!(saved.reviews[0].verdict, Some(Verdict::RequestChanges));
+    }
+
+    #[test]
+    fn a_review_sent_before_verdicts_still_loads() {
+        let mut review = compared();
+        draft(&mut review, "x");
+        send(&mut review, 0).unwrap();
+        let mut json = serde_json::to_value(&review).unwrap();
+        let sent = json["reviews"][0].as_object_mut().unwrap();
+        sent.remove("verdict");
+        sent.remove("summary");
+        let saved: Review = serde_json::from_value(json).unwrap();
+        assert_eq!(saved.reviews[0].verdict, None);
+        assert_eq!(saved.reviews[0].summary, "");
+    }
+
+    #[test]
     fn picking_another_base_forgets_what_the_old_one_was() {
         let mut review = compared();
         review.set_base(Base::Head);
@@ -818,6 +1101,8 @@ mod tests {
                 note: None,
             }),
             base_error: None,
+            refs: BTreeMap::new(),
+            ref_errors: Vec::new(),
             current: StateId(8),
             next_state: 9,
         };
@@ -838,7 +1123,7 @@ mod tests {
 
         let first = refreshed(&mut review, &repos);
         let base = review.base.resolved.clone().unwrap();
-        assert_eq!(base.label, "origin/main");
+        assert_eq!(base.label, "main");
         assert_eq!(first.base_error, None);
         assert_eq!((base.state, review.current), (StateId(1), Some(StateId(2))));
         let current = load_state(&repos.clone, AGENT, StateId(2)).unwrap();

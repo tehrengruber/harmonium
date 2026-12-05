@@ -19,6 +19,7 @@ use gpui::{
 };
 use gpui_component::checkbox::Checkbox;
 use gpui_component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
+use gpui_component::Disableable as _;
 use gpui_component::Sizable as _;
 use gpui_component::input::{InputEvent, InputState, TextareaState};
 use gpui_component::scroll::{Scrollbar, ScrollbarAxis, ScrollbarMode};
@@ -1482,16 +1483,22 @@ impl Render for AgentDialog {
 ///
 /// The dialogs show what was typed: a command full of `$VARIABLE`s and an
 /// environment whose values are themselves written in terms of others. This
-/// shows the other end — the argv as it will be handed to the process, every
-/// variable with the value it resolves to, and the setup scripts that run
-/// first. Built by the workspace, which is the only place that knows the
-/// preset, the environments and the task variables at once.
+/// shows the other end — the argv as it will be handed to bash, the words
+/// the command expands to, every variable with what it resolved to or the
+/// error it failed with, and the setup scripts that run first. Built by the
+/// workspace, which is the only place that knows the preset, the
+/// environments and the task variables at once.
 pub struct ResolvedLaunch {
     /// The program and its arguments, exactly as they will be spawned.
     pub argv: Vec<String>,
-    /// Every variable the process is given, in the order they are resolved,
-    /// so a later override of an earlier value is visible as both.
-    pub env: Vec<(String, String)>,
+    /// The words the command expands to, or why it could not be expanded;
+    /// `None` when there is no command.
+    pub words: Option<Result<Vec<String>, String>>,
+    /// The task variables, which are given rather than resolved.
+    pub task: Vec<(String, String)>,
+    /// Every variable of the environment in the order it is resolved, so a
+    /// later override of an earlier value is visible as both.
+    pub vars: Vec<crate::workspace::ResolvedVar>,
     /// The setup scripts that run before it, by environment, in order.
     pub setups: Vec<(String, String)>,
     /// Why there is nothing to show, when there is not.
@@ -1552,26 +1559,87 @@ impl Render for ResolvedDialog {
             id += 1;
             id
         };
+        let error = |id: usize, text: String| {
+            div()
+                .pl_4()
+                .text_color(theme::error())
+                .font_family(theme::terminal_font().family)
+                .text_xs()
+                .child(ui::selectable(("resolved", id), text))
+        };
+        // What a variable came to, under the line that defines it.
+        let result = |id: usize, text: String| {
+            div()
+                .pl_4()
+                .text_color(theme::fg_dim())
+                .font_family(theme::terminal_font().family)
+                .text_xs()
+                .child(ui::selectable(("resolved", id), text))
+        };
         if !self.launch.argv.is_empty() {
             body = body.child(heading(
-                "Command, as spawned on the next start — a $NAME here is read \
-                 by bash from the environment below, with bash's own quoting. \
-                 A first spawn appends the task to it.",
+                "Command, as spawned on the next start: bash runs the script, \
+                 with the arrays declared ahead of it. A first spawn appends \
+                 the task to it.",
             ));
             for word in &self.launch.argv {
-                body = body.child(line(next(), word.clone()));
+                for script_line in word.lines() {
+                    body = body.child(line(next(), script_line.to_string()));
+                }
             }
         }
-        if !self.launch.env.is_empty() {
+        if let Some(words) = &self.launch.words {
+            body = body.child(heading("Which expands to these arguments, one per line:"));
+            match words {
+                Ok(words) => {
+                    for word in words {
+                        body = body.child(line(next(), word.clone()));
+                    }
+                }
+                Err(problem) => body = body.child(error(next(), problem.trim().to_string())),
+            }
+        }
+        if !self.launch.task.is_empty() {
+            body = body.child(heading("Task variables"));
+            for (name, value) in &self.launch.task {
+                body = body.child(line(next(), format!("{name}={value}")));
+            }
+        }
+        if !self.launch.vars.is_empty() {
             // In resolution order, duplicates and all: an environment may
             // set a name another already did, and seeing only the winner
             // would hide where the value it was built from came from.
             body = body.child(heading(
-                "Environment, resolved in the order it is applied — where a name \
-                 appears twice, the last is what the process gets.",
+                "Environment, each line as written and below it what it came \
+                 to, in the order it is applied — where a name appears twice, \
+                 the last is what the process gets.",
             ));
-            for (name, value) in &self.launch.env {
-                body = body.child(line(next(), format!("{name}={value}")));
+            for resolved in &self.launch.vars {
+                let var = &resolved.var;
+                let written = if var.expand {
+                    format!("{}={}", var.name, var.value)
+                } else {
+                    format!("{}={}    (literal)", var.name, var.value)
+                };
+                body = body.child(line(next(), written));
+                match &resolved.result {
+                    Ok(crate::workspace::Resolution::Text(value)) => {
+                        if var.expand {
+                            body = body.child(result(next(), format!("→ {value}")));
+                        }
+                    }
+                    Ok(crate::workspace::Resolution::Array { elements, .. }) => {
+                        if elements.is_empty() {
+                            body = body.child(result(next(), "→ ( ) no elements".into()));
+                        }
+                        for (index, element) in elements.iter().enumerate() {
+                            body = body.child(result(next(), format!("→ [{index}] {element}")));
+                        }
+                    }
+                    Err(problem) => {
+                        body = body.child(error(next(), problem.trim().to_string()));
+                    }
+                }
             }
         }
         for (name, script) in &self.launch.setups {
@@ -1886,6 +1954,8 @@ type ParentSelect = SelectState<SearchableVec<ParentOption>>;
 struct EnvInputs {
     name: Entity<InputState>,
     value: Entity<TextareaState>,
+    /// See [`state::EnvVar::expand`].
+    expand: bool,
 }
 
 /// Raised when enter is pressed in one of the editor's single-line fields.
@@ -1944,7 +2014,7 @@ impl EnvEditor {
         self.vars.clear();
         self.subscriptions.clear();
         for var in vars {
-            let var = self.make_var(&var.name, &var.value, window, cx);
+            let var = self.make_var(&var.name, &var.value, var.expand, window, cx);
             self.vars.push(var);
         }
         cx.notify();
@@ -1960,6 +2030,7 @@ impl EnvEditor {
         Env::from_vars(self.vars.iter().map(|var| state::EnvVar {
             name: ui::text(&var.name, cx),
             value: ui::text(&var.value, cx),
+            expand: var.expand,
         }))
     }
 
@@ -1970,6 +2041,7 @@ impl EnvEditor {
         &mut self,
         name: &str,
         value: &str,
+        expand: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> EnvInputs {
@@ -1986,13 +2058,14 @@ impl EnvEditor {
                 window,
                 cx,
             ),
+            expand,
         }
     }
 
     /// Add an empty variable at the end, and put the cursor in it — the
-    /// point of pressing this is to type a name.
+    /// point of pressing this is to type a name. Literal until ticked.
     fn add_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let var = self.make_var("", "", window, cx);
+        let var = self.make_var("", "", false, window, cx);
         window.focus(&var.name.focus_handle(cx), cx);
         self.vars.push(var);
         cx.notify();
@@ -2062,6 +2135,24 @@ impl Render for EnvEditor {
                             .child(env_field(&var.name, read_only)),
                     )
                     .child(div().flex_1().min_w_0().child(env_field(&var.value, read_only)))
+                    .child(
+                        Checkbox::new(id("env-expand", slot))
+                            .small()
+                            .checked(var.expand)
+                            .disabled(read_only)
+                            .label("Expand")
+                            .tooltip(
+                                "Evaluated by bash: $NAME, ${…} and $(…) are replaced. \
+                                 Unticked, the value is used exactly as written.",
+                            )
+                            .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                                if let Some(var) = this.vars.get_mut(slot) {
+                                    var.expand = *checked;
+                                }
+                                cx.notify();
+                            }))
+                            .pt_0p5(),
+                    )
                     .when(!read_only, |row| {
                         row.child(row_button(id("env-remove", slot), "×", true).on_click(
                             cx.listener(move |this, _, window, cx| this.remove_row(slot, window, cx)),

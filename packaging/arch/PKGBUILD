@@ -84,6 +84,10 @@ build() {
 
 check() {
   _cargo_env
+  # Tests set the HARMONIUM_* variables they need themselves. Any coming from
+  # the caller — a package built from inside a harmonium agent has that
+  # agent's — would reach what the tests run and change what they see.
+  unset "${!HARMONIUM_@}"
   # Planner JSON parsing + the git worktree lifecycle. No network, no display.
   cargo test --frozen --release --manifest-path "$_repo/Cargo.toml"
 }

@@ -650,60 +650,56 @@ impl Workspace {
     }
 
     /// The chain resolved: environment by environment, variable by
-    /// variable, each value evaluated by bash with everything resolved
-    /// before it as its environment.
+    /// variable, each evaluated value run by bash as the assignment
+    /// `NAME=<value>` with everything resolved before it in scope, each
+    /// literal one taken exactly as written (see [`state::EnvVar::expand`]).
     ///
-    /// One rule for the whole of it: a value is bash source. `$NAME`,
-    /// `${NAME:-default}`, `$(command)` and quoting are bash's own, which
-    /// is why none of them are implemented here — and why a value may
-    /// extend what it overrides by naming it: the environment that set it
-    /// earlier in the chain has already been resolved into the scope bash
-    /// is given. This is the only place values are resolved and the only
-    /// place environments are joined; nothing anywhere substitutes a value
-    /// into a reference by hand.
+    /// One rule for every evaluated value: it is the right-hand side of a
+    /// bash assignment. Quoting, `$NAME`, `${NAME:-default}`, `$(command)`
+    /// and arrays — `(-v "/a b:/w")` — are bash's own, which is why none of
+    /// them are implemented here, and why a value may extend what it
+    /// overrides by naming it. This is the only place values are resolved
+    /// and the only place environments are joined; nothing anywhere
+    /// substitutes a value into a reference by hand.
     ///
-    /// A value that cannot be evaluated is logged and left out rather than
-    /// guessed at. The result keeps the order it was resolved in, so where
-    /// two environments set one name the later entry comes last, which is
-    /// the value a process is given.
-    ///
-    /// `printf %s` is how bash hands the result back: exactly those bytes,
-    /// no trailing newline, nothing re-interpreted.
-    pub(crate) fn resolve_env(
-        chain: &[state::Env],
-        base: &[(String, String)],
-    ) -> Vec<(String, String)> {
-        let mut scope = base.to_vec();
-        let start = scope.len();
+    /// A value that cannot be evaluated is logged, kept with its error so
+    /// the resolved panel can show it, and otherwise left out rather than
+    /// guessed at.
+    pub(crate) fn resolve_env(chain: &[state::Env], base: &[(String, String)]) -> ResolvedEnv {
+        let mut resolved = ResolvedEnv { vars: Vec::new() };
         for env in chain {
             for var in env.vars() {
-                let script = format!("printf %s \"{}\"", escape_for_double_quotes(&var.value));
-                match run_bash(&script, &scope, None) {
-                    Ok(value) => scope.push((var.name.clone(), value)),
-                    Err(error) => log::error(format!(
+                let result = if var.expand {
+                    resolve_value(&var.name, &var.value, base, &resolved)
+                } else {
+                    Ok(Resolution::Text(var.value.clone()))
+                };
+                if let Err(error) = &result {
+                    log::error(format!(
                         "environment: `{}` could not be resolved: {error}",
                         var.name
-                    )),
+                    ));
                 }
+                resolved.vars.push(ResolvedVar { var: var.clone(), result });
             }
         }
-        scope.split_off(start)
+        resolved
     }
 
-    /// The variables for a saved agent's processes: the `HARMONIUM_TASK_*`
-    /// ones, then [`Self::agent_env`] resolved against them.
+    /// A saved agent's variables: the `HARMONIUM_TASK_*` ones, and
+    /// [`Self::agent_env`] resolved against them.
     ///
     /// Resolved from state at spawn time so resume and lazy restore see the
     /// same values as the first spawn — including the owning project's path,
     /// which the agent record doesn't store.
-    fn agent_task_env(&self, id: &str, cx: &App) -> Vec<(String, String)> {
+    fn agent_resolution(&self, id: &str, cx: &App) -> (Vec<(String, String)>, ResolvedEnv) {
         let Some(project) = self.state.project_for_agent(id) else {
-            return Vec::new();
+            return (Vec::new(), ResolvedEnv::default());
         };
         let Some(record) = project.agents.iter().find(|a| a.id == id) else {
-            return Vec::new();
+            return (Vec::new(), ResolvedEnv::default());
         };
-        let mut vars = task_env(
+        let task = task_env(
             Some(&record.id),
             &project.name,
             &project.path,
@@ -711,8 +707,17 @@ impl Workspace {
             record.branch.as_deref(),
         );
         let env = self.agent_env(record, cx);
-        let own = Self::resolve_env(&env, &vars);
-        vars.extend(own);
+        let resolved = Self::resolve_env(&env, &task);
+        (task, resolved)
+    }
+
+    /// The environment for a saved agent's processes: the task variables,
+    /// then the text values of [`Self::agent_resolution`]. Arrays are not
+    /// in it — a process environment holds strings — so a shell tab or a
+    /// setup script sees them no more than a child of bash would.
+    fn agent_task_env(&self, id: &str, cx: &App) -> Vec<(String, String)> {
+        let (mut vars, resolved) = self.agent_resolution(id, cx);
+        vars.extend(resolved.env());
         vars
     }
 
@@ -746,31 +751,29 @@ impl Workspace {
         self.present_dialog(dialog, dialogs::AGENT_WIDTH, window, cx);
     }
 
-    /// The argv an agent is spawned with, and the environment it is given.
+    /// The argv an agent is spawned with, the environment it is given, and
+    /// the resolution both came from.
     ///
-    /// The single place that decides either, so "Show resolved" cannot
+    /// The single place that decides any of it, so "Show resolved" cannot
     /// drift from what runs: both the launch and the panel call this, and a
-    /// change to the override, the quoting or the appended arguments moves
-    /// them together. Empty argv means there is no command to run.
-    fn agent_argv(
-        &self,
-        id: &str,
-        command: &str,
-        extra_args: &[String],
-        cx: &App,
-    ) -> (Vec<String>, Vec<(String, String)>) {
+    /// change to the override, the arrays written ahead of the command or
+    /// the appended arguments moves them together. Empty argv means there is
+    /// no command to run.
+    fn agent_argv(&self, id: &str, command: &str, extra_args: &[String], cx: &App) -> AgentSpawn {
         // Test/debug override: replaces the preset command entirely. Scoped
         // to agent terminals so it can't hijack shell tabs.
         let command = std::env::var("HARMONIUM_AGENT_BIN").unwrap_or_else(|_| command.to_string());
-        let task_env = self.agent_task_env(id, cx);
-        if command.trim().is_empty() {
-            return (Vec::new(), task_env);
-        }
-        let (program, mut args) = bash_command(&command);
-        args.extend(extra_args.iter().cloned());
-        let mut argv = vec![program];
-        argv.append(&mut args);
-        (argv, task_env)
+        let (task, resolved) = self.agent_resolution(id, cx);
+        let mut env = task.clone();
+        env.extend(resolved.env());
+        let argv = if command.trim().is_empty() {
+            Vec::new()
+        } else {
+            let (program, mut args) = bash_command(&resolved.prelude(), &command);
+            args.extend(extra_args.iter().cloned());
+            std::iter::once(program).chain(args).collect()
+        };
+        AgentSpawn { argv, env, task, resolved, command }
     }
 
     /// What an agent would start, resolved exactly as a launch resolves it.
@@ -781,26 +784,29 @@ impl Workspace {
     /// **Resolving runs the `$(…)` substitutions and returns what they
     /// produced**, so calling this executes commands — a value defined as
     /// `$(secret-tool lookup …)` prompts the keyring and the secret is in
-    /// the result. See [`dialogs::ResolvedLaunch`] for what may be done
-    /// with it; the short version is that it is for the screen and nothing
-    /// else. Call it when the user asked to see this, not to answer some
-    /// other question about an agent.
+    /// the result. So does expanding the command's words, for a `$(…)` in
+    /// the command itself. See [`dialogs::ResolvedLaunch`] for what may be
+    /// done with it; the short version is that it is for the screen and
+    /// nothing else. Call it when the user asked to see this, not to answer
+    /// some other question about an agent.
     fn resolved_launch(&self, id: &str, cx: &App) -> Option<dialogs::ResolvedLaunch> {
         let record = self.state.agent(id)?.clone();
         // The command the *next* start uses: a session that has run before
         // resumes, which is every saved agent and the common case for this
         // panel. A first spawn also appends the task, which cannot be known
         // here and is the one difference the heading names.
-        let (argv, env, problem) = match record.launch(&self.state.settings.presets) {
-            Ok(launch) => {
-                let (argv, env) = self.agent_argv(id, &launch.resume, &[], cx);
-                (argv, env, None)
-            }
-            Err(problem) => (Vec::new(), self.agent_task_env(id, cx), Some(problem)),
+        let (spawn, problem) = match record.launch(&self.state.settings.presets) {
+            Ok(launch) => (self.agent_argv(id, &launch.resume, &[], cx), None),
+            Err(problem) => (self.agent_argv(id, "", &[], cx), Some(problem)),
         };
+        let words = (!spawn.argv.is_empty()).then(|| {
+            command_words(&spawn.resolved.prelude(), &spawn.command, &spawn.env, &record.workdir)
+        });
         Some(dialogs::ResolvedLaunch {
-            argv,
-            env,
+            argv: spawn.argv,
+            words,
+            task: spawn.task,
+            vars: spawn.resolved.vars,
             setups: state::resolve_env_setups(&record.env_presets, &self.offered_environments(cx)),
             problem,
         })
@@ -2041,11 +2047,13 @@ impl Workspace {
                     self.environment_with(&ticked, &preset.env, cx),
                     &agents_only,
                 );
+                let resolved = Self::resolve_env(&env, &task_vars);
                 let mut vars = task_vars.clone();
-                vars.extend(Self::resolve_env(&env, &task_vars));
+                vars.extend(resolved.env());
                 // All of them, the task variables too: bash fills in what the
-                // command names from the planner's environment.
-                (planner_argv(&preset, &model), vars)
+                // command names from the planner's environment, and the
+                // arrays ahead of it.
+                (planner_argv(&resolved.prelude(), &preset, &model), vars)
             }
             None => (Vec::new(), Vec::new()),
         };
@@ -2407,7 +2415,8 @@ impl Workspace {
                 auto_answers.extend(extension.launch(&agent, cx).auto_answers);
             }
         }
-        let (mut argv, task_env) = self.agent_argv(id, &command, &extra_args, cx);
+        let AgentSpawn { mut argv, env: task_env, .. } =
+            self.agent_argv(id, &command, &extra_args, cx);
         if let Err(error) = self.run_env_setups(id, &task_env, cx) {
             self.set_status(error, true, cx);
             return;
@@ -4466,30 +4475,199 @@ impl Workspace {
 
 /// How `command` — a command line as the user wrote it — is run: the
 /// program and the arguments up to where the caller's own are appended as
-/// `"$@"`. Bash reads it, with the agent's resolved environment already in
-/// place.
+/// `"$@"`. Bash reads it, with the resolved text values already in its
+/// environment and the arrays — `prelude`, see [`ResolvedEnv::prelude`] —
+/// defined ahead of it.
 ///
 /// Nothing is rewritten on the way. Whether `$NAME` becomes one argument or
 /// several is bash's business, decided by the quoting where the command
-/// names it — `"$MODEL"` for one, `$FLAGS` for a set of them. `"$@"` carries
-/// what the caller appends, the task on a first spawn.
+/// names it — `"$MODEL"` for one, `"${FLAGS[@]}"` for each element of an
+/// array. `"$@"` carries what the caller appends, the task on a first spawn.
 ///
 /// `-euf`: stop at the first failure, no unset names — which is why a
 /// command written against a variable that may not be there says
 /// `${NAME:-}`, bash's own syntax — and no globbing, so an unquoted value
 /// splits into words without a `*` in it reaching the filesystem.
-pub fn bash_command(command: &str) -> (String, Vec<String>) {
+pub fn bash_command(prelude: &str, command: &str) -> (String, Vec<String>) {
     (
         bash_path().to_string(),
         vec![
             "-euf".into(),
             "-c".into(),
-            format!("{command} \"$@\""),
+            format!("{prelude}{command} \"$@\""),
             "bash".into(),
         ],
     )
 }
 
+/// The words `command` expands to, as bash would hand them to the program:
+/// the arrays and the environment in place, each word expanded, nothing run.
+///
+/// Bash reads the command as the inside of an array assignment, which
+/// allows words and nothing else — a `|`, `;`, `&&` or redirection there is
+/// a syntax error rather than a second command started. So the only thing
+/// this runs is a `$(…)` the command itself contains, as the panel warns.
+/// A command that is more than one simple command is reported as such.
+pub(crate) fn command_words(
+    prelude: &str,
+    command: &str,
+    env: &[(String, String)],
+    workdir: &Path,
+) -> Result<Vec<String>, String> {
+    let script = format!(
+        "{prelude}harmonium_words=(\n{command}\n)\n\
+         for word in \"${{harmonium_words[@]}}\"; do printf '%s\\0' \"$word\"; done"
+    );
+    let out = run_bash(&script, env, Some(workdir))?;
+    Ok(nul_separated(&out))
+}
+
+/// `text` split at its NULs, without the empty piece after the last one.
+fn nul_separated(text: &str) -> Vec<String> {
+    let mut words: Vec<String> = text.split('\0').map(str::to_string).collect();
+    if text.is_empty() || text.ends_with('\0') {
+        words.pop();
+    }
+    words
+}
+
+/// An agent's start, as [`Workspace::agent_argv`] works it out.
+struct AgentSpawn {
+    /// Empty when there is no command to run.
+    argv: Vec<String>,
+    /// The process environment: the task variables, then the text values.
+    env: Vec<(String, String)>,
+    /// The task variables alone.
+    task: Vec<(String, String)>,
+    resolved: ResolvedEnv,
+    /// The command line as run, after the test/debug override.
+    command: String,
+}
+
+/// What an evaluated value became.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Resolution {
+    Text(String),
+    /// Its elements, and bash's own `declare -p` of it, which is how it is
+    /// written ahead of whatever comes later — bash quoted it, so nothing
+    /// here has to.
+    Array { elements: Vec<String>, declaration: String },
+}
+
+/// One variable of a chain, as written and as resolved.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedVar {
+    pub var: state::EnvVar,
+    /// Bash's error message when it could not be evaluated.
+    pub result: Result<Resolution, String>,
+}
+
+/// A chain resolved, every variable in the order it was evaluated — an
+/// overridden value and its error included, for the resolved panel.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ResolvedEnv {
+    pub vars: Vec<ResolvedVar>,
+}
+
+impl ResolvedEnv {
+    /// What each name holds once everything before `upto` is evaluated:
+    /// the last value that resolved under it.
+    fn bindings(&self, upto: usize) -> Vec<(&str, &Resolution)> {
+        let mut bindings: Vec<(&str, &Resolution)> = Vec::new();
+        for resolved in &self.vars[..upto] {
+            let Ok(result) = &resolved.result else { continue };
+            bindings.retain(|(name, _)| *name != resolved.var.name);
+            bindings.push((&resolved.var.name, result));
+        }
+        bindings
+    }
+
+    /// The text values for a process environment, in order: a name ends up
+    /// with its last. A name whose last value is an array is left out — a
+    /// process environment holds strings, and bash does not export arrays
+    /// either.
+    pub fn env(&self) -> Vec<(String, String)> {
+        Self::text_env(&self.bindings(self.vars.len()))
+    }
+
+    fn text_env(bindings: &[(&str, &Resolution)]) -> Vec<(String, String)> {
+        bindings
+            .iter()
+            .filter_map(|(name, result)| match result {
+                Resolution::Text(value) => Some((name.to_string(), value.clone())),
+                Resolution::Array { .. } => None,
+            })
+            .collect()
+    }
+
+    /// The arrays, as bash script to put ahead of a command: one `declare`
+    /// per name whose last value is an array, each a line bash wrote.
+    pub fn prelude(&self) -> String {
+        Self::declarations(&self.bindings(self.vars.len()))
+    }
+
+    fn declarations(bindings: &[(&str, &Resolution)]) -> String {
+        bindings
+            .iter()
+            .filter_map(|(_, result)| match result {
+                Resolution::Array { declaration, .. } => Some(format!("{declaration}\n")),
+                Resolution::Text(_) => None,
+            })
+            .collect()
+    }
+}
+
+/// Evaluate `value` as the assignment `name=<value>`, with `base` and what
+/// `before` resolved in scope: text values in the environment, arrays
+/// declared ahead of it.
+///
+/// The value goes in as written — it is bash source, so there is nothing
+/// to escape — on a line of its own, so a `#` comment ends with the line.
+/// What the assignment itself prints goes to stderr, out of the way of the
+/// answer, and is the error message if it fails. The answer is bash's own
+/// account of the variable, NUL-separated: `text` and the value, or
+/// `array`, its `declare -p`, and each element.
+fn resolve_value(
+    name: &str,
+    value: &str,
+    base: &[(String, String)],
+    before: &ResolvedEnv,
+) -> Result<Resolution, String> {
+    let is_name = name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !is_name {
+        return Err(format!("`{name}` is not a name bash can assign"));
+    }
+    let bindings = before.bindings(before.vars.len());
+    let mut scope = base.to_vec();
+    scope.extend(ResolvedEnv::text_env(&bindings));
+    // `declare -p` rather than `${NAME@a}`, which `-u` calls unbound for
+    // an empty array; and the elements one `printf` each, since a single
+    // `printf` with none still prints its format once.
+    let script = format!(
+        "{prelude}{{\n{name}={value}\n}} >&2\n\
+         declaration=$(declare -p {name})\n\
+         if [[ $declaration == 'declare -'[aA]* ]]; then\n\
+           printf 'array\\0%s\\0' \"$declaration\"\n\
+           for element in \"${{{name}[@]}}\"; do printf '%s\\0' \"$element\"; done\n\
+         else\n\
+           printf 'text\\0%s' \"${name}\"\n\
+         fi",
+        prelude = ResolvedEnv::declarations(&bindings),
+    );
+    let out = run_bash(&script, &scope, None)?;
+    match out.split_once('\0') {
+        Some(("text", value)) => Ok(Resolution::Text(value.to_string())),
+        Some(("array", rest)) => {
+            let (declaration, elements) = rest.split_once('\0').unwrap_or((rest, ""));
+            Ok(Resolution::Array {
+                elements: nul_separated(elements),
+                declaration: declaration.to_string(),
+            })
+        }
+        _ => Err("the value ended the shell before it was assigned".to_string()),
+    }
+}
 
 /// Whether a saved scrollback file is worth replaying into a new shell.
 ///
@@ -4692,8 +4870,8 @@ pub fn planner_task_env(project_name: &str, repo: &Path) -> Vec<(String, String)
 
 /// A planner preset's command, run the way an agent's is: see
 /// [`bash_command`]. The prompt goes after it.
-pub fn planner_argv(preset: &state::Resolved, model: &str) -> Vec<String> {
-    let (program, args) = bash_command(&preset.planner_command(model));
+pub fn planner_argv(prelude: &str, preset: &state::Resolved, model: &str) -> Vec<String> {
+    let (program, args) = bash_command(prelude, &preset.planner_command(model));
     std::iter::once(program).chain(args).collect()
 }
 
@@ -4736,65 +4914,6 @@ enum AgentRuns {
     Own { command: String, env: state::Env },
 }
 
-
-/// Escape a value so it can be embedded in a bash double-quoted string:
-/// the three characters double quotes still interpret. Everything else —
-/// `$NAME`, `$(command)`, spaces, single quotes — is left for bash, which
-/// is the point.
-fn escape_for_double_quotes(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    // Inside `$( )` the text is the inner command's own source, where its
-    // quotes are syntax — `$(echo "[$W]")` prints what is between the
-    // brackets, and escaping those quotes would make it print the quotes
-    // too. Only the text around a substitution is ours to escape.
-    let mut depth = 0usize;
-    // And a paren inside the inner command's quotes is text, not the end of
-    // the substitution: without this, `$(echo 'a)b' "c")` ends at the first
-    // `)` and the quotes after it are escaped into the inner command.
-    let mut quote: Option<char> = None;
-    let mut chars = value.chars().peekable();
-    while let Some(c) = chars.next() {
-        if depth == 0 {
-            if c == '$' && chars.peek() == Some(&'(') {
-                chars.next();
-                out.push_str("$(");
-                depth = 1;
-                continue;
-            }
-            if matches!(c, '"' | '\\' | '`') {
-                out.push('\\');
-            }
-            out.push(c);
-            continue;
-        }
-        out.push(c);
-        match quote {
-            // In single quotes nothing is an escape; in double quotes a
-            // backslash takes the next character with it.
-            Some(q) => {
-                if c == '\\' && q == '"' {
-                    if let Some(next) = chars.next() {
-                        out.push(next);
-                    }
-                } else if c == q {
-                    quote = None;
-                }
-            }
-            None => match c {
-                '\'' | '"' => quote = Some(c),
-                '(' => depth += 1,
-                ')' => depth -= 1,
-                '\\' => {
-                    if let Some(next) = chars.next() {
-                        out.push(next);
-                    }
-                }
-                _ => {}
-            },
-        }
-    }
-    out
-}
 
 /// Run `script` with bash, with `vars` as its environment and `workdir` as
 /// its working directory, and return what it printed.
@@ -5168,9 +5287,17 @@ mod tests {
     }
 
     fn launched(command: &str, vars: &[(&str, &str)]) -> Result<Vec<String>, String> {
+        launched_with("", command, vars)
+    }
+
+    fn launched_with(
+        prelude: &str,
+        command: &str,
+        vars: &[(&str, &str)],
+    ) -> Result<Vec<String>, String> {
         let vars: Vec<(String, String)> =
             vars.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect();
-        let (program, args) = bash_command(command);
+        let (program, args) = bash_command(prelude, command);
         let argv: Vec<String> = std::iter::once(program).chain(args).collect();
         received(&argv, &vars, &["the task"])
     }
@@ -5190,8 +5317,8 @@ mod tests {
         _cx: &mut gpui::TestAppContext,
     ) {
         let base = vec![("PATHY".to_string(), "/some dir".to_string())];
-        let env = state::env_of([("FLAGS", "--x --y=$PATHY")]);
-        let resolved = Workspace::resolve_env(std::slice::from_ref(&env), &base);
+        let env = state::env_of([("FLAGS", "\"--x --y=$PATHY\"")]);
+        let resolved = Workspace::resolve_env(std::slice::from_ref(&env), &base).env();
         assert_eq!(
             resolved,
             vec![("FLAGS".to_string(), "--x --y=/some dir".to_string())],
@@ -5303,19 +5430,17 @@ mod tests {
     #[gpui::test]
     fn a_name_set_twice_in_one_environment_resolves_like_two(_cx: &mut gpui::TestAppContext) {
         let twice = state::Env::from_vars([
-            state::EnvVar { name: "MOUNTS".into(), value: "-v /a:/a".into() },
-            state::EnvVar { name: "MOUNTS".into(), value: "$MOUNTS -v /b:/b".into() },
+            state::EnvVar::expanded("MOUNTS", "\"-v /a:/a\""),
+            state::EnvVar::expanded("MOUNTS", "\"$MOUNTS -v /b:/b\""),
         ]);
         let apart = [
-            state::env_of([("MOUNTS", "-v /a:/a")]),
-            state::env_of([("MOUNTS", "$MOUNTS -v /b:/b")]),
+            state::env_of([("MOUNTS", "\"-v /a:/a\"")]),
+            state::env_of([("MOUNTS", "\"$MOUNTS -v /b:/b\"")]),
         ];
-        let expected = vec![
-            ("MOUNTS".to_string(), "-v /a:/a".to_string()),
-            ("MOUNTS".to_string(), "-v /a:/a -v /b:/b".to_string()),
-        ];
-        assert_eq!(Workspace::resolve_env(&[twice], &[]), expected);
-        assert_eq!(Workspace::resolve_env(&apart, &[]), expected);
+        // The process gets the second, built out of the first.
+        let expected = vec![("MOUNTS".to_string(), "-v /a:/a -v /b:/b".to_string())];
+        assert_eq!(Workspace::resolve_env(&[twice], &[]).env(), expected);
+        assert_eq!(Workspace::resolve_env(&apart, &[]).env(), expected);
 
         // Including `PATH`, which the shell doing the resolving is not
         // found through — see `bash_path`.
@@ -5323,7 +5448,7 @@ mod tests {
             Workspace::resolve_env(
                 &[state::env_of([("PATH", "/nowhere"), ("KEEP", "$PATH/x")])],
                 &[]
-            ),
+            ).env(),
             vec![
                 ("PATH".to_string(), "/nowhere".to_string()),
                 ("KEEP".to_string(), "/nowhere/x".to_string()),
@@ -5339,11 +5464,10 @@ mod tests {
     #[gpui::test]
     fn a_value_is_bash_source_evaluated_in_order(_cx: &mut gpui::TestAppContext) {
         let resolve = |entries: &[(&str, &str)]| {
-            let env = state::Env::from_vars(entries.iter().map(|(name, value)| state::EnvVar {
-                name: name.to_string(),
-                value: value.to_string(),
-            }));
-            Workspace::resolve_env(&[env], &vars())
+            let env = state::Env::from_vars(
+                entries.iter().map(|(name, value)| state::EnvVar::expanded(*name, *value)),
+            );
+            Workspace::resolve_env(&[env], &vars()).env()
         };
 
         // Task variables reach it, and the result is exactly what bash
@@ -5370,6 +5494,53 @@ mod tests {
             vec![("E".into(), "hello".to_string())]
         );
 
+        // The right-hand side of an assignment, so bash's quoting: double
+        // quotes keep spaces and expand, single quotes keep everything, a
+        // backslash keeps a `$` a `$`. Nothing is split or globbed.
+        assert_eq!(
+            resolve(&[("T", "\"a  b\"'$c'\\$1-*")]),
+            vec![("T".into(), "a  b$c$1-*".to_string())]
+        );
+        // An unquoted space ends the assignment, and bash runs the rest as
+        // a command — an error naming it, rather than a value guessed at.
+        assert_eq!(resolve(&[("U", "hello there")]), Vec::new());
+        // An array is the command's alone: not in the environment, which
+        // holds strings, but resolved all the same.
+        let arrays = Workspace::resolve_env(
+            &[state::env_of([("A", "(-e 'CARGO_*' -v '/a b:/w')"), ("B", "(\"${A[@]}\" --x)")])],
+            &[],
+        );
+        assert_eq!(arrays.env(), Vec::new());
+        let empty = Workspace::resolve_env(&[state::env_of([("E", "()")])], &[]);
+        assert!(matches!(
+            &empty.vars[0].result,
+            Ok(Resolution::Array { elements, .. }) if elements.is_empty()
+        ));
+        assert!(matches!(
+            &arrays.vars[1].result,
+            Ok(Resolution::Array { elements, .. })
+                if elements == &["-e", "CARGO_*", "-v", "/a b:/w", "--x"]
+        ));
+        assert_eq!(
+            launched_with(&arrays.prelude(), "claude \"${B[@]}\"", &[]).unwrap(),
+            ["claude", "-e", "CARGO_*", "-v", "/a b:/w", "--x", "the task"]
+        );
+
+        // A literal value is not evaluated at all — no `$`, no `\\`, no
+        // `$(…)` means anything in it — and naming it from an evaluated
+        // one hands over those characters, which are not evaluated either.
+        let literal = state::Env::from_vars([
+            state::EnvVar::literal("L", "$1 \\$1 $(echo no) $NOPE_UNSET"),
+            state::EnvVar::expanded("M", "[$L]"),
+        ]);
+        assert_eq!(
+            Workspace::resolve_env(&[literal], &[]).env(),
+            vec![
+                ("L".into(), "$1 \\$1 $(echo no) $NOPE_UNSET".to_string()),
+                ("M".into(), "[$1 \\$1 $(echo no) $NOPE_UNSET]".to_string()),
+            ]
+        );
+
         // A value that cannot be evaluated is left out rather than guessed
         // at — `-u` makes an unknown name an error, where the old expander
         // kept the text and passed `$NOPE` to the process.
@@ -5383,7 +5554,7 @@ mod tests {
         assert_eq!(
             Workspace::resolve_env(&[state::test_env("FOO=bar CLAUDE_CONFIG_DIR=$HARMONIUM_TASK_WORKDIR/.claude")],
                 &vars
-            ),
+            ).env(),
             vec![
                 ("FOO".to_string(), "bar".to_string()),
                 (
@@ -5395,16 +5566,16 @@ mod tests {
         // Quoted values keep their spaces, and later entries see earlier ones.
         assert_eq!(
             Workspace::resolve_env(
-                &[state::env_of([("GREETING", "hello there"), ("LOUD", "$GREETING!")])],
+                &[state::env_of([("GREETING", "\"hello there\""), ("LOUD", "$GREETING!")])],
                 &vars
-            ),
+            ).env(),
             vec![
                 ("GREETING".to_string(), "hello there".to_string()),
                 ("LOUD".to_string(), "hello there!".to_string()),
             ]
         );
         // Non-assignments are dropped rather than silently becoming something.
-        assert_eq!(Workspace::resolve_env(&[state::test_env("")], &vars), Vec::new());
+        assert_eq!(Workspace::resolve_env(&[state::test_env("")], &vars).env(), Vec::new());
     }
 
     /// The other half of preset inheritance: `PresetRecord::resolved` puts the
@@ -5421,7 +5592,7 @@ mod tests {
                 state::test_env("HOST=builder MODE=$MODE-remote"),
             ],
             &[],
-        );
+        ).env();
         let value = |name: &str| {
             env.iter()
                 .rev()
@@ -5505,7 +5676,7 @@ mod tests {
         ];
 
         let resolved = presets[2].resolved(&presets);
-        let env = Workspace::resolve_env(&resolved.env, &[]);
+        let env = Workspace::resolve_env(&resolved.env, &[]).env();
         let value = |name: &str| {
             env.iter()
                 .rev()
@@ -5528,11 +5699,10 @@ mod tests {
     fn a_command_in_an_environment_value_is_run() {
         let vars = vec![("HARMONIUM_TASK_WORKDIR".to_string(), "/".to_string())];
         let value = |entries: &[(&str, &str)]| {
-            let env = state::Env::from_vars(entries.iter().map(|(name, value)| state::EnvVar {
-                name: name.to_string(),
-                value: value.to_string(),
-            }));
-            Workspace::resolve_env(&[env], &vars)
+            let env = state::Env::from_vars(
+                entries.iter().map(|(name, value)| state::EnvVar::expanded(*name, *value)),
+            );
+            Workspace::resolve_env(&[env], &vars).env()
                 .into_iter()
                 .find(|(name, _)| name == "V")
                 .map(|(_, value)| value)
@@ -5585,10 +5755,10 @@ mod tests {
             Path::new("/data/worktrees/fix-login"),
             None,
         );
-        let preset = Workspace::resolve_env(&[state::test_env("HARMONIUM_TASK_WORKDIR=/elsewhere")], &vars);
+        let preset = Workspace::resolve_env(&[state::test_env("HARMONIUM_TASK_WORKDIR=/elsewhere")], &vars).env();
         vars.extend(preset);
         assert_eq!(
-            Workspace::resolve_env(&[state::test_env("MOUNT=-v$HARMONIUM_TASK_WORKDIR:/w")], &vars),
+            Workspace::resolve_env(&[state::test_env("MOUNT=-v$HARMONIUM_TASK_WORKDIR:/w")], &vars).env(),
             vec![("MOUNT".to_string(), "-v/elsewhere:/w".to_string())],
             "a later reference sees the override, not the task variable"
         );
@@ -6002,14 +6172,18 @@ mod tests {
         workspace.update(cx, |this, _| {
             this.state.settings.env_presets = vec![state::EnvPresetRecord {
                 name: "sandbox".into(),
-                env: state::env_of([("MOUNT", "-v $HARMONIUM_TASK_WORKDIR:/w")]),
+                env: state::env_of([
+                    ("MOUNT", "\"-v $HARMONIUM_TASK_WORKDIR:/w\""),
+                    ("EXTRA", "(-e 'CARGO_*' -v '/a b:/w')"),
+                    ("BROKEN", "$NOT_SET_ANYWHERE"),
+                ]),
                 extends: Vec::new(),
                 agents_only: false,
                 setup: "mkdir -p $HARMONIUM_TASK_WORKDIR/private".into(),
             }];
             let agent = &mut this.state.projects[0].agents[0];
             agent.env_presets = vec!["sandbox".into()];
-            agent.command = Some("claude --where $MOUNT".into());
+            agent.command = Some("claude --where $MOUNT \"${EXTRA[@]}\"".into());
         });
 
         let resolved = workspace
@@ -6017,28 +6191,45 @@ mod tests {
             .expect("the agent exists");
 
         assert_eq!(resolved.problem, None);
-        // A bash-read variable is left for bash: harmonium hands it the
-        // command as a template and the value in the environment, so the
-        // quoting is bash's own. That is why the panel shows both halves —
-        // the argv here, the values below — rather than one line that would
-        // be a second rendering of the quoting and could differ from it.
+        // The command is handed to bash as written, the arrays declared
+        // ahead of it in bash's own words — nothing quoted by harmonium.
+        let declaration = "declare -a EXTRA=([0]=\"-e\" [1]=\"CARGO_*\" [2]=\"-v\" [3]=\"/a b:/w\")";
         assert_eq!(
             resolved.argv,
-            vec![bash_path(), "-euf", "-c", "claude --where $MOUNT --continue \"$@\"", "bash"],
+            vec![
+                bash_path().to_string(),
+                "-euf".into(),
+                "-c".into(),
+                format!("{declaration}\nclaude --where $MOUNT \"${{EXTRA[@]}}\" --continue \"$@\""),
+                "bash".into(),
+            ],
             "the argv is what the next start spawns — a resume — command and all"
         );
         // The same function the launch calls, so the two cannot disagree.
-        let (spawned, _) = workspace.read_with(cx, |this, cx| {
-            this.agent_argv("a1", "claude --where $MOUNT --continue", &[], cx)
+        let spawned = workspace.read_with(cx, |this, cx| {
+            this.agent_argv("a1", "claude --where $MOUNT \"${EXTRA[@]}\" --continue", &[], cx)
         });
-        assert_eq!(resolved.argv, spawned, "shown is what runs");
-        assert!(
-            resolved.env.iter().any(|(k, v)| k == "MOUNT" && v == "-v /repo:/w"),
-            "the environment is shown resolved too: {:?}",
-            resolved.env
+        assert_eq!(resolved.argv, spawned.argv, "shown is what runs");
+        // And what bash makes of it, word by word: the text value split
+        // where the command names it bare, the array element by element.
+        assert_eq!(
+            resolved.words,
+            Some(Ok(["claude", "--where", "-v", "/repo:/w", "-e", "CARGO_*", "-v", "/a b:/w", "--continue"]
+                .map(String::from)
+                .to_vec()))
         );
+        let result = |name: &str| {
+            resolved.vars.iter().find(|resolved| resolved.var.name == name).unwrap().result.clone()
+        };
+        assert_eq!(result("MOUNT"), Ok(Resolution::Text("-v /repo:/w".into())));
+        assert!(matches!(
+            result("EXTRA"),
+            Ok(Resolution::Array { elements, .. }) if elements == ["-e", "CARGO_*", "-v", "/a b:/w"]
+        ));
+        let error = result("BROKEN").unwrap_err();
+        assert!(error.contains("NOT_SET_ANYWHERE"), "bash's own message, naming it: {error}");
         assert!(
-            resolved.env.iter().any(|(k, _)| k == "HARMONIUM_TASK_WORKDIR"),
+            resolved.task.iter().any(|(k, _)| k == "HARMONIUM_TASK_WORKDIR"),
             "including the task variables the rest is written in terms of"
         );
         assert_eq!(
@@ -6049,6 +6240,31 @@ mod tests {
             )],
             "setup is listed as written — this shows what runs, it does not run it"
         );
+    }
+
+    /// The command's words are what bash makes of them and nothing more:
+    /// read as the inside of an array assignment, a second command after a
+    /// `;` or a pipe is a syntax error, not something started.
+    #[test]
+    fn expanding_the_command_runs_nothing_but_its_substitutions() {
+        let dir = std::env::temp_dir().join(format!("harmonium-words-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("ran");
+        let words = |command: &str| command_words("", command, &[], &dir);
+        assert_eq!(
+            words("claude $(printf x) 'a b'").unwrap(),
+            ["claude", "x", "a b"]
+        );
+        assert_eq!(words("${NOTHING:-}").unwrap(), Vec::<String>::new());
+        for command in [
+            format!("claude; touch {}", marker.display()),
+            format!("claude | touch {}", marker.display()),
+            format!("claude > {}", marker.display()),
+        ] {
+            assert!(words(&command).is_err(), "{command}");
+        }
+        assert!(!marker.exists(), "nothing after the first command ran");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A setup script that fails stops the start and says which
@@ -6171,23 +6387,14 @@ mod tests {
             vec![ProvidedEnvironment {
                 name: "provided".into(),
                 fixed: state::Env::from_vars([
-                    state::EnvVar {
-                        name: "EXT_DIR".into(),
-                        value: "/x".into(),
-                    },
-                    state::EnvVar {
-                        name: "EXT_FILE".into(),
-                        value: "/x/$HARMONIUM_TASK_AGENT_ID.json".into(),
-                    },
-                    state::EnvVar {
-                        name: "EXT_FLAGS".into(),
-                        value: "--file=$EXT_FILE --on".into(),
-                    },
+                    state::EnvVar::literal("EXT_DIR", "/x"),
+                    state::EnvVar::expanded("EXT_FILE", "/x/$HARMONIUM_TASK_AGENT_ID.json"),
+                    state::EnvVar::expanded("EXT_FLAGS", "\"--file=$EXT_FILE --on\""),
                 ]),
-                default_additions: state::Env::from_vars([state::EnvVar {
-                    name: "EXT_MOUNT".into(),
-                    value: "-v $EXT_DIR:$EXT_DIR".into(),
-                }]),
+                default_additions: state::Env::from_vars([state::EnvVar::expanded(
+                    "EXT_MOUNT",
+                    "\"-v $EXT_DIR:$EXT_DIR\"",
+                )]),
                 agent_only: Vec::new(),
             }]
         }
@@ -6229,7 +6436,7 @@ mod tests {
                 Some("/x/a1.json.bak"),
                 "the agent's entry comes last, so it is the value a process gets"
             );
-            let (program, args) = bash_command("claude $EXT_FLAGS $EXT_MOUNT");
+            let (program, args) = bash_command("", "claude $EXT_FLAGS $EXT_MOUNT");
             let argv: Vec<String> = std::iter::once(program).chain(args).collect();
             assert_eq!(
                 received(&argv, &vars, &[]).unwrap(),

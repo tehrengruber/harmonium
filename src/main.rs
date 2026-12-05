@@ -176,15 +176,18 @@ fn main() {
             |window, cx| {
                 let workspace =
                     cx.new(|cx| workspace::Workspace::new(state, state_file, window, cx));
+                // Everything an extension does goes through this handle.
+                #[cfg_attr(not(any(feature = "mcp", feature = "agent-state")), allow(unused_variables))]
+                let host = extension::Host::new(workspace.downgrade());
                 #[cfg(feature = "mcp")]
                 #[cfg_attr(not(feature = "collab"), allow(unused_variables))]
-                let mcp = mcp::install(&workspace, window, cx);
+                let mcp = mcp::install(&host, window, cx);
                 #[cfg(feature = "collab")]
                 if let Some(mcp) = &mcp {
-                    collab::install(&workspace, mcp, cx);
+                    collab::install(&host, mcp, cx);
                 }
                 #[cfg(feature = "agent-state")]
-                agent_state::install(&workspace, window, cx);
+                agent_state::install(&host, window, cx);
                 // A window-manager close (e.g. i3 `kill` sending
                 // WM_DELETE_WINDOW) only reaches us through this hook; gpui
                 // removes the window — and drops the workspace — before any

@@ -13,14 +13,13 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
-use gpui::{App, Entity, Window};
+use gpui::{App, Window};
 
 use crate::extension::{
     Activity, AgentInfo, Extension, Host, LaunchAdditions, ProvidedEnvironment,
 };
 use crate::log;
 use crate::state::{self, AgentId};
-use crate::workspace::Workspace;
 
 const ENVIRONMENT: &str = "agent state";
 
@@ -86,7 +85,7 @@ impl Word {
     }
 }
 
-pub fn install(workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App) {
+pub fn install(host: &Host, window: &mut Window, cx: &mut App) {
     let dir = state::data_dir().join("agent-state");
     if let Err(error) = std::fs::create_dir_all(&dir) {
         log::error(format!(
@@ -96,19 +95,19 @@ pub fn install(workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App)
         return;
     }
     let shared = Rc::new(RefCell::new(Shared::default()));
-    let host = Host::new(workspace.downgrade());
-    workspace.update(cx, |workspace, _| {
-        workspace.register_extension(Box::new(AgentStateExtension {
+    host.register(
+        AgentStateExtension {
             environment: environment(&dir),
             dir: dir.clone(),
             shared: shared.clone(),
-        }))
-    });
-    let workspace = workspace.downgrade();
+        },
+        cx,
+    );
+    let host = host.clone();
     window
         .spawn(cx, async move |cx| loop {
             cx.background_executor().timer(POLL).await;
-            if workspace.upgrade().is_none() {
+            if !host.is_open() {
                 return;
             }
             let changed = shared.borrow_mut().poll(&dir);
@@ -162,9 +161,7 @@ fn state_path(dir: &Path, agent: &str) -> PathBuf {
 
 /// Claude Code settings holding nothing but the hooks that write `state`.
 fn settings(state: &Path) -> serde_json::Value {
-    let target = shlex::try_quote(&state.to_string_lossy())
-        .map(|quoted| quoted.into_owned())
-        .unwrap_or_default();
+    let target = crate::shell::quote(&state.to_string_lossy());
     let mut hooks = serde_json::Map::new();
     for (event, matcher, word) in HOOKS {
         let mut entry = serde_json::json!({
@@ -226,7 +223,7 @@ impl Extension for AgentStateExtension {
         let state = state_path(&self.dir, &agent.id);
         let _ = std::fs::remove_file(&state);
         shared.words.remove(&agent.id);
-        if !agent.env_presets.iter().any(|name| name == ENVIRONMENT) {
+        if !agent.has_environment(ENVIRONMENT) {
             return LaunchAdditions::default();
         }
         let path = settings_path(&self.dir, &agent.id);

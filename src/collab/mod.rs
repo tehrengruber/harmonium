@@ -15,15 +15,13 @@ use std::rc::Rc;
 
 use gpui::{AppContext as _, App, Context, Entity, SharedString, Subscription, Window};
 
-use crate::dialogs::{ConfirmDialog, ConfirmEvent};
 use crate::extension::{
-    self, Activity, AgentInfo, Extension, Host, RowDecoration, SpawnOutcome, SpawnRequest,
+    self, Activity, AgentInfo, ConfirmDialog, ConfirmEvent, Extension, Host, RowDecoration, SpawnOutcome, SpawnRequest,
     TabContribution,
 };
 use crate::log;
 use crate::mcp::{self, protocol::ChannelMessage, Call, ConnId, Mcp, Reply};
 use crate::state::{self, AgentId};
-use crate::workspace::Workspace;
 
 use store::{EntryKind, LoggedMessage, MessageLog, Parent, Store};
 use tools::{
@@ -33,16 +31,13 @@ use view::MessagesView;
 
 const DECLINED: &str = "declined by user";
 
-pub fn install(workspace: &Entity<Workspace>, mcp: &Mcp, cx: &mut App) {
-    let collab = new(workspace, mcp, Paths::new(&state::data_dir()), cx);
-    workspace.update(cx, |workspace, _| {
-        workspace.register_extension(Box::new(CollabExtension { collab }))
-    });
+pub fn install(host: &Host, mcp: &Mcp, cx: &mut App) {
+    let collab = new(host, mcp, Paths::new(&state::data_dir()), cx);
+    host.register(CollabExtension { collab }, cx);
 }
 
-fn new(workspace: &Entity<Workspace>, mcp: &Mcp, paths: Paths, cx: &mut App) -> Entity<Collab> {
-    let host = Host::new(workspace.downgrade());
-    let collab = cx.new(|cx| Collab::new(host, mcp.clone(), paths, cx));
+fn new(host: &Host, mcp: &Mcp, paths: Paths, cx: &mut App) -> Entity<Collab> {
+    let collab = cx.new(|cx| Collab::new(host.clone(), mcp.clone(), paths, cx));
     mcp.register(
         Rc::new(CollabTools {
             collab: collab.clone(),
@@ -659,13 +654,9 @@ mod tests {
         let (server, cx) = Server::new(agents, cx);
         let dir = state::data_dir().join(format!("collab-{}", uuid::Uuid::new_v4().simple()));
         let collab = cx.update(|_, cx| {
-            let collab = new(&server.workspace, &server.mcp, Paths::new(&dir), cx);
-            let extension = CollabExtension {
-                collab: collab.clone(),
-            };
-            server
-                .workspace
-                .update(cx, |workspace, _| workspace.register_extension(Box::new(extension)));
+            let host = Host::new(server.workspace.downgrade());
+            let collab = new(&host, &server.mcp, Paths::new(&dir), cx);
+            host.register(CollabExtension { collab: collab.clone() }, cx);
             collab
         });
         (Fixture { server, collab }, cx)

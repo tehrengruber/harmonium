@@ -646,8 +646,17 @@ Both install `/usr/bin/harmonium` plus `packaging/harmonium.desktop`. Tagging
 ```
 src/
   main.rs          entry point, window setup, `plan` subcommand
-  workspace.rs     root view: sidebar, dialogs, agent lifecycle
+  workspace/       root view: agent lifecycle, dialogs opened and answered
+    sidebar.rs     projects, groups and agents; filter; drag and drop
+    main_pane.rs   tab bar, terminal, status line
+    log_panel.rs   the log under the terminal
+  dialogs.rs       the modal views
+  launch.rs        an agent's start: task variables, the environment
+                   resolved by bash, setup scripts, argv
+  shell.rs         running bash; shell_syntax.rs reads it without running
   extension.rs     the only way an extension reaches harmonium
+  agent_state.rs   what each agent's claude is doing, from its hooks
+                   (an extension)
   mcp/             the channel into each agent's claude: socket, tokens,
                    delivery, the tools others register (an extension)
   collab/          agents messaging and spawning agents (built on mcp)

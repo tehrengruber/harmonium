@@ -620,14 +620,16 @@ impl PresetRecord {
         while let Some(parent) = current.parent.as_deref() {
             if seen.contains(&parent) {
                 crate::log::error(format!(
-                    "preset `{}`: `{parent}` extends itself through this chain —                      everything above it is ignored",
+                    "preset `{}`: `{parent}` extends itself through this chain — \
+                     everything above it is ignored",
                     self.name
                 ));
                 break;
             }
             let Some(found) = presets.iter().find(|preset| preset.name == parent) else {
                 crate::log::error(format!(
-                    "preset `{}`: extends `{parent}`, which no preset is named —                      running it as though it extended nothing",
+                    "preset `{}`: extends `{parent}`, which no preset is named — \
+                     running it as though it extended nothing",
                     self.name
                 ));
                 break;

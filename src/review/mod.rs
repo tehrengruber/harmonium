@@ -5,3 +5,5 @@
 // Grows into the extension; until then only its tests use it.
 #[allow(dead_code)]
 mod git;
+#[allow(dead_code)]
+mod state;

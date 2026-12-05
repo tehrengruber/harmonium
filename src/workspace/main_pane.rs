@@ -3,186 +3,35 @@
 
 use super::*;
 
-/// What clicking a tab does.
-type TabClick =
-    Box<dyn Fn(&mut Workspace, &ClickEvent, &mut Window, &mut Context<Workspace>) + 'static>;
+use gpui_component::tab::{Tab, TabBar};
+use gpui_component::Sizable as _;
 
 impl Workspace {
+    /// The agent's tab row: its session, its shell tabs, the tabs extensions
+    /// give it, and a "+" for another shell.
     pub(super) fn render_tabs(&self, agent: &AgentRecord, cx: &Context<Self>) -> gpui::AnyElement {
         let active_id = self
             .active_tabs
             .get(&agent.id)
             .cloned()
             .unwrap_or_else(|| agent.id.clone());
+        // Tab ids in the order they are shown, for the bar's selection.
+        let mut ids: Vec<String> = Vec::new();
+        let mut tabs: Vec<Tab> = Vec::new();
 
-        let tab = |id: &str,
-                   label: TabLabel,
-                   active: bool,
-                   shell_tab: bool,
-                   agent_id: AgentId,
-                   on_click: TabClick,
-                   cx: &Context<Self>| {
-            let tab_id: SharedString = format!("tab-{id}").into();
-            let tab_id_for_close = id.to_string();
-            let close_label = label.title.clone();
-            let owner_id = agent_id.clone();
-            let mut tab = div()
-                .id(tab_id)
-                .flex()
-                .items_center()
-                .gap_1()
-                .px_2()
-                .py_1()
-                .cursor_pointer()
-                .border_r_1()
-                .border_color(theme::border())
-                .text_color(if active { theme::accent() } else { theme::fg() })
-                .hover(|s| s.bg(theme::hover_bg()))
-                .on_click(cx.listener(on_click))
-                .child(
-                    div()
-                        .max_w(px(140.))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_sm()
-                        .child(label.title),
-                )
-                .children(label.badge.map(|count| {
-                    div()
-                        .flex_none()
-                        .px_1()
-                        .rounded_sm()
-                        .bg(theme::selected_bg())
-                        .text_xs()
-                        .text_color(if label.attention { theme::accent() } else { theme::fg_dim() })
-                        .child(SharedString::from(count.to_string()))
-                }))
-                .when(label.attention && label.badge.is_none(), |tab| {
-                    tab.child(div().flex_none().text_color(theme::accent()).text_xs().child("●"))
-                });
-
-            if shell_tab {
-                // Only shell tabs move; the agent tab is the session
-                // itself and stays first.
-                let drag_agent = agent_id.clone();
-                let drag_id = id.to_string();
-                let drop_agent = agent_id.clone();
-                let drop_id = id.to_string();
-                let move_agent = agent_id.clone();
-                let move_id = id.to_string();
-                tab = tab
-                    .on_drag(
-                        TabDrag {
-                            agent: drag_agent,
-                            id: drag_id,
-                        },
-                        |_, _, _, cx| cx.new(|_| DragGhost),
-                    )
-                    .on_drag_move(cx.listener(
-                        move |this, event: &gpui::DragMoveEvent<TabDrag>, _, cx| {
-                            if !Self::spans_column(event.bounds, event.event.position) {
-                                return;
-                            }
-                            let drag = event.drag(cx);
-                            if drag.agent != move_agent {
-                                return;
-                            }
-                            if drag.id == move_id {
-                                return;
-                            }
-                            let Some(record) = this.state.agent(&move_agent) else {
-                                return;
-                            };
-                            let index =
-                                |id: &str| record.terminals.iter().position(|tab| tab.id == id);
-                            let (Some(hovered), Some(dragged)) = (index(&move_id), index(&drag.id))
-                            else {
-                                return;
-                            };
-                            let pending = match &this.drag_target {
-                                Some(DragTarget::Tab { from, to, .. }) => {
-                                    index(from).zip(index(to))
-                                }
-                                _ => None,
-                            };
-                            let shown_before = Self::shown_before(
-                                record.terminals.len(),
-                                pending,
-                                hovered,
-                                dragged,
-                            );
-                            let middle = event.bounds.origin.x + event.bounds.size.width / 2.;
-                            if !Self::past_middle(shown_before, middle, event.event.position.x) {
-                                return;
-                            }
-                            this.set_drag_target(
-                                DragTarget::Tab {
-                                    agent: move_agent.clone(),
-                                    from: drag.id.clone(),
-                                    to: move_id.clone(),
-                                },
-                                cx,
-                            );
-                        },
-                    ))
-                    .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
-                        if this.apply_drag_target(cx) {
-                            return;
-                        }
-                        if drag.agent == drop_agent {
-                            this.move_tab(&drop_agent, &drag.id, &drop_id, cx);
-                        }
-                    }));
-                tab = tab.child(
-                    div()
-                        .id(SharedString::from(format!("close-{tab_id_for_close}")))
-                        .ml_1()
-                        .text_color(theme::fg_dim())
-                        .hover(|s| s.text_color(theme::error()))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            let owner = owner_id.clone();
-                            let tab = tab_id_for_close.clone();
-                            this.confirm(
-                                format!("Close terminal “{close_label}”?"),
-                                Some("Its scrollback is discarded.".into()),
-                                "Close",
-                                move |this, _, cx| {
-                                    this.remove_terminal_tab(owner.clone(), tab.clone(), cx)
-                                },
-                                window,
-                                cx,
-                            );
-                        }))
-                        .child("×"),
-                );
-            }
-
-            tab.into_any_element()
-        };
-
-        let mut row = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .border_b_1()
-            .border_color(theme::border());
-
-        // Agent tab (always first).
+        // The session tab, always first.
         let agent_id = agent.id.clone();
-        row = row.child(tab(
-            &agent.id,
-            TabLabel { title: "Agent".into(), ..TabLabel::default() },
-            active_id == agent.id,
-            false,
-            agent.id.clone(),
-            Box::new(move |this, _: &ClickEvent, window, cx| {
-                this.show_tab(agent_id.clone(), agent_id.clone(), window, cx);
-            }),
-            cx,
-        ));
+        ids.push(agent.id.clone());
+        tabs.push(
+            TabLabel { title: "Agent".into(), ..TabLabel::default() }
+                .tab()
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.show_tab(agent_id.clone(), agent_id.clone(), window, cx);
+                }))
+                .debug_selector(|| "tab:agent".into()),
+        );
 
-        // Extra terminal tabs, in the order a hovering drag would leave them.
+        // Shell tabs, in the order a hovering drag would leave them.
         let tab_order = {
             let (from, to) = match &self.drag_target {
                 Some(DragTarget::Tab {
@@ -199,90 +48,171 @@ impl Workspace {
         };
         for tab_index in tab_order {
             let tab_record = &agent.terminals[tab_index];
+            ids.push(tab_record.id.clone());
             let target = EditTarget::Tab {
                 agent: agent.id.clone(),
                 tab: tab_record.id.clone(),
             };
-            // Being renamed: the field stands in for the tab, the way it
+            // Being renamed: the field stands in for the label, the way it
             // stands in for a sidebar row.
             if let Some(edit) = self
                 .inline_edit
                 .as_ref()
                 .filter(|edit| edit.target == target)
             {
-                row = row.child(Self::render_tab_edit(edit, cx));
+                tabs.push(Tab::new().child(Self::render_tab_edit(edit, cx)));
                 continue;
             }
-            let tab_id = tab_record.id.clone();
-            let owner_id = agent.id.clone();
-            let rename_agent = agent.id.clone();
-            let rename_tab = tab_record.id.clone();
-            row = row.child(tab(
-                &tab_record.id,
-                TabLabel { title: tab_record.name.clone().into(), ..TabLabel::default() },
-                active_id == tab_record.id,
-                true,
-                agent.id.clone(),
-                Box::new(move |this, event: &ClickEvent, window, cx| {
-                    if event.click_count() >= 2 {
-                        this.start_tab_edit(rename_agent.clone(), rename_tab.clone(), window, cx);
-                    } else {
-                        this.show_tab(owner_id.clone(), tab_id.clone(), window, cx);
-                    }
-                }),
-                cx,
-            ));
+            tabs.push(self.render_shell_tab(&agent.id, tab_record, cx));
         }
 
         for (kind, label) in self.extension_tabs(&agent.id, cx) {
             let tab_id = format!("{EXTENSION_TAB_PREFIX}{}", kind.id);
+            ids.push(tab_id.clone());
             let owner_id = agent.id.clone();
-            let select_id = tab_id.clone();
-            row = row.child(tab(
-                &tab_id,
-                label,
-                active_id == tab_id,
-                false,
-                agent.id.clone(),
-                Box::new(move |this, _: &ClickEvent, window, cx| {
-                    this.show_tab(owner_id.clone(), select_id.clone(), window, cx);
-                }),
-                cx,
-            ));
+            let selector = format!("tab:{tab_id}");
+            tabs.push(
+                label
+                    .tab()
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.show_tab(owner_id.clone(), tab_id.clone(), window, cx);
+                    }))
+                    .debug_selector(move || selector.clone()),
+            );
         }
 
-        // Add new terminal tab.
         let add_agent_id = agent.id.clone();
-        row = row.child(
-            div()
-                .id("add-terminal-tab")
-                .px_2()
-                .py_1()
-                .cursor_pointer()
-                .text_color(theme::accent())
-                .hover(|s| s.bg(theme::hover_bg()))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.add_next_shell_tab(add_agent_id.clone(), window, cx);
-                }))
-                .child("+"),
-        );
+        let add = div()
+            .id("add-terminal-tab")
+            .px_2()
+            .cursor_pointer()
+            .text_color(theme::accent())
+            .hover(|s| s.bg(theme::hover_bg()))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.add_next_shell_tab(add_agent_id.clone(), window, cx);
+            }))
+            .debug_selector(|| "add-terminal-tab".into())
+            .child("+");
 
-        row.into_any_element()
+        TabBar::new("agent-tabs")
+            .underline()
+            .small()
+            // Off the sidebar's edge, as the terminal under it is.
+            .pl_2()
+            .max_width(px(140.))
+            // The overflow menu also makes the bar draw `last_empty_space`,
+            // which is where "+" goes: right after the last tab.
+            .menu(true)
+            .last_empty_space(add)
+            .selected_index(ids.iter().position(|id| *id == active_id).unwrap_or(0))
+            .children(tabs)
+            .into_any_element()
     }
 
-    /// A tab with its name opened for editing. It keeps the tab's own box —
-    /// the same horizontal padding and the same divider — so the row it sits
-    /// in doesn't jog when a rename opens; the field supplies the height,
-    /// which is the control metric every other one-line input is drawn on.
+    /// A shell tab: selected by a click, renamed by a double-click, closed by
+    /// its ×, and moved by dragging it along the row.
+    fn render_shell_tab(&self, agent_id: &AgentId, record: &state::TerminalTabRecord, cx: &Context<Self>) -> Tab {
+        let tab_id = record.id.clone();
+        let (select_agent, select_tab) = (agent_id.clone(), tab_id.clone());
+        let (drag_agent, drag_id) = (agent_id.clone(), tab_id.clone());
+        let (move_agent, move_id) = (agent_id.clone(), tab_id.clone());
+        let (drop_agent, drop_id) = (agent_id.clone(), tab_id.clone());
+        let (close_agent, close_tab) = (agent_id.clone(), tab_id.clone());
+        let close_label = record.name.clone();
+        let close = div()
+            .id(SharedString::from(format!("close-{tab_id}")))
+            .text_color(theme::fg_dim())
+            .hover(|s| s.text_color(theme::error()))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                let owner = close_agent.clone();
+                let tab = close_tab.clone();
+                this.confirm(
+                    format!("Close terminal “{close_label}”?"),
+                    Some("Its scrollback is discarded.".into()),
+                    "Close",
+                    move |this, _, cx| this.remove_terminal_tab(owner.clone(), tab.clone(), cx),
+                    window,
+                    cx,
+                );
+            }))
+            .debug_selector({
+                let selector = format!("close:{tab_id}");
+                move || selector.clone()
+            })
+            .child("×");
+        let selector = format!("tab:{tab_id}");
+        TabLabel { title: record.name.clone().into(), ..TabLabel::default() }
+            .tab()
+            .debug_selector(move || selector.clone())
+            .suffix(close)
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                if event.click_count() >= 2 {
+                    this.start_tab_edit(select_agent.clone(), select_tab.clone(), window, cx);
+                } else {
+                    this.show_tab(select_agent.clone(), select_tab.clone(), window, cx);
+                }
+            }))
+            .on_drag(
+                TabDrag {
+                    agent: drag_agent,
+                    id: drag_id,
+                },
+                |_, _, _, cx| cx.new(|_| DragGhost),
+            )
+            .on_drag_move(cx.listener(move |this, event: &gpui::DragMoveEvent<TabDrag>, _, cx| {
+                if !Self::spans_column(event.bounds, event.event.position) {
+                    return;
+                }
+                let drag = event.drag(cx);
+                if drag.agent != move_agent || drag.id == move_id {
+                    return;
+                }
+                let Some(record) = this.state.agent(&move_agent) else {
+                    return;
+                };
+                let index = |id: &str| record.terminals.iter().position(|tab| tab.id == id);
+                let (Some(hovered), Some(dragged)) = (index(&move_id), index(&drag.id)) else {
+                    return;
+                };
+                let pending = match &this.drag_target {
+                    Some(DragTarget::Tab { from, to, .. }) => index(from).zip(index(to)),
+                    _ => None,
+                };
+                let shown_before =
+                    Self::shown_before(record.terminals.len(), pending, hovered, dragged);
+                let middle = event.bounds.origin.x + event.bounds.size.width / 2.;
+                if !Self::past_middle(shown_before, middle, event.event.position.x) {
+                    return;
+                }
+                this.set_drag_target(
+                    DragTarget::Tab {
+                        agent: move_agent.clone(),
+                        from: drag.id.clone(),
+                        to: move_id.clone(),
+                    },
+                    cx,
+                );
+            }))
+            .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
+                if this.apply_drag_target(cx) {
+                    return;
+                }
+                if drag.agent == drop_agent {
+                    this.move_tab(&drop_agent, &drag.id, &drop_id, cx);
+                }
+            }))
+    }
+
+    /// The rename field, in place of a tab's label. As wide as a label is
+    /// ever allowed to get, rather than as wide as this one happens to be: a
+    /// field that shrink-wrapped a short name would leave nowhere to type a
+    /// longer one.
     pub(super) fn render_tab_edit(edit: &InlineEdit, cx: &Context<Self>) -> gpui::AnyElement {
         div()
-            .flex()
-            .items_center()
-            .px_1()
-            .border_r_1()
-            .border_color(theme::border())
+            .w(px(140.))
             // Escape abandons the rename. A dialog gets this from its
-            // overlay; an inline edit has no overlay, so the tab owns the key.
+            // overlay; an inline edit has no overlay, so the field owns the key.
             .on_key_down(
                 cx.listener(|this, event: &gpui::KeyDownEvent, _window, cx| {
                     if event.keystroke.key == "escape" {
@@ -291,12 +221,7 @@ impl Workspace {
                     }
                 }),
             )
-            // As wide as a tab label is ever allowed to get, rather than as
-            // wide as this one happens to be: a field that shrink-wrapped a
-            // short name would leave nowhere to type a longer one. The tabs
-            // behind it move over for the difference and back again on
-            // commit, which is the rename showing where it is.
-            .child(div().w(px(140.)).child(ui::field(&edit.input)))
+            .child(ui::field(&edit.input))
             .into_any_element()
     }
 

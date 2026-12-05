@@ -16,6 +16,31 @@ use crate::git::{
 };
 use crate::state::WorkspaceMode;
 
+/// Where a plan puts the agent.
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanMode {
+    /// A worktree on a branch that exists, locally or on a remote.
+    ExistingBranch,
+    /// A worktree on a branch made for the task.
+    NewBranch,
+    /// The repository's own checkout.
+    Base,
+}
+
+/// A plan's mode as the planner wrote it: missing and empty alike are
+/// `None`, an unknown one is an error.
+fn plan_mode<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<PlanMode>, D::Error> {
+    use serde::de::IntoDeserializer as _;
+    let Some(text) = Option::<String>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    match text.trim() {
+        "" => Ok(None),
+        text => PlanMode::deserialize(text.into_deserializer()).map(Some),
+    }
+}
+
 #[derive(Deserialize, Debug, Clone)]
 pub struct TaskPlan {
     /// Defaulted, because this is a language model's JSON and a missing key
@@ -24,8 +49,8 @@ pub struct TaskPlan {
     /// usable without it, and refusing threw away a whole spawn — including
     /// ones where the caller had already chosen the mode and the parsed
     /// value was about to be overwritten unread.
-    #[serde(default)]
-    pub mode: String,
+    #[serde(default, deserialize_with = "plan_mode")]
+    pub mode: Option<PlanMode>,
     /// Branch to check out (existing_branch) or to create (new_branch).
     #[serde(default)]
     pub branch: Option<String>,
@@ -35,6 +60,20 @@ pub struct TaskPlan {
     /// Short (2-4 word) display name for the agent.
     #[serde(default)]
     pub agent_name: Option<String>,
+}
+
+impl TaskPlan {
+    /// The mode, or what an unnamed one means. A named branch is a plan to
+    /// work on that branch, whether or not it exists yet —
+    /// `resolve_workspace` checks out an existing one under the same mode.
+    /// With no branch named there is nothing to check out, which is the
+    /// repository's own checkout.
+    pub fn mode(&self) -> PlanMode {
+        self.mode.unwrap_or(match self.branch.as_deref().map(str::trim) {
+            Some(branch) if !branch.is_empty() => PlanMode::NewBranch,
+            _ => PlanMode::Base,
+        })
+    }
 }
 
 /// The resolved workspace for an agent.
@@ -278,23 +317,13 @@ without a worktree.
 fn parse_reply(text: &str, base: Option<&str>, task: &str) -> Result<TaskPlan> {
     let mut plan = parse_plan_json(text)?;
     if let Some(base) = base {
-        plan.mode = "new_branch".into();
+        plan.mode = Some(PlanMode::NewBranch);
         plan.base_branch = Some(base.to_string());
         if plan.branch.as_deref().unwrap_or("").trim().is_empty() {
             plan.branch = Some(derived_branch(&plan, task));
         }
     }
-    if plan.mode.trim().is_empty() {
-        // A named branch is a plan to work on that branch, whether or not it
-        // exists yet — `resolve_workspace` checks out an existing one under
-        // the same mode. With no branch named there is nothing to check out,
-        // which is the repository's own checkout.
-        plan.mode = match plan.branch.as_deref().map(str::trim) {
-            Some(branch) if !branch.is_empty() => "new_branch",
-            _ => "base",
-        }
-        .into();
-    }
+    plan.mode = Some(plan.mode());
     Ok(plan)
 }
 
@@ -380,15 +409,15 @@ pub fn apply_workspace_mode(plan: &mut TaskPlan, mode: WorkspaceMode, task: &str
     match mode {
         WorkspaceMode::Auto => {}
         WorkspaceMode::NewWorktree => {
-            if plan.mode == "base" {
-                plan.mode = "new_branch".into();
+            if plan.mode == Some(PlanMode::Base) {
+                plan.mode = Some(PlanMode::NewBranch);
             }
             if plan.branch.as_deref().unwrap_or("").trim().is_empty() {
                 plan.branch = Some(derived_branch(plan, task));
             }
         }
         WorkspaceMode::RepoRoot => {
-            plan.mode = "base".into();
+            plan.mode = Some(PlanMode::Base);
             plan.branch = None;
             plan.base_branch = None;
         }
@@ -398,7 +427,7 @@ pub fn apply_workspace_mode(plan: &mut TaskPlan, mode: WorkspaceMode, task: &str
 /// Fallback plan when the LLM is unavailable: new branch off the default branch.
 pub fn fallback_plan(repo: &Path, task: &str) -> TaskPlan {
     TaskPlan {
-        mode: "new_branch".into(),
+        mode: Some(PlanMode::NewBranch),
         branch: Some(format!("harmonium/{}", slugify(task, 4))),
         base_branch: Some(default_branch(repo)),
         agent_name: Some(slugify(task, 3).replace('-', " ")),
@@ -528,18 +557,19 @@ pub fn resolve_workspace(repo: &Path, plan: &TaskPlan, task: &str) -> Result<Wor
         .filter(|n| !n.trim().is_empty())
         .unwrap_or_else(|| slugify(task, 3).replace('-', " "));
 
-    match plan.mode.as_str() {
-        "base" => Ok(Workspace {
+    let mode = plan.mode();
+    match mode {
+        PlanMode::Base => Ok(Workspace {
             workdir: repo.to_path_buf(),
             branch: None,
             agent_name,
         }),
-        "existing_branch" | "new_branch" => {
+        PlanMode::ExistingBranch | PlanMode::NewBranch => {
             let branch = plan
                 .branch
                 .clone()
                 .filter(|b| !b.trim().is_empty())
-                .ok_or_else(|| anyhow!("plan mode {} requires a branch", plan.mode))?;
+                .ok_or_else(|| anyhow!("plan mode {mode:?} requires a branch"))?;
 
             // One worktree per branch: reuse if it already exists.
             if let Some(path) = existing_worktree_for_branch(repo, &branch) {
@@ -554,7 +584,7 @@ pub fn resolve_workspace(repo: &Path, plan: &TaskPlan, task: &str) -> Result<Wor
             std::fs::create_dir_all(dir.parent().unwrap())?;
             let dir_str = dir.to_string_lossy().into_owned();
 
-            if plan.mode == "existing_branch" {
+            if mode == PlanMode::ExistingBranch {
                 if branch_exists_locally(repo, &branch) {
                     git(repo, &["worktree", "add", &dir_str, &branch])?;
                 } else if let Some(remote_ref) = remote_ref_for_branch(repo, &branch) {
@@ -601,7 +631,6 @@ pub fn resolve_workspace(repo: &Path, plan: &TaskPlan, task: &str) -> Result<Wor
                 agent_name,
             })
         }
-        other => bail!("unknown plan mode `{other}`"),
     }
 }
 
@@ -700,7 +729,7 @@ mod tests {
             r#"{"mode":"new_branch","branch":"fix-login","base_branch":"main","agent_name":"fix login"}"#,
         )
         .unwrap();
-        assert_eq!(plan.mode, "new_branch");
+        assert_eq!(plan.mode, Some(PlanMode::NewBranch));
         assert_eq!(plan.branch.as_deref(), Some("fix-login"));
     }
 
@@ -736,7 +765,7 @@ mod tests {
     fn a_reply_without_a_base_is_taken_as_it_is() {
         let reply = r#"{"mode":"existing_branch","branch":"feature/login","base_branch":null,"agent_name":"login"}"#;
         let plan = parse_reply(reply, None, "continue the login work").unwrap();
-        assert_eq!(plan.mode, "existing_branch");
+        assert_eq!(plan.mode, Some(PlanMode::ExistingBranch));
         assert_eq!(plan.branch.as_deref(), Some("feature/login"));
         assert_eq!(plan.base_branch, None);
     }
@@ -746,14 +775,14 @@ mod tests {
     fn a_reply_with_a_base_keeps_only_the_names() {
         let reply = r#"{"mode":"existing_branch","branch":"fix-login","base_branch":"main","agent_name":"fix login"}"#;
         let plan = parse_reply(reply, Some("release-2"), "fix the login crash").unwrap();
-        assert_eq!(plan.mode, "new_branch");
+        assert_eq!(plan.mode, Some(PlanMode::NewBranch));
         assert_eq!(plan.base_branch.as_deref(), Some("release-2"));
         assert_eq!(plan.branch.as_deref(), Some("fix-login"));
         assert_eq!(plan.agent_name.as_deref(), Some("fix login"));
 
         let reply = r#"{"mode":"base","agent_name":"fix login"}"#;
         let plan = parse_reply(reply, Some("release-2"), "fix the login crash").unwrap();
-        assert_eq!(plan.mode, "new_branch");
+        assert_eq!(plan.mode, Some(PlanMode::NewBranch));
         assert_eq!(plan.base_branch.as_deref(), Some("release-2"));
         assert_eq!(plan.branch.as_deref(), Some("harmonium/fix-login"));
     }
@@ -764,7 +793,7 @@ mod tests {
             "Sure! Here is the plan:\n```json\n{\"mode\": \"base\", \"branch\": null, \"agent_name\": \"quick fix\"}\n```\n",
         )
         .unwrap();
-        assert_eq!(plan.mode, "base");
+        assert_eq!(plan.mode, Some(PlanMode::Base));
         assert!(plan.branch.is_none());
     }
 
@@ -789,19 +818,19 @@ mod tests {
         // With a base branch, the caller has already chosen: a new branch
         // off that base, whatever the planner did or did not say.
         let chosen = parse_reply(reply, Some("main"), "agents only flag").unwrap();
-        assert_eq!(chosen.mode, "new_branch");
+        assert_eq!(chosen.mode, Some(PlanMode::NewBranch));
         assert_eq!(chosen.base_branch.as_deref(), Some("main"));
         assert_eq!(chosen.branch.as_deref(), Some("agents-only-environment-flag"));
 
         // Without one, the named branch is what says the mode.
         let inferred = parse_reply(reply, None, "agents only flag").unwrap();
-        assert_eq!(inferred.mode, "new_branch");
+        assert_eq!(inferred.mode, Some(PlanMode::NewBranch));
         assert_eq!(inferred.branch.as_deref(), Some("agents-only-environment-flag"));
 
         // And a reply naming no branch at all is the checkout itself, not a
         // mode `resolve_workspace` would refuse as unknown.
         let bare = parse_reply(r#"{"agent_name": "look around"}"#, None, "look around").unwrap();
-        assert_eq!(bare.mode, "base");
+        assert_eq!(bare.mode, Some(PlanMode::Base));
     }
 
     #[test]
@@ -859,7 +888,7 @@ mod tests {
         );
 
         let plan = TaskPlan {
-            mode: "new_branch".into(),
+            mode: Some(PlanMode::NewBranch),
             branch: Some("harmonium/off-master".into()),
             base_branch: Some("master".into()),
             agent_name: Some("off master".into()),
@@ -888,7 +917,7 @@ mod tests {
         // A base that is nowhere says so, instead of leaving git to report a
         // branch name the user never typed.
         let nowhere = TaskPlan {
-            mode: "new_branch".into(),
+            mode: Some(PlanMode::NewBranch),
             branch: Some("harmonium/nowhere".into()),
             base_branch: Some("no-such-branch".into()),
             agent_name: Some("nowhere".into()),
@@ -975,7 +1004,7 @@ mod tests {
         assert_eq!(commits_behind_origin(&repo, "main"), Some(1));
 
         let plan = TaskPlan {
-            mode: "new_branch".into(),
+            mode: Some(PlanMode::NewBranch),
             branch: Some("harmonium/stale-base".into()),
             base_branch: Some("main".into()),
             agent_name: Some("stale base".into()),
@@ -1030,7 +1059,7 @@ mod tests {
 
         // New branch off main.
         let plan = TaskPlan {
-            mode: "new_branch".into(),
+            mode: Some(PlanMode::NewBranch),
             branch: Some("harmonium/test-task".into()),
             base_branch: Some("main".into()),
             agent_name: Some("test task".into()),
@@ -1045,7 +1074,7 @@ mod tests {
 
         // Existing branch.
         let plan = TaskPlan {
-            mode: "existing_branch".into(),
+            mode: Some(PlanMode::ExistingBranch),
             branch: Some("feature/existing".into()),
             base_branch: None,
             agent_name: None,
@@ -1078,7 +1107,7 @@ mod tests {
 
         // Base mode: work directly in the repo.
         let plan = TaskPlan {
-            mode: "base".into(),
+            mode: Some(PlanMode::Base),
             branch: None,
             base_branch: None,
             agent_name: Some("quick".into()),
@@ -1119,9 +1148,9 @@ mod tests {
         assert_eq!(split_command("  "), Vec::<String>::new());
     }
 
-    fn plan(mode: &str, branch: Option<&str>) -> TaskPlan {
+    fn plan(mode: PlanMode, branch: Option<&str>) -> TaskPlan {
         TaskPlan {
-            mode: mode.into(),
+            mode: Some(mode),
             branch: branch.map(str::to_string),
             base_branch: Some("main".into()),
             agent_name: Some("fix login crash".into()),
@@ -1130,9 +1159,9 @@ mod tests {
 
     #[test]
     fn workspace_mode_auto_changes_nothing() {
-        let mut p = plan("base", None);
+        let mut p = plan(PlanMode::Base, None);
         apply_workspace_mode(&mut p, WorkspaceMode::Auto, "work on the checkout");
-        assert_eq!(p.mode, "base");
+        assert_eq!(p.mode, Some(PlanMode::Base));
         assert_eq!(p.branch, None);
     }
 
@@ -1140,20 +1169,20 @@ mod tests {
     fn workspace_mode_forces_a_worktree() {
         // The planner wanted the base checkout and named no branch, so one is
         // derived from the name it *did* give.
-        let mut p = plan("base", None);
+        let mut p = plan(PlanMode::Base, None);
         apply_workspace_mode(&mut p, WorkspaceMode::NewWorktree, "just look around");
-        assert_eq!(p.mode, "new_branch");
+        assert_eq!(p.mode, Some(PlanMode::NewBranch));
         assert_eq!(p.branch.as_deref(), Some("harmonium/fix-login-crash"));
 
         // A branch the planner chose is kept, existing ones included.
-        let mut p = plan("existing_branch", Some("feature/login"));
+        let mut p = plan(PlanMode::ExistingBranch, Some("feature/login"));
         apply_workspace_mode(&mut p, WorkspaceMode::NewWorktree, "continue the login work");
-        assert_eq!(p.mode, "existing_branch");
+        assert_eq!(p.mode, Some(PlanMode::ExistingBranch));
         assert_eq!(p.branch.as_deref(), Some("feature/login"));
 
         // No agent name to derive from: fall back to the task text.
         let mut p = TaskPlan {
-            mode: "base".into(),
+            mode: Some(PlanMode::Base),
             branch: Some("  ".into()),
             base_branch: None,
             agent_name: None,
@@ -1164,9 +1193,9 @@ mod tests {
 
     #[test]
     fn workspace_mode_forces_the_repo_root() {
-        let mut p = plan("new_branch", Some("harmonium/whatever"));
+        let mut p = plan(PlanMode::NewBranch, Some("harmonium/whatever"));
         apply_workspace_mode(&mut p, WorkspaceMode::RepoRoot, "fix the login crash");
-        assert_eq!(p.mode, "base");
+        assert_eq!(p.mode, Some(PlanMode::Base));
         assert_eq!(p.branch, None);
         assert_eq!(p.base_branch, None);
         // The name is the planner's in every mode.

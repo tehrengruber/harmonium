@@ -800,7 +800,7 @@ mod tests {
             assert!(form.task(cx).contains("agent-a"), "the task does not say who asked");
             assert_eq!(
                 form.overrides(cx).0,
-                crate::dialogs::Runs::Own { command: "claude".into(), env: state::Env::default() }
+                crate::state::Runs::Own { command: "claude".into(), env: state::Env::default() }
             );
             assert_eq!(form.workspace_mode, state::WorkspaceMode::NewWorktree);
             assert_eq!(form.base_branch(cx).as_deref(), Some("session-collaboration"));
@@ -839,7 +839,7 @@ mod tests {
             .downcast::<NewAgentDialog>()
             .expect("the spawn form");
         form.read_with(cx, |form, cx| {
-            assert_eq!(form.overrides(cx).0, crate::dialogs::Runs::Preset("claude-code".into()));
+            assert_eq!(form.overrides(cx).0, crate::state::Runs::Preset("claude-code".into()));
         });
         form.update(cx, |_, cx| cx.emit(NewAgentEvent::Cancel));
         cx.run_until_parked();

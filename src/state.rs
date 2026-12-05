@@ -488,46 +488,49 @@ impl ProjectRecord {
         self.normalize_agent_order();
     }
 
-    /// The agents in display order with a pending drag applied, as
-    /// `(index into `agents`, the group that row renders under)`. The sidebar
+    /// The agents in display order with a pending drag applied. The sidebar
     /// draws from this so a drag shows its result — new position *and* new
     /// group — before the drop lands.
-    pub fn previewed_agents(
-        &self,
-        pending: Option<PendingAgentMove<'_>>,
-    ) -> Vec<(usize, Option<String>)> {
-        let mut rows: Vec<(usize, Option<String>)> = self
+    pub fn previewed_agents(&self, pending: Option<PendingAgentMove<'_>>) -> Vec<AgentRow> {
+        let mut rows: Vec<AgentRow> = self
             .agents
             .iter()
             .enumerate()
-            .map(|(index, agent)| (index, self.group_of(agent).map(str::to_string)))
+            .map(|(index, agent)| AgentRow { index, group: self.group_of(agent).map(str::to_string) })
             .collect();
         let Some(pending) = pending else {
             return rows;
         };
-        let id_at = |rows: &[(usize, Option<String>)], id: &AgentId| {
-            rows.iter()
-                .position(|(index, _)| &self.agents[*index].id == id)
+        let id_at = |rows: &[AgentRow], id: &AgentId| {
+            rows.iter().position(|row| &self.agents[row.index].id == id)
         };
         let Some(at) = id_at(&rows, pending.from) else {
             return rows;
         };
         let mut moved = rows.remove(at);
-        moved.1 = pending.group.map(str::to_string);
+        moved.group = pending.group.map(str::to_string);
         let insert = match pending.to {
             Some(to) => id_at(&rows, to),
             // Dropped on a header: the top of that group's run. An empty
             // group has no run to find, and the index then doesn't matter —
             // rows are drawn per group, so it lands under that header either
             // way.
-            None => rows
-                .iter()
-                .position(|(_, group)| group.as_deref() == pending.group),
+            None => rows.iter().position(|row| row.group.as_deref() == pending.group),
         }
         .unwrap_or(rows.len());
         rows.insert(insert, moved);
         rows
     }
+}
+
+/// One agent's row in the sidebar, as [`ProjectRecord::previewed_agents`]
+/// lays them out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentRow {
+    /// Index into the project's `agents`.
+    pub index: usize,
+    /// The group it renders under.
+    pub group: Option<String>,
 }
 
 impl PresetRecord {
@@ -811,13 +814,9 @@ impl AgentRecord {
                 self.name
             ));
         };
-        let resolved = preset.resolved(presets);
-        let start = match resolved.command.trim() {
-            "" => "claude".to_string(),
-            command => command.to_string(),
-        };
+        let start = or_default_command(&preset.resolved(presets).command);
         Ok(Launch {
-            resume: format!("{start} {RESUME_FLAG}"),
+            resume: with_resume_flag(&start),
             start,
             // The chain, uncollapsed: a value of the preset's that overrides
             // one of its parent's reads it from the entry above, the way it
@@ -836,11 +835,11 @@ impl AgentRecord {
     /// only when the spawn command is missing, and dropped on the next save.
     pub fn resume_command(&self) -> String {
         match self.command.as_deref().map(str::trim) {
-            Some(command) if !command.is_empty() => format!("{command} {RESUME_FLAG}"),
+            Some(command) if !command.is_empty() => with_resume_flag(command),
             _ => self
                 .resume_command
                 .clone()
-                .unwrap_or_else(|| format!("claude {RESUME_FLAG}")),
+                .unwrap_or_else(|| with_resume_flag(DEFAULT_AGENT_COMMAND)),
         }
     }
 
@@ -851,11 +850,68 @@ impl AgentRecord {
         // The legacy stored resume line is a command *plus* the flag, so it
         // is no use here; a record with no command of its own falls back to
         // the same built-in the resume path does.
-        match self.command.as_deref().map(str::trim) {
-            Some(command) if !command.is_empty() => command.to_string(),
-            _ => "claude".to_string(),
+        or_default_command(self.command.as_deref().unwrap_or_default())
+    }
+
+    /// What this agent runs, as the dialogs edit it.
+    pub fn runs(&self) -> Runs {
+        match &self.preset {
+            Some(preset) => Runs::Preset(preset.clone()),
+            None => Runs::Own {
+                command: self.command.clone().unwrap_or_default(),
+                env: self.env.clone(),
+            },
         }
     }
+
+    /// Make this agent run `runs`. Following a preset holds nothing of its
+    /// own: a stale command left beside the name would only be something to
+    /// mistake for what runs. An emptied command is a removed one, not a
+    /// blank — the agent falls back to [`DEFAULT_AGENT_COMMAND`] rather than
+    /// running nothing.
+    pub fn set_runs(&mut self, runs: Runs) {
+        match runs {
+            Runs::Preset(preset) => {
+                self.preset = Some(preset);
+                self.command = None;
+                self.env = Env::default();
+            }
+            Runs::Own { command, env } => {
+                self.preset = None;
+                self.command = (!command.trim().is_empty()).then_some(command);
+                self.env = env;
+            }
+        }
+    }
+}
+
+/// What an agent runs: the stored shape of [`AgentRecord`]'s `preset`,
+/// `command` and `env`, as one choice.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Runs {
+    /// A preset, by name, resolved afresh at every start — so editing the
+    /// preset reaches the agent.
+    Preset(String),
+    /// A command and environment of the agent's own, which no preset edit
+    /// reaches. An empty command is [`DEFAULT_AGENT_COMMAND`].
+    Own { command: String, env: Env },
+}
+
+/// What an agent runs when nothing says otherwise: no preset, or a preset
+/// or command that is empty.
+pub const DEFAULT_AGENT_COMMAND: &str = "claude";
+
+/// `command`, or [`DEFAULT_AGENT_COMMAND`] when it is blank.
+pub fn or_default_command(command: &str) -> String {
+    match command.trim() {
+        "" => DEFAULT_AGENT_COMMAND.to_string(),
+        command => command.to_string(),
+    }
+}
+
+/// `command` resuming its session rather than starting a new one.
+pub fn with_resume_flag(command: &str) -> String {
+    format!("{} {RESUME_FLAG}", command.trim())
 }
 
 /// A named bundle of environment variables, extendable and attachable.
@@ -1114,7 +1170,7 @@ fn seeded_presets(isolation_available: bool) -> Vec<PresetRecord> {
     // claude-isol, which rejects options it doesn't know.
     let mut presets = vec![PresetRecord {
         name: "claude-code".into(),
-        command: "claude".into(),
+        command: DEFAULT_AGENT_COMMAND.into(),
         resume_command: None,
         env: Env::default(),
         parent: None,
@@ -1170,14 +1226,20 @@ pub struct SettingsRecord {
     pub sidebar_width: f32,
     pub sidebar_collapsed: bool,
     pub presets: Vec<PresetRecord>,
-    /// Index of the preset last used to spawn an agent (preselected in the
-    /// spawn dialog).
-    pub last_preset: usize,
+    /// Name of the preset last used to spawn an agent, preselected in the
+    /// spawn dialog. By name, like every other reference to a preset, so
+    /// reordering or removing presets cannot repoint it at another one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_spawned_preset: Option<String>,
+    /// Legacy: the same as an index into `presets`, as files before
+    /// `last_spawned_preset` hold it. Read, turned into a name on load, and
+    /// never written back.
+    #[serde(rename = "last_preset", skip_serializing)]
+    pub legacy_last_preset: Option<usize>,
     pub theme: crate::theme::ThemeMode,
     /// Name of the agent preset the planner runs through, so planning happens
     /// with the same binary, wrapper and environment as the work itself.
     /// `None` — or a name no preset has — means plain `claude`.
-    #[serde(default)]
     pub planner_preset: Option<String>,
     /// Full planner command line; when set it replaces both the preset and
     /// the default, and the model is unused.
@@ -1191,7 +1253,6 @@ pub struct SettingsRecord {
     pub log_panel_open: bool,
     /// Named environment bundles an agent can be given several of. Absent
     /// from state files written before they existed.
-    #[serde(default)]
     pub env_presets: Vec<EnvPresetRecord>,
     /// What the user added to environments extensions provide, by name. One
     /// not in here has the extension's default additions.
@@ -1212,7 +1273,8 @@ impl Default for SettingsRecord {
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             sidebar_collapsed: false,
             presets: default_presets(),
-            last_preset: 0,
+            last_spawned_preset: None,
+            legacy_last_preset: None,
             theme: crate::theme::ThemeMode::default(),
             planner_preset: None,
             planner_command: String::new(),
@@ -1246,7 +1308,7 @@ impl AppState {
                 changed = true;
             }
         };
-        for agent in self.projects.iter_mut().flat_map(|p| p.agents.iter_mut()) {
+        for agent in self.agents_mut() {
             rename(&mut agent.env_presets);
         }
         let settings = &mut self.settings;
@@ -1269,15 +1331,20 @@ impl AppState {
     /// rename after another, so two presets that swapped names in one visit
     /// do not end up with both sets of agents on one of them.
     pub fn rename_presets(&mut self, renames: &[(String, String)]) {
-        for agent in self.projects.iter_mut().flat_map(|p| p.agents.iter_mut()) {
-            let renamed = renames
-                .iter()
-                .find(|(old, _)| agent.preset.as_ref() == Some(old))
-                .map(|(_, new)| new.clone());
-            if let Some(new) = renamed {
-                agent.preset = Some(new);
+        for agent in self.agents_mut() {
+            if let Some(preset) = &mut agent.preset {
+                *preset = renamed(preset, renames);
             }
         }
+    }
+
+    /// Every agent, project by project.
+    pub fn agents(&self) -> impl Iterator<Item = &AgentRecord> {
+        self.projects.iter().flat_map(|project| project.agents.iter())
+    }
+
+    pub fn agents_mut(&mut self) -> impl Iterator<Item = &mut AgentRecord> {
+        self.projects.iter_mut().flat_map(|project| project.agents.iter_mut())
     }
 
     /// Every use of the variable `old` made to `new`: in commands, and in
@@ -1291,7 +1358,7 @@ impl AppState {
                 changed = true;
             }
         };
-        for agent in self.projects.iter_mut().flat_map(|p| p.agents.iter_mut()) {
+        for agent in self.agents_mut() {
             if let Some(text) = &mut agent.command {
                 command(text);
             }
@@ -1316,17 +1383,11 @@ impl AppState {
     }
 
     pub fn agent_mut(&mut self, id: &str) -> Option<&mut AgentRecord> {
-        self.projects
-            .iter_mut()
-            .flat_map(|p| p.agents.iter_mut())
-            .find(|a| a.id == id)
+        self.agents_mut().find(|agent| agent.id == id)
     }
 
     pub fn agent(&self, id: &str) -> Option<&AgentRecord> {
-        self.projects
-            .iter()
-            .flat_map(|p| p.agents.iter())
-            .find(|a| a.id == id)
+        self.agents().find(|agent| agent.id == id)
     }
 
     /// The project an agent belongs to. Agents don't store their project, but
@@ -1337,6 +1398,15 @@ impl AppState {
             .iter()
             .find(|p| p.agents.iter().any(|a| a.id == id))
     }
+}
+
+/// `name` under its new name if `renames` renames it, `(old, new)`.
+fn renamed(name: &str, renames: &[(String, String)]) -> String {
+    renames
+        .iter()
+        .find(|(old, _)| old == name)
+        .map_or(name, |(_, new)| new.as_str())
+        .to_string()
 }
 
 /// Root directory for harmonium's own data (state file, managed worktrees).
@@ -1630,6 +1700,12 @@ fn claim(path: &Path) -> Result<std::fs::File, LoadError> {
 
 fn parse_state(contents: &str) -> Result<AppState> {
     let mut state: AppState = serde_json::from_str(contents)?;
+    let settings = &mut state.settings;
+    if let Some(index) = settings.legacy_last_preset.take() {
+        if settings.last_spawned_preset.is_none() {
+            settings.last_spawned_preset = settings.presets.get(index).map(|p| p.name.clone());
+        }
+    }
     for preset in &mut state.settings.presets {
         preset.migrate_resume_command();
         preset.migrate_git_root_mount();
@@ -1638,7 +1714,7 @@ fn parse_state(contents: &str) -> Result<AppState> {
     // presets alone would leave every agent that already exists resuming into
     // a sandbox with no git. The snapshot is there to keep *preference*
     // changes away from running agents; a missing mount isn't one.
-    for agent in state.projects.iter_mut().flat_map(|p| p.agents.iter_mut()) {
+    for agent in state.agents_mut() {
         // Only the spawn command: the resume line is derived from it.
         let Some(command) = agent.command.as_mut() else {
             continue;
@@ -1701,7 +1777,7 @@ mod tests {
         project
             .previewed_agents(pending)
             .into_iter()
-            .map(|(index, group)| match group {
+            .map(|AgentRow { index, group }| match group {
                 Some(group) => format!("{}@{group}", project.agents[index].name),
                 None => project.agents[index].name.clone(),
             })
@@ -2778,6 +2854,25 @@ mod tests {
         // And the real list is one of the two, whichever this machine is.
         let shipped = default_presets().len();
         assert!(shipped == seeded_presets(true).len() || shipped == seeded_presets(false).len());
+    }
+
+    /// The preset the spawn form opens on used to be saved by position;
+    /// read now, it becomes the name at that position, and is written back
+    /// as the name.
+    #[test]
+    fn a_last_preset_saved_by_index_is_read_as_its_name() {
+        let state = parse_state(
+            r#"{"projects":[],"settings":{"last_preset":1,
+                "presets":[{"name":"a","command":"x"},{"name":"b","command":"y"}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(state.settings.last_spawned_preset.as_deref(), Some("b"));
+        let written = serde_json::to_value(&state).unwrap();
+        assert_eq!(written["settings"]["last_spawned_preset"], "b");
+        assert!(written["settings"].get("last_preset").is_none());
+        // An index past the end names nothing, rather than failing the load.
+        let state = parse_state(r#"{"projects":[],"settings":{"last_preset":9}}"#).unwrap();
+        assert_eq!(state.settings.last_spawned_preset, None);
     }
 
     #[test]

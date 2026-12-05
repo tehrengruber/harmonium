@@ -117,26 +117,39 @@ pub fn sync_component_theme(cx: &mut App) {
     let rem = rem_size(cx);
     let ring = accent();
     let on_accent = panel_bg();
-    let theme = gpui_component::Theme::global_mut(cx);
-    theme.radius = radius;
-    theme.radius_lg = radius;
-    // The library sets the window's rem from this before drawing its own
-    // layers — dialogs among them — so it has to be ours for those widgets
-    // to scale with the font-size setting like everything else.
-    theme.font_size = rem;
-    // Focus reads as our accent, the way a selected chip or the spawn button
-    // does, rather than the library's near-black `ring` (`#0a0a0a` in its
-    // light theme). And no drop shadow under a field: `shadow_xs` puts a soft
-    // edge below the box and nothing above it, so against a focus border this
-    // heavy the bottom looked a different weight from the top — which is what
-    // an input looked like when it took focus.
-    theme.colors.ring = ring;
-    // A ticked checkbox is filled the way a selected chip is — accent, with
-    // the panel colour on top — instead of the library's near-black
-    // `primary`, which read as a hole punched in the row.
-    theme.colors.primary = ring;
-    theme.colors.primary_foreground = on_accent;
-    theme.shadow = false;
+    let (text, surface) = (fg(), bg());
+    // Through `update`, not `global_mut`: the library draws some widgets
+    // from `tokens` rather than `colors` (a TabBar's underline is
+    // `tokens.primary`), and `update` carries an edit of one to the other.
+    gpui_component::Theme::update(cx, |theme| {
+        theme.radius = radius;
+        theme.radius_lg = radius;
+        // The library sets the window's rem from this before drawing its own
+        // layers — dialogs among them — so it has to be ours for those widgets
+        // to scale with the font-size setting like everything else.
+        theme.font_size = rem;
+        // Focus reads as our accent, the way a selected chip or the spawn button
+        // does, rather than the library's near-black `ring` (`#0a0a0a` in its
+        // light theme). And no drop shadow under a field: `shadow_xs` puts a soft
+        // edge below the box and nothing above it, so against a focus border this
+        // heavy the bottom looked a different weight from the top — which is what
+        // an input looked like when it took focus.
+        theme.colors.ring = ring;
+        // A ticked checkbox is filled the way a selected chip is — accent, with
+        // the panel colour on top — instead of the library's near-black
+        // `primary`, which read as a hole punched in the row.
+        theme.colors.primary = ring;
+        theme.colors.primary_foreground = on_accent;
+        // Tab rows (`TabBar`) sit on the pane's own background, in our text
+        // colour, the selected tab in accent over its accent underline (which is
+        // `primary`, set above) — the way the selected sidebar row reads.
+        theme.colors.tab_bar = surface;
+        theme.colors.tab = surface;
+        theme.colors.tab_active = surface;
+        theme.colors.tab_foreground = text;
+        theme.colors.tab_active_foreground = ring;
+        theme.shadow = false;
+    });
 }
 
 pub fn mode() -> ThemeMode {

@@ -155,7 +155,7 @@ fn start(host: &Host, window: &mut Window, cx: &mut App) -> anyhow::Result<Mcp> 
     install_binary(&paths.binary)?;
     let mut events = server::listen(&paths.socket)?;
     let (mcp, extension) = new(host, paths, cx);
-    host.register(extension, cx);
+    host.register_extension(extension, cx);
     let hub = mcp.hub.downgrade();
     window
         .spawn(cx, async move |cx| {
@@ -519,7 +519,7 @@ impl Hub {
             .push((message, done));
         let host = self.host.clone();
         let agent = to.id.clone();
-        cx.defer(move |cx| host.start_agent(&agent, cx));
+        cx.defer(move |cx| host.ensure_running(&agent, cx));
     }
 
     fn hand_over(
@@ -606,7 +606,7 @@ pub(crate) mod tests {
                     .tokens
                     .borrow_mut()
                     .extend(ids.iter().map(|id| (id.clone(), format!("t-{id}"))));
-                host.register(extension, cx);
+                host.register_extension(extension, cx);
                 *keep.borrow_mut() = Some(Fixture {
                     workspace: workspace.clone(),
                     mcp,
@@ -690,7 +690,7 @@ pub(crate) mod tests {
         pub fn info(&self, agent: &str, cx: &mut VisualTestContext) -> AgentInfo {
             self.workspace.read_with(cx, |workspace, cx| {
                 workspace
-                    .agent_infos(cx)
+                    .agents(cx)
                     .into_iter()
                     .find(|info| info.id == agent)
                     .expect("the agent")
@@ -877,6 +877,7 @@ pub(crate) mod tests {
             project: "p".into(),
             project_path: "/p".into(),
             branch: None,
+            workdir: "/p".into(),
             preset: None,
             command: "claude".into(),
             env: state::Env::default(),

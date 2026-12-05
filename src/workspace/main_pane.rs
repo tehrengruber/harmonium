@@ -177,7 +177,7 @@ impl Workspace {
             false,
             agent.id.clone(),
             Box::new(move |this, _: &ClickEvent, window, cx| {
-                this.select_tab(agent_id.clone(), agent_id.clone(), window, cx);
+                this.show_tab(agent_id.clone(), agent_id.clone(), window, cx);
             }),
             cx,
         ));
@@ -227,7 +227,7 @@ impl Workspace {
                     if event.click_count() >= 2 {
                         this.start_tab_edit(rename_agent.clone(), rename_tab.clone(), window, cx);
                     } else {
-                        this.select_tab(owner_id.clone(), tab_id.clone(), window, cx);
+                        this.show_tab(owner_id.clone(), tab_id.clone(), window, cx);
                     }
                 }),
                 cx,
@@ -245,7 +245,7 @@ impl Workspace {
                 false,
                 agent.id.clone(),
                 Box::new(move |this, _: &ClickEvent, window, cx| {
-                    this.select_tab(owner_id.clone(), select_id.clone(), window, cx);
+                    this.show_tab(owner_id.clone(), select_id.clone(), window, cx);
                 }),
                 cx,
             ));

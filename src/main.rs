@@ -14,6 +14,7 @@ mod log;
 #[cfg(feature = "mcp")]
 mod mcp;
 mod planner;
+mod shell_syntax;
 mod state;
 mod terminal;
 mod theme;

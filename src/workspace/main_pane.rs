@@ -16,7 +16,7 @@ impl Workspace {
             .unwrap_or_else(|| agent.id.clone());
 
         let tab = |id: &str,
-                   label: String,
+                   label: TabLabel,
                    active: bool,
                    shell_tab: bool,
                    agent_id: AgentId,
@@ -24,7 +24,7 @@ impl Workspace {
                    cx: &Context<Self>| {
             let tab_id: SharedString = format!("tab-{id}").into();
             let tab_id_for_close = id.to_string();
-            let close_label = label.clone();
+            let close_label = label.title.clone();
             let owner_id = agent_id.clone();
             let mut tab = div()
                 .id(tab_id)
@@ -45,8 +45,21 @@ impl Workspace {
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_sm()
-                        .child(SharedString::from(label)),
-                );
+                        .child(label.title),
+                )
+                .children(label.badge.map(|count| {
+                    div()
+                        .flex_none()
+                        .px_1()
+                        .rounded_sm()
+                        .bg(theme::selected_bg())
+                        .text_xs()
+                        .text_color(if label.attention { theme::accent() } else { theme::fg_dim() })
+                        .child(SharedString::from(count.to_string()))
+                }))
+                .when(label.attention && label.badge.is_none(), |tab| {
+                    tab.child(div().flex_none().text_color(theme::accent()).text_xs().child("●"))
+                });
 
             if shell_tab {
                 // Only shell tabs move; the agent tab is the session
@@ -159,7 +172,7 @@ impl Workspace {
         let agent_id = agent.id.clone();
         row = row.child(tab(
             &agent.id,
-            "Agent".to_string(),
+            TabLabel { title: "Agent".into(), ..TabLabel::default() },
             active_id == agent.id,
             false,
             agent.id.clone(),
@@ -206,7 +219,7 @@ impl Workspace {
             let rename_tab = tab_record.id.clone();
             row = row.child(tab(
                 &tab_record.id,
-                tab_record.name.clone(),
+                TabLabel { title: tab_record.name.clone().into(), ..TabLabel::default() },
                 active_id == tab_record.id,
                 true,
                 agent.id.clone(),
@@ -221,13 +234,13 @@ impl Workspace {
             ));
         }
 
-        for contribution in self.extension_tabs(&agent.id, cx) {
-            let tab_id = format!("{EXTENSION_TAB_PREFIX}{}", contribution.id);
+        for (kind, label) in self.extension_tabs(&agent.id, cx) {
+            let tab_id = format!("{EXTENSION_TAB_PREFIX}{}", kind.id);
             let owner_id = agent.id.clone();
             let select_id = tab_id.clone();
             row = row.child(tab(
                 &tab_id,
-                contribution.title.to_string(),
+                label,
                 active_id == tab_id,
                 false,
                 agent.id.clone(),
@@ -337,12 +350,9 @@ impl Workspace {
                     .get(&id)
                     .cloned()
                     .unwrap_or_else(|| id.clone());
-                let contributed = active_tab_id.strip_prefix(EXTENSION_TAB_PREFIX).map(|tab| {
-                    self.extension_tabs(&id, cx)
-                        .into_iter()
-                        .find(|contribution| contribution.id.as_ref() == tab)
-                        .map(|contribution| contribution.view)
-                });
+                let contributed = active_tab_id
+                    .strip_prefix(EXTENSION_TAB_PREFIX)
+                    .map(|kind| self.extension_view(&id, kind, cx));
                 if let Some(contributed) = contributed {
                     // A tab that has since gone away shows the session.
                     let view = contributed

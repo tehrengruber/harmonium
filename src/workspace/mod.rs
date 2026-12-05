@@ -371,7 +371,7 @@ impl Workspace {
         workspace
     }
 
-    pub fn register_extension(&mut self, extension: Box<dyn Extension>) {
+    pub fn register_extension(&mut self, extension: impl Extension) {
         // Not saved here: it is redone on every start until something else
         // saves, and finds nothing left to do after.
         let former = extension.former_names();
@@ -386,7 +386,7 @@ impl Workspace {
             }
         }
         self.extension_tab_kinds.extend(extension.agent_tab_kinds());
-        self.extensions.push(extension);
+        self.extensions.push(Box::new(extension));
     }
 
     /// The environments extensions offer, as they define them. One named
@@ -443,20 +443,22 @@ impl Workspace {
     /// the first time. Nothing happens for an agent that is gone or does
     /// not have the tab.
     #[cfg_attr(not(test), expect(dead_code, reason = "the review extension is its first user"))]
-    pub(crate) fn select_extension_tab(
+    pub(crate) fn select_tab(
         &mut self,
         agent: &AgentId,
-        kind: &str,
+        tab: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.has_agent(agent) || self.extension_tabs(agent, cx).all(|(tab, _)| tab.id.as_ref() != kind) {
+        if !self.has_agent(agent, cx)
+            || self.extension_tabs(agent, cx).all(|(kind, _)| kind.id.as_ref() != tab)
+        {
             return;
         }
         if self.selected.as_ref() != Some(agent) {
-            self.select_agent(agent.clone(), window, cx);
+            self.select_agent(agent, window, cx);
         }
-        self.select_tab(agent.clone(), format!("{EXTENSION_TAB_PREFIX}{kind}"), window, cx);
+        self.show_tab(agent.clone(), format!("{EXTENSION_TAB_PREFIX}{tab}"), window, cx);
     }
 
     /// Open the extension tab `kind`'s view for `agent` if it has none.
@@ -519,7 +521,7 @@ impl Workspace {
             .is_some_and(|view| !view.read(cx).terminal.read(cx).exited)
     }
 
-    pub(crate) fn agent_infos(&self, cx: &App) -> Vec<AgentInfo> {
+    pub(crate) fn agents(&self, cx: &App) -> Vec<AgentInfo> {
         self.state
             .projects
             .iter()
@@ -528,11 +530,11 @@ impl Workspace {
             .collect()
     }
 
-    /// One agent as [`Self::agent_infos`] reports it.
-    pub(crate) fn agent_info(&self, id: &str, cx: &App) -> Option<AgentInfo> {
-        let project = self.state.project_for_agent(id)?;
-        let agent = project.agents.iter().find(|agent| agent.id == id)?;
-        Some(self.info_of(project, agent, cx))
+    /// One agent as [`Self::agents`] reports it, if it is still there.
+    pub(crate) fn agent(&self, agent: &AgentId, cx: &App) -> Option<AgentInfo> {
+        let project = self.state.project_for_agent(agent)?;
+        let record = project.agents.iter().find(|record| &record.id == agent)?;
+        Some(self.info_of(project, record, cx))
     }
 
     fn info_of(&self, project: &ProjectRecord, agent: &AgentRecord, cx: &App) -> AgentInfo {
@@ -557,7 +559,8 @@ impl Workspace {
         }
     }
 
-    pub(crate) fn project_infos(&self) -> Vec<ProjectInfo> {
+    /// Asks git for each project's default branch, so not for every frame.
+    pub(crate) fn projects(&self, _cx: &App) -> Vec<ProjectInfo> {
         self.state
             .projects
             .iter()
@@ -882,7 +885,7 @@ impl Workspace {
     fn launch_extensions(&mut self, id: &str, cx: &mut Context<Self>) -> Vec<extension::AutoAnswer> {
         // Whatever the last session was doing, this one has not started on.
         self.store_activity(id, None, cx);
-        let Some(agent) = self.agent_info(id, cx) else {
+        let Some(agent) = self.agent(&id.to_string(), cx) else {
             return Vec::new();
         };
         self.extensions
@@ -1659,7 +1662,7 @@ impl Workspace {
         // A brand-new agent has nothing saved to restore.
         self.restored.insert(id.clone());
         self.active_tabs.insert(id.clone(), id.clone());
-        self.select_agent(id.clone(), window, cx);
+        self.select_agent(&id, window, cx);
         Some(SpawnOutcome::Spawned { agent: id, name: workspace.agent_name })
     }
 
@@ -1886,7 +1889,7 @@ impl Workspace {
             });
         }
         self.active_tabs.insert(agent_id.clone(), tab_id.clone());
-        self.select_agent(agent_id, window, cx);
+        self.select_agent(&agent_id, window, cx);
         self.persist(cx);
     }
 
@@ -2227,11 +2230,17 @@ impl Workspace {
         false
     }
 
-    pub(crate) fn has_agent(&self, id: &str) -> bool {
-        self.state.agent(id).is_some()
+    pub(crate) fn has_agent(&self, agent: &AgentId, _cx: &App) -> bool {
+        self.state.agent(agent).is_some()
     }
 
-    pub(crate) fn select_agent(&mut self, id: AgentId, window: &mut Window, cx: &mut Context<Self>) {
+    /// Show the agent, as clicking its row would. Nothing happens for one
+    /// that is gone.
+    pub(crate) fn select_agent(&mut self, agent: &AgentId, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_agent(agent, cx) {
+            return;
+        }
+        let id = agent.clone();
         self.selected = Some(id.clone());
         self.inline_edit = None;
         if self.reveal_agent(&id) {
@@ -2247,7 +2256,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn select_tab(
+    fn show_tab(
         &mut self,
         agent_id: AgentId,
         tab_id: String,
@@ -3549,7 +3558,7 @@ mod tests {
     ) {
         let (workspace, cx) = test_window(cx);
         workspace.update(cx, |this, _| {
-            this.register_extension(Box::new(Provides));
+            this.register_extension(Provides);
             this.state.settings.presets.push(PresetRecord {
                 name: "with-flags".into(),
                 command: "isol ${EXT_MOUNT:-} -- claude ${EXT_FLAGS:-} $HARMONIUM_TASK_GIT_ROOT"
@@ -3590,7 +3599,7 @@ mod tests {
     }
 
     fn reported(workspace: &Entity<Workspace>, cx: &mut gpui::VisualTestContext) -> AgentInfo {
-        workspace.read_with(cx, |this, cx| this.agent_infos(cx).remove(0))
+        workspace.read_with(cx, |this, cx| this.agents(cx).remove(0))
     }
 
     fn set(
@@ -3910,7 +3919,7 @@ mod tests {
         let shown = std::rc::Rc::new(std::cell::Cell::new(false));
         let opened = std::rc::Rc::new(std::cell::Cell::new(0));
         workspace.update(cx, |this, _| {
-            this.register_extension(Box::new(Notes { shown: shown.clone(), opened: opened.clone() }));
+            this.register_extension(Notes { shown: shown.clone(), opened: opened.clone() });
             let mut project = ProjectRecord::new(PathBuf::from("/repo"));
             project.agents.push(agent("a1", None));
             this.state.projects.push(project);
@@ -3997,7 +4006,7 @@ mod tests {
     fn a_provided_environment_is_applied_like_the_users(cx: &mut gpui::TestAppContext) {
         let (workspace, cx) = test_window(cx);
         workspace.update(cx, |this, _| {
-            this.register_extension(Box::new(Provides));
+            this.register_extension(Provides);
             let mut project = ProjectRecord::new(PathBuf::from("/repo"));
             let mut record = agent("a1", None);
             record.env_presets = vec!["provided".into()];
@@ -4513,7 +4522,7 @@ mod tests {
         let started = |id: &str, cx: &mut gpui::VisualTestContext| {
             workspace.read_with(cx, |this, cx| {
                 let command = this
-                    .agent_infos(cx)
+                    .agents(cx)
                     .into_iter()
                     .find(|agent| agent.id == id)
                     .unwrap()
@@ -5212,7 +5221,7 @@ mod tests {
         });
         let runs = || std::fs::read_to_string(&counter).unwrap_or_default().len();
 
-        cx.update(|window, cx| workspace.update(cx, |this, cx| this.select_agent("a1".into(), window, cx)));
+        cx.update(|window, cx| workspace.update(cx, |this, cx| this.select_agent(&"a1".into(), window, cx)));
         cx.run_until_parked();
         workspace.read_with(cx, |this, _| {
             assert_eq!(

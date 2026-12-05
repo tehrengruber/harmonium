@@ -210,7 +210,7 @@ pub struct AgentInfo {
     pub project: String,
     pub project_path: PathBuf,
     pub branch: Option<String>,
-    /// The directory it works in: its worktree, or the project's checkout.
+    /// Where it works: its worktree, or the project's checkout.
     pub workdir: PathBuf,
     /// The preset it runs, by name, if it runs one; `command` is then that
     /// preset's, resolved as of now.
@@ -285,14 +285,91 @@ impl Host {
         Self { workspace }
     }
 
+    /// Call `f` on the workspace for reading; `None` once it is gone.
+    fn read<R>(&self, cx: &App, f: impl FnOnce(&Workspace, &App) -> R) -> Option<R> {
+        Some(f(self.workspace.upgrade()?.read(cx), cx))
+    }
+
+    /// Call `f` on the workspace for updating; `None` once it is gone.
+    fn update<R>(
+        &self,
+        cx: &mut App,
+        f: impl FnOnce(&mut Workspace, &mut gpui::Context<Workspace>) -> R,
+    ) -> Option<R> {
+        Some(self.workspace.upgrade()?.update(cx, f))
+    }
+
+    // Everything below forwards to the workspace method of the same name,
+    // and does nothing, or returns nothing, once harmonium has closed. The
+    // test at the end of this file holds the names together.
+
     /// Hook `extension` into harmonium, once, at startup. Names it went by
     /// before are renamed in the saved state as it is registered — see
     /// [`Extension::former_names`].
-    pub fn register(&self, extension: impl Extension, cx: &mut App) {
-        if let Some(workspace) = self.workspace.upgrade() {
-            workspace.update(cx, |workspace, _| workspace.register_extension(Box::new(extension)));
-        }
+    pub fn register_extension(&self, extension: impl Extension, cx: &mut App) {
+        self.update(cx, |workspace, _| workspace.register_extension(extension));
     }
+
+    pub fn agents(&self, cx: &App) -> Vec<AgentInfo> {
+        self.read(cx, |workspace, cx| workspace.agents(cx)).unwrap_or_default()
+    }
+
+    /// One agent, if it is still there.
+    pub fn agent(&self, agent: &AgentId, cx: &App) -> Option<AgentInfo> {
+        self.read(cx, |workspace, cx| workspace.agent(agent, cx)).flatten()
+    }
+
+    /// Asks git for each project's default branch, so not for every frame.
+    pub fn projects(&self, cx: &App) -> Vec<ProjectInfo> {
+        self.read(cx, |workspace, cx| workspace.projects(cx)).unwrap_or_default()
+    }
+
+    pub fn has_agent(&self, agent: &AgentId, cx: &App) -> bool {
+        self.read(cx, |workspace, cx| workspace.has_agent(agent, cx)).unwrap_or(false)
+    }
+
+    /// Start the agent's session if it isn't running — resuming it, as
+    /// selecting it would.
+    pub fn ensure_running(&self, agent: &AgentId, cx: &mut App) {
+        self.update(cx, |workspace, cx| workspace.ensure_running(agent, cx));
+    }
+
+    /// Show the agent, as clicking its row would. Nothing happens for one
+    /// that is gone.
+    pub fn select_agent(&self, agent: &AgentId, window: &mut Window, cx: &mut App) {
+        self.update(cx, |workspace, cx| workspace.select_agent(agent, window, cx));
+    }
+
+    /// Show the agent with one of its extension tabs, by its
+    /// [`AgentTabKind::id`], opening the tab's view if it has none yet.
+    /// Nothing happens for an agent that is gone or does not have the tab.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the review extension is its first user"))]
+    pub fn select_tab(&self, agent: &AgentId, tab: &str, window: &mut Window, cx: &mut App) {
+        self.update(cx, |workspace, cx| workspace.select_tab(agent, tab, window, cx));
+    }
+
+    /// The spawn dialog's form as a view to place anywhere. Submitting it
+    /// plans and spawns exactly as the dialog does; `done` hears how it
+    /// ended, once.
+    pub fn spawn_form(
+        &self,
+        request: SpawnRequest,
+        done: SpawnDone,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyView> {
+        self.update(cx, |workspace, cx| workspace.spawn_form(request, done, window, cx))
+    }
+
+    /// Say what the agent's session is doing; `None` when it can no longer
+    /// tell. Kept only for the session running now: ignored for an agent
+    /// whose session is not running, and forgotten when it stops or is
+    /// started again. When two extensions set it, the last one wins.
+    pub fn set_activity(&self, agent: &AgentId, activity: Option<Activity>, cx: &mut App) {
+        self.update(cx, |workspace, cx| workspace.set_activity(agent, activity, cx));
+    }
+
+    // The Host's own, with no workspace method behind them.
 
     /// Hear every [`WorkspaceEvent`], each after the update that caused it.
     /// Dropping the subscription stops it; an extension that listens for
@@ -314,97 +391,9 @@ impl Host {
         self.workspace.upgrade().is_some()
     }
 
-    pub fn agents(&self, cx: &App) -> Vec<AgentInfo> {
-        self.workspace
-            .upgrade()
-            .map(|workspace| workspace.read(cx).agent_infos(cx))
-            .unwrap_or_default()
-    }
-
-    /// One agent, if it is still there.
-    pub fn agent(&self, agent: &AgentId, cx: &App) -> Option<AgentInfo> {
-        self.workspace.upgrade()?.read(cx).agent_info(agent, cx)
-    }
-
-    /// Asks git for each project's default branch, so not for every frame.
-    pub fn projects(&self, cx: &App) -> Vec<ProjectInfo> {
-        self.workspace
-            .upgrade()
-            .map(|workspace| workspace.read(cx).project_infos())
-            .unwrap_or_default()
-    }
-
-    /// Start the agent's session if it isn't running — resuming it, as
-    /// selecting it would.
-    pub fn start_agent(&self, agent: &AgentId, cx: &mut App) {
-        if let Some(workspace) = self.workspace.upgrade() {
-            workspace.update(cx, |workspace, cx| workspace.ensure_running(agent, cx));
-        }
-    }
-
-    pub fn has_agent(&self, agent: &AgentId, cx: &App) -> bool {
-        self.workspace
-            .upgrade()
-            .is_some_and(|workspace| workspace.read(cx).has_agent(agent))
-    }
-
-    /// Show the agent, as clicking its row would. Nothing happens for one
-    /// that is gone.
-    pub fn select_agent(&self, agent: &AgentId, window: &mut Window, cx: &mut App) {
-        if let Some(workspace) = self.workspace.upgrade() {
-            workspace.update(cx, |workspace, cx| {
-                if workspace.has_agent(agent) {
-                    workspace.select_agent(agent.clone(), window, cx);
-                }
-            });
-        }
-    }
-
-    /// The spawn dialog's form as a view to place anywhere. Submitting it
-    /// plans and spawns exactly as the dialog does; `done` hears how it
-    /// ended, once.
-    pub fn spawn_form(
-        &self,
-        request: SpawnRequest,
-        done: SpawnDone,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Option<AnyView> {
-        let workspace = self.workspace.upgrade()?;
-        Some(workspace.update(cx, |workspace, cx| {
-            workspace.spawn_form(request, done, window, cx)
-        }))
-    }
-
-    /// Show the agent with one of its extension tabs, by its
-    /// [`AgentTabKind::id`], opening the tab's view if it has none yet.
-    /// Nothing happens for an agent that is gone or does not have the tab.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the review extension is its first user"))]
-    pub fn select_tab(&self, agent: &AgentId, tab: &str, window: &mut Window, cx: &mut App) {
-        if let Some(workspace) = self.workspace.upgrade() {
-            workspace.update(cx, |workspace, cx| {
-                workspace.select_extension_tab(agent, tab, window, cx);
-            });
-        }
-    }
-
-    /// Say what the agent's session is doing; `None` when it can no longer
-    /// tell. Kept only for the session running now: ignored for an agent
-    /// whose session is not running, and forgotten when it stops or is
-    /// started again. When two extensions set it, the last one wins.
-    pub fn set_activity(&self, agent: &AgentId, activity: Option<Activity>, cx: &mut App) {
-        if let Some(workspace) = self.workspace.upgrade() {
-            workspace.update(cx, |workspace, cx| {
-                workspace.set_activity(agent, activity, cx)
-            });
-        }
-    }
-
     /// Redraw: something an extension contributes has changed.
     pub fn notify(&self, cx: &mut App) {
-        if let Some(workspace) = self.workspace.upgrade() {
-            workspace.update(cx, |_, cx| cx.notify());
-        }
+        self.update(cx, |_, cx| cx.notify());
     }
 }
 
@@ -419,6 +408,36 @@ mod tests {
     /// What harmonium is made of besides the extensions and what they may
     /// use: its model (`state`), the log, the theme and shared widgets.
     const CORE: &[&str] = &["workspace", "dialogs", "planner", "terminal", "launch", "git"];
+
+    /// The Host's methods without a workspace method of the same name.
+    const HOST_ONLY: &[&str] = &["new", "read", "update", "subscribe", "is_open", "notify"];
+
+    /// The Host forwards to the workspace under the same names, so one
+    /// operation is called one thing on both sides.
+    #[test]
+    fn every_host_method_is_a_workspace_method_of_the_same_name() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let host = std::fs::read_to_string(src.join("extension.rs")).unwrap();
+        let host = host.split("impl Host {").nth(1).unwrap().split("\n}\n").next().unwrap();
+        let workspace: String = std::fs::read_dir(src.join("workspace"))
+            .unwrap()
+            .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+            .collect();
+        let names: Vec<&str> = host
+            .split("fn ")
+            .skip(1)
+            .filter_map(|rest| rest.split(['(', '<']).next())
+            .filter(|name| !HOST_ONLY.contains(name))
+            .collect();
+        assert!(names.len() >= 10, "found only {names:?}");
+        for name in names {
+            assert!(
+                workspace.contains(&format!("pub(crate) fn {name}("))
+                    || workspace.contains(&format!("pub fn {name}(")),
+                "Host::{name} has no Workspace::{name}"
+            );
+        }
+    }
 
     #[test]
     fn extensions_and_core_meet_only_in_this_file() {

@@ -36,7 +36,7 @@ const MESSAGES_TAB: &str = "messages";
 
 pub fn install(host: &Host, mcp: &Mcp, cx: &mut App) {
     let collab = new(host, mcp, Paths::new(&state::data_dir()), cx);
-    host.register(CollabExtension { collab }, cx);
+    host.register_extension(CollabExtension { collab }, cx);
 }
 
 fn new(host: &Host, mcp: &Mcp, paths: Paths, cx: &mut App) -> Entity<Collab> {
@@ -668,7 +668,7 @@ mod tests {
         let collab = cx.update(|_, cx| {
             let host = Host::new(server.workspace.downgrade());
             let collab = new(&host, &server.mcp, Paths::new(&dir), cx);
-            host.register(CollabExtension { collab: collab.clone() }, cx);
+            host.register_extension(CollabExtension { collab: collab.clone() }, cx);
             collab
         });
         (Fixture { server, collab }, cx)
@@ -908,8 +908,8 @@ mod tests {
             name: name.into(),
             project: "p".into(),
             project_path: "/p".into(),
-            workdir: "/p".into(),
             branch: None,
+            workdir: "/p".into(),
             preset: None,
             command: "claude".into(),
             env: state::Env::default(),

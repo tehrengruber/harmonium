@@ -582,7 +582,7 @@ mod tests {
                 ..BaseChoice::default()
             },
             current: Some(second.id),
-            view: View::BaseToCurrent,
+            view: View::default(),
             next_state: 3,
             ..Review::default()
         };

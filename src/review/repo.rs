@@ -263,6 +263,8 @@ pub(super) mod tests {
                 &dir.0,
                 &["clone", "--quiet", "--bare", &path(&seed), &path(&origin)],
             );
+            quiet(&origin);
+            run(&origin, &["config", "receive.autogc", "false"]);
             run(&dir.0, &["clone", "--quiet", &path(&origin), &path(&clone)]);
             identify(&clone);
             run(&clone, &["checkout", "--quiet", "-b", "feature"]);
@@ -288,6 +290,16 @@ pub(super) mod tests {
     fn identify(dir: &Path) {
         run(dir, &["config", "user.name", "Tester"]);
         run(dir, &["config", "user.email", "tester@localhost"]);
+        quiet(dir);
+    }
+
+    /// No housekeeping behind the test's back: since git 2.47 a commit
+    /// starts `git maintenance` detached, which outlives the test and, where
+    /// nothing reaps orphans (a sandbox whose first process is not an init),
+    /// stays behind as a zombie holding a process slot.
+    fn quiet(dir: &Path) {
+        run(dir, &["config", "maintenance.auto", "false"]);
+        run(dir, &["config", "gc.auto", "0"]);
     }
 
     fn resolve(clone: &Path, base: &Base, fetch: bool) -> ResolvedBase {

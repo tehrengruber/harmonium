@@ -13,7 +13,7 @@ use anyhow::{bail, Context as _, Result};
 use serde::{Deserialize, Serialize};
 
 use super::repo::{self, Base};
-use super::state::{self, State, StateId};
+use super::state::{self, StateId};
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(default)]
@@ -49,15 +49,69 @@ pub struct ResolvedBase {
     pub note: Option<String>,
 }
 
-/// What the review compares the current code with.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// What the review compares: the code at one point with the code at
+/// another.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(from = "SavedView")]
+pub struct View {
+    pub from: Point,
+    pub to: Point,
+}
+
+/// A point the review can compare at.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case", tag = "kind", content = "review")]
-pub enum View {
+pub enum Point {
+    Base,
+    /// The code the review was sent on.
+    Review(ReviewId),
+    /// The code as last captured.
+    Current,
+}
+
+impl Default for View {
     /// Everything the agent did since the base.
-    #[default]
+    fn default() -> Self {
+        Self {
+            from: Point::Base,
+            to: Point::Current,
+        }
+    }
+}
+
+impl View {
+    /// What the agent did since review `id` was sent.
+    pub fn since(id: ReviewId) -> Self {
+        Self {
+            from: Point::Review(id),
+            to: Point::Current,
+        }
+    }
+}
+
+/// A view as saved, now or before any two points could be compared.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SavedView {
+    Between { from: Point, to: Point },
+    Earlier(EarlierView),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind", content = "review")]
+enum EarlierView {
     BaseToCurrent,
-    /// What the agent did since the review was sent.
     ReviewToCurrent(ReviewId),
+}
+
+impl From<SavedView> for View {
+    fn from(saved: SavedView) -> Self {
+        match saved {
+            SavedView::Between { from, to } => Self { from, to },
+            SavedView::Earlier(EarlierView::BaseToCurrent) => Self::default(),
+            SavedView::Earlier(EarlierView::ReviewToCurrent(id)) => Self::since(id),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -120,11 +174,16 @@ pub struct SentReview {
 impl Review {
     /// The states the view compares, `from` and `to`, once both are known.
     pub fn compared(&self) -> Option<(StateId, StateId)> {
-        let from = match self.view {
-            View::BaseToCurrent => self.base.resolved.as_ref()?.state,
-            View::ReviewToCurrent(id) => self.review(id)?.to,
-        };
-        Some((from, self.current?))
+        Some((self.state_at(self.view.from)?, self.state_at(self.view.to)?))
+    }
+
+    /// The state `point` is, once known.
+    pub fn state_at(&self, point: Point) -> Option<StateId> {
+        match point {
+            Point::Base => Some(self.base.resolved.as_ref()?.state),
+            Point::Review(id) => Some(self.review(id)?.to),
+            Point::Current => self.current,
+        }
     }
 
     pub fn review(&self, id: ReviewId) -> Option<&SentReview> {
@@ -132,18 +191,14 @@ impl Review {
             .and_then(|index| self.reviews.get(index as usize))
     }
 
-    /// The newest review: what "since the last review" compares with.
-    pub fn last_review(&self) -> Option<ReviewId> {
-        self.reviews.last().map(|review| review.id)
-    }
-
     /// Every state something here names. The rest can go.
     pub fn kept(&self) -> BTreeSet<StateId> {
         let mut kept = BTreeSet::new();
         kept.extend(self.current);
         kept.extend(self.base.resolved.as_ref().map(|base| base.state));
-        if let Some((from, _)) = self.compared() {
+        if let Some((from, to)) = self.compared() {
             kept.insert(from);
+            kept.insert(to);
         }
         for review in &self.reviews {
             kept.insert(review.from);
@@ -261,9 +316,11 @@ impl Review {
     }
 
     pub fn set_view(&mut self, view: View) -> Result<()> {
-        if let View::ReviewToCurrent(id) = view {
-            if self.review(id).is_none() {
-                bail!("there is no review {}", id.0);
+        for point in [view.from, view.to] {
+            if let Point::Review(id) = point {
+                if self.review(id).is_none() {
+                    bail!("there is no review {}", id.0);
+                }
             }
         }
         self.view = view;
@@ -383,15 +440,16 @@ fn file(dir: &Path, agent: &str) -> PathBuf {
     dir.join(format!("{agent}.json"))
 }
 
-/// The review of `agent` saved in `dir`; a new one when none is. One that
-/// cannot be read is an error, not a new review: saving that over it would
-/// lose the comments in it.
-pub fn load(dir: &Path, agent: &str) -> Result<Review> {
+/// The review of `agent` saved in `dir`, `None` when there is none. One
+/// that cannot be read is an error, not a missing review: saving a new one
+/// over it would lose the comments in it.
+pub fn load(dir: &Path, agent: &str) -> Result<Option<Review>> {
     let file = file(dir, agent);
     match std::fs::read(&file) {
         Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
             .with_context(|| format!("reading the review in {}", file.display())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Review::default()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).with_context(|| format!("reading {}", file.display())),
     }
 }
@@ -405,21 +463,26 @@ pub fn save(dir: &Path, agent: &str, review: &Review) -> Result<()> {
 }
 
 /// Remove everything kept for reviewing `agent`: the saved review, and the
-/// states and pins in the repository at `workdir` when it is still there.
-pub fn forget(dir: &Path, agent: &str, workdir: &Path) -> Result<()> {
+/// states and pins in each of the repositories at `places` that is still
+/// there — its worktree, whose git directory has the states, and the
+/// project's checkout, whose has the pins when the worktree is gone.
+pub fn forget(dir: &Path, agent: &str, places: &[&Path]) -> Result<()> {
     match std::fs::remove_file(file(dir, agent)) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    if let Ok(repo) = repo::open(workdir) {
-        state::forget(&repo, agent)?;
+    for place in places {
+        if let Ok(repo) = repo::open(place) {
+            state::forget(&repo, agent)?;
+        }
     }
     Ok(())
 }
 
 /// What `id` is, as stored for `agent` in the repository at `workdir`.
-pub fn load_state(workdir: &Path, agent: &str, id: StateId) -> Result<State> {
+#[cfg(test)]
+pub fn load_state(workdir: &Path, agent: &str, id: StateId) -> Result<state::State> {
     let repo = repo::open(workdir)?;
     state::load(&state::states_dir(&repo, agent), id)?
         .with_context(|| format!("state {} is gone", id.0))
@@ -505,15 +568,15 @@ mod tests {
         review
             .comment(Target::Overall, vec![], "overall".into(), 30)
             .unwrap();
-        review.set_view(View::ReviewToCurrent(ReviewId(1))).unwrap();
+        review.set_view(View::since(ReviewId(1))).unwrap();
         save(&dir.0, AGENT, &review).unwrap();
-        assert_eq!(load(&dir.0, AGENT).unwrap(), review);
+        assert_eq!(load(&dir.0, AGENT).unwrap(), Some(review));
     }
 
     #[test]
-    fn an_agent_never_reviewed_has_a_new_review() {
+    fn an_agent_never_reviewed_has_no_review() {
         let dir = Dir::new();
-        assert_eq!(load(&dir.0, AGENT).unwrap(), Review::default());
+        assert_eq!(load(&dir.0, AGENT).unwrap(), None);
     }
 
     #[test]
@@ -582,12 +645,11 @@ mod tests {
         assert_eq!(sent.comments[0].body, "one");
 
         review.current = Some(StateId(3));
-        review.set_view(View::ReviewToCurrent(ReviewId(1))).unwrap();
+        review.set_view(View::since(ReviewId(1))).unwrap();
         draft(&mut review, "two");
         assert_eq!(send(&mut review, 6).unwrap(), ReviewId(2));
         let second = review.review(ReviewId(2)).unwrap();
         assert_eq!((second.from, second.to), (StateId(2), StateId(3)));
-        assert_eq!(review.last_review(), Some(ReviewId(2)));
         assert!(review.review(ReviewId(0)).is_none());
         assert!(review.review(ReviewId(3)).is_none());
     }
@@ -648,19 +710,65 @@ mod tests {
     }
 
     #[test]
-    fn the_view_compares_the_base_or_a_review_with_the_current_code() {
+    fn the_view_compares_the_base_or_a_review_with_the_current_code_by_default() {
         let mut review = compared();
         assert_eq!(review.compared(), Some((StateId(1), StateId(2))));
-        assert!(review.set_view(View::ReviewToCurrent(ReviewId(1))).is_err());
+        assert!(review.set_view(View::since(ReviewId(1))).is_err());
         draft(&mut review, "x");
         send(&mut review, 0).unwrap();
         review.current = Some(StateId(3));
-        review.set_view(View::ReviewToCurrent(ReviewId(1))).unwrap();
+        review.set_view(View::since(ReviewId(1))).unwrap();
         assert_eq!(review.compared(), Some((StateId(2), StateId(3))));
         review.base.resolved = None;
         assert_eq!(review.compared(), Some((StateId(2), StateId(3))));
-        review.set_view(View::BaseToCurrent).unwrap();
+        review.set_view(View::default()).unwrap();
         assert_eq!(review.compared(), None);
+    }
+
+    #[test]
+    fn any_two_points_can_be_compared() {
+        let mut review = compared();
+        draft(&mut review, "x");
+        send(&mut review, 0).unwrap();
+        review.current = Some(StateId(3));
+        draft(&mut review, "y");
+        send(&mut review, 0).unwrap();
+        review.current = Some(StateId(4));
+        let between = |from, to| View { from, to };
+        review
+            .set_view(between(
+                Point::Review(ReviewId(1)),
+                Point::Review(ReviewId(2)),
+            ))
+            .unwrap();
+        assert_eq!(review.compared(), Some((StateId(2), StateId(3))));
+        review
+            .set_view(between(Point::Base, Point::Review(ReviewId(1))))
+            .unwrap();
+        assert_eq!(review.compared(), Some((StateId(1), StateId(2))));
+        assert!(review
+            .set_view(between(Point::Base, Point::Review(ReviewId(9))))
+            .is_err());
+        assert_eq!(
+            review.view,
+            between(Point::Base, Point::Review(ReviewId(1)))
+        );
+        let saved: Review = serde_json::from_str(&serde_json::to_string(&review).unwrap()).unwrap();
+        assert_eq!(saved.view, review.view);
+    }
+
+    #[test]
+    fn a_view_saved_before_any_two_points_could_be_compared_still_loads() {
+        let earlier = |view: &str| -> View {
+            serde_json::from_str::<Review>(&format!("{{\"view\": {view}}}"))
+                .unwrap()
+                .view
+        };
+        assert_eq!(earlier(r#"{"kind": "base_to_current"}"#), View::default());
+        assert_eq!(
+            earlier(r#"{"kind": "review_to_current", "review": 2}"#),
+            View::since(ReviewId(2))
+        );
     }
 
     #[test]
@@ -679,7 +787,7 @@ mod tests {
         review.comment(lines(1), vec![], "a".into(), 0).unwrap();
         send(&mut review, 0).unwrap();
         review.current = Some(StateId(5));
-        review.set_view(View::ReviewToCurrent(ReviewId(1))).unwrap();
+        review.set_view(View::since(ReviewId(1))).unwrap();
         review.base.resolved.as_mut().unwrap().state = StateId(4);
         review.drafts.push(Comment {
             target: lines(7),
@@ -822,12 +930,12 @@ mod tests {
         refreshed(&mut review, &repos);
         save(&dir.0, AGENT, &review).unwrap();
 
-        forget(&dir.0, AGENT, &repos.clone).unwrap();
+        forget(&dir.0, AGENT, &[&repos.clone]).unwrap();
         assert!(!file(&dir.0, AGENT).exists());
         assert!(stored(&repos).is_empty());
         let pins = run(&repos.clone, &["for-each-ref", state::REFS]);
         assert!(pins.trim().is_empty());
         // Again, and with the worktree gone: nothing left to do.
-        forget(&dir.0, AGENT, &dir.0.join("gone")).unwrap();
+        forget(&dir.0, AGENT, &[&dir.0.join("gone")]).unwrap();
     }
 }

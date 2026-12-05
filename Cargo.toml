@@ -72,8 +72,31 @@ default = ["collab", "agent-state", "review"]
 mcp = ["dep:rmcp", "dep:tokio"]
 # Agents messaging each other and spawning agents, as tools on `mcp`.
 collab = ["mcp"]
-# Reviewing an agent's diff and sending it the comments, over `mcp`.
-review = ["mcp", "dep:git2"]
+# Reviewing an agent's diff and sending it the comments, over `mcp`. The
+# diff is highlighted for these languages, picked by file name; each is a C
+# grammar to compile, so not all of gpui-component's `tree-sitter-languages`.
+review = [
+    "mcp",
+    "dep:git2",
+    "gpui-component/tree-sitter-rust",
+    "gpui-component/tree-sitter-python",
+    "gpui-component/tree-sitter-javascript",
+    "gpui-component/tree-sitter-typescript",
+    "gpui-component/tree-sitter-tsx",
+    "gpui-component/tree-sitter-go",
+    "gpui-component/tree-sitter-c",
+    "gpui-component/tree-sitter-cpp",
+    "gpui-component/tree-sitter-java",
+    "gpui-component/tree-sitter-bash",
+    "gpui-component/tree-sitter-toml",
+    "gpui-component/tree-sitter-yaml",
+    "gpui-component/tree-sitter-markdown",
+    "gpui-component/tree-sitter-html",
+    "gpui-component/tree-sitter-css",
+    "gpui-component/tree-sitter-sql",
+    "gpui-component/tree-sitter-make",
+    "gpui-component/tree-sitter-cmake",
+]
 # Each agent's row shows whether its claude is working, waiting for the user
 # or done, as its hooks report it.
 agent-state = []

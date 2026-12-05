@@ -107,6 +107,36 @@ pub fn tools() -> Vec<Tool> {
     ]
 }
 
+/// The tools as mcp serves them: each call goes to the caller's own review.
+pub struct ReviewTools {
+    pub reviews: gpui::Entity<super::Reviews>,
+}
+
+impl crate::mcp::Tools for ReviewTools {
+    fn instructions(&self) -> String {
+        instructions()
+    }
+
+    fn tools(&self) -> Vec<Tool> {
+        tools()
+    }
+
+    fn call(&self, call: crate::mcp::Call, _window: &mut gpui::Window, cx: &mut gpui::App) {
+        let request = match parse(&call.tool, &call.params) {
+            Ok(request) => request,
+            Err(error) => {
+                let mcp = self.reviews.read(cx).shared.mcp.clone();
+                mcp.answer::<Value>(call.reply, Err(format!("{error:#}")), cx);
+                return;
+            }
+        };
+        let review = self
+            .reviews
+            .update(cx, |reviews, cx| reviews.review(&call.caller.id, cx));
+        review.update(cx, |review, cx| review.call(request, call.reply, cx));
+    }
+}
+
 /// A call, its arguments checked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {

@@ -670,18 +670,34 @@ mod tests {
             std::fs::read(&index).unwrap(),
             std::fs::metadata(&index).unwrap().modified().unwrap(),
         );
-        let objects = run(clone, &["count-objects", "-v"]);
+        let objects = stored_objects(clone);
         capture_as(&repos, 1, None);
         let after = (
             std::fs::read(&index).unwrap(),
             std::fs::metadata(&index).unwrap().modified().unwrap(),
         );
         assert!(before == after, "capturing wrote the agent's index");
-        assert_eq!(
-            run(clone, &["count-objects", "-v"]),
-            objects,
-            "capturing wrote objects"
-        );
+        assert_eq!(stored_objects(clone), objects, "capturing wrote objects");
+    }
+
+    /// Every file in the object store, by path: what writing an object
+    /// changes. Not `count-objects`, whose sizes follow the filesystem's
+    /// block allocation, which may settle after the files were written.
+    fn stored_objects(clone: &Path) -> Vec<PathBuf> {
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else {
+                    out.push(path);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(&clone.join(".git/objects"), &mut files);
+        files.sort();
+        files
     }
 
     /// Rewrite a file with the same content, so only its stat data changes.

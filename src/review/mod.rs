@@ -4,8 +4,10 @@
 
 // Grows into the extension; until then only its tests use it.
 #[allow(dead_code)]
+mod diff;
+#[allow(dead_code)]
 mod git;
 #[allow(dead_code)]
 mod state;
 #[allow(dead_code)]
-mod diff;
+mod store;

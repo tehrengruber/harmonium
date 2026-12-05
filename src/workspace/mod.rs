@@ -3901,7 +3901,11 @@ mod tests {
             vec![AgentTabKind {
                 id: "notes".into(),
                 label: Box::new(move |_, _| {
-                    shown.get().then(|| TabLabel { title: "Notes".into(), ..TabLabel::default() })
+                    shown.get().then(|| TabLabel {
+                        title: "Notes".into(),
+                        badge: Some(2),
+                        attention: true,
+                    })
                 }),
                 open: Box::new(move |_, _, cx| {
                     opened.set(opened.get() + 1);
@@ -3909,6 +3913,42 @@ mod tests {
                 }),
             }]
         }
+    }
+
+    /// The agent's tab row: its session, its shell tabs with their close
+    /// buttons, an extension's tab with its badge, and the "+".
+    #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "debug selectors are only recorded in debug builds")]
+    fn the_tab_row_draws_every_kind_of_tab(cx: &mut gpui::TestAppContext) {
+        let (workspace, cx) = one_agent(cx);
+        let shown = std::rc::Rc::new(std::cell::Cell::new(true));
+        let opened = std::rc::Rc::new(std::cell::Cell::new(0));
+        workspace.update(cx, |this, _| {
+            this.register_extension(Notes { shown: shown.clone(), opened });
+            this.unspawned_terminals = Some(Vec::new());
+            this.state.agent_mut("a1").unwrap().terminals = ["t1", "t2"]
+                .map(|id| TerminalTabRecord { id: id.into(), name: id.into(), cwd: None })
+                .into();
+        });
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| this.select_agent(&"a1".into(), window, cx))
+        });
+        cx.run_until_parked();
+        let drawn = |cx: &mut gpui::VisualTestContext, what: &'static str| cx.debug_bounds(what);
+        let agent = drawn(cx, "tab:agent").expect("the session tab");
+        let t1 = drawn(cx, "tab:t1").expect("a shell tab");
+        let t2 = drawn(cx, "tab:t2").expect("the other shell tab");
+        let notes = drawn(cx, "tab:ext:notes").expect("the extension's tab");
+        let add = drawn(cx, "add-terminal-tab").expect("the +");
+        let xs = [agent, t1, t2, notes, add].map(|bounds| bounds.origin.x);
+        assert!(xs.is_sorted(), "out of order: {xs:?}");
+        assert!(drawn(cx, "close:t1").is_some() && drawn(cx, "close:t2").is_some());
+        assert!(drawn(cx, "tab-badge").is_some(), "the extension tab's badge");
+
+        shown.set(false);
+        workspace.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert!(drawn(cx, "tab:ext:notes").is_none(), "a tab its extension took away");
     }
 
     #[gpui::test]

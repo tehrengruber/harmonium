@@ -10,13 +10,16 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window,
 };
 use gpui_component::diff::{
-    Diff, DiffAnnotation, DiffChangeIndicator, DiffFile, DiffHunkSeparator, DiffLinePosition,
-    DiffLineRange, DiffMode, DiffSide, DiffState,
+    Diff, DiffAnnotation, DiffChangeIndicator, DiffFile, DiffFileStatus, DiffHunkSeparator,
+    DiffLinePosition, DiffLineRange, DiffMode, DiffSide, DiffState,
 };
 use gpui_component::input::{InputEvent, InputState, TextareaState};
+use gpui_component::list::ListItem;
 use gpui_component::radio::Radio;
+use gpui_component::resizable::{h_resizable, resizable_panel, ResizableState};
 use gpui_component::select::{Select, SelectDelegate, SelectEvent, SelectItem, SelectState};
 use gpui_component::tab::TabBar;
+use gpui_component::tree::{tree, TreeEvent, TreeState};
 use gpui_component::ActiveTheme as _;
 use gpui_component::IndexPath;
 use gpui_component::Sizable as _;
@@ -24,6 +27,7 @@ use std::ops::Not as _;
 
 use super::agent::{AgentReview, Shown};
 use super::anchor::{Anchor, Outdated};
+use super::file_tree;
 use super::message::{compared_from, utc};
 use super::repo::Base;
 use super::store::{
@@ -71,6 +75,15 @@ pub struct ReviewTab {
     filter: Entity<InputState>,
     /// Every file the diff has, before the filter.
     files: Vec<DiffFile>,
+    /// The files the filter lets through, by directory, beside the diff.
+    file_tree: Entity<TreeState>,
+    /// The paths the tree was last given.
+    tree_paths: Vec<SharedString>,
+    /// The tree's directories closed by hand, kept as its files change.
+    collapsed_dirs: HashSet<SharedString>,
+    /// Whether the tree is shown, and how wide.
+    show_tree: bool,
+    tree_panel: Entity<ResizableState>,
     editor: Option<Editor>,
     /// Outdated threads opened to show what they were on.
     opened: HashSet<ThreadId>,
@@ -169,6 +182,14 @@ impl ReviewTab {
                 cx.notify();
             }
         }));
+        let file_tree = cx.new(|cx| TreeState::new(cx));
+        subscriptions.push(cx.subscribe(&file_tree, |this, _, event: &TreeEvent, _| {
+            match event {
+                TreeEvent::Collapsed(id) => this.collapsed_dirs.insert(id.clone()),
+                TreeEvent::Expanded(id) => this.collapsed_dirs.remove(id),
+            };
+        }));
+        let tree_panel = cx.new(|_| ResizableState::default());
         let new_select = |window: &mut Window, cx: &mut Context<Self>| {
             cx.new(|cx| PointSelect::new(PointList::default(), None, window, cx).searchable(true))
         };
@@ -210,6 +231,11 @@ impl ReviewTab {
             offered: (Vec::new(), Vec::new(), None),
             filter,
             files: Vec::new(),
+            file_tree,
+            tree_paths: Vec::new(),
+            collapsed_dirs: HashSet::new(),
+            show_tree: true,
+            tree_panel,
             diff,
             shown_version: u64::MAX,
             parse_error: None,
@@ -292,6 +318,13 @@ impl ReviewTab {
             .filter(|file| passes(file, &filter))
             .cloned()
             .collect();
+        let paths: Vec<SharedString> = files.iter().map(|file| file.path().clone()).collect();
+        if paths != self.tree_paths {
+            let items = file_tree::items(paths.iter().map(|p| p.as_ref()), &self.collapsed_dirs);
+            self.file_tree
+                .update(cx, |tree, cx| tree.set_items(items, cx));
+            self.tree_paths = paths;
+        }
         self.diff.update(cx, |diff, cx| diff.set_files(files, cx));
         self.return_to_reading(cx);
     }
@@ -752,6 +785,112 @@ impl ReviewTab {
         cx.notify();
     }
 
+    /// The tree of the files compared: each with what kind of change it
+    /// is, its lines added and taken out, and its open threads. A file
+    /// clicked is scrolled to; the one last read in is marked.
+    fn files_tree(&self, review: &Review, cx: &mut Context<Self>) -> impl IntoElement {
+        let rows: Rc<HashMap<SharedString, FileRow>> = Rc::new(
+            self.diff
+                .read(cx)
+                .files()
+                .iter()
+                .map(|file| {
+                    let threads = review
+                        .threads
+                        .iter()
+                        .filter(|thread| !thread.resolved)
+                        .filter(|thread| match &thread.target {
+                            Target::Lines { path, .. } | Target::File { path } => names(file, path),
+                            Target::Overall => false,
+                        })
+                        .count();
+                    let row = FileRow {
+                        status: file.status(),
+                        added: file.additions(),
+                        removed: file.deletions(),
+                        threads,
+                    };
+                    (file.path().clone(), row)
+                })
+                .collect(),
+        );
+        let reading = self.reading.as_ref().map(|line| line.path().clone());
+        let tab = cx.entity().downgrade();
+        tree(&self.file_tree, move |ix, entry, _selected, _, _| {
+            let id = entry.item().id.clone();
+            let mut row = div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap_1()
+                .pl(gpui::px(12. * entry.depth() as f32))
+                .text_sm();
+            let item = ListItem::new(ix).px_2().py_0();
+            if entry.is_folder() {
+                row = row
+                    .child(
+                        div()
+                            .w_3()
+                            .flex_none()
+                            .text_color(theme::fg_dim())
+                            .child(if entry.is_expanded() { "▾" } else { "▸" }),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(theme::fg_dim())
+                            .child(entry.item().label.clone()),
+                    );
+                return item.child(row);
+            }
+            let read_here = reading.as_ref() == Some(&id);
+            row = row.child(div().w_3().flex_none()).child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(if read_here {
+                        theme::accent()
+                    } else {
+                        theme::fg()
+                    })
+                    .child(entry.item().label.clone()),
+            );
+            if let Some(file) = rows.get(&id) {
+                let small =
+                    |text: String, color| div().flex_none().text_xs().text_color(color).child(text);
+                if file.threads > 0 {
+                    row = row.child(small(format!("●{}", file.threads), theme::accent()));
+                }
+                let mark = match file.status {
+                    DiffFileStatus::Added => Some(("A", theme::ok())),
+                    DiffFileStatus::Deleted => Some(("D", theme::error())),
+                    DiffFileStatus::Renamed => Some(("R", theme::warn())),
+                    _ => None,
+                };
+                if let Some((mark, color)) = mark {
+                    row = row.child(small(mark.into(), color));
+                }
+                if file.added > 0 {
+                    row = row.child(small(format!("+{}", file.added), theme::ok()));
+                }
+                if file.removed > 0 {
+                    row = row.child(small(format!("−{}", file.removed), theme::error()));
+                }
+            }
+            let tab = tab.clone();
+            item.child(row).on_click(move |_, _, cx| {
+                let path = id.clone();
+                tab.update(cx, |this, cx| {
+                    this.diff
+                        .update(cx, |diff, cx| diff.scroll_to_file(&path, cx));
+                })
+                .ok();
+            })
+        })
+    }
+
     fn toolbar(&self, review: &Review, busy: bool, cx: &mut Context<Self>) -> Div {
         let base = &review.base.base;
         // Three groups that wrap as wholes, so no label is left on a line
@@ -811,6 +950,18 @@ impl ReviewTab {
                 .child(if busy { "Refreshing…" } else { "Refresh" })
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.review.update(cx, |review, cx| review.refresh(cx));
+                })),
+        );
+        row = row.child(
+            button("review-files")
+                .child(if self.show_tree {
+                    "Hide files"
+                } else {
+                    "Files"
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.show_tree = !this.show_tree;
+                    cx.notify();
                 })),
         );
         let split = self.split;
@@ -1018,6 +1169,15 @@ fn button(id: impl Into<gpui::ElementId>) -> Stateful<Div> {
         .border_color(theme::border())
         .text_color(theme::fg())
         .hover(|s| s.bg(theme::hover_bg()))
+}
+
+/// What the file tree says of a file.
+struct FileRow {
+    status: DiffFileStatus,
+    added: usize,
+    removed: usize,
+    /// Open threads on it.
+    threads: usize,
 }
 
 /// What heads a review in the list.
@@ -1422,13 +1582,41 @@ impl Render for ReviewTab {
                 diff.into_any_element()
             }
         };
-        let content = column
-            .child(
-                div()
-                    .px_2()
-                    .child(div().w_64().child(ui::field(&self.filter))),
-            )
-            .child(div().flex_1().min_h_0().overflow_hidden().child(body));
+        let diff = div().flex_1().min_h_0().overflow_hidden().child(body);
+        if !self.show_tree {
+            let content = column
+                .child(
+                    div()
+                        .px_2()
+                        .child(div().w_64().child(ui::field(&self.filter))),
+                )
+                .child(diff);
+            return page(tabs, content);
+        }
+        // The files beside the diff, the filter over them.
+        let files = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(div().px_2().child(ui::field(&self.filter)))
+            .child(div().flex_1().min_h_0().child(self.files_tree(&review, cx)));
+        let content = column.child(
+            div().flex_1().min_h_0().child(
+                h_resizable("review-files")
+                    .with_state(&self.tree_panel)
+                    .child(
+                        resizable_panel()
+                            .size(gpui::px(240.))
+                            .size_range(gpui::px(120.)..gpui::px(600.))
+                            .fixed()
+                            .child(files),
+                    )
+                    .child(
+                        resizable_panel().child(div().size_full().flex().flex_col().child(diff)),
+                    ),
+            ),
+        );
         page(tabs, content)
     }
 }

@@ -6,6 +6,7 @@
 mod agent;
 mod anchor;
 mod diff;
+mod file_tree;
 mod message;
 mod repo;
 mod state;

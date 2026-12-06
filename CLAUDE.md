@@ -53,9 +53,9 @@
 
 ## Showing agents' files to the user: keep it safe
 
-`show_file` (`src/file_view.rs`) puts something an agent chose in front of
+`show_file` (`src/file_view/mod.rs`) puts something an agent chose in front of
 the user, from an app that runs outside every agent's sandbox. **Read the
-rules at the top of `src/file_view.rs` before changing it or adding a kind of
+rules at the top of `src/file_view/mod.rs` before changing it or adding a kind of
 file**, and keep to them:
 
 - **Harmonium never opens a path an agent names.** The tool lists the

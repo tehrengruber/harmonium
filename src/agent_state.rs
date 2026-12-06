@@ -21,7 +21,7 @@ use crate::extension::{
 use crate::log;
 use crate::state::{self, AgentId};
 
-pub const ENVIRONMENT: &str = "agent state";
+const ENVIRONMENT: &str = "agent state";
 
 /// How often the state files are read. A hook writes once per event, so this
 /// is how far the row may lag behind the session.
@@ -135,9 +135,16 @@ pub fn install(host: &Host, window: &mut Window, cx: &mut App) {
 const FLAGS_VAR: &str = "HARMONIUM_AGENT_STATE_CLAUDE_FLAGS";
 const SANDBOX_VAR: &str = "HARMONIUM_AGENT_STATE_CLAUDE_ISOL_FLAGS";
 
-/// The two as a command names them, like [`crate::mcp::AGENT_FLAGS`].
-pub const AGENT_FLAGS: &str = "\"${HARMONIUM_AGENT_STATE_CLAUDE_FLAGS[@]}\"";
-pub const SANDBOX_FLAGS: &str = "\"${HARMONIUM_AGENT_STATE_CLAUDE_ISOL_FLAGS[@]}\"";
+/// The two as a command names them.
+const AGENT_FLAGS: &str = "\"${HARMONIUM_AGENT_STATE_CLAUDE_FLAGS[@]}\"";
+const SANDBOX_FLAGS: &str = "\"${HARMONIUM_AGENT_STATE_CLAUDE_ISOL_FLAGS[@]}\"";
+
+/// What the seeded presets extend and name for the hooks.
+pub const SEEDED: state::SeededEnvironment = state::SeededEnvironment {
+    name: ENVIRONMENT,
+    claude_flags: AGENT_FLAGS,
+    sandbox_flags: SANDBOX_FLAGS,
+};
 
 fn environment(dir: &Path) -> ProvidedEnvironment {
     let var = |name: &str, value: String| state::EnvVar::expanded(name, value);

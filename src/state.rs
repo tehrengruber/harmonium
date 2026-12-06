@@ -936,6 +936,10 @@ pub struct EnvPresetRecord {
     /// a preset that already names it keeps it, and it still applies.
     #[serde(default, skip_serializing_if = "is_false")]
     pub agents_only: bool,
+    /// What it is offered to; see [`ValidFor`]. Like `agents_only`, this
+    /// narrows only what is offered: whatever already holds it keeps it.
+    #[serde(default, skip_serializing_if = "ValidFor::is_everywhere")]
+    pub valid_for: ValidFor,
     /// Bash run on the host before an agent that holds this environment
     /// starts: in the agent's workdir, with the environment already
     /// resolved and expanded, so it can prepare what the variables point
@@ -947,6 +951,64 @@ pub struct EnvPresetRecord {
     /// and failing later somewhere less obvious.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub setup: String,
+}
+
+/// The agent presets and environments an environment is offered to. Empty
+/// is everywhere; otherwise only what is named here.
+///
+/// A preset named here covers the presets extending it too, and the agents
+/// following any of them: picking the sandbox base should not mean picking
+/// every sandbox built on it one by one. An environment named here may
+/// extend it; one that is not, may not. Two lists rather than one, because
+/// a preset and an environment may well share a name.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct ValidFor {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub presets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub environments: Vec<String>,
+}
+
+impl ValidFor {
+    pub fn is_everywhere(&self) -> bool {
+        self.presets.is_empty() && self.environments.is_empty()
+    }
+
+    /// Whether an agent or preset running `lineage` — a preset and those it
+    /// extends, in any order — is offered it. `None` is no preset at all: an
+    /// agent with a command of its own, or the planner without a preset.
+    pub fn allows_lineage<'a>(&self, lineage: impl IntoIterator<Item = &'a str>) -> bool {
+        self.is_everywhere()
+            || lineage
+                .into_iter()
+                .any(|name| self.presets.iter().any(|preset| preset == name))
+    }
+
+    /// Whether the preset `preset` — and an agent following it — is offered
+    /// it, looking through what the preset extends.
+    pub fn allows_preset(&self, preset: Option<&str>, presets: &[PresetRecord]) -> bool {
+        self.allows_lineage(preset.map(|name| preset_lineage(name, presets)).unwrap_or_default())
+    }
+}
+
+/// `name` and the presets it extends, nearest first. Quiet about a loop or a
+/// missing parent, which [`PresetRecord::resolved`] already reports: this is
+/// asked on every frame a dialog draws.
+fn preset_lineage<'a>(name: &'a str, presets: &'a [PresetRecord]) -> Vec<&'a str> {
+    let mut lineage = vec![name];
+    let mut current = name;
+    while let Some(parent) = presets
+        .iter()
+        .find(|preset| preset.name == current)
+        .and_then(|preset| preset.parent.as_deref())
+    {
+        if lineage.contains(&parent) {
+            break;
+        }
+        lineage.push(parent);
+        current = parent;
+    }
+    lineage
 }
 
 /// The environments `names` stands for, ancestors ahead of the presets that
@@ -1325,6 +1387,7 @@ impl AppState {
         }
         for preset in &mut settings.env_presets {
             rename(&mut preset.extends);
+            rename(&mut preset.valid_for.environments);
         }
         rename(&mut settings.planner_env_presets);
         if let Some(additions) = settings.env_additions.remove(old) {
@@ -2304,6 +2367,7 @@ mod tests {
             env: test_env(env),
             extends: extends.iter().map(|name| name.to_string()).collect(),
             agents_only: false,
+            valid_for: Default::default(),
             setup: String::new(),
         }
     }
@@ -2368,6 +2432,64 @@ mod tests {
         let json = serde_json::to_string(&marked).unwrap();
         assert!(json.contains("\"agents_only\":true"), "{json}");
         assert_eq!(serde_json::from_str::<EnvPresetRecord>(&json).unwrap(), marked);
+    }
+
+    /// Valid everywhere saves as nothing; a restriction round-trips.
+    #[test]
+    fn valid_for_is_stored_only_when_set() {
+        let plain = env_preset("plain", "K=v", &[]);
+        let json = serde_json::to_string(&plain).unwrap();
+        assert!(!json.contains("valid_for"), "{json}");
+        let narrowed = EnvPresetRecord {
+            valid_for: ValidFor { presets: vec!["p".into()], environments: Vec::new() },
+            ..plain
+        };
+        let json = serde_json::to_string(&narrowed).unwrap();
+        assert!(json.contains(r#""valid_for":{"presets":["p"]}"#), "{json}");
+        assert_eq!(serde_json::from_str::<EnvPresetRecord>(&json).unwrap(), narrowed);
+    }
+
+    /// A preset named covers the presets extending it, not its parents or
+    /// its siblings; an agent with no preset gets only what is valid
+    /// everywhere, and naming an environment restricts presets too.
+    #[test]
+    fn valid_for_a_preset_covers_what_extends_it() {
+        let preset = |name: &str, parent: Option<&str>| PresetRecord {
+            name: name.into(),
+            parent: parent.map(Into::into),
+            ..PresetRecord::default()
+        };
+        let presets = [
+            preset("base", None),
+            preset("container", Some("base")),
+            preset("plain", None),
+        ];
+        let valid = ValidFor { presets: vec!["base".into()], environments: vec!["gpu".into()] };
+        assert!(valid.allows_preset(Some("base"), &presets));
+        assert!(valid.allows_preset(Some("container"), &presets));
+        assert!(!valid.allows_preset(Some("plain"), &presets));
+        assert!(!valid.allows_preset(None, &presets));
+
+        let narrower = ValidFor { presets: vec!["container".into()], ..ValidFor::default() };
+        assert!(!narrower.allows_preset(Some("base"), &presets));
+        let helper = ValidFor { environments: vec!["gpu".into()], ..ValidFor::default() };
+        assert!(!helper.allows_preset(Some("base"), &presets));
+
+        let everywhere = ValidFor::default();
+        assert!(everywhere.allows_preset(None, &presets));
+    }
+
+    /// Renaming an environment renames it where others name it valid for.
+    #[test]
+    fn renaming_an_environment_renames_it_in_valid_for() {
+        let mut state = AppState::default();
+        state.settings.env_presets = vec![EnvPresetRecord {
+            name: "helper".into(),
+            valid_for: ValidFor { presets: Vec::new(), environments: vec!["gpu".into()] },
+            ..EnvPresetRecord::default()
+        }];
+        assert!(state.rename_environment("gpu", "cuda"));
+        assert_eq!(state.settings.env_presets[0].valid_for.environments, ["cuda"]);
     }
 
     /// Several presets at once, each one's ancestors ahead of it, and the
@@ -2923,6 +3045,7 @@ mod tests {
             env: Env::default(),
             extends: vec!["old".into()],
             agents_only: false,
+            valid_for: Default::default(),
             setup: String::new(),
         });
         state

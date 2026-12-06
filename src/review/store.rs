@@ -91,16 +91,6 @@ impl Default for View {
     }
 }
 
-impl View {
-    /// What the agent did since review `id` was sent.
-    pub fn since(id: ReviewId) -> Self {
-        Self {
-            from: Point::Review(id),
-            to: Point::Current,
-        }
-    }
-}
-
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(transparent)]
 pub struct ReviewId(pub u32);
@@ -872,6 +862,14 @@ mod tests {
     use super::*;
     use crate::review::repo::tests::{commit_all, run, write, Dir, Repos};
 
+    /// What the agent did since review `id` was sent.
+    fn since(id: ReviewId) -> View {
+        View {
+            from: Point::Review(id),
+            to: Point::Current,
+        }
+    }
+
     const AGENT: &str = "agent-1";
 
     fn lines(state: u32) -> Target {
@@ -945,7 +943,7 @@ mod tests {
         review
             .comment(Target::Overall, "overall".into(), 30)
             .unwrap();
-        review.set_view(View::since(ReviewId(1))).unwrap();
+        review.set_view(since(ReviewId(1))).unwrap();
         save(&dir.0, AGENT, &review).unwrap();
         assert_eq!(load(&dir.0, AGENT).unwrap(), Some(review));
     }
@@ -1148,7 +1146,7 @@ mod tests {
         assert_eq!(said[0].1[0].body, "one");
 
         review.current = Some(StateId(3));
-        review.set_view(View::since(ReviewId(1))).unwrap();
+        review.set_view(since(ReviewId(1))).unwrap();
         draft(&mut review, "two");
         assert_eq!(send(&mut review, 6).unwrap(), ReviewId(2));
         let second = review.review(ReviewId(2)).unwrap();
@@ -1223,11 +1221,11 @@ mod tests {
     fn the_view_compares_the_base_or_a_review_with_the_current_code_by_default() {
         let mut review = compared();
         assert_eq!(review.compared(), Some((StateId(1), StateId(2))));
-        assert!(review.set_view(View::since(ReviewId(1))).is_err());
+        assert!(review.set_view(since(ReviewId(1))).is_err());
         draft(&mut review, "x");
         send(&mut review, 0).unwrap();
         review.current = Some(StateId(3));
-        review.set_view(View::since(ReviewId(1))).unwrap();
+        review.set_view(since(ReviewId(1))).unwrap();
         assert_eq!(review.compared(), Some((StateId(2), StateId(3))));
         review.base.resolved = None;
         assert_eq!(review.compared(), Some((StateId(2), StateId(3))));
@@ -1414,7 +1412,7 @@ mod tests {
         review.comment(lines(1), "a".into(), 0).unwrap();
         send(&mut review, 0).unwrap();
         review.current = Some(StateId(5));
-        review.set_view(View::since(ReviewId(1))).unwrap();
+        review.set_view(since(ReviewId(1))).unwrap();
         review.base.resolved.as_mut().unwrap().state = StateId(4);
         review.threads.push(Thread {
             id: ThreadId(9),

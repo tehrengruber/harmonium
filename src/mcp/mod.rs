@@ -584,6 +584,7 @@ pub(crate) mod tests {
             resume_command: None,
             env: state::Env::default(),
             terminals: Vec::new(),
+            tab_order: Vec::new(),
             env_presets: vec![ENVIRONMENT.into()],
             group: None,
         }

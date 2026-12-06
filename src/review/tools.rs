@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use super::diff::diff_paths;
 use super::message::{compose, utc};
 use super::state::{self, entry, tree_entries, Entry, State, StateId};
-use super::store::{Review, ReviewId, Target};
+use super::store::{By, Review, ReviewId, Target, ThreadId};
 use crate::mcp::protocol::Tool;
 
 /// Who reviews is named so in the channel messages.
@@ -24,11 +24,17 @@ const SNIFF: usize = 8000;
 
 pub fn instructions() -> String {
     format!(
-        "A message from=\"{FROM}\" is the user's code review of your changes. Work through \
-         every comment in it. A review either approves, and you may then commit, or requests \
-         changes, and you work on them without committing until a later review approves. \
-         There is no way to reply to a review yet: put questions and objections in your \
-         session, where the user reads them.\n\n\
+        "A message from=\"{FROM}\" is the user's: a code review of your changes, or a \
+         comment in one of its threads. A review approves, and you may then commit; requests \
+         changes, which you work on without committing until a later review approves; or \
+         comments only, which you answer without changing the code. A comment sent on its own \
+         you reply to right away, or, if it asks for a change, you make the change and reply \
+         with what you did; when you are not sure it does, reply first.\n\n\
+         What the user says is in numbered threads, each on lines, a file, or the change as a \
+         whole. A review carries only its own messages from each thread and says how many came \
+         before; review_threads shows the open threads with all their messages. Answer in a \
+         thread with reply_to_thread, and resolve it with resolve_thread once it is settled; \
+         the user may reopen it.\n\n\
          A review names your code at points in time as states, by id, and files by their path \
          in the repository. review_states lists the states and reviews. review_file reads a \
          file as a state has it. review_diff compares two states, or a state with your code as \
@@ -106,6 +112,41 @@ pub fn tools() -> Vec<Tool> {
             }),
             false,
         ),
+        tool(
+            "review_threads",
+            "List the threads of your reviews that are open, each with where it is and every \
+             message in it, the user's and yours. With `all`, the resolved ones too.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "all": { "type": "boolean", "description": "Resolved threads too." }
+                }
+            }),
+            false,
+        ),
+        tool(
+            "reply_to_thread",
+            "Answer in a thread: the user sees it at once.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "thread": id("Thread number."),
+                    "text": { "type": "string", "description": "Your answer." }
+                },
+                "required": ["thread", "text"]
+            }),
+            false,
+        ),
+        tool(
+            "resolve_thread",
+            "Resolve a thread whose point is settled. The user may reopen it.",
+            json!({
+                "type": "object",
+                "properties": { "thread": id("Thread number.") },
+                "required": ["thread"]
+            }),
+            false,
+        ),
     ]
 }
 
@@ -157,12 +198,25 @@ pub enum Request {
         end: Option<u32>,
     },
     Review(ReviewId),
+    Threads {
+        all: bool,
+    },
+    Reply {
+        thread: ThreadId,
+        text: String,
+    },
+    Resolve(ThreadId),
 }
 
 impl Request {
     /// It needs the code captured first, as the review's current state.
     pub fn captures(&self) -> bool {
         matches!(self, Request::Diff { to: None, .. })
+    }
+
+    /// It changes the review, so it is answered where the review is kept.
+    pub fn changes(&self) -> bool {
+        matches!(self, Request::Reply { .. } | Request::Resolve(_))
     }
 }
 
@@ -211,6 +265,22 @@ pub fn parse(tool: &str, params: &Value) -> Result<Request> {
             end: number("end")?,
         },
         "get_review" => Request::Review(ReviewId(required("review")?)),
+        "review_threads" => Request::Threads {
+            all: match params.get("all") {
+                None | Some(Value::Null) => false,
+                Some(all) => all.as_bool().context("`all` must be true or false")?,
+            },
+        },
+        "reply_to_thread" => Request::Reply {
+            thread: ThreadId(required("thread")?),
+            text: params
+                .get("text")
+                .and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty())
+                .context("`text` is missing")?
+                .to_string(),
+        },
+        "resolve_thread" => Request::Resolve(ThreadId(required("thread")?)),
         other => bail!("no tool {other}"),
     })
 }
@@ -278,10 +348,45 @@ pub fn answer(
             let sent = review
                 .review(*id)
                 .with_context(|| format!("there is no review {}", id.0))?;
-            let earlier = &review.reviews[..id.0 as usize - 1];
-            Ok(json!({ "review": id.0, "text": compose(&repo, &states, earlier, sent)? }))
+            Ok(json!({ "review": id.0, "text": compose(&repo, &states, review, sent)? }))
+        }
+        Request::Threads { all } => Ok(threads(review, *all)),
+        Request::Reply { .. } | Request::Resolve(_) => {
+            bail!("changes to the review are made where it is kept")
         }
     }
+}
+
+/// The threads the agent knows, open ones or `all`, with every message.
+pub fn threads(review: &Review, all: bool) -> Value {
+    let listed: Vec<Value> = review
+        .threads
+        .iter()
+        .filter(|thread| thread.known_to_agent() && (all || !thread.resolved))
+        .map(|thread| {
+            let messages: Vec<Value> = thread
+                .messages
+                .iter()
+                .filter(|message| message.delivered())
+                .map(|message| {
+                    let from = match (message.by, message.sent_now) {
+                        (By::Agent, _) => "you".to_string(),
+                        (By::Review(id), false) => format!("user, in review {}", id.0),
+                        (By::Review(id), true) => format!("user, at once, in review {}", id.0),
+                        _ => "user, at once".into(),
+                    };
+                    json!({ "from": from, "text": message.body, "written": utc(message.written) })
+                })
+                .collect();
+            json!({
+                "thread": thread.id.0,
+                "on": thread.target,
+                "resolved": thread.resolved,
+                "messages": messages,
+            })
+        })
+        .collect();
+    json!({ "threads": listed })
 }
 
 fn list(review: &Review, states: &Path) -> Value {
@@ -311,10 +416,9 @@ fn list(review: &Review, states: &Path) -> Value {
             }
         }
         let commented = review
-            .drafts
+            .threads
             .iter()
-            .chain(review.reviews.iter().flat_map(|sent| &sent.comments))
-            .any(|comment| matches!(comment.target, Target::Lines { state, .. } if state == id));
+            .any(|thread| matches!(thread.target, Target::Lines { state, .. } if state == id));
         if commented {
             roles.push("commented on".into());
         }
@@ -335,7 +439,7 @@ fn list(review: &Review, states: &Path) -> Value {
                 "sent": utc(sent.sent),
                 "from": sent.from.0,
                 "to": sent.to.0,
-                "comments": sent.comments.len(),
+                "comments": review.sent_in(sent.id).map(|(_, said)| said.len()).sum::<usize>(),
             })
         })
         .collect();
@@ -440,8 +544,25 @@ mod tests {
         let names: Vec<String> = tools().into_iter().map(|tool| tool.name).collect();
         assert_eq!(
             names,
-            ["review_states", "review_diff", "review_file", "get_review"]
+            [
+                "review_states",
+                "review_diff",
+                "review_file",
+                "get_review",
+                "review_threads",
+                "reply_to_thread",
+                "resolve_thread"
+            ]
         );
+        assert_eq!(
+            parse("reply_to_thread", &json!({ "thread": 2, "text": "done" })).unwrap(),
+            Request::Reply {
+                thread: ThreadId(2),
+                text: "done".into()
+            }
+        );
+        assert!(parse("reply_to_thread", &json!({ "thread": 2, "text": " " })).is_err());
+        assert!(parse("resolve_thread", &json!({})).is_err());
     }
 
     #[test]
@@ -457,7 +578,6 @@ mod tests {
                     start: 2,
                     end: 2,
                 },
-                vec!["TWO".into()],
                 "caps".into(),
                 0,
             )
@@ -621,7 +741,7 @@ mod tests {
         let repos = Repos::new();
         let mut review = reviewed(&repos);
         review
-            .comment(Target::Overall, vec![], "Looks good.".into(), 0)
+            .comment(Target::Overall, "Looks good.".into(), 0)
             .unwrap();
         let sent = review
             .prepare(
@@ -635,7 +755,10 @@ mod tests {
         let shown = ask(&review, &repos, "get_review", json!({ "review": 1 })).unwrap();
         let text = shown["text"].as_str().unwrap();
         assert!(text.starts_with("# Review 1\n\nFrom Till."), "{text}");
-        assert!(text.ends_with("## Overall\n\nLooks good.\n"), "{text}");
+        assert!(
+            text.ends_with("## Overall\n\nThread 1: Looks good.\n"),
+            "{text}"
+        );
     }
 
     #[test]

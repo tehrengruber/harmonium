@@ -201,7 +201,7 @@ fn chip(id: impl Into<ElementId>, selected: bool) -> Stateful<Div> {
         .bg(if selected {
             theme::accent()
         } else {
-            theme::selected_bg()
+            theme::raised()
         })
         .border_color(if selected {
             theme::accent()
@@ -209,11 +209,17 @@ fn chip(id: impl Into<ElementId>, selected: bool) -> Stateful<Div> {
             theme::border()
         })
         .text_color(if selected {
-            theme::panel_bg()
+            theme::on_accent()
         } else {
             theme::fg()
         })
-        .hover(|s| s.opacity(0.85))
+        .hover(move |s| {
+            if selected {
+                s.opacity(0.85)
+            } else {
+                s.bg(theme::hover_bg())
+            }
+        })
 }
 
 /// How much of the window's height a dialog may cover. gpui-component drops
@@ -472,7 +478,7 @@ fn dialog_buttons<V: 'static>(
                 .px_3()
                 .bg(theme::accent())
                 .border_color(theme::accent())
-                .text_color(theme::panel_bg())
+                .text_color(theme::on_accent())
                 .hover(|s| s.opacity(0.9))
                 .on_click(cx.listener(move |this, _, window, cx| submit(this, window, cx)))
                 .child(submit_label),
@@ -530,6 +536,11 @@ pub fn present<V: 'static>(
             // the shell scrolls its own contents.
             .max_h(max_height)
             .close_button(false)
+            // Raised off the ground like every panel that sits on top of
+            // another, rather than the library's own background, which is
+            // the ground itself and left a dialog as black as the window
+            // behind it.
+            .bg(theme::raised())
             .child(view.clone())
     });
 }
@@ -1931,11 +1942,17 @@ impl Render for SearchDialog {
                 .bg(if primary {
                     theme::accent()
                 } else {
-                    theme::selected_bg()
+                    theme::raised()
                 })
                 .border_color(if primary { theme::accent() } else { theme::border() })
-                .text_color(if primary { theme::panel_bg() } else { theme::fg() })
-                .hover(|s| s.opacity(0.9))
+                .text_color(if primary { theme::on_accent() } else { theme::fg() })
+                .hover(move |s| {
+                    if primary {
+                        s.opacity(0.9)
+                    } else {
+                        s.bg(theme::hover_bg())
+                    }
+                })
                 .child(label)
         };
         dialog_frame(window)
@@ -3074,7 +3091,7 @@ impl SettingsDialog {
             .child(
                 ui::control("font-size-dec")
                     .px_2()
-                    .bg(theme::selected_bg())
+                    .bg(theme::raised())
                     .border_color(theme::border())
                     .text_color(theme::fg())
                     .hover(|s| s.bg(theme::hover_bg()))
@@ -3094,7 +3111,7 @@ impl SettingsDialog {
             .child(
                 ui::control("font-size-inc")
                     .px_2()
-                    .bg(theme::selected_bg())
+                    .bg(theme::raised())
                     .border_color(theme::border())
                     .text_color(theme::fg())
                     .hover(|s| s.bg(theme::hover_bg()))

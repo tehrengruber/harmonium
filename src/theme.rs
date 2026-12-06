@@ -1,5 +1,5 @@
-//! Centralized colors and fonts. Two palettes (One Light-ish / One Dark-ish)
-//! selected by a runtime theme mode.
+//! Centralized colors and fonts: a named palette with a light and a dark
+//! value for each colour, selected by a runtime theme mode.
 
 use gpui::{
     px, rgb, App, Font, FontFeatures, FontStyle, FontWeight, Global, Hsla, Pixels, Rems,
@@ -116,8 +116,9 @@ pub fn sync_component_theme(cx: &mut App) {
     let radius = corner_radius(cx);
     let rem = rem_size(cx);
     let ring = accent();
-    let on_accent = panel_bg();
-    let (text, surface) = (fg(), bg());
+    let on_accent = on_accent();
+    let (text, surface) = (fg(), surface());
+    let is_dark = dark();
     // Through `update`, not `global_mut`: the library draws some widgets
     // from `tokens` rather than `colors` (a TabBar's underline is
     // `tokens.primary`), and `update` carries an edit of one to the other.
@@ -149,6 +150,36 @@ pub fn sync_component_theme(cx: &mut App) {
         theme.colors.tab_foreground = text;
         theme.colors.tab_active_foreground = ring;
         theme.shadow = false;
+        // The library's widgets on our dark palette rather than its own
+        // near-blacks, so a field, a dropdown or the diff is drawn in the
+        // same steps as the chrome around it. Light mode keeps the library's
+        // own light theme.
+        if is_dark {
+            let c = &mut theme.colors;
+            c.background = surface;
+            c.foreground = text;
+            c.border = border();
+            c.input = border();
+            c.muted = raised();
+            c.muted_foreground = fg_dim();
+            c.popover = raised();
+            c.popover_foreground = text;
+            c.list = raised();
+            c.list_hover = hover_bg();
+            c.list_active = selected_bg();
+            c.list_active_border = selected_bg();
+            c.accent = hover_bg();
+            c.accent_foreground = text;
+            c.secondary = raised();
+            c.secondary_hover = hover_bg();
+            c.secondary_active = selected_bg();
+            c.secondary_foreground = text;
+            c.scrollbar_thumb = border();
+            c.scrollbar_thumb_hover = selected_bg();
+            c.title_bar = surface;
+            c.title_bar_border = border();
+            c.window_border = border();
+        }
     });
 }
 
@@ -243,38 +274,58 @@ pub fn corner_radius(cx: &App) -> Pixels {
     CORNER_RADIUS.to_pixels(rem_size(cx))
 }
 
-pub fn bg() -> Hsla {
-    pick(0x21252b, 0xf2f3f5)
+// The palette. In dark mode the ground is black and everything that is not
+// ground is a step of neutral grey above it: `raised` for what sits on top of
+// a surface, then `hover` and `selected` for rows and controls under the
+// pointer or picked, `border` for lines. Use these names rather than a colour
+// of one's own, so a step means the same thing everywhere.
+
+/// The ground: window, main pane, terminal, diff.
+pub fn surface() -> Hsla {
+    pick(0x000000, 0xf2f3f5)
 }
-pub fn panel_bg() -> Hsla {
-    pick(0x1b1f23, 0xe9eaee)
+/// Side panels (sidebar, log, collab). The ground itself in dark mode, set
+/// apart by its border alone; a shade off it in light mode.
+pub fn panel() -> Hsla {
+    pick(0x000000, 0xe9eaee)
+}
+/// What sits on a surface: dialogs, popovers, cards, inputs, chips.
+pub fn raised() -> Hsla {
+    pick(0x171717, 0xffffff)
+}
+pub fn hover_bg() -> Hsla {
+    pick(0x1c1c1c, 0xe2e6ec)
+}
+pub fn selected_bg() -> Hsla {
+    pick(0x262626, 0xdde2ea)
 }
 pub fn terminal_selection_bg() -> Hsla {
     pick(0x3e4f6f, 0xbfd4ef)
 }
+/// Text. A grey rather than white on black: most of what the app shows is
+/// dense text, and full contrast on a black ground glares.
 pub fn fg() -> Hsla {
     pick(0xabb2bf, 0x383a42)
 }
+/// Secondary text — still 4.5:1 or better on every step of the palette.
 pub fn fg_dim() -> Hsla {
-    pick(0x6b717d, 0x8a8f98)
+    pick(0x858b97, 0x8a8f98)
+}
+/// Text on an [`accent`] fill.
+pub fn on_accent() -> Hsla {
+    pick(0x000000, 0xe9eaee)
 }
 pub fn border() -> Hsla {
-    pick(0x3f4451, 0xd0d3d9)
+    pick(0x2e2e2e, 0xd0d3d9)
 }
 /// A hairline weaker than [`border`], for rules that divide *within* a panel
 /// rather than between panels — a 1px line is already the thinnest thing the
 /// display can draw, so the only way left to make one lighter is its colour.
 pub fn rule() -> Hsla {
-    pick(0x2f343c, 0xdcdee3)
+    pick(0x1c1c1c, 0xdcdee3)
 }
 pub fn accent() -> Hsla {
     pick(0x4aa5f0, 0x2b6fd0)
-}
-pub fn selected_bg() -> Hsla {
-    pick(0x2c313a, 0xdde2ea)
-}
-pub fn hover_bg() -> Hsla {
-    pick(0x323842, 0xe2e6ec)
 }
 pub fn error() -> Hsla {
     pick(0xe05561, 0xca1243)

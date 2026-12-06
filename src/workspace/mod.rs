@@ -2596,7 +2596,7 @@ impl Render for Workspace {
             .relative()
             .flex()
             .size_full()
-            .bg(theme::bg())
+            .bg(theme::surface())
             .text_size(theme::ui_font_size(cx))
             .font_family(theme::ui_font().family.clone())
             .on_action(cx.listener(Self::new_terminal_tab))

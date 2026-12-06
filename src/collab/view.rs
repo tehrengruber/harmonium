@@ -162,7 +162,7 @@ impl Render for MessagesView {
                                     } else {
                                         theme::fg()
                                     })
-                                    .child(ui::selectable(
+                                    .child(thread::markdown(
                                         ("message-text", index),
                                         message.text.clone(),
                                     )),

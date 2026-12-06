@@ -32,7 +32,8 @@ pub struct Said {
     pub code: Vec<String>,
     /// How many of the thread's messages came before these.
     pub earlier: usize,
-    pub bodies: Vec<String>,
+    /// Each message's text, and the code it suggests.
+    pub bodies: Vec<(String, Option<String>)>,
 }
 
 /// Whether `message` of `thread` is one the review `sent` sends: sent with
@@ -89,7 +90,7 @@ fn said(
             .messages
             .iter()
             .filter(|message| ours(message))
-            .map(|message| message.body.clone())
+            .map(|message| (message.body.clone(), message.suggestion.clone()))
             .collect(),
     })
 }
@@ -297,9 +298,67 @@ fn body(said: &Said, lead: &str) -> String {
     } else if !out.is_empty() {
         out += " ";
     }
-    let bodies: Vec<&str> = said.bodies.iter().map(|body| body.trim_end()).collect();
+    let bodies: Vec<String> = said
+        .bodies
+        .iter()
+        .map(|(body, suggestion)| said_in(&said.target, &said.code, body, suggestion.as_deref()))
+        .collect();
     out += &bodies.join("\n\n");
     out += "\n";
+    out
+}
+
+/// One message: its text, then the code it suggests, as a diff of the
+/// lines `code` of `target`.
+fn said_in(target: &Target, code: &[String], body: &str, suggestion: Option<&str>) -> String {
+    let mut out = body.trim_end().to_string();
+    if let (Some(suggestion), Target::Lines { start, end, .. }) = (suggestion, target) {
+        if !out.is_empty() {
+            out += "\n\n";
+        }
+        let _ = writeln!(
+            out,
+            "Suggested in place of {}:",
+            lines(*start, *end).to_lowercase()
+        );
+        let hunk = suggestion_hunk(*start, code, suggestion);
+        let hunk: Vec<&str> = hunk.lines().collect();
+        out += fenced("diff", &hunk).trim_end();
+    }
+    out
+}
+
+/// The hunk that puts `suggestion` in place of the lines `code`, the first
+/// of them line `start`: the lines both begin and end with as context, the
+/// rest taken out and put in.
+pub fn suggestion_hunk(start: u32, code: &[String], suggestion: &str) -> String {
+    let new: Vec<&str> = suggestion.lines().collect();
+    let old: Vec<&str> = code.iter().map(String::as_str).collect();
+    let before = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    let after = old[before..]
+        .iter()
+        .rev()
+        .zip(new[before..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut out = format!("@@ -{start},{} +{start},{} @@\n", old.len(), new.len());
+    let line = |out: &mut String, mark: char, text: &str| {
+        out.push(mark);
+        out.push_str(text);
+        out.push('\n');
+    };
+    for text in &old[..before] {
+        line(&mut out, ' ', text);
+    }
+    for text in &old[before..old.len() - after] {
+        line(&mut out, '-', text);
+    }
+    for text in &new[before..new.len() - after] {
+        line(&mut out, '+', text);
+    }
+    for text in &old[old.len() - after..] {
+        line(&mut out, ' ', text);
+    }
     out
 }
 
@@ -310,11 +369,19 @@ pub fn compose_ask(
     review: &Review,
     id: ThreadId,
     question: &str,
+    suggestion: Option<&str>,
     from_name: &str,
 ) -> Result<String> {
     let thread = review.thread(id).context("no such thread")?;
     let code = quote_lines(repo, states, &thread.target).unwrap_or_default();
-    Ok(render_ask(id, &thread.target, &code, question, from_name))
+    Ok(render_ask(
+        id,
+        &thread.target,
+        &code,
+        question,
+        suggestion,
+        from_name,
+    ))
 }
 
 pub fn render_ask(
@@ -322,6 +389,7 @@ pub fn render_ask(
     target: &Target,
     code: &[String],
     question: &str,
+    suggestion: Option<&str>,
     from_name: &str,
 ) -> String {
     let mut out = format!("# Comment in thread {}\n\n", id.0);
@@ -348,7 +416,7 @@ pub fn render_ask(
     if let Some(path) = written_path(target) {
         out += &quote(path, code);
     }
-    out += question.trim_end();
+    out += &said_in(target, code, question, suggestion);
     let _ = write!(
         out,
         "\n\nReply with reply_to_thread({}, text). If this asks for a change, make it and \
@@ -466,7 +534,7 @@ fn fenced(language: &str, lines: &[&str]) -> String {
     out
 }
 
-fn language(path: &str) -> &'static str {
+pub(super) fn language(path: &str) -> &'static str {
     let extension = Path::new(path)
         .extension()
         .and_then(|extension| extension.to_str())
@@ -551,7 +619,7 @@ mod tests {
             target,
             code: code.iter().map(|line| line.to_string()).collect(),
             earlier: 0,
-            bodies: vec![body.into()],
+            bodies: vec![(body.into(), None)],
         }
     }
 
@@ -777,12 +845,38 @@ mod tests {
     }
 
     #[test]
+    fn a_suggestion_is_a_diff_of_the_lines_commented_on() {
+        let code: Vec<String> = ["fn a() {", "    let x = 1;", "    x", "}"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(
+            suggestion_hunk(10, &code, "fn a() {\n    1\n}\n"),
+            "@@ -10,4 +10,3 @@\n fn a() {\n-    let x = 1;\n-    x\n+    1\n }\n"
+        );
+        let text = render_ask(
+            ThreadId(3),
+            &on("src/lib.rs", 4, 10, 13),
+            &code,
+            "Simpler.",
+            Some("fn a() {\n    1\n}"),
+            "Till",
+        );
+        assert!(
+            text.contains(
+                "Simpler.\n\nSuggested in place of lines 10–13:\n```diff\n@@ -10,4 +10,3 @@\n"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn a_comment_sent_at_once_says_where_it_is_and_how_to_answer() {
         let text = render_ask(
             ThreadId(7),
             &on("src/lib.rs", 4, 40, 41),
             &["let a = 1;".into()],
             "Why not a constant?",
+            None,
             "Till",
         );
         assert_eq!(
@@ -866,11 +960,9 @@ mod tests {
             ..Review::default()
         };
         let thread = review
-            .comment(on("lib.rs", 1, 2, 2), "Why caps?".into(), 0)
+            .comment(on("lib.rs", 1, 2, 2), "Why caps?", None, 0)
             .unwrap();
-        review
-            .asked(thread, "Was it on purpose?".into(), 1)
-            .unwrap();
+        review.asked(thread, "Was it on purpose?", None, 1).unwrap();
         review.agent_reply(thread, "Yes.".into(), 2).unwrap();
         // Sent with the submit: the draft, not what was sent at once.
         let sent = review

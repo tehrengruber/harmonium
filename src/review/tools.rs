@@ -376,7 +376,15 @@ pub fn threads(review: &Review, all: bool) -> Value {
                         (By::Review(id), true) => format!("user, at once, in review {}", id.0),
                         _ => "user, at once".into(),
                     };
-                    json!({ "from": from, "text": message.body, "written": utc(message.written) })
+                    let mut said = json!({
+                        "from": from,
+                        "text": message.body,
+                        "written": utc(message.written),
+                    });
+                    if let Some(suggestion) = &message.suggestion {
+                        said["suggested_code"] = json!(suggestion);
+                    }
+                    said
                 })
                 .collect();
             json!({
@@ -579,7 +587,8 @@ mod tests {
                     start: 2,
                     end: 2,
                 },
-                "caps".into(),
+                "caps",
+                None,
                 0,
             )
             .unwrap();
@@ -742,7 +751,7 @@ mod tests {
         let repos = Repos::new();
         let mut review = reviewed(&repos);
         review
-            .comment(Target::Overall, "Looks good.".into(), 0)
+            .comment(Target::Overall, "Looks good.", None, 0)
             .unwrap();
         let sent = review
             .prepare(

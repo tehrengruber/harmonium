@@ -379,7 +379,7 @@ mod tests {
         };
         cx.update(|_, cx| {
             review.update(cx, |review, cx| {
-                review.comment(target, "Why caps?".into(), cx)
+                review.comment(target, "Why caps?".into(), None, cx)
             })
         });
         cx.run_until_parked();
@@ -460,7 +460,7 @@ mod tests {
         let a = fixture.server.connect(1, "a", "t-a", cx);
         cx.update(|_, cx| {
             review.update(cx, |review, cx| {
-                review.ask(store::Asking::Target(target), "Why caps?".into(), cx)
+                review.ask(store::Asking::Target(target), "Why caps?".into(), None, cx)
             })
         });
         cx.run_until_parked();
@@ -540,6 +540,7 @@ mod tests {
                 review.ask(
                     store::Asking::Target(store::Target::Overall),
                     "Hm?".into(),
+                    None,
                     cx,
                 )
             })

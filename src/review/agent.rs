@@ -439,19 +439,42 @@ impl AgentReview {
     }
 
     /// Add a draft on `target`: to the open thread there, or a new one.
-    pub fn comment(&mut self, target: Target, body: String, cx: &mut Context<Self>) {
+    pub fn comment(
+        &mut self,
+        target: Target,
+        body: String,
+        suggestion: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         self.edit(cx, |review| {
-            review.comment(target, body, state_now()).map(|_| ())
+            review
+                .comment(target, &body, suggestion, state_now())
+                .map(|_| ())
         });
     }
 
     /// Add a draft to thread `id`.
-    pub fn reply(&mut self, id: ThreadId, body: String, cx: &mut Context<Self>) {
-        self.edit(cx, |review| review.reply(id, body, state_now()));
+    pub fn reply(
+        &mut self,
+        id: ThreadId,
+        body: String,
+        suggestion: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit(cx, |review| {
+            review.reply(id, &body, suggestion, state_now())
+        });
     }
 
-    pub fn edit_draft(&mut self, id: ThreadId, index: usize, body: String, cx: &mut Context<Self>) {
-        self.edit(cx, |review| review.edit_draft(id, index, body));
+    pub fn edit_draft(
+        &mut self,
+        id: ThreadId,
+        index: usize,
+        body: String,
+        suggestion: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit(cx, |review| review.edit_draft(id, index, &body, suggestion));
     }
 
     pub fn delete_draft(&mut self, id: ThreadId, index: usize, cx: &mut Context<Self>) {
@@ -512,9 +535,16 @@ impl AgentReview {
         }
     }
 
-    /// Ask `question` at `at` right away: in a thread, or on a place a new
-    /// one starts. It is added to the thread once the agent has it.
-    pub fn ask(&mut self, at: Asking, question: String, cx: &mut Context<Self>) {
+    /// Ask `question`, with the code it suggests, at `at` right away: in a
+    /// thread, or on a place a new one starts. It is added to the thread
+    /// once the agent has it.
+    pub fn ask(
+        &mut self,
+        at: Asking,
+        question: String,
+        suggestion: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         if self.cannot_ask(cx).is_some() {
             return;
         }
@@ -524,7 +554,7 @@ impl AgentReview {
         let Some(review) = &mut self.review else {
             return;
         };
-        let id = match review.ask_in(at, &question) {
+        let id = match review.ask_in(at, &question, suggestion.as_deref()) {
             Ok(id) => id,
             Err(error) => {
                 self.error = Some(format!("{error:#}"));
@@ -545,19 +575,26 @@ impl AgentReview {
         cx.spawn(async move |this, cx| {
             let workdir = info.workdir.clone();
             let agent = info.id.clone();
-            let asked = question.clone();
+            let (asked, suggested) = (question.clone(), suggestion.clone());
             let composed = cx
                 .background_spawn(async move {
                     let reviewer = known.unwrap_or_else(|| repo::reviewer(&workdir));
                     let repo = repo::open(&workdir)?;
                     let states = state::states_dir(&repo, &agent);
-                    let text =
-                        message::compose_ask(&repo, &states, &snapshot, id, &asked, &reviewer)?;
+                    let text = message::compose_ask(
+                        &repo,
+                        &states,
+                        &snapshot,
+                        id,
+                        &asked,
+                        suggested.as_deref(),
+                        &reviewer,
+                    )?;
                     anyhow::Ok((reviewer, text))
                 })
                 .await;
             this.update(cx, |this, cx| {
-                this.deliver_ask(info, id, question, composed, cx)
+                this.deliver_ask(info, id, question, suggestion, composed, cx)
             })
             .ok();
         })
@@ -569,6 +606,7 @@ impl AgentReview {
         info: AgentInfo,
         id: ThreadId,
         question: String,
+        suggestion: Option<String>,
         composed: Result<(String, String)>,
         cx: &mut Context<Self>,
     ) {
@@ -602,7 +640,9 @@ impl AgentReview {
             Box::new(move |delivered, cx| {
                 this.update(cx, |this, cx| match delivered {
                     Ok(()) => {
-                        this.edit(cx, |review| review.asked(id, question, state_now()));
+                        this.edit(cx, |review| {
+                            review.asked(id, &question, suggestion, state_now())
+                        });
                         this.notice = Some(format!("Commented in thread {}.", id.0));
                     }
                     Err(error) => {

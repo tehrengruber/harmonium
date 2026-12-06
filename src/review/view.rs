@@ -945,7 +945,8 @@ impl ReviewTab {
                 div()
                     .w_40()
                     .child(Select::new(&self.to).small().cleanable(false)),
-            );
+            )
+            .child(div().w_48().child(ui::field(&self.filter)));
         let mut row = group().child(
             button("review-refresh")
                 .child(if busy { "Refreshing…" } else { "Refresh" })
@@ -953,18 +954,15 @@ impl ReviewTab {
                     this.review.update(cx, |review, cx| review.refresh(cx));
                 })),
         );
-        row = row.child(
-            button("review-files")
-                .child(if self.show_tree {
-                    "Hide files"
-                } else {
-                    "Files"
-                })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.show_tree = !this.show_tree;
+        // Hidden from the tree's own footer; shown again from here.
+        if !self.show_tree {
+            row = row.child(button("review-files").child("Files").on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.show_tree = true;
                     cx.notify();
-                })),
-        );
+                },
+            )));
+        }
         let split = self.split;
         row = row.child(
             button("review-split")
@@ -1584,23 +1582,39 @@ impl Render for ReviewTab {
         };
         let diff = div().flex_1().min_h_0().overflow_hidden().child(body);
         if !self.show_tree {
-            let content = column
-                .child(
-                    div()
-                        .px_2()
-                        .child(div().w_64().child(ui::field(&self.filter))),
-                )
-                .child(diff);
-            return page(tabs, content);
+            return page(tabs, column.child(diff));
         }
-        // The files beside the diff, the filter over them.
+        // The files beside the diff, with a footer that hides them, as the
+        // workspace's sidebar has.
         let files = div()
             .size_full()
             .flex()
             .flex_col()
-            .gap_1()
-            .child(div().px_2().child(ui::field(&self.filter)))
-            .child(div().flex_1().min_h_0().child(self.files_tree(&review, cx)));
+            .child(div().flex_1().min_h_0().child(self.files_tree(&review, cx)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .p_2()
+                    .border_t_1()
+                    .border_color(theme::border())
+                    .child(
+                        div()
+                            .id("hide-files")
+                            .px_1()
+                            .py_0p5()
+                            .rounded(theme::CORNER_RADIUS)
+                            .text_color(theme::fg_dim())
+                            .text_sm()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::hover_bg()).text_color(theme::fg()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_tree = false;
+                                cx.notify();
+                            }))
+                            .child("◂"),
+                    ),
+            );
         let content = column.child(
             div().flex_1().min_h_0().child(
                 h_resizable("review-files")

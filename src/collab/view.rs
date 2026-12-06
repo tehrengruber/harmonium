@@ -4,10 +4,11 @@ use std::collections::HashMap;
 
 use gpui::{
     div, prelude::FluentBuilder as _, AnyView, App, AppContext as _, Context, Entity,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window,
 };
 use gpui_component::input::InputState;
+use gpui_component::scroll::{Scrollbar, ScrollbarAxis, ScrollbarMode};
 use gpui_component::ActiveTheme as _;
 
 use super::store::{EntryKind, LoggedMessage, Settings};
@@ -31,6 +32,7 @@ pub struct MessagesView {
     /// Threads folded by hand, by the `msg_id` they start with, and how
     /// many messages each had then: one that has more since is open again.
     folds: HashMap<String, usize>,
+    scroll: ScrollHandle,
 }
 
 impl MessagesView {
@@ -41,6 +43,7 @@ impl MessagesView {
             requests: Vec::new(),
             log,
             folds: HashMap::new(),
+            scroll: ScrollHandle::default(),
         }
     }
 }
@@ -55,6 +58,7 @@ impl Render for MessagesView {
             .gap_1()
             .px_2()
             .py_1()
+            .track_scroll(&self.scroll)
             .overflow_y_scroll();
         for request in &self.requests {
             column = column.child(
@@ -182,7 +186,23 @@ impl Render for MessagesView {
             }
             column = column.child(card);
         }
-        column
+        // The bar sits in a still box over the scroller: inside it, it would
+        // be laid out in content space and slide away with the threads.
+        div().relative().size_full().child(column).child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .child(
+                    Scrollbar::new(&self.scroll)
+                        .id("collab-messages-scrollbar")
+                        .axis(ScrollbarAxis::Vertical)
+                        // Drawn only while the threads overflow.
+                        .mode(ScrollbarMode::Always),
+                ),
+        )
     }
 }
 

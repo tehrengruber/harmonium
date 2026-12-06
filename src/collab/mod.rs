@@ -188,6 +188,7 @@ impl LoggedMessage {
             to_name: recipient.name.clone(),
             to_project: recipient.project.clone(),
             text: message.text.clone(),
+            reply_to: message.reply_to.clone(),
             rejected: false,
             kind: EntryKind::Message,
         }
@@ -205,6 +206,7 @@ impl LoggedMessage {
             to_name: String::new(),
             to_project: String::new(),
             text: String::new(),
+            reply_to: None,
             rejected: false,
             kind: EntryKind::Message,
         }

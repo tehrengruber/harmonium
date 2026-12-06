@@ -137,6 +137,9 @@ pub struct LoggedMessage {
     #[serde(default)]
     pub to_project: String,
     pub text: String,
+    /// The `msg_id` this one answers, if it answers one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
     /// The user declined it: it never reached `to`, and is kept in the
     /// sender's log only.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -279,6 +282,7 @@ mod tests {
             to_name: "B".into(),
             to_project: "q".into(),
             text: "hi".into(),
+            reply_to: Some("m-0".into()),
             rejected: false,
             kind: EntryKind::Message,
         };
@@ -294,6 +298,7 @@ mod tests {
         let message: LoggedMessage = serde_json::from_str(line).unwrap();
         assert!(!message.rejected);
         assert_eq!(message.to_project, "");
+        assert_eq!(message.reply_to, None);
         assert_eq!(message.kind, EntryKind::Message);
     }
 }

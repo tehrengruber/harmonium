@@ -25,8 +25,8 @@ pub fn frame(mark: Hsla, ground: Option<Hsla>) -> Div {
         .when_some(ground, |card, ground| card.py_1().bg(ground))
 }
 
-/// The headline: `title` behind a fold marker, the two together folding the
-/// thread or unfolding it through `toggle`. What else the caller adds goes
+/// The headline: `title`, if any, behind a fold marker, the two together
+/// folding the thread or unfolding it through `toggle`. What else the caller adds goes
 /// after them, a spacer first for what belongs on the right.
 pub fn heading(
     id: impl Into<SharedString>,
@@ -34,6 +34,7 @@ pub fn heading(
     folded: bool,
     toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
+    let title = title.into();
     div()
         .flex()
         .items_center()
@@ -49,7 +50,7 @@ pub fn heading(
                 .text_color(theme::fg())
                 .hover(|s| s.text_color(theme::accent()))
                 .child(if folded { "▸" } else { "▾" })
-                .child(title.into())
+                .when(!title.is_empty(), |toggle| toggle.child(title))
                 .on_click(toggle),
         )
 }

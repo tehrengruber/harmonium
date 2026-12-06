@@ -128,6 +128,9 @@ pub struct Message {
     /// out of what the review sends, since the agent has it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sent_now: bool,
+    /// The user's: code suggested in place of the lines the thread is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<String>,
 }
 
 impl Message {
@@ -381,7 +384,7 @@ impl Review {
 
     /// The user writes on what the review shows now: the current code, and
     /// for lines, a state the review knows.
-    fn writable(&self, target: &Target, body: &str) -> Result<()> {
+    fn writable(&self, target: &Target, body: &str, suggestion: Option<&str>) -> Result<()> {
         if !self.commenting() {
             bail!("comments are written on a comparison to the current code");
         }
@@ -396,10 +399,17 @@ impl Review {
                 bail!("state {} is not one this review shows", state.0);
             }
         }
-        if body.trim().is_empty() {
-            bail!("an empty comment");
+        said(target, body, suggestion)
+    }
+
+    fn draft(body: &str, suggestion: Option<String>, now: u64, sent_now: bool) -> Message {
+        Message {
+            by: By::Draft,
+            body: body.trim_end().to_string(),
+            written: now,
+            sent_now,
+            suggestion,
         }
-        Ok(())
     }
 
     /// The thread to write on `target` in: the open one there, or a new one.
@@ -421,43 +431,49 @@ impl Review {
     }
 
     /// Add a draft on `target`: to the open thread there, or a new one.
-    pub fn comment(&mut self, target: Target, body: String, now: u64) -> Result<ThreadId> {
-        self.writable(&target, &body)?;
+    pub fn comment(
+        &mut self,
+        target: Target,
+        body: &str,
+        suggestion: Option<String>,
+        now: u64,
+    ) -> Result<ThreadId> {
+        self.writable(&target, body, suggestion.as_deref())?;
         let id = self.thread_for(target);
-        self.thread_mut(id)?.messages.push(Message {
-            by: By::Draft,
-            body,
-            written: now,
-            sent_now: false,
-        });
+        self.thread_mut(id)?
+            .messages
+            .push(Self::draft(body, suggestion, now, false));
         Ok(id)
     }
 
     /// Add a draft to thread `id`.
-    pub fn reply(&mut self, id: ThreadId, body: String, now: u64) -> Result<()> {
+    pub fn reply(
+        &mut self,
+        id: ThreadId,
+        body: &str,
+        suggestion: Option<String>,
+        now: u64,
+    ) -> Result<()> {
         let target = self.thread(id).context("no such thread")?.target.clone();
-        self.writable(&target, &body)?;
-        self.thread_mut(id)?.messages.push(Message {
-            by: By::Draft,
-            body,
-            written: now,
-            sent_now: false,
-        });
+        self.writable(&target, body, suggestion.as_deref())?;
+        self.thread_mut(id)?
+            .messages
+            .push(Self::draft(body, suggestion, now, false));
         Ok(())
     }
 
     /// The thread a question on `at` goes in, started if it is new. The
     /// question itself is added once delivered ([`Self::asked`]); one that
     /// is not leaves a new thread empty, which [`Self::drop_empty`] removes.
-    pub fn ask_in(&mut self, at: Asking, body: &str) -> Result<ThreadId> {
+    pub fn ask_in(&mut self, at: Asking, body: &str, suggestion: Option<&str>) -> Result<ThreadId> {
         match at {
             Asking::Thread(id) => {
                 let target = self.thread(id).context("no such thread")?.target.clone();
-                self.writable(&target, body)?;
+                self.writable(&target, body, suggestion)?;
                 Ok(id)
             }
             Asking::Target(target) => {
-                self.writable(&target, body)?;
+                self.writable(&target, body, suggestion)?;
                 Ok(self.thread_for(target))
             }
         }
@@ -465,13 +481,16 @@ impl Review {
 
     /// The comment `body` reached the agent in thread `id`. It is part of
     /// the review being written, which will not send it again.
-    pub fn asked(&mut self, id: ThreadId, body: String, now: u64) -> Result<()> {
-        self.thread_mut(id)?.messages.push(Message {
-            by: By::Draft,
-            body,
-            written: now,
-            sent_now: true,
-        });
+    pub fn asked(
+        &mut self,
+        id: ThreadId,
+        body: &str,
+        suggestion: Option<String>,
+        now: u64,
+    ) -> Result<()> {
+        self.thread_mut(id)?
+            .messages
+            .push(Self::draft(body, suggestion, now, true));
         Ok(())
     }
 
@@ -481,17 +500,22 @@ impl Review {
             .retain(|thread| thread.id != id || !thread.messages.is_empty());
     }
 
-    pub fn edit_draft(&mut self, id: ThreadId, index: usize, body: String) -> Result<()> {
-        if body.trim().is_empty() {
-            bail!("an empty comment");
-        }
-        let message = self
-            .thread_mut(id)?
+    pub fn edit_draft(
+        &mut self,
+        id: ThreadId,
+        index: usize,
+        body: &str,
+        suggestion: Option<String>,
+    ) -> Result<()> {
+        let thread = self.thread_mut(id)?;
+        said(&thread.target, body, suggestion.as_deref())?;
+        let message = thread
             .messages
             .get_mut(index)
             .filter(|message| message.unsent())
             .context("no such draft")?;
-        message.body = body;
+        message.body = body.trim_end().to_string();
+        message.suggestion = suggestion;
         Ok(())
     }
 
@@ -543,6 +567,7 @@ impl Review {
             body,
             written: now,
             sent_now: false,
+            suggestion: None,
         });
         Ok(())
     }
@@ -714,6 +739,26 @@ impl Review {
             .filter(|(name, _)| wanted.contains(name))
             .collect();
     }
+}
+
+/// Whether `body` and `suggestion` say something that can be said on
+/// `target`: text or code, and code only in place of lines of the code as
+/// it is now.
+fn said(target: &Target, body: &str, suggestion: Option<&str>) -> Result<()> {
+    if suggestion.is_some() {
+        if !matches!(
+            target,
+            Target::Lines {
+                side: Side::New,
+                ..
+            }
+        ) {
+            bail!("code is suggested in place of lines of the code as it is now");
+        }
+    } else if body.trim().is_empty() {
+        bail!("an empty comment");
+    }
+    Ok(())
 }
 
 /// What a refresh found.
@@ -938,7 +983,7 @@ mod tests {
     }
 
     fn draft(review: &mut Review, body: &str) {
-        review.comment(lines(2), body.into(), 10).unwrap();
+        review.comment(lines(2), body, None, 10).unwrap();
     }
 
     fn send(review: &mut Review, now: u64) -> Result<ReviewId> {
@@ -979,7 +1024,7 @@ mod tests {
         send(&mut review, 20).unwrap();
         draft(&mut review, "second");
         review
-            .comment(Target::Overall, "overall".into(), 30)
+            .comment(Target::Overall, "overall", None, 30)
             .unwrap();
         review.set_view(since(ReviewId(1))).unwrap();
         save(&dir.0, AGENT, &review).unwrap();
@@ -1003,7 +1048,7 @@ mod tests {
     fn a_comment_on_lines_needs_lines_on_a_state_the_review_shows() {
         let mut review = compared();
         let body = || "why?".to_string();
-        assert!(review.comment(lines(9), body(), 0).is_err());
+        assert!(review.comment(lines(9), &body(), None, 0).is_err());
         let backwards = Target::Lines {
             state: StateId(2),
             side: Side::New,
@@ -1011,7 +1056,7 @@ mod tests {
             start: 3,
             end: 2,
         };
-        assert!(review.comment(backwards, body(), 0).is_err());
+        assert!(review.comment(backwards, &body(), None, 0).is_err());
         let zero = Target::Lines {
             state: StateId(2),
             side: Side::Old,
@@ -1019,12 +1064,12 @@ mod tests {
             start: 0,
             end: 0,
         };
-        assert!(review.comment(zero, body(), 0).is_err());
-        assert!(review.comment(Target::Overall, "  ".into(), 0).is_err());
+        assert!(review.comment(zero, &body(), None, 0).is_err());
+        assert!(review.comment(Target::Overall, "  ", None, 0).is_err());
         assert!(!review.has_drafts());
-        review.comment(lines(1), body(), 0).unwrap();
+        review.comment(lines(1), &body(), None, 0).unwrap();
         review
-            .comment(Target::File { path: "x".into() }, body(), 0)
+            .comment(Target::File { path: "x".into() }, &body(), None, 0)
             .unwrap();
         assert_eq!(review.drafts().count(), 2);
         assert_eq!(review.threads.len(), 2);
@@ -1033,13 +1078,13 @@ mod tests {
     #[test]
     fn comments_in_one_place_are_one_thread_and_drafts_can_be_edited_and_deleted() {
         let mut review = compared();
-        let thread = review.comment(lines(2), "one".into(), 0).unwrap();
-        assert_eq!(review.comment(lines(2), "two".into(), 1).unwrap(), thread);
-        review.reply(thread, "three".into(), 2).unwrap();
+        let thread = review.comment(lines(2), "one", None, 0).unwrap();
+        assert_eq!(review.comment(lines(2), "two", None, 1).unwrap(), thread);
+        review.reply(thread, "three", None, 2).unwrap();
         assert_eq!(review.threads.len(), 1);
-        review.edit_draft(thread, 0, "ONE".into()).unwrap();
-        assert!(review.edit_draft(thread, 0, "".into()).is_err());
-        assert!(review.edit_draft(thread, 5, "x".into()).is_err());
+        review.edit_draft(thread, 0, "ONE", None).unwrap();
+        assert!(review.edit_draft(thread, 0, "", None).is_err());
+        assert!(review.edit_draft(thread, 5, "x", None).is_err());
         review.delete_draft(thread, 1).unwrap();
         assert!(review.delete_draft(thread, 2).is_err());
         let bodies: Vec<_> = review.drafts().map(|(_, _, m)| m.body.as_str()).collect();
@@ -1052,11 +1097,11 @@ mod tests {
     #[test]
     fn a_resolved_place_gets_a_new_thread_and_stays_resolved_until_reopened() {
         let mut review = compared();
-        let first = review.comment(lines(2), "one".into(), 0).unwrap();
+        let first = review.comment(lines(2), "one", None, 0).unwrap();
         review.resolve(first).unwrap();
-        let second = review.comment(lines(2), "two".into(), 1).unwrap();
+        let second = review.comment(lines(2), "two", None, 1).unwrap();
         assert_ne!(first, second);
-        review.reply(first, "more".into(), 2).unwrap();
+        review.reply(first, "more", None, 2).unwrap();
         assert!(
             review.thread(first).unwrap().resolved,
             "a message does not reopen"
@@ -1068,11 +1113,13 @@ mod tests {
     #[test]
     fn the_agent_answers_and_resolves_only_threads_it_was_told_of() {
         let mut review = compared();
-        let draft_only = review.comment(lines(2), "unsent".into(), 0).unwrap();
+        let draft_only = review.comment(lines(2), "unsent", None, 0).unwrap();
         assert!(review.agent_reply(draft_only, "x".into(), 1).is_err());
         assert!(review.agent_resolve(draft_only).is_err());
-        let asked = review.ask_in(Asking::Target(lines(1)), "why?").unwrap();
-        review.asked(asked, "why?".into(), 2).unwrap();
+        let asked = review
+            .ask_in(Asking::Target(lines(1)), "why?", None)
+            .unwrap();
+        review.asked(asked, "why?", None, 2).unwrap();
         review.agent_reply(asked, "because".into(), 3).unwrap();
         assert_eq!(review.unseen(), 1);
         review.mark_seen(asked).unwrap();
@@ -1085,16 +1132,16 @@ mod tests {
     #[test]
     fn a_comment_sent_now_is_part_of_the_review_being_written_but_not_sent_again() {
         let mut review = compared();
-        let one = review.ask_in(Asking::Target(lines(1)), "a").unwrap();
-        review.asked(one, "a".into(), 1).unwrap();
-        review.comment(lines(2), "held".into(), 2).unwrap();
+        let one = review.ask_in(Asking::Target(lines(1)), "a", None).unwrap();
+        review.asked(one, "a", None, 1).unwrap();
+        review.comment(lines(2), "held", None, 2).unwrap();
         assert_eq!(
             review.drafts().count(),
             1,
             "only the one not sent can be edited"
         );
         assert_eq!(review.writing().count(), 2);
-        assert!(review.edit_draft(one, 0, "changed".into()).is_err(), "sent");
+        assert!(review.edit_draft(one, 0, "changed", None).is_err(), "sent");
         let sent = review
             .prepare("T".into(), Verdict::Comment, String::new(), 3)
             .unwrap();
@@ -1116,8 +1163,8 @@ mod tests {
     #[test]
     fn comments_sent_now_alone_make_a_review() {
         let mut review = compared();
-        let one = review.ask_in(Asking::Target(lines(1)), "a").unwrap();
-        review.asked(one, "a".into(), 1).unwrap();
+        let one = review.ask_in(Asking::Target(lines(1)), "a", None).unwrap();
+        review.asked(one, "a", None, 1).unwrap();
         assert!(review
             .prepare("T".into(), Verdict::Comment, String::new(), 2)
             .is_ok());
@@ -1126,8 +1173,8 @@ mod tests {
     #[test]
     fn a_resolved_thread_begun_at_once_is_still_in_its_review() {
         let mut review = compared();
-        let id = review.ask_in(Asking::Target(lines(1)), "a").unwrap();
-        review.asked(id, "a".into(), 1).unwrap();
+        let id = review.ask_in(Asking::Target(lines(1)), "a", None).unwrap();
+        review.asked(id, "a", None, 1).unwrap();
         review.resolve(id).unwrap();
         send(&mut review, 2).unwrap();
         let listed: Vec<ThreadId> = review.sent_in(ReviewId(1)).map(|(t, _)| t.id).collect();
@@ -1143,7 +1190,8 @@ mod tests {
                 Target::File {
                     path: "lib.rs".into(),
                 },
-                "why?".into(),
+                "why?",
+                None,
                 0,
             )
             .unwrap();
@@ -1157,11 +1205,37 @@ mod tests {
     }
 
     #[test]
+    fn code_is_suggested_only_in_place_of_lines_of_the_code_as_it_is() {
+        let mut review = compared();
+        let code = || Some("TWO".to_string());
+        let thread = review.comment(lines(2), "", code(), 0).unwrap();
+        let said = &review.thread(thread).unwrap().messages[0];
+        assert_eq!(
+            (said.body.as_str(), said.suggestion.clone()),
+            ("", code()),
+            "code alone says enough"
+        );
+        let old = Target::Lines {
+            state: StateId(1),
+            side: Side::Old,
+            path: "lib.rs".into(),
+            start: 2,
+            end: 3,
+        };
+        assert!(review.comment(old, "no", code(), 0).is_err());
+        assert!(review.comment(Target::Overall, "no", code(), 0).is_err());
+        review.edit_draft(thread, 0, "words now", None).unwrap();
+        assert_eq!(review.thread(thread).unwrap().messages[0].suggestion, None);
+    }
+
+    #[test]
     fn a_resolved_threads_drafts_are_held_back_until_it_is_reopened() {
         let mut review = compared();
-        let held = review.comment(lines(1), "obsolete".into(), 0).unwrap();
-        let said = review.ask_in(Asking::Target(lines(2)), "now").unwrap();
-        review.asked(said, "now".into(), 1).unwrap();
+        let held = review.comment(lines(1), "obsolete", None, 0).unwrap();
+        let said = review
+            .ask_in(Asking::Target(lines(2)), "now", None)
+            .unwrap();
+        review.asked(said, "now", None, 1).unwrap();
         review.resolve(held).unwrap();
         review.resolve(said).unwrap();
         assert!(!review.has_drafts());
@@ -1185,10 +1259,12 @@ mod tests {
     #[test]
     fn a_question_not_delivered_leaves_no_thread_behind() {
         let mut review = compared();
-        let id = review.ask_in(Asking::Target(lines(1)), "why?").unwrap();
+        let id = review
+            .ask_in(Asking::Target(lines(1)), "why?", None)
+            .unwrap();
         review.drop_empty(id);
         assert!(review.threads.is_empty());
-        assert!(review.ask_in(Asking::Target(lines(1)), " ").is_err());
+        assert!(review.ask_in(Asking::Target(lines(1)), " ", None).is_err());
     }
 
     #[test]
@@ -1227,7 +1303,7 @@ mod tests {
             1,
             "nothing changes before delivery"
         );
-        review.comment(Target::Overall, "later".into(), 11).unwrap();
+        review.comment(Target::Overall, "later", None, 11).unwrap();
         review.record(sent).unwrap();
         let bodies: Vec<_> = review.drafts().map(|(_, _, m)| m.body.as_str()).collect();
         assert_eq!(bodies, ["later"]);
@@ -1272,7 +1348,7 @@ mod tests {
     #[test]
     fn nothing_is_sent_before_there_is_something_to_compare() {
         let mut review = Review::default();
-        review.comment(Target::Overall, "hi".into(), 0).unwrap();
+        review.comment(Target::Overall, "hi", None, 0).unwrap();
         assert!(send(&mut review, 0).is_err());
         assert_eq!(review.drafts().count(), 1, "the draft is kept");
     }
@@ -1398,7 +1474,7 @@ mod tests {
             })
             .unwrap();
         assert!(!review.commenting());
-        assert!(review.comment(Target::Overall, "no".into(), 0).is_err());
+        assert!(review.comment(Target::Overall, "no", None, 0).is_err());
     }
 
     #[test]
@@ -1469,7 +1545,7 @@ mod tests {
     #[test]
     fn every_state_named_anywhere_is_kept() {
         let mut review = compared();
-        review.comment(lines(1), "a".into(), 0).unwrap();
+        review.comment(lines(1), "a", None, 0).unwrap();
         send(&mut review, 0).unwrap();
         review.current = Some(StateId(5));
         review.set_view(since(ReviewId(1))).unwrap();
@@ -1551,7 +1627,7 @@ mod tests {
         refreshed(&mut review, &repos);
         let commented = review.current.unwrap();
         review
-            .comment(lines(commented.0), "why caps".into(), 0)
+            .comment(lines(commented.0), "why caps", None, 0)
             .unwrap();
 
         for text in ["a\n", "b\n", "c\n"] {

@@ -143,18 +143,18 @@ impl Extension for ReviewExtension {
         vec![AgentTabKind {
             id: TAB.into(),
             label: Box::new(move |agent, cx| {
-                let drafts = labels
+                let (drafts, unseen) = labels
                     .read(cx)
                     .agents
                     .get(agent)
                     .and_then(|review| review.read(cx).review.as_ref())
-                    .map_or(0, |review| review.drafts.len());
-                Some(label(drafts))
+                    .map_or((0, 0), |review| (review.drafts().count(), review.unseen()));
+                Some(label(drafts, unseen))
             }),
             open: Box::new(move |agent, window, cx| {
                 let review = opens.update(cx, |reviews, cx| reviews.review(agent, cx));
-                let mcp_ready = opens.read(cx).shared.mcp.clone();
-                let view = cx.new(|cx| view::ReviewTab::new(review.clone(), mcp_ready, window, cx));
+                let mcp = opens.read(cx).shared.mcp.clone();
+                let view = cx.new(|cx| view::ReviewTab::new(review.clone(), mcp, window, cx));
                 // Harmonium is mid-update while it opens a tab; reading the
                 // review asks it about the agent, so it waits until after.
                 cx.defer(move |cx| review.update(cx, |review, cx| review.activate(cx)));
@@ -164,11 +164,13 @@ impl Extension for ReviewExtension {
     }
 }
 
-fn label(drafts: usize) -> TabLabel {
+/// The tab's label: the drafts as its count, and the agent's answers the
+/// user has not seen as wanting attention.
+fn label(drafts: usize, unseen: usize) -> TabLabel {
     TabLabel {
         title: "Review".into(),
         badge: (drafts > 0).then(|| u32::try_from(drafts).unwrap_or(u32::MAX)),
-        attention: false,
+        attention: unseen > 0,
     }
 }
 
@@ -381,9 +383,14 @@ mod tests {
         });
         cx.run_until_parked();
         review.read_with(cx, |review, _| {
-            let drafts = &review.review.as_ref().unwrap().drafts;
-            assert_eq!(drafts.len(), 1);
-            assert_eq!(drafts[0].code, ["TWO"], "quoted from the state");
+            let saved = review.review.as_ref().unwrap();
+            assert_eq!(saved.drafts().count(), 1);
+            let shown = review.shown.as_ref().unwrap();
+            assert_eq!(
+                shown.quotes[&saved.threads[0].id],
+                ["TWO"],
+                "quoted from the state"
+            );
         });
         let blocked = cx.update(|_, cx| review.read(cx).cannot_send(cx));
         assert_eq!(blocked, Some("not connected"));
@@ -405,7 +412,7 @@ mod tests {
         assert!(message.text.contains("Why caps?"));
         review.read_with(cx, |review, _| {
             let saved = review.review.as_ref().unwrap();
-            assert!(saved.drafts.is_empty());
+            assert!(!saved.has_drafts());
             assert_eq!(saved.reviews.len(), 1);
             assert_eq!(review.notice.as_deref(), Some("Review 1 sent."));
         });
@@ -418,6 +425,128 @@ mod tests {
             1,
             "saved"
         );
+    }
+
+    /// Call `tool` as the agent connected on `received`'s connection.
+    fn tool_call(
+        fixture: &Fixture,
+        received: &std::sync::mpsc::Receiver<AppMessage>,
+        id: u64,
+        tool: &str,
+        params: serde_json::Value,
+        cx: &mut VisualTestContext,
+    ) -> Result<serde_json::Value, String> {
+        fixture.server.call(1, id, tool, params, cx);
+        cx.run_until_parked();
+        response(received).1
+    }
+
+    #[gpui::test]
+    fn a_question_goes_at_once_and_the_agent_answers_and_resolves_in_its_thread(
+        cx: &mut TestAppContext,
+    ) {
+        let (fixture, cx) = fixture(cx);
+        write(&fixture.repos.clone, "lib.rs", "one\nTWO\nthree\n");
+        let review = open(&fixture, "a", cx);
+        let to = review.read_with(cx, |review, _| review.shown.as_ref().unwrap().to);
+        let target = store::Target::Lines {
+            state: to,
+            side: store::Side::New,
+            path: "lib.rs".into(),
+            start: 2,
+            end: 2,
+        };
+        let a = fixture.server.connect(1, "a", "t-a", cx);
+        cx.update(|_, cx| {
+            review.update(cx, |review, cx| {
+                review.ask(store::Asking::Target(target), "Why caps?".into(), cx)
+            })
+        });
+        cx.run_until_parked();
+        let Ok(AppMessage::Message(question)) = a.try_recv() else {
+            panic!("no question delivered");
+        };
+        assert!(
+            question.text.starts_with("# Comment in thread 1\n"),
+            "{}",
+            question.text
+        );
+        assert!(
+            question.text.contains("```rust\nTWO\n```\n\nWhy caps?"),
+            "{}",
+            question.text
+        );
+        review.read_with(cx, |review, _| {
+            let thread = &review.review.as_ref().unwrap().threads[0];
+            assert!(
+                thread.messages[0].sent_now,
+                "sent, and part of the review being written"
+            );
+        });
+
+        assert!(tool_call(
+            &fixture,
+            &a,
+            2,
+            "reply_to_thread",
+            json!({ "thread": 1, "text": "On purpose." }),
+            cx
+        )
+        .is_ok());
+        assert!(tool_call(
+            &fixture,
+            &a,
+            3,
+            "reply_to_thread",
+            json!({ "thread": 9, "text": "x" }),
+            cx
+        )
+        .is_err());
+        let threads = tool_call(&fixture, &a, 4, "review_threads", json!({}), cx).unwrap();
+        assert_eq!(threads["threads"][0]["messages"][1]["text"], "On purpose.");
+        assert_eq!(
+            cx.update(|_, cx| review.read(cx).review.as_ref().unwrap().unseen()),
+            1
+        );
+        assert!(tool_call(
+            &fixture,
+            &a,
+            5,
+            "resolve_thread",
+            json!({ "thread": 1 }),
+            cx
+        )
+        .is_ok());
+        let open = tool_call(&fixture, &a, 6, "review_threads", json!({}), cx).unwrap();
+        assert_eq!(open["threads"], json!([]), "resolved");
+        assert!(
+            store::load(&fixture.dir, "a").unwrap().unwrap().threads[0].resolved,
+            "saved"
+        );
+    }
+
+    #[gpui::test]
+    fn a_question_to_an_agent_not_connected_is_not_asked(cx: &mut TestAppContext) {
+        let (fixture, cx) = fixture(cx);
+        write(&fixture.repos.clone, "lib.rs", "changed\n");
+        let review = open(&fixture, "a", cx);
+        assert_eq!(
+            cx.update(|_, cx| review.read(cx).cannot_ask(cx)),
+            Some("not connected")
+        );
+        cx.update(|_, cx| {
+            review.update(cx, |review, cx| {
+                review.ask(
+                    store::Asking::Target(store::Target::Overall),
+                    "Hm?".into(),
+                    cx,
+                )
+            })
+        });
+        cx.run_until_parked();
+        review.read_with(cx, |review, _| {
+            assert!(review.review.as_ref().unwrap().threads.is_empty());
+        });
     }
 
     #[gpui::test]

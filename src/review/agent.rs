@@ -16,7 +16,7 @@ use super::diff::{self, Diff};
 use super::message;
 use super::repo::{self, Base};
 use super::state::{self, State, StateId};
-use super::store::{self, Review, ReviewId, Target, Verdict, View};
+use super::store::{self, Asking, Review, Target, ThreadId, Verdict, View};
 use super::tools::{self, Request, FROM};
 use crate::extension::{AgentInfo, Host};
 use crate::mcp::protocol::ChannelMessage;
@@ -34,20 +34,16 @@ pub struct Shared {
     pub reviewers: RefCell<HashMap<PathBuf, String>>,
 }
 
-/// A comment, by where the review keeps it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum CommentRef {
-    Draft(usize),
-    Sent(ReviewId, usize),
-}
-
 /// What the review compares now, worked out for the tab.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Shown {
     pub from: StateId,
     pub to: StateId,
     pub diff: Diff,
-    pub anchors: Vec<(CommentRef, Anchor)>,
+    /// Where each thread is in the comparison.
+    pub anchors: Vec<(ThreadId, Anchor)>,
+    /// The lines each thread on lines is about, as its state has them.
+    pub quotes: HashMap<ThreadId, Vec<String>>,
     /// When the code compared to was captured.
     pub taken: u64,
 }
@@ -206,8 +202,18 @@ impl AgentReview {
             self.kick(cx);
             return;
         }
+        if request.changes() {
+            let answer = self.agent_change(&request);
+            if answer.is_ok() {
+                self.changed(cx);
+            }
+            self.shared.mcp.answer(reply, answer, cx);
+            return;
+        }
         // Reads only states the review keeps, which no job removes.
         let Some(info) = self.info(cx) else {
+            let error = "harmonium no longer knows you".to_string();
+            self.shared.mcp.answer::<Value>(reply, Err(error), cx);
             return;
         };
         let agent = self.agent.clone();
@@ -222,6 +228,21 @@ impl AgentReview {
             cx.update(|cx| mcp.answer(reply, answer, cx));
         })
         .detach();
+    }
+
+    /// The agent answers in a thread, or resolves one.
+    fn agent_change(&mut self, request: &Request) -> Result<Value, String> {
+        let review = self.review.as_mut().ok_or("you have no review yet")?;
+        let done = match request {
+            Request::Reply { thread, text } => review
+                .agent_reply(*thread, text.clone(), state_now())
+                .map(|()| serde_json::json!({ "thread": thread.0, "replied": true })),
+            Request::Resolve(thread) => review
+                .agent_resolve(*thread)
+                .map(|()| serde_json::json!({ "thread": thread.0, "resolved": true })),
+            _ => return Err("not a change".into()),
+        };
+        done.map_err(|error| format!("{error:#}"))
     }
 
     /// Start the next job, if none runs.
@@ -397,54 +418,176 @@ impl AgentReview {
         self.changed(cx);
     }
 
-    /// Add a draft on `target`. One on lines quotes them, read off the
-    /// state they are in.
+    /// Do `change` to the review, and save and show it, or say why not.
+    fn edit(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Review) -> Result<()>) {
+        let Some(review) = &mut self.review else {
+            return;
+        };
+        match change(review) {
+            Ok(()) => self.changed(cx),
+            Err(error) => {
+                self.error = Some(format!("{error:#}"));
+                cx.notify();
+            }
+        }
+    }
+
+    /// Add a draft on `target`: to the open thread there, or a new one.
     pub fn comment(&mut self, target: Target, body: String, cx: &mut Context<Self>) {
+        self.edit(cx, |review| {
+            review.comment(target, body, state_now()).map(|_| ())
+        });
+    }
+
+    /// Add a draft to thread `id`.
+    pub fn reply(&mut self, id: ThreadId, body: String, cx: &mut Context<Self>) {
+        self.edit(cx, |review| review.reply(id, body, state_now()));
+    }
+
+    pub fn edit_draft(&mut self, id: ThreadId, index: usize, body: String, cx: &mut Context<Self>) {
+        self.edit(cx, |review| review.edit_draft(id, index, body));
+    }
+
+    pub fn delete_draft(&mut self, id: ThreadId, index: usize, cx: &mut Context<Self>) {
+        self.edit(cx, |review| review.delete_draft(id, index));
+    }
+
+    pub fn resolve(&mut self, id: ThreadId, cx: &mut Context<Self>) {
+        self.edit(cx, |review| review.resolve(id));
+    }
+
+    pub fn reopen(&mut self, id: ThreadId, cx: &mut Context<Self>) {
+        self.edit(cx, |review| review.reopen(id));
+    }
+
+    pub fn mark_seen(&mut self, id: ThreadId, cx: &mut Context<Self>) {
+        let unseen = self
+            .review
+            .as_ref()
+            .and_then(|review| review.thread(id))
+            .is_some_and(|thread| thread.unseen() > 0);
+        if unseen {
+            self.edit(cx, |review| review.mark_seen(id));
+        }
+    }
+
+    /// Why a question cannot be asked now, if it cannot.
+    pub fn cannot_ask(&self, cx: &gpui::App) -> Option<&'static str> {
+        let review = self.review.as_ref()?;
+        if !review.commenting() {
+            Some("comments are sent on a comparison to the current code")
+        } else if !self.connected(cx) {
+            Some("not connected")
+        } else {
+            None
+        }
+    }
+
+    /// Ask `question` at `at` right away: in a thread, or on a place a new
+    /// one starts. It is added to the thread once the agent has it.
+    pub fn ask(&mut self, at: Asking, question: String, cx: &mut Context<Self>) {
+        if self.cannot_ask(cx).is_some() {
+            return;
+        }
         let Some(info) = self.info(cx) else {
             return;
         };
-        let agent = self.agent.clone();
-        let quoted = target.clone();
+        let Some(review) = &mut self.review else {
+            return;
+        };
+        let id = match review.ask_in(at, &question) {
+            Ok(id) => id,
+            Err(error) => {
+                self.error = Some(format!("{error:#}"));
+                cx.notify();
+                return;
+            }
+        };
+        let snapshot = review.clone();
+        let known = self
+            .shared
+            .reviewers
+            .borrow()
+            .get(&info.project_path)
+            .cloned();
+        self.notice = None;
+        self.error = None;
+        cx.notify();
         cx.spawn(async move |this, cx| {
-            let code = cx
-                .background_spawn(async move { quote(&info.workdir, &agent, &quoted) })
+            let workdir = info.workdir.clone();
+            let agent = info.id.clone();
+            let asked = question.clone();
+            let composed = cx
+                .background_spawn(async move {
+                    let reviewer = known.unwrap_or_else(|| repo::reviewer(&workdir));
+                    let repo = repo::open(&workdir)?;
+                    let states = state::states_dir(&repo, &agent);
+                    let text =
+                        message::compose_ask(&repo, &states, &snapshot, id, &asked, &reviewer)?;
+                    anyhow::Ok((reviewer, text))
+                })
                 .await;
             this.update(cx, |this, cx| {
-                let Some(review) = &mut this.review else {
-                    return;
-                };
-                let now = state_now();
-                match review.comment(target, code.unwrap_or_default(), body, now) {
-                    Ok(()) => this.changed(cx),
-                    Err(error) => {
-                        this.error = Some(format!("{error:#}"));
-                        cx.notify();
-                    }
-                }
+                this.deliver_ask(info, id, question, composed, cx)
             })
             .ok();
         })
         .detach();
     }
 
-    pub fn edit_draft(&mut self, index: usize, body: String, cx: &mut Context<Self>) {
-        let Some(review) = &mut self.review else {
-            return;
+    fn deliver_ask(
+        &mut self,
+        info: AgentInfo,
+        id: ThreadId,
+        question: String,
+        composed: Result<(String, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        let (reviewer, text) = match composed {
+            Ok(composed) => composed,
+            Err(error) => {
+                self.edit(cx, |review| {
+                    review.drop_empty(id);
+                    Ok(())
+                });
+                self.error = Some(format!("cannot write the comment: {error:#}"));
+                return;
+            }
         };
-        match review.edit_draft(index, body) {
-            Ok(()) => self.changed(cx),
-            Err(error) => self.error = Some(format!("{error:#}")),
-        }
-    }
-
-    pub fn delete_draft(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(review) = &mut self.review else {
-            return;
+        self.shared
+            .reviewers
+            .borrow_mut()
+            .insert(info.project_path.clone(), reviewer.clone());
+        let message = ChannelMessage {
+            msg_id: format!("question-{}", uuid::Uuid::new_v4().simple()),
+            from: FROM.into(),
+            from_name: reviewer.clone(),
+            text,
+            reply_to: None,
+            to_name: Some(info.name.clone()),
         };
-        match review.delete_draft(index) {
-            Ok(()) => self.changed(cx),
-            Err(error) => self.error = Some(format!("{error:#}")),
-        }
+        let this = cx.entity().downgrade();
+        self.shared.mcp.deliver(
+            &info,
+            message,
+            Box::new(move |delivered, cx| {
+                this.update(cx, |this, cx| match delivered {
+                    Ok(()) => {
+                        this.edit(cx, |review| review.asked(id, question, state_now()));
+                        this.notice = Some(format!("Commented in thread {}.", id.0));
+                    }
+                    Err(error) => {
+                        this.edit(cx, |review| {
+                            review.drop_empty(id);
+                            Ok(())
+                        });
+                        this.error = Some(format!("not sent: {error}"));
+                    }
+                })
+                .ok();
+            }),
+            cx,
+        );
     }
 
     /// Whether the agent would get a review now.
@@ -508,7 +651,7 @@ impl AgentReview {
                     .and_then(|review| {
                         Ok((
                             review.prepare(reviewer, verdict, summary, state_now())?,
-                            review.reviews.clone(),
+                            review.clone(),
                         ))
                     });
                 if let Err(error) = &prepared {
@@ -520,7 +663,7 @@ impl AgentReview {
             }) else {
                 return;
             };
-            let Some((sent, earlier)) = prepared else {
+            let Some((sent, snapshot)) = prepared else {
                 return;
             };
             let agent = info.id.clone();
@@ -530,7 +673,7 @@ impl AgentReview {
                 .background_spawn(async move {
                     let repo = repo::open(&workdir)?;
                     let states = state::states_dir(&repo, &agent);
-                    message::compose(&repo, &states, &earlier, &composing)
+                    message::compose(&repo, &states, &snapshot, &composing)
                 })
                 .await;
             this.update(cx, |this, cx| this.deliver(info, sent, text, cx))
@@ -625,25 +768,15 @@ pub fn show(review: &Review, workdir: &Path, agent: &str) -> Result<Option<Shown
     let to_state = load(to)?.ok_or_else(|| gone(to))?;
     let diff = diff::diff(&repo, &states, &from_state, &to_state)?;
 
-    let comments = review
-        .drafts
-        .iter()
-        .enumerate()
-        .map(|(index, comment)| (CommentRef::Draft(index), comment))
-        .chain(review.reviews.iter().flat_map(|sent| {
-            sent.comments
-                .iter()
-                .enumerate()
-                .map(move |(index, comment)| (CommentRef::Sent(sent.id, index), comment))
-        }));
     let mut anchors = Vec::new();
-    for (place, comment) in comments {
-        let written = match comment.target {
+    let mut quotes = HashMap::new();
+    for thread in &review.threads {
+        let written = match thread.target {
             Target::Lines { state, .. } => match load(state)? {
                 Some(state) => Some(state),
                 None => {
                     anchors.push((
-                        place,
+                        thread.id,
                         Anchor::Outdated {
                             reason: Outdated::NotComparable,
                             near: None,
@@ -658,50 +791,26 @@ pub fn show(review: &Review, workdir: &Path, agent: &str) -> Result<Option<Shown
         let placed = anchor(
             &repo,
             &states,
-            &comment.target,
+            &thread.target,
             written.as_ref(),
             &from_state,
             &to_state,
         )?;
-        anchors.push((place, placed));
+        anchors.push((thread.id, placed));
+        if let Ok(code) = message::quote_lines(&repo, &states, &thread.target) {
+            if !code.is_empty() {
+                quotes.insert(thread.id, code);
+            }
+        }
     }
     Ok(Some(Shown {
         from,
         to,
         diff,
         anchors,
+        quotes,
         taken: to_state.taken,
     }))
-}
-
-/// The lines a comment on `target` is about, as the state it names has
-/// them; none for anything else, or for lines not text.
-pub fn quote(workdir: &Path, agent: &str, target: &Target) -> Result<Vec<String>> {
-    let Target::Lines {
-        state,
-        path,
-        start,
-        end,
-        ..
-    } = target
-    else {
-        return Ok(Vec::new());
-    };
-    let repo = repo::open(workdir)?;
-    let states = state::states_dir(&repo, agent);
-    let state = state::load(&states, *state)?.context("the state is gone")?;
-    let tree = state::tree_entries(&repo, &state.tree, &[path])?;
-    let found = state::entry(&repo, &state, &states, tree.get(path.as_str()), path)?;
-    let Some(content) = diff::content(&repo, &found)? else {
-        return Ok(Vec::new());
-    };
-    let text = String::from_utf8_lossy(&content.bytes);
-    Ok(text
-        .lines()
-        .skip(*start as usize - 1)
-        .take((*end - *start + 1) as usize)
-        .map(str::to_string)
-        .collect())
 }
 
 /// One agent's review entity, made the first time anything needs it.

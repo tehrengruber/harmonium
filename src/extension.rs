@@ -106,6 +106,7 @@ impl ProvidedEnvironment {
             env,
             extends: Vec::new(),
             agents_only: false,
+            valid_for: Default::default(),
             // An extension prepares its own side in `install` and `launch`,
             // where it can do what a script cannot: mint a token, open a
             // socket, register the agent with the app.

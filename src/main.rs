@@ -81,6 +81,15 @@ fn load_state_or_exit() -> (state::StateFile, state::AppState) {
 
 fn main() {
     env_logger::init();
+    // Before any state is read: the presets a fresh install starts with, and
+    // those brought up on load, name the environments compiled in.
+    #[allow(unused_mut)]
+    let mut seeded: Vec<state::SeededEnvironment> = Vec::new();
+    #[cfg(feature = "mcp")]
+    seeded.push(mcp::SEEDED);
+    #[cfg(feature = "agent-state")]
+    seeded.push(agent_state::SEEDED);
+    state::set_seeded_environments(seeded);
     // Debug helper: `harmonium plan <repo> <task…>` prints the derived plan and
     // exits, without starting the UI.
     let args: Vec<String> = std::env::args().collect();

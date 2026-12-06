@@ -60,6 +60,13 @@ const SANDBOX_VAR: &str = "HARMONIUM_CLAUDE_ISOL_FLAGS";
 pub const AGENT_FLAGS: &str = "\"${HARMONIUM_MCP_CLAUDE_FLAGS[@]}\"";
 pub const SANDBOX_FLAGS: &str = "\"${HARMONIUM_CLAUDE_ISOL_FLAGS[@]}\"";
 
+/// What the seeded presets extend and name for the server.
+pub const SEEDED: state::SeededEnvironment = state::SeededEnvironment {
+    name: ENVIRONMENT,
+    claude_flags: AGENT_FLAGS,
+    sandbox_flags: SANDBOX_FLAGS,
+};
+
 /// What the server tells every model, ahead of what each set of tools adds.
 const INSTRUCTIONS: &str = "\
 This server connects you to harmonium, the app that runs you alongside other coding agents.

@@ -1,5 +1,13 @@
 // Without every extension registered, part of the API they use goes unused.
-#![cfg_attr(not(all(feature = "collab", feature = "agent-state", feature = "review")), allow(dead_code))]
+#![cfg_attr(
+    not(all(
+        feature = "collab",
+        feature = "agent-state",
+        feature = "review",
+        feature = "file-view"
+    )),
+    allow(dead_code)
+)]
 
 #[cfg(feature = "agent-state")]
 mod agent_state;
@@ -9,6 +17,8 @@ mod collab;
 mod dialogs;
 mod extension;
 mod fatal;
+#[cfg(feature = "file-view")]
+mod file_view;
 mod fsutil;
 mod git;
 mod launch;
@@ -184,7 +194,7 @@ fn main() {
                 let host = extension::Host::new(workspace.downgrade());
                 #[cfg(feature = "mcp")]
                 #[cfg_attr(
-                    not(any(feature = "collab", feature = "review")),
+                    not(any(feature = "collab", feature = "review", feature = "file-view")),
                     allow(unused_variables)
                 )]
                 let mcp = mcp::install(&host, window, cx);
@@ -195,6 +205,10 @@ fn main() {
                 #[cfg(feature = "review")]
                 if let Some(mcp) = &mcp {
                     review::install(&host, mcp, cx);
+                }
+                #[cfg(feature = "file-view")]
+                if let Some(mcp) = &mcp {
+                    file_view::install(&host, mcp, cx);
                 }
                 #[cfg(feature = "agent-state")]
                 agent_state::install(&host, window, cx);

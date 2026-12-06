@@ -48,8 +48,8 @@ impl Drop for ShortDir {
 
 type Responder = Box<dyn Fn(&Value) -> Value + Send>;
 
-/// What the fake app says the server is: two tools, one of which waits on
-/// the user.
+/// What the fake app says the server is: three tools, one of which waits on
+/// the user and one of which takes a file.
 fn welcome() -> Value {
     json!({
         "type": "welcome",
@@ -58,7 +58,10 @@ fn welcome() -> Value {
             {"name": "greet", "description": "Greets.", "input_schema": {
                 "type": "object", "properties": {"who": {"type": "string"}}, "required": ["who"]}},
             {"name": "list", "description": "Lists.", "input_schema": {"type": "object"},
-             "waits_on_user": true}
+             "waits_on_user": true},
+            {"name": "show", "description": "Shows.", "input_schema": {
+                "type": "object", "properties": {"path": {"type": "string"}}},
+             "file_params": ["path"]}
         ]
     })
 }
@@ -134,6 +137,8 @@ impl Mcp {
         let mut child = Command::new(env!("CARGO_BIN_EXE_harmonium-mcp"))
             .args(["--agent", "agent-1", "--token", "secret-1", "--socket"])
             .arg(socket)
+            // As claude starts it: in the agent's working directory.
+            .current_dir(socket.parent().unwrap())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -295,7 +300,7 @@ fn declares_a_channel_and_serves_the_apps_tools_and_instructions() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["greet", "list"]);
+    assert_eq!(names, ["greet", "list", "show"]);
     assert_eq!(tools[0]["inputSchema"]["required"], json!(["who"]));
     for tool in tools.as_array().unwrap() {
         assert_eq!(
@@ -320,7 +325,7 @@ fn tools_listed_before_the_app_is_up_are_updated_once_it_is() {
     mcp.notification("notifications/tools/list_changed", WAIT)
         .expect("claude told to list again");
     let tools = mcp.request("tools/list", json!({}))["result"]["tools"].clone();
-    assert_eq!(tools.as_array().unwrap().len(), 2);
+    assert_eq!(tools.as_array().unwrap().len(), 3);
 }
 
 #[test]
@@ -372,6 +377,33 @@ fn tool_calls_round_trip_through_the_app() {
     let request = app.next_line();
     assert_eq!(request["method"], "list");
     assert!(request.get("params").is_none(), "no arguments, no params");
+}
+
+/// The app is sent a file's contents, read here, never a path to open.
+#[test]
+fn a_file_argument_is_read_by_the_server_and_sent_as_its_contents() {
+    let dir = ShortDir::new();
+    std::fs::write(dir.0.join("shot.png"), b"pixels").unwrap();
+    let app = FakeApp::start(&dir.socket(), Box::new(|_| json!({"result": "shown"})));
+    let mut mcp = Mcp::spawn(&dir.socket());
+    mcp.handshake();
+    assert_eq!(app.next_line()["type"], "hello");
+    assert_eq!(app.next_line()["type"], "ready");
+
+    let shown = mcp.call("show", json!({"path": "shot.png"}));
+    assert!(!is_error(&shown), "{shown}");
+    let request = app.next_line();
+    let path = dir.0.join("shot.png").canonicalize().unwrap();
+    assert_eq!(
+        request["params"],
+        json!({"path": {"path": path.to_str().unwrap(), "content": "cGl4ZWxz"}})
+    );
+
+    // A file that cannot be read is the agent's error; the app is not asked.
+    let missing = mcp.call("show", json!({"path": "missing.png"}));
+    assert!(is_error(&missing));
+    assert!(text(&missing).contains("cannot open missing.png"), "{missing}");
+    assert!(app.lines.recv_timeout(Duration::from_millis(300)).is_err());
 }
 
 #[test]

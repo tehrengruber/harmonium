@@ -124,6 +124,14 @@ agent four tools — `list_agents`, `list_projects`, `send_message`,
 `spawn_agent` — and puts messages from other agents in front of it, waking it
 if it is idle.
 
+The same server gives it `show_file`, which opens a file in a new tab beside
+the agent's session, or shows a new version in a tab it opened before. Tabs
+are closed with their ×, and not kept across restarts. Only plain images are
+shown (PNG, JPEG, GIF, WebP, BMP, told by content, not name; no SVG); anything
+else is refused. The file is read by `harmonium-mcp`, inside the agent's
+sandbox, so an agent can show only what it could read anyway: harmonium itself
+never opens a path an agent gives it.
+
 It is opt-in, and nothing about it is added to a command behind your back. An
 agent takes part when it has the **harmonium** environment ticked (offered
 next to your own under Extends, and listed with them in Settings →

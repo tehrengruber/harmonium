@@ -23,6 +23,7 @@ pub fn tools() -> Vec<Tool> {
         description: description.into(),
         input_schema,
         waits_on_user,
+        file_params: Vec::new(),
     };
     vec![
         tool(

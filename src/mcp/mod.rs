@@ -751,6 +751,7 @@ pub(crate) mod tests {
                     description: String::new(),
                     input_schema: serde_json::json!({"type": "object"}),
                     waits_on_user: false,
+                    file_params: Vec::new(),
                 })
                 .into()
         }

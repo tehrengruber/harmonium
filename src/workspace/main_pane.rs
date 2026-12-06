@@ -81,6 +81,11 @@ impl Workspace {
             );
         }
 
+        for opened in self.opened_tabs.get(&agent.id).into_iter().flatten() {
+            ids.push(opened.id.clone());
+            tabs.push(self.render_opened_tab(&agent.id, opened, cx));
+        }
+
         let add_agent_id = agent.id.clone();
         let add = div()
             .id("add-terminal-tab")
@@ -107,6 +112,34 @@ impl Workspace {
             .selected_index(ids.iter().position(|id| *id == active_id).unwrap_or(0))
             .children(tabs)
             .into_any_element()
+    }
+
+    /// A tab an extension opened: selected by a click, closed by its ×
+    /// without asking, since closing it loses nothing.
+    fn render_opened_tab(&self, agent_id: &AgentId, opened: &OpenedTab, cx: &Context<Self>) -> Tab {
+        let (select_agent, select_tab) = (agent_id.clone(), opened.id.clone());
+        let (close_agent, close_tab) = (agent_id.clone(), opened.id.clone());
+        let close = div()
+            .id(SharedString::from(format!("close-{}", opened.id)))
+            .text_color(theme::fg_dim())
+            .hover(|s| s.text_color(theme::error()))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.close_opened_tab(&close_agent, &close_tab, cx);
+            }))
+            .debug_selector({
+                let selector = format!("close:{}", opened.id);
+                move || selector.clone()
+            })
+            .child("×");
+        let selector = format!("tab:{}", opened.id);
+        TabLabel { title: opened.title.clone(), ..TabLabel::default() }
+            .tab()
+            .debug_selector(move || selector.clone())
+            .suffix(close)
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.show_tab(select_agent.clone(), select_tab.clone(), window, cx);
+            }))
     }
 
     /// A shell tab: selected by a click, renamed by a double-click, closed by
@@ -275,9 +308,12 @@ impl Workspace {
                     .get(&id)
                     .cloned()
                     .unwrap_or_else(|| id.clone());
-                let contributed = active_tab_id
-                    .strip_prefix(EXTENSION_TAB_PREFIX)
-                    .map(|kind| self.extension_view(&id, kind, cx));
+                let contributed = match active_tab_id.strip_prefix(EXTENSION_TAB_PREFIX) {
+                    Some(kind) => Some(self.extension_view(&id, kind, cx)),
+                    None => active_tab_id.starts_with(OPENED_TAB_PREFIX).then(|| {
+                        self.opened_tab(&id, &active_tab_id).map(|opened| opened.view.clone())
+                    }),
+                };
                 if let Some(contributed) = contributed {
                     // A tab that has since gone away shows the session.
                     let view = contributed

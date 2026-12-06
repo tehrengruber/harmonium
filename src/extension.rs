@@ -385,6 +385,40 @@ impl Host {
         self.update(cx, |workspace, cx| workspace.select_tab(agent, tab, window, cx));
     }
 
+    /// Open `view` in a new tab of the agent's, titled `title`, after its
+    /// other tabs, and make it the agent's shown tab — shown now if the
+    /// agent is selected, otherwise when the user selects it. The user
+    /// closes it; it is not kept across restarts. Returns the tab's id, or
+    /// `None` for an agent that is gone.
+    pub fn open_tab(
+        &self,
+        agent: &AgentId,
+        title: SharedString,
+        view: AnyView,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<String> {
+        self.update(cx, |workspace, cx| workspace.open_tab(agent, title, view, window, cx))
+            .flatten()
+    }
+
+    /// Put `view` and `title` in place of an [opened](Self::open_tab) tab's,
+    /// and make it the agent's shown tab as opening it did. False, and
+    /// nothing happens, when the agent has no such tab — the user closed it,
+    /// or it is another agent's.
+    pub fn replace_tab(
+        &self,
+        agent: &AgentId,
+        tab: &str,
+        title: SharedString,
+        view: AnyView,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        self.update(cx, |workspace, cx| workspace.replace_tab(agent, tab, title, view, window, cx))
+            .unwrap_or(false)
+    }
+
     /// The spawn dialog's form as a view to place anywhere. Submitting it
     /// plans and spawns exactly as the dialog does; `done` hears how it
     /// ended, once.
@@ -448,7 +482,13 @@ mod tests {
     /// compiled out by feature, so nothing may name one but those built on
     /// it — and the line in `main.rs` that registers it.
     const EXTENSIONS: &[(&str, &[&str])] =
-        &[("mcp", &[]), ("collab", &["mcp"]), ("review", &["mcp"]), ("agent_state", &[])];
+        &[
+        ("mcp", &[]),
+        ("collab", &["mcp"]),
+        ("review", &["mcp"]),
+        ("file_view", &["mcp"]),
+        ("agent_state", &[]),
+    ];
 
     /// What harmonium is made of besides the extensions and what they may
     /// use: its model (`state`), the log, the theme and shared widgets.

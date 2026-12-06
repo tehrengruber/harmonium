@@ -34,6 +34,8 @@ pub struct Review {
     /// The refs the view compares at, each as the state of its commit when
     /// last refreshed.
     pub refs: BTreeMap<String, StateId>,
+    /// Files shown in full beside the change, unchanged or not, by path.
+    pub added_files: BTreeSet<String>,
 }
 
 /// The base picked, and what it was found to be.
@@ -624,6 +626,31 @@ impl Review {
         })
     }
 
+    /// Show the file at `path` in full beside the change, or no longer.
+    pub fn add_file(&mut self, path: String) {
+        self.added_files.insert(path);
+    }
+
+    pub fn remove_file(&mut self, path: &str) {
+        self.added_files.remove(path);
+    }
+
+    /// The files shown in full beside the change: those added, and those
+    /// an open thread is on.
+    pub fn files_in_full(&self) -> BTreeSet<String> {
+        let mut files = self.added_files.clone();
+        files.extend(
+            self.threads
+                .iter()
+                .filter(|thread| !thread.resolved)
+                .filter_map(|thread| match &thread.target {
+                    Target::Lines { path, .. } | Target::File { path } => Some(path.clone()),
+                    Target::Overall => None,
+                }),
+        );
+        files
+    }
+
     /// Pick another base. What the old one was found to be no longer says
     /// anything; the next refresh finds the new one.
     pub fn set_base(&mut self, base: Base) {
@@ -1094,6 +1121,28 @@ mod tests {
         send(&mut review, 2).unwrap();
         let listed: Vec<ThreadId> = review.sent_in(ReviewId(1)).map(|(t, _)| t.id).collect();
         assert_eq!(listed, [id]);
+    }
+
+    #[test]
+    fn files_added_and_those_open_threads_are_on_are_shown_in_full() {
+        let mut review = compared();
+        review.add_file("README.md".into());
+        let thread = review
+            .comment(
+                Target::File {
+                    path: "lib.rs".into(),
+                },
+                "why?".into(),
+                0,
+            )
+            .unwrap();
+        assert_eq!(
+            review.files_in_full().into_iter().collect::<Vec<_>>(),
+            ["README.md", "lib.rs"]
+        );
+        review.resolve(thread).unwrap();
+        review.remove_file("README.md");
+        assert!(review.files_in_full().is_empty());
     }
 
     #[test]

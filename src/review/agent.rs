@@ -46,6 +46,12 @@ pub struct Shown {
     pub quotes: HashMap<ThreadId, Vec<String>>,
     /// When the code compared to was captured.
     pub taken: u64,
+    /// Every file the code compared to has, by path, sorted: shared, as
+    /// it can be long and what is shown is copied.
+    pub paths: std::sync::Arc<[String]>,
+    /// The files shown in full that the change does not have, with their
+    /// text there.
+    pub in_full: Vec<(String, String)>,
 }
 
 pub struct AgentReview {
@@ -452,6 +458,21 @@ impl AgentReview {
         self.edit(cx, |review| review.delete_draft(id, index));
     }
 
+    /// Show the file at `path` in full beside the change.
+    pub fn add_file(&mut self, path: String, cx: &mut Context<Self>) {
+        self.edit(cx, |review| {
+            review.add_file(path);
+            Ok(())
+        });
+    }
+
+    pub fn remove_file(&mut self, path: String, cx: &mut Context<Self>) {
+        self.edit(cx, |review| {
+            review.remove_file(&path);
+            Ok(())
+        });
+    }
+
     pub fn resolve(&mut self, id: ThreadId, cx: &mut Context<Self>) {
         self.edit(cx, |review| review.resolve(id));
     }
@@ -767,6 +788,22 @@ pub fn show(review: &Review, workdir: &Path, agent: &str) -> Result<Option<Shown
     let from_state = load(from)?.ok_or_else(|| gone(from))?;
     let to_state = load(to)?.ok_or_else(|| gone(to))?;
     let diff = diff::diff(&repo, &states, &from_state, &to_state)?;
+    let changed: std::collections::HashSet<&str> = diff
+        .files
+        .iter()
+        .flat_map(|file| std::iter::once(&file.path).chain(&file.renamed_from))
+        .map(String::as_str)
+        .collect();
+    let mut in_full = Vec::new();
+    for path in review.files_in_full() {
+        if changed.contains(path.as_str()) {
+            continue;
+        }
+        if let Some(text) = diff::text(&repo, &states, &to_state, &path)? {
+            in_full.push((path, text));
+        }
+    }
+    let paths = state::paths(&repo, &to_state)?.into();
 
     let mut anchors = Vec::new();
     let mut quotes = HashMap::new();
@@ -810,6 +847,8 @@ pub fn show(review: &Review, workdir: &Path, agent: &str) -> Result<Option<Shown
         anchors,
         quotes,
         taken: to_state.taken,
+        paths,
+        in_full,
     }))
 }
 

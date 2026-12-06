@@ -61,12 +61,9 @@ pub fn quote_lines(repo: &Repository, states: &Path, target: &Target) -> Result<
         return Ok(Vec::new());
     };
     let state = state::load(states, *state)?.context("the state is gone")?;
-    let tree = state::tree_entries(repo, &state.tree, &[path])?;
-    let found = state::entry(repo, &state, states, tree.get(path.as_str()), path)?;
-    let Some(content) = diff::content(repo, &found)? else {
+    let Some(text) = diff::text(repo, states, &state, path)? else {
         return Ok(Vec::new());
     };
-    let text = String::from_utf8_lossy(&content.bytes);
     Ok(text
         .lines()
         .skip(*start as usize - 1)

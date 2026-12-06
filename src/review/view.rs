@@ -45,9 +45,12 @@ pub struct ReviewTab {
     /// The version of what is shown that the diff holds.
     shown_version: u64,
     parse_error: Option<String>,
-    /// The patch the diff holds: it is given its files again only when
-    /// this changes, which would lose its scroll and folds.
-    patch: Option<String>,
+    /// The patch the diff holds, and the files it shows in full: it is
+    /// given its files again only when these change, which would lose its
+    /// scroll and folds.
+    patch: Option<(String, Vec<(String, String)>)>,
+    /// The file to scroll to once the diff has it: one just added.
+    go_to: Option<SharedString>,
     /// The line last under the pointer: about where the user is reading,
     /// returned to when new code is shown.
     reading: Option<DiffLinePosition>,
@@ -78,10 +81,16 @@ pub struct ReviewTab {
     files: Vec<DiffFile>,
     /// The files the filter lets through, by directory, beside the diff.
     file_tree: Entity<TreeState>,
-    /// The paths the tree was last given.
-    tree_paths: Vec<SharedString>,
-    /// The tree's directories closed by hand, kept as its files change.
-    collapsed_dirs: HashSet<SharedString>,
+    /// The tree's files by directory, and what it was made from: the
+    /// diff's files, and every file when all are listed.
+    tree_index: file_tree::Index,
+    tree_source: (Vec<SharedString>, Option<std::sync::Arc<[String]>>),
+    /// The tree's directories opened or closed by hand, by id, kept as its
+    /// files change; the rest are open when the diff shows a file in them.
+    opened_dirs: HashMap<SharedString, bool>,
+    /// The tree lists every file of the code compared to, not only those
+    /// the diff shows.
+    all_files: bool,
     /// Whether the tree is shown, and how wide.
     show_tree: bool,
     tree_panel: Entity<ResizableState>,
@@ -184,11 +193,17 @@ impl ReviewTab {
             }
         }));
         let file_tree = cx.new(|cx| TreeState::new(cx));
-        subscriptions.push(cx.subscribe(&file_tree, |this, _, event: &TreeEvent, _| {
+        subscriptions.push(cx.subscribe(&file_tree, |this, _, event: &TreeEvent, cx| {
             match event {
-                TreeEvent::Collapsed(id) => this.collapsed_dirs.insert(id.clone()),
-                TreeEvent::Expanded(id) => this.collapsed_dirs.remove(id),
-            };
+                TreeEvent::Collapsed(id) => {
+                    this.opened_dirs.insert(id.clone(), false);
+                }
+                // What is in it is made now.
+                TreeEvent::Expanded(id) => {
+                    this.opened_dirs.insert(id.clone(), true);
+                    this.show_tree_files(cx);
+                }
+            }
         }));
         let tree_panel = cx.new(|_| ResizableState::default());
         let new_select = |window: &mut Window, cx: &mut Context<Self>| {
@@ -233,14 +248,17 @@ impl ReviewTab {
             filter,
             files: Vec::new(),
             file_tree,
-            tree_paths: Vec::new(),
-            collapsed_dirs: HashSet::new(),
+            tree_index: file_tree::Index::default(),
+            tree_source: (Vec::new(), None),
+            opened_dirs: HashMap::new(),
+            all_files: false,
             show_tree: true,
             tree_panel,
             diff,
             shown_version: u64::MAX,
             parse_error: None,
             patch: None,
+            go_to: None,
             reading: None,
             split: false,
             page: Page::Compare,
@@ -271,14 +289,16 @@ impl ReviewTab {
         let patch = review
             .shown
             .as_ref()
-            .map(|shown| shown.diff.patch.clone())
+            .map(|shown| (shown.diff.patch.clone(), shown.in_full.clone()))
             .unwrap_or_default();
         // A comment written, answered or resolved changes what is shown,
-        // not the diff: it stays where it is scrolled to.
+        // not the diff: it stays where it is scrolled to. The tree may
+        // list other files all the same.
         if self.patch.as_ref() == Some(&patch) {
+            self.show_tree_files(cx);
             return;
         }
-        let files = match DiffFile::parse(&patch) {
+        let mut files = match DiffFile::parse(&patch.0) {
             Ok(files) => {
                 self.parse_error = None;
                 files
@@ -288,6 +308,12 @@ impl ReviewTab {
                 Vec::new()
             }
         };
+        files.extend(
+            patch
+                .1
+                .iter()
+                .map(|(path, text)| DiffFile::unchanged(path.clone(), text)),
+        );
         self.files = files;
         self.patch = Some(patch);
         self.show_files(cx);
@@ -309,25 +335,96 @@ impl ReviewTab {
         });
     }
 
+    /// What the filter holds, in lower case: nothing while the tree it sits
+    /// in is hidden, so nothing stays filtered out of sight.
+    fn filter_text(&self, cx: &App) -> String {
+        if self.show_tree {
+            ui::text(&self.filter, cx).to_lowercase()
+        } else {
+            String::new()
+        }
+    }
+
     /// Give the diff the files the filter lets through, and go back to
     /// where the user was reading in them.
     fn show_files(&mut self, cx: &mut Context<Self>) {
-        let filter = ui::text(&self.filter, cx).to_lowercase();
+        let filter = self.filter_text(cx);
         let files: Vec<DiffFile> = self
             .files
             .iter()
             .filter(|file| passes(file, &filter))
             .cloned()
             .collect();
-        let paths: Vec<SharedString> = files.iter().map(|file| file.path().clone()).collect();
-        if paths != self.tree_paths {
-            let items = file_tree::items(paths.iter().map(|p| p.as_ref()), &self.collapsed_dirs);
-            self.file_tree
-                .update(cx, |tree, cx| tree.set_items(items, cx));
-            self.tree_paths = paths;
-        }
         self.diff.update(cx, |diff, cx| diff.set_files(files, cx));
-        self.return_to_reading(cx);
+        self.show_tree_files(cx);
+        match self.go_to.clone() {
+            Some(path) if self.diff.read(cx).files().iter().any(|f| *f.path() == path) => {
+                self.go_to = None;
+                self.diff
+                    .update(cx, |diff, cx| diff.scroll_to_file(&path, cx));
+            }
+            _ => self.return_to_reading(cx),
+        }
+    }
+
+    /// Give the tree the diff's files, and with all files on every other
+    /// file of the code compared to; in its open directories, those the
+    /// filter lets through. The selected row stays selected.
+    fn show_tree_files(&mut self, cx: &mut Context<Self>) {
+        let all = self
+            .all_files
+            .then(|| self.review.read(cx).shown.as_ref().map(|s| s.paths.clone()))
+            .flatten();
+        let source = (
+            self.files
+                .iter()
+                .map(|file| file.path().clone())
+                .collect::<Vec<_>>(),
+            all,
+        );
+        let same = source.0 == self.tree_source.0
+            && match (&source.1, &self.tree_source.1) {
+                (Some(new), Some(old)) => std::sync::Arc::ptr_eq(new, old),
+                (None, None) => true,
+                _ => false,
+            };
+        if !same {
+            let shown: HashSet<&str> = source.0.iter().map(|p| p.as_ref()).collect();
+            let others = source
+                .1
+                .iter()
+                .flat_map(|all| all.iter())
+                .map(String::as_str)
+                .filter(|path| !shown.contains(path))
+                .map(|path| (path, false));
+            self.tree_index =
+                file_tree::Index::new(shown.iter().map(|path| (*path, true)).chain(others));
+            self.tree_source = source;
+        }
+        let filter = self.filter_text(cx);
+        let passes = |path: &str| path.to_lowercase().contains(&filter);
+        let filter = (!filter.is_empty()).then_some(&passes as &dyn Fn(&str) -> bool);
+        let items = self.tree_index.items(&self.opened_dirs, filter);
+        self.file_tree.update(cx, |tree, cx| {
+            let selected = tree.selected_item().map(|item| item.id.clone());
+            tree.set_items(items, cx);
+            if let Some(ix) = selected.and_then(|id| tree.index_of(&id)) {
+                tree.set_selected_index(Some(ix), cx);
+            }
+        });
+    }
+
+    /// Show the file at `path` in full and scroll to it, or go to it if
+    /// the diff has it.
+    fn open_file(&mut self, path: SharedString, cx: &mut Context<Self>) {
+        if self.diff.read(cx).files().iter().any(|f| *f.path() == path) {
+            self.diff
+                .update(cx, |diff, cx| diff.scroll_to_file(&path, cx));
+            return;
+        }
+        self.go_to = Some(path.clone());
+        self.review
+            .update(cx, |review, cx| review.add_file(path.to_string(), cx));
     }
 
     /// Whether the thread drawn as `card` is folded to its headline: as it
@@ -788,7 +885,8 @@ impl ReviewTab {
 
     /// The tree of the files compared: each with what kind of change it
     /// is, its lines added and taken out, and its open threads. A file
-    /// clicked is scrolled to; the one last read in is marked.
+    /// clicked is scrolled to, shown in full first if the diff does not
+    /// have it; the one last read in is marked.
     fn files_tree(&self, review: &Review, cx: &mut Context<Self>) -> impl IntoElement {
         let rows: Rc<HashMap<SharedString, FileRow>> = Rc::new(
             self.diff
@@ -846,6 +944,8 @@ impl ReviewTab {
                 return item.child(row);
             }
             let read_here = reading.as_ref() == Some(&id);
+            // A file the diff does not show is one to open.
+            let shown = rows.contains_key(&id);
             row = row.child(div().w_3().flex_none()).child(
                 div()
                     .flex_1()
@@ -853,8 +953,10 @@ impl ReviewTab {
                     .truncate()
                     .text_color(if read_here {
                         theme::accent()
-                    } else {
+                    } else if shown {
                         theme::fg()
+                    } else {
+                        theme::fg_dim()
                     })
                     .child(entry.item().label.clone()),
             );
@@ -883,11 +985,7 @@ impl ReviewTab {
             let tab = tab.clone();
             item.child(row).on_click(move |_, _, cx| {
                 let path = id.clone();
-                tab.update(cx, |this, cx| {
-                    this.diff
-                        .update(cx, |diff, cx| diff.scroll_to_file(&path, cx));
-                })
-                .ok();
+                tab.update(cx, |this, cx| this.open_file(path, cx)).ok();
             })
         })
     }
@@ -945,8 +1043,7 @@ impl ReviewTab {
                 div()
                     .w_40()
                     .child(Select::new(&self.to).small().cleanable(false)),
-            )
-            .child(div().w_48().child(ui::field(&self.filter)));
+            );
         let mut row = group().child(
             button("review-refresh")
                 .child(if busy { "Refreshing…" } else { "Refresh" })
@@ -959,6 +1056,7 @@ impl ReviewTab {
             row = row.child(button("review-files").child("Files").on_click(cx.listener(
                 |this, _, _, cx| {
                     this.show_tree = true;
+                    this.show_files(cx);
                     cx.notify();
                 },
             )));
@@ -1276,7 +1374,7 @@ impl Render for ReviewTab {
         let files = self.diff.read(cx).files().to_vec();
         let commenting = review.commenting();
         // A comment on a file the filter hides is hidden with it.
-        let filter = ui::text(&self.filter, cx).to_lowercase();
+        let filter = self.filter_text(cx);
         let all_files = &self.files;
         let filtered_out = |target: &Target| match target {
             Target::Lines { path, .. } | Target::File { path } => {
@@ -1529,10 +1627,15 @@ impl Render for ReviewTab {
                 .text_color(theme::fg_dim())
                 .child("Nothing to compare yet: the base or the code has not been captured.")
                 .into_any_element(),
-            Some(shown) if shown.diff.patch.is_empty() => div()
+            Some(shown) if shown.diff.patch.is_empty() && shown.in_full.is_empty() => div()
                 .px_2()
                 .text_color(theme::fg_dim())
                 .child(no_changes(&review, shown))
+                .into_any_element(),
+            Some(_) if files.is_empty() => div()
+                .px_2()
+                .text_color(theme::fg_dim())
+                .child("No file in the diff matches the filter.")
                 .into_any_element(),
             Some(_) => {
                 let annotate = drawn.clone();
@@ -1552,31 +1655,55 @@ impl Render for ReviewTab {
                     });
                 // Comments are written on the code the agent works on now.
                 if commenting {
-                    diff = diff
-                        .on_add_annotation(move |range, window, cx| {
-                            on_lines
-                                .update(cx, |this, cx| this.on_lines(range, window, cx))
-                                .ok();
-                        })
-                        .render_header_suffix(move |file, _, _| {
-                            let path = file.path().clone();
-                            let tab = on_file.clone();
-                            // Part of the header line, not a control set on it.
-                            div()
-                                .id(SharedString::from(format!("comment-file-{path}")))
-                                .px_1()
-                                .text_xs()
-                                .text_color(theme::fg_dim())
-                                .cursor_pointer()
-                                .hover(|s| s.text_color(theme::accent()))
-                                .child("Comment")
-                                .on_click(move |_: &ClickEvent, window, cx| {
-                                    let path = path.clone();
-                                    tab.update(cx, |this, cx| this.on_file(path, window, cx))
-                                        .ok();
-                                })
-                        });
+                    diff = diff.on_add_annotation(move |range, window, cx| {
+                        on_lines
+                            .update(cx, |this, cx| this.on_lines(range, window, cx))
+                            .ok();
+                    });
                 }
+                let added = review.added_files.clone();
+                diff = diff.render_header_suffix(move |file, _, _| {
+                    let path = file.path().clone();
+                    // Part of the header line, not controls set on it.
+                    let link = |what: &'static str| {
+                        div()
+                            .id(SharedString::from(format!("{what}-file-{path}")))
+                            .px_1()
+                            .text_xs()
+                            .text_color(theme::fg_dim())
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(theme::accent()))
+                            .child(what)
+                    };
+                    let removable =
+                        file.status() == DiffFileStatus::Unchanged && added.contains(path.as_ref());
+                    let (comment, remove) = (on_file.clone(), on_file.clone());
+                    let commented = path.clone();
+                    let removed = path.to_string();
+                    div()
+                        .flex()
+                        .when(removable, |row| {
+                            row.child(link("Remove").on_click(move |_, _, cx| {
+                                let path = removed.clone();
+                                remove
+                                    .update(cx, |this, cx| {
+                                        this.review
+                                            .update(cx, |review, cx| review.remove_file(path, cx))
+                                    })
+                                    .ok();
+                            }))
+                        })
+                        .when(commenting, |row| {
+                            row.child(link("Comment").on_click(
+                                move |_: &ClickEvent, window, cx| {
+                                    let path = commented.clone();
+                                    comment
+                                        .update(cx, |this, cx| this.on_file(path, window, cx))
+                                        .ok();
+                                },
+                            ))
+                        })
+                });
                 diff.into_any_element()
             }
         };
@@ -1590,6 +1717,8 @@ impl Render for ReviewTab {
             .size_full()
             .flex()
             .flex_col()
+            .gap_1()
+            .child(div().px_2().child(ui::field(&self.filter)))
             .child(div().flex_1().min_h_0().child(self.files_tree(&review, cx)))
             .child(
                 div()
@@ -1610,9 +1739,36 @@ impl Render for ReviewTab {
                             .hover(|s| s.bg(theme::hover_bg()).text_color(theme::fg()))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.show_tree = false;
+                                this.show_files(cx);
                                 cx.notify();
                             }))
                             .child("◂"),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("all-files")
+                            .px_1()
+                            .py_0p5()
+                            .rounded(theme::CORNER_RADIUS)
+                            .text_sm()
+                            .cursor_pointer()
+                            .text_color(if self.all_files {
+                                theme::accent()
+                            } else {
+                                theme::fg_dim()
+                            })
+                            .hover(|s| s.bg(theme::hover_bg()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.all_files = !this.all_files;
+                                this.show_tree_files(cx);
+                                cx.notify();
+                            }))
+                            .child(if self.all_files {
+                                "All files"
+                            } else {
+                                "Changed files"
+                            }),
                     ),
             );
         let content = column.child(
@@ -2385,6 +2541,8 @@ mod tests {
             anchors: Vec::new(),
             quotes: HashMap::new(),
             taken: 0,
+            paths: Vec::new().into(),
+            in_full: Vec::new(),
         }
     }
 

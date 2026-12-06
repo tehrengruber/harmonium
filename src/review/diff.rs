@@ -257,6 +257,20 @@ pub(super) fn content(repo: &Repository, entry: &Entry) -> Result<Option<Content
     }))
 }
 
+/// The text of the file at `path` in `state`; none for a path with no
+/// file, or with one whose content was not kept or is not text.
+pub fn text(repo: &Repository, states: &Path, state: &State, path: &str) -> Result<Option<String>> {
+    let tree = tree_entries(repo, &state.tree, &[path])?;
+    let found = entry(repo, state, states, tree.get(path), path)?;
+    if matches!(found, Entry::Symlink(_)) {
+        return Ok(None);
+    }
+    Ok(content(repo, &found)?
+        .map(|content| content.bytes)
+        .filter(|bytes| !bytes[..bytes.len().min(8000)].contains(&0))
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()))
+}
+
 /// One file's part of the patch.
 #[derive(Debug, Default)]
 pub(super) struct Section {

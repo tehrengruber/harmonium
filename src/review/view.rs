@@ -102,6 +102,9 @@ pub struct ReviewTab {
     snippets: HashMap<(ThreadId, &'static str), (String, Snippet)>,
     /// The draft whose delete waits to be confirmed.
     deleting: Option<(ThreadId, usize)>,
+    /// The notes closed, by their text: one comes back when what it says
+    /// changes.
+    closed_notes: HashSet<SharedString>,
     /// Threads folded or unfolded by hand; the rest are folded when
     /// resolved.
     thread_folds: HashMap<SharedString, bool>,
@@ -275,6 +278,7 @@ impl ReviewTab {
             snippets: HashMap::new(),
             deleting: None,
             thread_folds: HashMap::new(),
+            closed_notes: HashSet::new(),
             _subscriptions: subscriptions,
         };
         tab.sync(cx);
@@ -1106,6 +1110,48 @@ impl ReviewTab {
             .child(actions)
     }
 
+    /// The notes not closed, each with a × that closes it. Those closed
+    /// that are no longer said are forgotten.
+    fn note_rows(&mut self, cx: &mut Context<Self>) -> Vec<Div> {
+        let notes = self.notes(cx);
+        self.closed_notes
+            .retain(|closed| notes.iter().any(|(text, _)| text == closed));
+        notes
+            .into_iter()
+            .filter(|(text, _)| !self.closed_notes.contains(text))
+            .enumerate()
+            .map(|(index, (text, color))| {
+                let closed = text.clone();
+                // A box in the note's own colour, faint behind its text.
+                div()
+                    .flex()
+                    .items_start()
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .rounded(theme::CORNER_RADIUS)
+                    .border_1()
+                    .border_color(color.opacity(0.5))
+                    .bg(color.opacity(0.08))
+                    .text_sm()
+                    .child(div().flex_1().min_w_0().text_color(color).child(text))
+                    .child(
+                        icon_button(
+                            SharedString::from(format!("close-note-{index}")),
+                            "Close",
+                            theme::fg_dim(),
+                            theme::fg(),
+                        )
+                        .child("×")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.closed_notes.insert(closed.clone());
+                            cx.notify();
+                        })),
+                    )
+            })
+            .collect()
+    }
+
     fn notes(&self, cx: &App) -> Vec<(SharedString, gpui::Hsla)> {
         let agent = self.review.read(cx);
         let mut notes = Vec::new();
@@ -1365,11 +1411,7 @@ impl Render for ReviewTab {
                 .px_2()
                 .py_1()
                 .text_color(theme::fg_dim())
-                .children(
-                    self.notes(cx)
-                        .into_iter()
-                        .map(|(text, color)| div().text_sm().text_color(color).child(text)),
-                )
+                .children(self.note_rows(cx))
                 .child(text)
                 .into_any_element();
         };
@@ -1593,9 +1635,11 @@ impl Render for ReviewTab {
             return page(tabs, content);
         }
         column = column.child(div().px_2().child(self.toolbar(&review, busy, cx)));
-        for (text, color) in self.notes(cx) {
-            column = column.child(div().px_2().text_sm().text_color(color).child(text));
-        }
+        column = column.children(
+            self.note_rows(cx)
+                .into_iter()
+                .map(|row| div().px_2().child(row)),
+        );
 
         // Above the diff: threads on the change as a whole, and those with
         // no place in it.

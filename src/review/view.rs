@@ -932,7 +932,7 @@ fn chip(id: impl Into<gpui::ElementId>, picked: bool) -> Stateful<Div> {
         .bg(if picked {
             theme::accent()
         } else {
-            theme::selected_bg()
+            theme::raised()
         })
         .border_color(if picked {
             theme::accent()
@@ -940,11 +940,17 @@ fn chip(id: impl Into<gpui::ElementId>, picked: bool) -> Stateful<Div> {
             theme::border()
         })
         .text_color(if picked {
-            theme::panel_bg()
+            theme::on_accent()
         } else {
             theme::fg()
         })
-        .hover(|s| s.opacity(0.85))
+        .hover(move |s| {
+            if picked {
+                s.opacity(0.85)
+            } else {
+                s.bg(theme::hover_bg())
+            }
+        })
 }
 
 /// Who wrote a message, as a card labels it.
@@ -971,7 +977,7 @@ fn primary(
         None => button
             .bg(theme::accent())
             .border_color(theme::accent())
-            .text_color(theme::panel_bg())
+            .text_color(theme::on_accent())
             .hover(|s| s.opacity(0.9))
             .on_click(click),
         Some(why) => unavailable(button, why),

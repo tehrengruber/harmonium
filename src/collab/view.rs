@@ -56,7 +56,7 @@ impl Render for MessagesView {
                     .rounded(theme::CORNER_RADIUS)
                     .border_1()
                     .border_color(theme::accent())
-                    .bg(theme::panel_bg())
+                    .bg(theme::raised())
                     .child(request.view.clone()),
             );
         }
@@ -128,7 +128,7 @@ impl Render for MessagesView {
                     .rounded(theme::CORNER_RADIUS)
                     .border_1()
                     .border_color(theme::border())
-                    .bg(theme::panel_bg())
+                    .bg(theme::raised())
                     .child(header)
                     .child(
                         div()

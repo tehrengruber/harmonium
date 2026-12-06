@@ -395,7 +395,7 @@ impl Workspace {
                 .w(px(28.))
                 .h_full()
                 .flex_none()
-                .bg(theme::panel_bg())
+                .bg(theme::panel())
                 .border_r_1()
                 .border_color(theme::border())
                 .child(div().flex_1())
@@ -901,7 +901,7 @@ impl Workspace {
                 .clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH)))
             .h_full()
             .flex_none()
-            .bg(theme::panel_bg())
+            .bg(theme::panel())
             .border_r_1()
             .border_color(theme::border())
             .child(

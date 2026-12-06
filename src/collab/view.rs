@@ -1,16 +1,19 @@
 //! The Messages tab and the settings section.
 
+use std::collections::HashMap;
+
 use gpui::{
     div, prelude::FluentBuilder as _, AnyView, App, AppContext as _, Context, Entity,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window,
 };
 use gpui_component::input::InputState;
+use gpui_component::ActiveTheme as _;
 
 use super::store::{EntryKind, LoggedMessage, Settings};
 use crate::extension::Host;
 use crate::state::AgentId;
-use crate::{theme, ui};
+use crate::{theme, thread, ui};
 
 /// Something an agent asked for that waits on the user.
 pub struct Request {
@@ -19,12 +22,15 @@ pub struct Request {
 }
 
 /// One agent's tab: what it is waiting on the user for, then what it has
-/// sent and received.
+/// sent and received, in threads drawn as a review draws its own.
 pub struct MessagesView {
     agent: AgentId,
     host: Host,
     pub requests: Vec<Request>,
     pub log: Vec<LoggedMessage>,
+    /// Threads folded by hand, by the `msg_id` they start with, and how
+    /// many messages each had then: one that has more since is open again.
+    folds: HashMap<String, usize>,
 }
 
 impl MessagesView {
@@ -34,6 +40,7 @@ impl MessagesView {
             host,
             requests: Vec::new(),
             log,
+            folds: HashMap::new(),
         }
     }
 }
@@ -68,85 +75,117 @@ impl Render for MessagesView {
                     .child("No messages yet."),
             );
         }
-        for (index, message) in self.log.iter().enumerate().rev() {
-            let (arrow, peer, peer_name, peer_project) = if message.from == self.agent {
-                ("→", &message.to, &message.to_name, &message.to_project)
+        let ground = cx.theme().background;
+        for indices in threads(&self.log, &self.agent) {
+            let first = &self.log[indices[0]];
+            let (peer, peer_name, peer_project) = if first.from == self.agent {
+                (&first.to, &first.to_name, &first.to_project)
             } else {
-                ("←", &message.from, &message.from_name, &message.from_project)
+                (&first.from, &first.from_name, &first.from_project)
             };
-            let peer_name = SharedString::from(peer_name.clone());
-            // A link while there is an agent to go to; a removed one is
-            // only a name, and a request for a new agent has none yet.
-            let peer = if message.kind == EntryKind::SpawnRequest {
-                div().child("new agent").into_any_element()
-            } else if self.host.has_agent(peer, cx) {
+            let mut title = if first.kind == EntryKind::SpawnRequest {
+                "A new agent".to_string()
+            } else {
+                format!("With {peer_name}")
+            };
+            if !peer_project.is_empty() {
+                title.push_str(&format!(" · {peer_project}"));
+            }
+            let key = first.msg_id.clone();
+            let count = indices.len();
+            let folded = self.folds.get(&key) == Some(&count);
+            let id = indices[0];
+            let mut heading = thread::heading(
+                format!("thread-{id}-fold"),
+                title,
+                folded,
+                cx.listener(move |this, _, _, cx| {
+                    if folded {
+                        this.folds.remove(&key);
+                    } else {
+                        this.folds.insert(key.clone(), count);
+                    }
+                    cx.notify();
+                }),
+            )
+            .child(div().flex_1());
+            // A way to the peer while there is one to go to; a removed one
+            // is only a name, and a request for a new agent has none yet.
+            if first.kind != EntryKind::SpawnRequest && self.host.has_agent(peer, cx) {
                 let peer = peer.clone();
-                div()
-                    .id(("message-peer", index))
-                    .cursor_pointer()
-                    .text_color(theme::accent())
-                    .hover(|s| s.underline())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.host.select_agent(&peer, window, cx);
-                    }))
-                    .child(peer_name)
-                    .into_any_element()
-            } else {
-                div().child(peer_name).into_any_element()
-            };
-            let header = div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .text_xs()
-                .text_color(theme::fg_dim())
-                .child(SharedString::from(format!("{} UTC {arrow}", clock(message.at))))
-                .child(peer)
-                .when(!peer_project.is_empty(), |header| {
-                    header.child(SharedString::from(format!("in {peer_project}")))
-                })
-                .when(message.rejected, |header| {
-                    header.child(
-                        div()
-                            .ml_1()
-                            .px_1()
-                            .rounded(theme::CORNER_RADIUS)
-                            .border_1()
-                            .border_color(theme::error())
-                            .text_color(theme::error())
-                            .child("rejected"),
+                heading = heading.child(
+                    ui::button(SharedString::from(format!("thread-{id}-peer")))
+                        .child(format!("Go to {peer_name}"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.host.select_agent(&peer, window, cx);
+                        })),
+                );
+            }
+            let mut card = thread::frame(theme::border(), Some(ground)).child(heading);
+            if !folded {
+                for index in indices {
+                    let message = &self.log[index];
+                    let ours = message.from == self.agent;
+                    let by = thread::author(
+                        message.from_name.clone(),
+                        if ours { theme::fg_dim() } else { theme::accent() },
                     )
-                });
-            // Each in a box of its own, so where one ends and the next
-            // begins is never a question.
-            column = column.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .p_2()
-                    .rounded(theme::CORNER_RADIUS)
-                    .border_1()
-                    .border_color(theme::border())
-                    .bg(theme::raised())
-                    .child(header)
                     .child(
                         div()
-                            .text_sm()
-                            .text_color(if message.rejected {
-                                theme::fg_dim()
-                            } else {
-                                theme::fg()
-                            })
-                            .child(ui::selectable(
-                                ("message-text", index),
-                                message.text.clone(),
-                            )),
-                    ),
-            );
+                            .text_color(theme::fg_dim())
+                            .child(format!("{} UTC", clock(message.at))),
+                    )
+                    .when(message.rejected, |by| {
+                        by.child(div().text_color(theme::error()).child("rejected"))
+                    });
+                    let body = div()
+                        .text_color(if message.rejected {
+                            theme::fg_dim()
+                        } else {
+                            theme::fg()
+                        })
+                        .child(ui::selectable(
+                            ("message-text", index),
+                            message.text.clone(),
+                        ));
+                    card = card.child(thread::message(by, body, false));
+                }
+            }
+            column = column.child(card);
         }
         column
     }
+}
+
+/// `agent`'s log in threads: each message in the thread of the one it
+/// answers, where that one is in the log and was with the same peer, else
+/// starting one of its own. Each thread as its indices in the log, oldest
+/// first; the thread spoken in last first.
+fn threads(log: &[LoggedMessage], agent: &str) -> Vec<Vec<usize>> {
+    let peer = |message: &LoggedMessage| {
+        if message.from == agent {
+            message.to.clone()
+        } else {
+            message.from.clone()
+        }
+    };
+    let mut thread_of: HashMap<&str, usize> = HashMap::new();
+    let mut threads: Vec<Vec<usize>> = Vec::new();
+    for (index, message) in log.iter().enumerate() {
+        let thread = message
+            .reply_to
+            .as_deref()
+            .and_then(|answered| thread_of.get(answered).copied())
+            .filter(|&thread| peer(&log[threads[thread][0]]) == peer(message))
+            .unwrap_or_else(|| {
+                threads.push(Vec::new());
+                threads.len() - 1
+            });
+        threads[thread].push(index);
+        thread_of.insert(&message.msg_id, thread);
+    }
+    threads.sort_by_key(|thread| std::cmp::Reverse(thread.last().copied()));
+    threads
 }
 
 /// `HH:MM` of epoch seconds, UTC like harmonium's log.
@@ -229,5 +268,51 @@ impl Render for SettingsSection {
             .child(row("Ask again after (hours)", &self.ask_again_hours))
             .child(readonly_row("Claude flags", &self.agent_flags))
             .child(readonly_row("claude-isol flags", &self.sandbox_flags))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message(msg_id: &str, reply_to: Option<&str>) -> LoggedMessage {
+        to("b", msg_id, reply_to)
+    }
+
+    fn to(peer: &str, msg_id: &str, reply_to: Option<&str>) -> LoggedMessage {
+        LoggedMessage {
+            at: 0,
+            msg_id: msg_id.into(),
+            from: "a".into(),
+            from_name: "A".into(),
+            from_project: String::new(),
+            to: peer.into(),
+            to_name: peer.to_uppercase(),
+            to_project: String::new(),
+            text: String::new(),
+            reply_to: reply_to.map(Into::into),
+            rejected: false,
+            kind: EntryKind::Message,
+        }
+    }
+
+    #[test]
+    fn an_answer_joins_the_thread_of_what_it_answers() {
+        let log = [
+            message("1", None),
+            message("2", None),
+            message("3", Some("1")),
+            message("4", Some("3")),
+            message("5", Some("not in this log")),
+        ];
+        assert_eq!(threads(&log, "a"), vec![vec![4], vec![0, 2, 3], vec![1]]);
+    }
+
+    /// A reply to one peer's message sent to another is a conversation
+    /// with that other one, and is shown as such.
+    #[test]
+    fn an_answer_to_someone_else_starts_a_thread_of_its_own() {
+        let log = [to("b", "1", None), to("c", "2", Some("1"))];
+        assert_eq!(threads(&log, "a"), vec![vec![1], vec![0]]);
     }
 }

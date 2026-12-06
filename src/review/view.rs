@@ -632,7 +632,7 @@ impl ReviewTab {
             body = body.child(div().text_sm().text_color(theme::fg_dim()).child(line));
         }
         if !header.summary.is_empty() {
-            body = body.child(div().text_sm().child(ui::selectable(
+            body = body.child(div().text_sm().child(thread::markdown(
                 SharedString::from(format!("past-summary-{}", id.0)),
                 header.summary,
             )));
@@ -2152,7 +2152,7 @@ fn thread_card(drawn: &Rc<Drawn>, id: &str, card: &Card, in_diff: bool) -> AnyEl
         }
         card_box = card_box.child(thread::message(
             by,
-            ui::selectable(
+            thread::markdown(
                 SharedString::from(format!("{id}-{index}-body")),
                 message.body.clone(),
             ),

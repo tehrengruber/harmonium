@@ -1036,8 +1036,10 @@ impl ReviewTab {
         if !self.mcp.connected(&agent.agent, cx) {
             say(
                 "Not connected: the agent receives reviews over harmonium's MCP server, which its \
-                 session has not started. It needs the harmonium environment, a command that uses \
-                 \"${HARMONIUM_MCP_CLAUDE_FLAGS[@]}\", and a running session."
+                 session has not started. It needs the harmonium environment ticked, a command that \
+                 uses \"${HARMONIUM_MCP_CLAUDE_FLAGS[@]}\" (the shipped presets do; for \
+                 claude-isol also \"${HARMONIUM_CLAUDE_ISOL_FLAGS[@]}\" in front of its --), \
+                 and a running session."
                     .into(),
                 theme::warn(),
             );

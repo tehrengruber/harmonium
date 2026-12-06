@@ -64,8 +64,14 @@ file**, and keep to them:
   Opening it in the app would read past the sandbox with the user's access.
 - **The bytes are untrusted** — an agent can send anything over the socket —
   and are checked by content, never by name.
-- **Only inert content is shown**: plain images for now. Nothing that can run
-  code, load other files or reach the network (no SVG, HTML, PDF).
+- **Only inert content is shown**: plain images, and PDFs rendered to pixels
+  by hayro. Nothing that can run code, load other files or reach the network
+  (no SVG, HTML).
+- **Nothing that parses a document runs in the app.** A PDF is rendered in a
+  `harmonium-pdf` process per tab, under memory and CPU limits
+  (`src/file_view/pdf/renderer.rs`): a hostile document must end that
+  process, never harmonium and every agent with it. A new kind of file
+  needing a parser gets the same treatment.
 - **Size and dimensions are capped** before decoding — per frame only, so
   animated images remain a memory risk (see the module docs).
 

@@ -444,6 +444,21 @@ impl Workspace {
             .filter_map(move |kind| Some((kind, (kind.label)(agent, cx)?)))
     }
 
+    /// The ids of `agent`'s tabs after its own, shells and extension tabs,
+    /// in the order they are shown when no drag is in flight.
+    fn tab_order(&self, agent: &AgentRecord, cx: &App) -> Vec<String> {
+        let present: Vec<String> = agent
+            .terminals
+            .iter()
+            .map(|tab| tab.id.clone())
+            .chain(
+                self.extension_tabs(&agent.id, cx)
+                    .map(|(kind, _)| format!("{EXTENSION_TAB_PREFIX}{}", kind.id)),
+            )
+            .collect();
+        state::arrange_tabs(&agent.tab_order, &present)
+    }
+
     /// The view of the extension tab `kind`, if `agent` has that tab and it
     /// has been opened.
     fn extension_view(&self, agent: &AgentId, kind: &str, cx: &App) -> Option<gpui::AnyView> {
@@ -2007,6 +2022,7 @@ impl Workspace {
         self.inline_edit = None;
         if let Some(record) = self.state.agent_mut(&agent_id) {
             record.terminals.retain(|t| t.id != tab_id);
+            record.tab_order.retain(|id| *id != tab_id);
         }
         if self.active_tabs.get(&agent_id) == Some(&tab_id) {
             self.active_tabs.insert(agent_id.clone(), agent_id.clone());
@@ -2645,6 +2661,7 @@ fn new_agent_record(
         env: state::Env::default(),
         env_presets,
         terminals: Vec::new(),
+        tab_order: Vec::new(),
         group: None,
     };
     record.set_runs(runs);
@@ -3374,6 +3391,7 @@ mod tests {
             resume_command: None,
             env: state::Env::default(),
             terminals,
+            tab_order: Vec::new(),
             env_presets: Vec::new(),
             group: None,
         };
@@ -3467,6 +3485,7 @@ mod tests {
                 resume_command: None,
                 env: state::Env::default(),
                 terminals: Vec::new(),
+                tab_order: Vec::new(),
                 env_presets: Vec::new(),
                 group: None,
             });
@@ -4051,6 +4070,55 @@ mod tests {
         workspace.update(cx, |_, cx| cx.notify());
         cx.run_until_parked();
         assert!(drawn(cx, "tab:ext:notes").is_none(), "a tab its extension took away");
+    }
+
+    /// Extension tabs move along the row like shell tabs, and keep their
+    /// place while their extension has them hidden; the session stays first.
+    #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "debug selectors are only recorded in debug builds")]
+    fn an_extension_tab_moves_among_the_shell_tabs(cx: &mut gpui::TestAppContext) {
+        let (workspace, cx) = one_agent(cx);
+        let shown = std::rc::Rc::new(std::cell::Cell::new(true));
+        let opened = std::rc::Rc::new(std::cell::Cell::new(0));
+        workspace.update(cx, |this, _| {
+            this.register_extension(Notes { shown: shown.clone(), opened });
+            this.unspawned_terminals = Some(Vec::new());
+            this.state.agent_mut("a1").unwrap().terminals = ["t1", "t2"]
+                .map(|id| TerminalTabRecord { id: id.into(), name: id.into(), cwd: None })
+                .into();
+        });
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| this.select_agent(&"a1".into(), window, cx))
+        });
+        let a1 = "a1".to_string();
+        let order = |cx: &mut gpui::VisualTestContext| {
+            workspace.read_with(cx, |this, cx| this.tab_order(this.state.agent("a1").unwrap(), cx))
+        };
+
+        workspace.update(cx, |this, cx| this.move_tab(&a1, "ext:notes", "t1", cx));
+        assert_eq!(order(cx), ["ext:notes", "t1", "t2"]);
+        cx.run_until_parked();
+        let xs = ["tab:agent", "tab:ext:notes", "tab:t1", "tab:t2"]
+            .map(|what| cx.debug_bounds(what).expect(what).origin.x);
+        assert!(xs.is_sorted(), "out of order: {xs:?}");
+
+        // Hidden, it is skipped; the shells move without it, and it comes
+        // back where it was.
+        shown.set(false);
+        assert_eq!(order(cx), ["t1", "t2"]);
+        workspace.update(cx, |this, cx| this.move_tab(&a1, "t2", "t1", cx));
+        shown.set(true);
+        assert_eq!(order(cx), ["ext:notes", "t2", "t1"]);
+
+        // A new shell lands after the shell it follows by default.
+        workspace.update(cx, |this, _| {
+            this.state.agent_mut("a1").unwrap().terminals.push(TerminalTabRecord {
+                id: "t3".into(),
+                name: "t3".into(),
+                cwd: None,
+            });
+        });
+        assert_eq!(order(cx), ["ext:notes", "t2", "t3", "t1"]);
     }
 
     #[gpui::test]
@@ -5476,6 +5544,7 @@ mod tests {
             resume_command: None,
             env: state::Env::default(),
             terminals: Vec::new(),
+            tab_order: Vec::new(),
             env_presets: Vec::new(),
             group: group.map(str::to_string),
         }

@@ -7,8 +7,9 @@ use gpui_component::tab::{Tab, TabBar};
 use gpui_component::Sizable as _;
 
 impl Workspace {
-    /// The agent's tab row: its session, its shell tabs, the tabs extensions
-    /// give it, and a "+" for another shell.
+    /// The agent's tab row: its session, always first, then its shell tabs
+    /// and the tabs extensions give it, in the order they were dragged into,
+    /// and a "+" for another shell.
     pub(super) fn render_tabs(&self, agent: &AgentRecord, cx: &Context<Self>) -> gpui::AnyElement {
         let active_id = self
             .active_tabs
@@ -31,24 +32,43 @@ impl Workspace {
                 .debug_selector(|| "tab:agent".into()),
         );
 
-        // Shell tabs, in the order a hovering drag would leave them.
-        let tab_order = {
-            let (from, to) = match &self.drag_target {
-                Some(DragTarget::Tab {
-                    agent: dragged_agent,
-                    from,
-                    to,
-                }) if *dragged_agent == agent.id => (
-                    agent.terminals.iter().position(|tab| &tab.id == from),
-                    agent.terminals.iter().position(|tab| &tab.id == to),
-                ),
-                _ => (None, None),
-            };
-            Self::preview_order(agent.terminals.len(), from, to)
+        // The rest, in the order a hovering drag would leave them.
+        let order = self.tab_order(agent, cx);
+        let (from, to) = match &self.drag_target {
+            Some(DragTarget::Tab {
+                agent: dragged_agent,
+                from,
+                to,
+            }) if *dragged_agent == agent.id => (
+                order.iter().position(|id| id == from),
+                order.iter().position(|id| id == to),
+            ),
+            _ => (None, None),
         };
-        for tab_index in tab_order {
-            let tab_record = &agent.terminals[tab_index];
-            ids.push(tab_record.id.clone());
+        let mut extension_tabs: Vec<_> = self.extension_tabs(&agent.id, cx).collect();
+        for index in Self::preview_order(order.len(), from, to) {
+            let tab_id = &order[index];
+            if let Some(kind) = tab_id.strip_prefix(EXTENSION_TAB_PREFIX) {
+                let Some(at) = extension_tabs.iter().position(|(tab, _)| tab.id.as_ref() == kind) else {
+                    continue;
+                };
+                let (_, label) = extension_tabs.swap_remove(at);
+                ids.push(tab_id.clone());
+                let (owner_id, show_id) = (agent.id.clone(), tab_id.clone());
+                let selector = format!("tab:{tab_id}");
+                let tab = label
+                    .tab()
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.show_tab(owner_id.clone(), show_id.clone(), window, cx);
+                    }))
+                    .debug_selector(move || selector.clone());
+                tabs.push(Self::draggable_tab(tab, &agent.id, tab_id, cx));
+                continue;
+            }
+            let Some(tab_record) = agent.terminals.iter().find(|tab| tab.id == *tab_id) else {
+                continue;
+            };
+            ids.push(tab_id.clone());
             let target = EditTarget::Tab {
                 agent: agent.id.clone(),
                 tab: tab_record.id.clone(),
@@ -64,21 +84,6 @@ impl Workspace {
                 continue;
             }
             tabs.push(self.render_shell_tab(&agent.id, tab_record, cx));
-        }
-
-        for (kind, label) in self.extension_tabs(&agent.id, cx) {
-            let tab_id = format!("{EXTENSION_TAB_PREFIX}{}", kind.id);
-            ids.push(tab_id.clone());
-            let owner_id = agent.id.clone();
-            let selector = format!("tab:{tab_id}");
-            tabs.push(
-                label
-                    .tab()
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.show_tab(owner_id.clone(), tab_id.clone(), window, cx);
-                    }))
-                    .debug_selector(move || selector.clone()),
-            );
         }
 
         let add_agent_id = agent.id.clone();
@@ -114,9 +119,6 @@ impl Workspace {
     fn render_shell_tab(&self, agent_id: &AgentId, record: &state::TerminalTabRecord, cx: &Context<Self>) -> Tab {
         let tab_id = record.id.clone();
         let (select_agent, select_tab) = (agent_id.clone(), tab_id.clone());
-        let (drag_agent, drag_id) = (agent_id.clone(), tab_id.clone());
-        let (move_agent, move_id) = (agent_id.clone(), tab_id.clone());
-        let (drop_agent, drop_id) = (agent_id.clone(), tab_id.clone());
         let (close_agent, close_tab) = (agent_id.clone(), tab_id.clone());
         let close_label = record.name.clone();
         let close = div()
@@ -142,7 +144,7 @@ impl Workspace {
             })
             .child("×");
         let selector = format!("tab:{tab_id}");
-        TabLabel { title: record.name.clone().into(), ..TabLabel::default() }
+        let tab = TabLabel { title: record.name.clone().into(), ..TabLabel::default() }
             .tab()
             .debug_selector(move || selector.clone())
             .suffix(close)
@@ -152,11 +154,20 @@ impl Workspace {
                 } else {
                     this.show_tab(select_agent.clone(), select_tab.clone(), window, cx);
                 }
-            }))
+            }));
+        Self::draggable_tab(tab, agent_id, &tab_id, cx)
+    }
+
+    /// `tab`, made to move along the row by dragging it: tab `tab_id` of
+    /// `agent_id`, which is any of its tabs but its session's.
+    fn draggable_tab(tab: Tab, agent_id: &AgentId, tab_id: &str, cx: &Context<Self>) -> Tab {
+        let (move_agent, move_id) = (agent_id.clone(), tab_id.to_string());
+        let (drop_agent, drop_id) = (agent_id.clone(), tab_id.to_string());
+        tab
             .on_drag(
                 TabDrag {
-                    agent: drag_agent,
-                    id: drag_id,
+                    agent: agent_id.clone(),
+                    id: tab_id.to_string(),
                 },
                 |_, _, _, cx| cx.new(|_| DragGhost),
             )
@@ -168,10 +179,10 @@ impl Workspace {
                 if drag.agent != move_agent || drag.id == move_id {
                     return;
                 }
-                let Some(record) = this.state.agent(&move_agent) else {
+                let Some(order) = this.state.agent(&move_agent).map(|record| this.tab_order(record, cx)) else {
                     return;
                 };
-                let index = |id: &str| record.terminals.iter().position(|tab| tab.id == id);
+                let index = |id: &str| order.iter().position(|tab| tab == id);
                 let (Some(hovered), Some(dragged)) = (index(&move_id), index(&drag.id)) else {
                     return;
                 };
@@ -179,20 +190,17 @@ impl Workspace {
                     Some(DragTarget::Tab { from, to, .. }) => index(from).zip(index(to)),
                     _ => None,
                 };
-                let shown_before =
-                    Self::shown_before(record.terminals.len(), pending, hovered, dragged);
+                let shown_before = Self::shown_before(order.len(), pending, hovered, dragged);
                 let middle = event.bounds.origin.x + event.bounds.size.width / 2.;
                 if !Self::past_middle(shown_before, middle, event.event.position.x) {
                     return;
                 }
-                this.set_drag_target(
-                    DragTarget::Tab {
-                        agent: move_agent.clone(),
-                        from: drag.id.clone(),
-                        to: move_id.clone(),
-                    },
-                    cx,
-                );
+                let target = DragTarget::Tab {
+                    agent: move_agent.clone(),
+                    from: drag.id.clone(),
+                    to: move_id.clone(),
+                };
+                this.set_drag_target(target, cx);
             }))
             .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
                 if this.apply_drag_target(cx) {

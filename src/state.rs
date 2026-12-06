@@ -44,6 +44,12 @@ pub struct AgentRecord {
     /// in the agent's workdir.
     #[serde(default)]
     pub terminals: Vec<TerminalTabRecord>,
+    /// The order the user dragged the tabs after the agent's own into, by
+    /// tab id: shell tabs and extension tabs together. Extension tabs come
+    /// and go, so ids of ones missing now are kept for when they are back;
+    /// tabs never dragged are placed by [`arrange_tabs`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tab_order: Vec<String>,
     /// Environment presets this agent is given, by name. Applied ahead of
     /// its environment — `env` above, or its preset's — in the order they
     /// appear in settings, so precedence is something you can see and not
@@ -59,6 +65,35 @@ pub struct AgentRecord {
     /// run rendered above the first header.
     #[serde(default)]
     pub group: Option<String>,
+}
+
+/// The tabs `present`, in their default order, arranged by `saved`, the
+/// order the user left them in. A tab `saved` does not name — a new shell, an
+/// extension tab never dragged — goes right after the tab it follows by
+/// default, so a list nobody has dragged keeps its default order.
+pub fn arrange_tabs(saved: &[String], present: &[String]) -> Vec<String> {
+    let mut order: Vec<String> = saved
+        .iter()
+        .filter(|id| present.contains(id))
+        .cloned()
+        .collect();
+    place_missing_tabs(&mut order, present);
+    order
+}
+
+/// Put each tab of `reference` that `order` lacks right after the tab it
+/// follows in `reference`, or first if that one is missing too.
+pub fn place_missing_tabs(order: &mut Vec<String>, reference: &[String]) {
+    for (index, id) in reference.iter().enumerate() {
+        if order.contains(id) {
+            continue;
+        }
+        let at = index
+            .checked_sub(1)
+            .and_then(|before| order.iter().position(|tab| *tab == reference[before]))
+            .map_or(0, |at| at + 1);
+        order.insert(at, id.clone());
+    }
 }
 
 /// A plain shell terminal tab attached to an agent.
@@ -1848,6 +1883,7 @@ mod tests {
                     env: Env::default(),
                     env_presets: Vec::new(),
                     terminals: Vec::new(),
+                    tab_order: Vec::new(),
                     group,
                 }
             })
@@ -1878,6 +1914,22 @@ mod tests {
         assert_eq!(order, ["b", "a", "d", "c"]);
         // Stable: `a` was before `d` in the input and stays before it.
         assert_eq!(shown(&project, None), ["b", "a@review", "d@review", "c@later"]);
+    }
+
+    #[test]
+    fn tabs_never_dragged_keep_their_default_place() {
+        let ids = |list: &[&str]| list.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        let present = ids(&["t1", "t2", "ext:review"]);
+        assert_eq!(arrange_tabs(&[], &present), present);
+        assert_eq!(
+            arrange_tabs(&ids(&["ext:review", "gone", "t1"]), &present),
+            ids(&["ext:review", "t1", "t2"]),
+        );
+        assert_eq!(
+            arrange_tabs(&ids(&["t2", "t1"]), &ids(&["t1", "t2", "ext:review"])),
+            ids(&["t2", "ext:review", "t1"]),
+            "after t2, the tab it follows by default",
+        );
     }
 
     #[test]
@@ -2583,6 +2635,7 @@ mod tests {
             resume_command: None,
             env: test_env(env),
             terminals: Vec::new(),
+            tab_order: Vec::new(),
             env_presets: Vec::new(),
             group: None,
         }
@@ -2716,6 +2769,7 @@ mod tests {
             resume_command: legacy.map(str::to_string),
             env: Env::default(),
             terminals: Vec::new(),
+            tab_order: Vec::new(),
             env_presets: Vec::new(),
             group: None,
         };
@@ -3033,6 +3087,7 @@ mod tests {
             resume_command: None,
             env: Env::from_vars([var("OLD_FLAGS", "$OLD_FLAGS --more")]),
             terminals: Vec::new(),
+            tab_order: Vec::new(),
             env_presets: vec!["gpu".into(), "old".into()],
             group: None,
         });

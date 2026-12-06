@@ -49,6 +49,7 @@ pub fn tools() -> Vec<Tool> {
         description: description.into(),
         input_schema,
         waits_on_user,
+        file_params: Vec::new(),
     };
     let id = |what: &str| json!({ "type": "integer", "minimum": 1, "description": what });
     vec![

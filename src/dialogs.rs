@@ -18,6 +18,8 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Window,
 };
 use gpui_component::checkbox::Checkbox;
+use gpui_component::combobox::{Combobox, ComboboxEvent, ComboboxState};
+use gpui_component::searchable_list::SearchableGroup;
 use gpui_component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 use gpui_component::Disableable as _;
 use gpui_component::Sizable as _;
@@ -592,6 +594,26 @@ pub fn confirm<V: 'static>(
 
 /// Everything the spawn form says, read off it in one go when it is
 /// submitted.
+/// The environments offered to an agent following `preset`, each with its
+/// index in `environments`: those valid for that preset (see
+/// [`state::ValidFor`]), and whatever `attached` already holds, so nothing
+/// ticked is ever hidden. `None` is an agent with a command of its own,
+/// which is offered only what is valid everywhere.
+fn offered_to_agent<'a>(
+    environments: &'a [EnvPresetRecord],
+    preset: Option<&str>,
+    presets: &[PresetRecord],
+    attached: &[String],
+) -> Vec<(usize, &'a EnvPresetRecord)> {
+    environments
+        .iter()
+        .enumerate()
+        .filter(|(_, env)| {
+            attached.contains(&env.name) || env.valid_for.allows_preset(preset, presets)
+        })
+        .collect()
+}
+
 pub struct SpawnForm {
     pub project_path: PathBuf,
     pub task: String,
@@ -654,6 +676,9 @@ pub struct NewAgentDialog {
     /// Named environments on offer, and which of them this task takes.
     env_presets: Vec<EnvPresetRecord>,
     attached: Vec<String>,
+    /// Every preset, templates included, to tell which environments are
+    /// valid for the one picked through what it extends.
+    presets: Vec<PresetRecord>,
     /// Replaces the title, for a form opened on someone else's behalf.
     heading: Option<String>,
     _subscriptions: Vec<Subscription>,
@@ -750,6 +775,7 @@ impl NewAgentDialog {
             env,
             env_presets: environments,
             attached,
+            presets: settings.presets.clone(),
             heading: None,
             preset,
             // Always Auto, never the last choice: forcing a workspace is a
@@ -827,8 +853,13 @@ impl NewAgentDialog {
     /// The named environments this task takes, as chips that toggle — the
     /// same set the agent dialog offers, so a task can be given one without
     /// being edited again after it starts.
+    ///
+    /// Valid for the picked preset even once customized: the command is
+    /// still that preset's, edited.
     fn render_env_presets(&self, cx: &Context<Self>) -> Option<gpui::AnyElement> {
-        if self.env_presets.is_empty() {
+        let picked = self.picked().map(|preset| preset.name.as_str());
+        let offered = offered_to_agent(&self.env_presets, picked, &self.presets, &self.attached);
+        if offered.is_empty() {
             return None;
         }
         let mut row = div()
@@ -837,7 +868,7 @@ impl NewAgentDialog {
             .items_center()
             .gap_2()
             .child(setting_label("Extends"));
-        for (index, preset) in self.env_presets.iter().enumerate() {
+        for (index, preset) in offered {
             let name = preset.name.clone();
             let on = self.attached.contains(&name);
             row = row.child(
@@ -1179,6 +1210,9 @@ pub struct AgentDialog {
     env: Entity<EnvEditor>,
     /// The named environments on offer, snapshotted when the dialog opened.
     env_presets: Vec<EnvPresetRecord>,
+    /// The whole saved preset list, templates included, to tell which of
+    /// them are valid for the preset the agent follows.
+    all_presets: Vec<PresetRecord>,
     /// Which of them this agent is given. Names, not indices: these outlive
     /// the dialog in the record, and a preset list that changes underneath
     /// would leave an index pointing at the wrong one.
@@ -1257,6 +1291,7 @@ impl AgentDialog {
             linked: None,
             env,
             env_presets: env_presets.to_vec(),
+            all_presets: presets.to_vec(),
             attached: Vec::new(),
             focus_handle: cx.focus_handle(),
             _subscriptions: subscriptions,
@@ -1269,10 +1304,16 @@ impl AgentDialog {
     ///
     /// They are applied in the order settings lists them, not the order they
     /// were ticked, so which of two overrides the other is visible in one
-    /// place. Nothing is drawn when none are defined — an empty row of
+    /// place. Nothing is drawn when none are offered — an empty row of
     /// nothing is worse than no row.
     fn render_env_presets(&self, cx: &Context<Self>) -> Option<gpui::AnyElement> {
-        if self.env_presets.is_empty() {
+        let offered = offered_to_agent(
+            &self.env_presets,
+            self.linked.as_deref(),
+            &self.all_presets,
+            &self.attached,
+        );
+        if offered.is_empty() {
             return None;
         }
         let mut row = div()
@@ -1281,7 +1322,7 @@ impl AgentDialog {
             .items_center()
             .gap_2()
             .child(setting_label("Extends"));
-        for (index, preset) in self.env_presets.iter().enumerate() {
+        for (index, preset) in offered {
             let name = preset.name.clone();
             let on = self.attached.contains(&name);
             row = row.child(
@@ -1969,6 +2010,35 @@ impl SelectItem for ParentOption {
 
 type ParentSelect = SelectState<SearchableVec<ParentOption>>;
 
+/// Something an environment row is offered to: a preset row or another
+/// environment row, held as rows so a rename in the same visit still points
+/// at it — the reason an environment's extends are rows too.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ValidTarget {
+    Preset(usize),
+    Env(usize),
+}
+
+#[derive(Clone)]
+struct ValidForOption {
+    label: SharedString,
+    target: ValidTarget,
+}
+
+impl SelectItem for ValidForOption {
+    type Value = ValidTarget;
+
+    fn title(&self) -> SharedString {
+        self.label.clone()
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.target
+    }
+}
+
+type ValidForSelect = ComboboxState<SearchableVec<SearchableGroup<ValidForOption>>>;
+
 /// One environment variable, edited as the two halves it is rather than as
 /// the `NAME=value` word it is stored as.
 struct EnvInputs {
@@ -2259,11 +2329,33 @@ struct EnvPresetInputs {
     extends: Vec<usize>,
     /// See [`EnvPresetRecord::agents_only`].
     agents_only: bool,
+    /// See [`EnvPresetRecord::valid_for`]; empty is everywhere. The
+    /// dropdown below shows it, and like a preset's parent this stays the
+    /// source of truth, because its options are rebuilt on every rename.
+    valid_for: Vec<ValidTarget>,
+    valid_for_select: Entity<ValidForSelect>,
     /// See [`EnvPresetRecord::setup`].
     setup: Entity<TextareaState>,
     /// Whether the script is shown whole. Only ever asked of a script with
     /// more lines than [`SETUP_PREVIEW_LINES`]; a short one is always whole.
     setup_open: bool,
+}
+
+/// `targets` with `removed` gone, and the rows of its kind after it moved up
+/// one, as they do when it is taken out of the list.
+fn renumber_valid_for(targets: &mut Vec<ValidTarget>, removed: ValidTarget) {
+    targets.retain(|target| *target != removed);
+    for target in targets.iter_mut() {
+        match (target, removed) {
+            (ValidTarget::Preset(row), ValidTarget::Preset(gone))
+            | (ValidTarget::Env(row), ValidTarget::Env(gone))
+                if *row > gone =>
+            {
+                *row -= 1
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Everything the settings dialog edits, read out of its fields on save.
@@ -2365,11 +2457,14 @@ impl SettingsDialog {
             .env_presets
             .iter()
             .map(|preset| EnvPresetInputs {
-                name: Self::make_input("Name", &preset.name, &mut subscriptions, window, cx),
+                name: Self::make_env_name_input(&preset.name, &mut subscriptions, window, cx),
                 saved_as: (!preset.name.is_empty()).then(|| preset.name.clone()),
                 env: Self::make_env_editor("Env", preset.env.vars(), &mut subscriptions, window, cx),
                 extends: Vec::new(),
                 agents_only: preset.agents_only,
+                // Resolved against the rows once those exist, below.
+                valid_for: Vec::new(),
+                valid_for_select: Self::make_valid_for_select(&mut subscriptions, window, cx),
                 setup: Self::make_area(
                     "Setup (bash, run before an agent starts)",
                     &preset.setup,
@@ -2403,6 +2498,16 @@ impl SettingsDialog {
         }
         let planner_environments = choices(&settings.planner_env_presets);
         for (row, preset) in settings.env_presets.iter().enumerate() {
+            // A name nothing answers to any more is dropped: there is no row
+            // to show it as, and nothing it could be offered to.
+            let presets = preset.valid_for.presets.iter().filter_map(|name| {
+                settings.presets.iter().position(|candidate| &candidate.name == name)
+            });
+            let environments = preset.valid_for.environments.iter().filter_map(env_row);
+            env_preset_inputs[row].valid_for = presets
+                .map(ValidTarget::Preset)
+                .chain(environments.map(ValidTarget::Env))
+                .collect();
             env_preset_inputs[row].extends = preset
                 .extends
                 .iter()
@@ -2435,6 +2540,7 @@ impl SettingsDialog {
             subscriptions,
         };
         this.refresh_parent_options(window, cx);
+        this.refresh_valid_for_options(window, cx);
         this
     }
 
@@ -2535,6 +2641,57 @@ impl SettingsDialog {
         editor
     }
 
+    /// An environment's name field: also what the other rows' **Valid for**
+    /// dropdowns call it, so they are rebuilt as it is typed.
+    fn make_env_name_input(
+        value: &str,
+        subscriptions: &mut Vec<Subscription>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        let name = Self::make_input("Name", value, subscriptions, window, cx);
+        subscriptions.push(cx.subscribe_in(&name, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.refresh_valid_for_options(window, cx);
+            }
+        }));
+        name
+    }
+
+    /// The **Valid for** dropdown of an environment row; its options are
+    /// filled in by [`Self::refresh_valid_for_options`].
+    fn make_valid_for_select(
+        subscriptions: &mut Vec<Subscription>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<ValidForSelect> {
+        let select = cx.new(|cx| {
+            ValidForSelect::new(SearchableVec::new(Vec::<SearchableGroup<ValidForOption>>::new()), Vec::new(), window, cx)
+                .multiple(true)
+                .searchable(true)
+        });
+        subscriptions.push(cx.subscribe_in(
+            &select,
+            window,
+            |this, state, event: &ComboboxEvent<SearchableVec<SearchableGroup<ValidForOption>>>, _, cx| {
+                let ComboboxEvent::Change(values) = event else {
+                    return;
+                };
+                // By identity, for the reason the parent dropdown is.
+                let Some(row) = this
+                    .env_preset_inputs
+                    .iter()
+                    .position(|inputs| inputs.valid_for_select.entity_id() == state.entity_id())
+                else {
+                    return;
+                };
+                this.env_preset_inputs[row].valid_for = values.clone();
+                cx.notify();
+            },
+        ));
+        select
+    }
+
     fn make_preset_inputs(
         preset: &PresetRecord,
         subscriptions: &mut Vec<Subscription>,
@@ -2555,6 +2712,7 @@ impl SettingsDialog {
         let refresh = |this: &mut Self, event: &InputEvent, window: &mut Window, cx: &mut Context<Self>| {
             if matches!(event, InputEvent::Change) {
                 this.refresh_parent_options(window, cx);
+                this.refresh_valid_for_options(window, cx);
             }
         };
         subscriptions.push(cx.subscribe_in(&name, window, move |this, _, event, window, cx| {
@@ -2649,6 +2807,91 @@ impl SettingsDialog {
         }
     }
 
+    /// Refill every environment row's **Valid for** dropdown from the preset
+    /// and environment names as they stand now, and re-select what each row
+    /// already holds — for the same reason, and in the same way, as
+    /// [`Self::refresh_parent_options`]. Rows that would be dropped on save
+    /// are not offered.
+    fn refresh_valid_for_options(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let presets: Vec<ValidForOption> = self
+            .preset_inputs
+            .iter()
+            .enumerate()
+            .filter_map(|(row, inputs)| {
+                let name = inputs.name.read(cx).value().trim().to_string();
+                let label = match name.is_empty() {
+                    true => inputs.command.read(cx).value().trim().to_string(),
+                    false => name,
+                };
+                (!label.is_empty()).then(|| ValidForOption {
+                    label: crate::text::ellipsize(&label, CHIP_LABEL_CHARS).into(),
+                    target: ValidTarget::Preset(row),
+                })
+            })
+            .collect();
+        let environments: Vec<ValidForOption> = self
+            .env_preset_inputs
+            .iter()
+            .enumerate()
+            .filter_map(|(row, inputs)| {
+                let name = inputs.name.read(cx).value().trim().to_string();
+                (!name.is_empty()).then(|| ValidForOption {
+                    label: crate::text::ellipsize(&name, CHIP_LABEL_CHARS).into(),
+                    target: ValidTarget::Env(row),
+                })
+            })
+            .collect();
+        for row in 0..self.env_preset_inputs.len() {
+            let mut groups = Vec::new();
+            if !presets.is_empty() {
+                groups.push(SearchableGroup::new("Agent presets").items(presets.clone()));
+            }
+            // Not itself: an environment extending itself is a loop.
+            let others: Vec<ValidForOption> = environments
+                .iter()
+                .filter(|option| option.target != ValidTarget::Env(row))
+                .cloned()
+                .collect();
+            if !others.is_empty() {
+                groups.push(SearchableGroup::new("Environments").items(others));
+            }
+            let selected = self.env_preset_inputs[row].valid_for.clone();
+            let state = self.env_preset_inputs[row].valid_for_select.clone();
+            state.update(cx, |state, cx| {
+                state.set_items(SearchableVec::new(groups), window, cx);
+                // Also refreshes the labels the trigger shows, which the
+                // selection holds copies of.
+                state.set_selected_values(&selected, window, cx);
+            });
+        }
+    }
+
+    /// `row` and the preset rows it extends, nearest first.
+    fn preset_row_lineage(&self, row: usize) -> Vec<usize> {
+        let mut lineage = vec![row];
+        let mut current = row;
+        while let Some(parent) = self.preset_inputs.get(current).and_then(|inputs| inputs.parent_row) {
+            if lineage.contains(&parent) {
+                break;
+            }
+            lineage.push(parent);
+            current = parent;
+        }
+        lineage
+    }
+
+    /// Whether the environment row `env` is valid for the preset row
+    /// `preset` — `None` being no preset, the planner's built-in default.
+    fn env_valid_for_preset(&self, env: usize, preset: Option<usize>) -> bool {
+        let valid = &self.env_preset_inputs[env].valid_for;
+        valid.is_empty()
+            || preset.is_some_and(|row| {
+                self.preset_row_lineage(row)
+                    .into_iter()
+                    .any(|row| valid.contains(&ValidTarget::Preset(row)))
+            })
+    }
+
     /// What the fields hold, ready for the workspace to apply and persist.
     pub fn values(&self, cx: &App) -> SettingsValues {
         // What each row will be saved as, or `None` for a row about to be
@@ -2736,6 +2979,25 @@ impl SettingsDialog {
                         .filter_map(|row| env_names.get(*row).cloned().flatten())
                         .collect(),
                     agents_only: inputs.agents_only,
+                    // Like extends, a target whose row is dropped is dropped.
+                    valid_for: state::ValidFor {
+                        presets: inputs
+                            .valid_for
+                            .iter()
+                            .filter_map(|target| match target {
+                                ValidTarget::Preset(row) => saved_name.get(*row).cloned().flatten(),
+                                ValidTarget::Env(_) => None,
+                            })
+                            .collect(),
+                        environments: inputs
+                            .valid_for
+                            .iter()
+                            .filter_map(|target| match target {
+                                ValidTarget::Env(row) => env_names.get(*row).cloned().flatten(),
+                                ValidTarget::Preset(_) => None,
+                            })
+                            .collect(),
+                    },
                 })
             })
             .collect();
@@ -2772,6 +3034,7 @@ impl SettingsDialog {
         self.preset_inputs.push(inputs);
         self.subscriptions.extend(subscriptions);
         self.refresh_parent_options(window, cx);
+        self.refresh_valid_for_options(window, cx);
         cx.notify();
     }
 
@@ -2793,7 +3056,11 @@ impl SettingsDialog {
         } else if let Some(row) = self.planner_preset_row.filter(|row| *row > index) {
             self.planner_preset_row = Some(row - 1);
         }
+        for inputs in &mut self.env_preset_inputs {
+            renumber_valid_for(&mut inputs.valid_for, ValidTarget::Preset(index));
+        }
         self.refresh_parent_options(window, cx);
+        self.refresh_valid_for_options(window, cx);
         cx.notify();
     }
 
@@ -2922,6 +3189,22 @@ impl SettingsDialog {
             )
             // Only once there is something else to extend.
             .when(offered > 0, |card| card.child(extends))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(setting_label("Valid for"))
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Combobox::new(&inputs.valid_for_select)
+                                .small()
+                                .cleanable(true)
+                                .placeholder("Everything")
+                                .search_placeholder("Search presets and environments"),
+                        ),
+                    ),
+            )
             .child(inputs.env.clone())
             .child(self.render_env_setup(row, cx))
             .into_any_element()
@@ -2986,7 +3269,8 @@ impl SettingsDialog {
     ///
     /// An agents-only row is offered only to another agents-only one: built
     /// into one that is not, it would reach the presets through that one.
-    /// What `row` already extends stays, for the reason
+    /// A row valid only for some things is offered only to an environment
+    /// among them. What `row` already extends stays, for the reason
     /// [`Self::environment_options`] keeps it.
     fn env_extends_options(&self, row: usize, cx: &App) -> Vec<(usize, String)> {
         let inputs = &self.env_preset_inputs[row];
@@ -2995,9 +3279,10 @@ impl SettingsDialog {
             .enumerate()
             .filter(|(other, candidate)| {
                 *other != row
-                    && (!candidate.agents_only
-                        || inputs.agents_only
-                        || inputs.extends.contains(other))
+                    && (inputs.extends.contains(other)
+                        || ((!candidate.agents_only || inputs.agents_only)
+                            && (candidate.valid_for.is_empty()
+                                || candidate.valid_for.contains(&ValidTarget::Env(row)))))
             })
             .map(|(other, candidate)| (other, candidate.name.read(cx).value().trim().to_string()))
             .filter(|(_, name)| !name.is_empty())
@@ -3019,11 +3304,13 @@ impl SettingsDialog {
     fn add_env_preset_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut subscriptions = Vec::new();
         let inputs = EnvPresetInputs {
-            name: Self::make_input("Name", "", &mut subscriptions, window, cx),
+            name: Self::make_env_name_input("", &mut subscriptions, window, cx),
             saved_as: None,
             env: Self::make_env_editor("Env", &[], &mut subscriptions, window, cx),
             extends: Vec::new(),
             agents_only: false,
+            valid_for: Vec::new(),
+            valid_for_select: Self::make_valid_for_select(&mut subscriptions, window, cx),
             setup: Self::make_area(
                 "Setup (bash, run before an agent starts)",
                 "",
@@ -3037,6 +3324,7 @@ impl SettingsDialog {
         window.focus(&inputs.name.focus_handle(cx), cx);
         self.env_preset_inputs.push(inputs);
         self.subscriptions.extend(subscriptions);
+        self.refresh_valid_for_options(window, cx);
         cx.notify();
     }
 
@@ -3058,7 +3346,7 @@ impl SettingsDialog {
             Some("Agents extending it stop doing so when settings are saved.".into()),
             "Remove",
             None,
-            move |this: &mut Self, answer, _window, cx| {
+            move |this: &mut Self, answer, window, cx| {
                 if !answer.confirmed || row >= this.env_preset_inputs.len() {
                     return;
                 }
@@ -3085,7 +3373,9 @@ impl SettingsDialog {
                             *other -= 1;
                         }
                     }
+                    renumber_valid_for(&mut inputs.valid_for, ValidTarget::Env(row));
                 }
+                this.refresh_valid_for_options(window, cx);
                 cx.notify();
             },
             window,
@@ -3103,17 +3393,22 @@ impl SettingsDialog {
     /// The environments `holder` could extend, with their names: every
     /// named environment row, then those harmonium provides.
     ///
-    /// An agents-only row is left out unless `holder` already extends it:
-    /// then it stays, so what the preset carries is still in sight and taken
+    /// An agents-only row, and one not valid for `holder`'s preset, is left
+    /// out unless `holder` already extends it: then it stays, so what the preset carries is still in sight and taken
     /// off by hand, never dropped behind the user's back.
     fn environment_options(&self, holder: EnvHolder, cx: &App) -> Vec<(EnvChoice, String)> {
         let held = self.held_environments(holder);
+        let preset = match holder {
+            EnvHolder::Preset(row) => Some(row),
+            EnvHolder::Planner => self.planner_preset_row,
+        };
         let mut offered: Vec<(EnvChoice, String)> = self
             .env_preset_inputs
             .iter()
             .enumerate()
             .filter(|(other, inputs)| {
-                !inputs.agents_only || held.contains(&EnvChoice::Row(*other))
+                held.contains(&EnvChoice::Row(*other))
+                    || (!inputs.agents_only && self.env_valid_for_preset(*other, preset))
             })
             .map(|(other, inputs)| {
                 (EnvChoice::Row(other), inputs.name.read(cx).value().trim().to_string())
@@ -3817,6 +4112,7 @@ mod tests {
                     env: state::test_env("ACCOUNT=csstaff"),
                     extends: Vec::new(),
                     agents_only: false,
+                    valid_for: Default::default(),
                 setup: String::new(),
                 },
                 EnvPresetRecord {
@@ -3824,6 +4120,7 @@ mod tests {
                     env: state::test_env("GPUS=4"),
                     extends: vec!["cluster".into()],
                     agents_only: false,
+                    valid_for: Default::default(),
                 setup: String::new(),
                 },
             ],
@@ -3877,6 +4174,111 @@ mod tests {
     /// An agents-only environment is not offered to a preset, the planner,
     /// or an environment that is not agents-only itself — except where one
     /// already extends it, which keeps it, shown, until it is taken off.
+    #[gpui::test]
+    fn an_environment_is_offered_only_where_it_is_valid(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let valid_for = |presets: &[&str], environments: &[&str]| state::ValidFor {
+            presets: presets.iter().map(|name| name.to_string()).collect(),
+            environments: environments.iter().map(|name| name.to_string()).collect(),
+        };
+        let env = |name: &str, valid_for: state::ValidFor| EnvPresetRecord {
+            name: name.into(),
+            valid_for,
+            ..EnvPresetRecord::default()
+        };
+        let preset = |name: &str, parent: Option<&str>| PresetRecord {
+            name: name.into(),
+            command: "claude".into(),
+            parent: parent.map(Into::into),
+            ..PresetRecord::default()
+        };
+        let settings = SettingsRecord {
+            env_presets: vec![
+                env("anywhere", state::ValidFor::default()),
+                env("sandboxed", valid_for(&["base"], &[])),
+                env("helper", valid_for(&[], &["anywhere"])),
+            ],
+            presets: vec![preset("base", None), preset("child", Some("base")), preset("plain", None)],
+            planner_preset: Some("plain".into()),
+            ..SettingsRecord::default()
+        };
+        let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let keep = holder.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let dialog = cx.new(|cx| SettingsDialog::new(&settings, window, cx));
+            *keep.borrow_mut() = Some(dialog.clone());
+            gpui_component::Root::new(gpui::AnyView::from(dialog), window, cx)
+        });
+        let dialog = holder.borrow().clone().expect("the dialog was built");
+
+        let names = |options: Vec<(EnvChoice, String)>| -> Vec<String> {
+            options.into_iter().map(|(_, name)| name).collect()
+        };
+        dialog.read_with(cx, |dialog, cx| {
+            assert_eq!(dialog.env_preset_inputs[1].valid_for, [ValidTarget::Preset(0)]);
+            assert_eq!(
+                names(dialog.environment_options(EnvHolder::Preset(0), cx)),
+                ["anywhere", "sandboxed"]
+            );
+            // Through what it extends.
+            assert_eq!(
+                names(dialog.environment_options(EnvHolder::Preset(1), cx)),
+                ["anywhere", "sandboxed"]
+            );
+            assert_eq!(names(dialog.environment_options(EnvHolder::Preset(2), cx)), ["anywhere"]);
+            assert_eq!(names(dialog.environment_options(EnvHolder::Planner, cx)), ["anywhere"]);
+            let rows = |row| -> Vec<usize> {
+                dialog.env_extends_options(row, cx).into_iter().map(|(row, _)| row).collect()
+            };
+            assert_eq!(rows(0), [2]);
+            assert_eq!(rows(1), [0]);
+            let values = dialog.values(cx);
+            assert_eq!(values.env_presets[1].valid_for, valid_for(&["base"], &[]));
+            assert_eq!(values.env_presets[2].valid_for, valid_for(&[], &["anywhere"]));
+        });
+
+        // Removing a preset it is valid for drops that one, and the rows
+        // after it move up.
+        dialog.update_in(cx, |dialog, window, cx| {
+            dialog.env_preset_inputs[1].valid_for.push(ValidTarget::Preset(2));
+            dialog.remove_preset_row(0, window, cx);
+        });
+        dialog.read_with(cx, |dialog, cx| {
+            assert_eq!(dialog.env_preset_inputs[1].valid_for, [ValidTarget::Preset(1)]);
+            assert_eq!(dialog.values(cx).env_presets[1].valid_for, valid_for(&["plain"], &[]));
+        });
+    }
+
+    #[test]
+    fn an_agent_is_offered_what_is_valid_for_its_preset() {
+        let presets = [
+            PresetRecord { name: "base".into(), template: true, ..PresetRecord::default() },
+            PresetRecord {
+                name: "child".into(),
+                parent: Some("base".into()),
+                ..PresetRecord::default()
+            },
+            PresetRecord { name: "plain".into(), ..PresetRecord::default() },
+        ];
+        let sandboxed = EnvPresetRecord {
+            name: "sandboxed".into(),
+            valid_for: state::ValidFor { presets: vec!["base".into()], ..Default::default() },
+            ..EnvPresetRecord::default()
+        };
+        let environments = [EnvPresetRecord { name: "anywhere".into(), ..Default::default() }, sandboxed];
+        let names = |preset: Option<&str>, attached: &[String]| -> Vec<String> {
+            offered_to_agent(&environments, preset, &presets, attached)
+                .into_iter()
+                .map(|(_, env)| env.name.clone())
+                .collect()
+        };
+        assert_eq!(names(Some("child"), &[]), ["anywhere", "sandboxed"]);
+        assert_eq!(names(Some("plain"), &[]), ["anywhere"]);
+        assert_eq!(names(None, &[]), ["anywhere"]);
+        // Ticked already: never hidden.
+        assert_eq!(names(None, &["sandboxed".into()]), ["anywhere", "sandboxed"]);
+    }
+
     #[gpui::test]
     fn an_agents_only_environment_is_offered_only_where_already_held(
         cx: &mut gpui::TestAppContext,
@@ -3994,6 +4396,7 @@ mod tests {
                 env: state::test_env("ACCOUNT=csstaff"),
                 extends: Vec::new(),
                 agents_only: false,
+                valid_for: Default::default(),
                 setup: String::new(),
             }],
             last_spawned_preset: None,

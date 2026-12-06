@@ -83,21 +83,17 @@ impl Render for MessagesView {
             } else {
                 (&first.from, &first.from_name, &first.from_project)
             };
-            let mut title = if first.kind == EntryKind::SpawnRequest {
-                "A new agent".to_string()
-            } else {
-                format!("With {peer_name}")
-            };
-            if !peer_project.is_empty() {
-                title.push_str(&format!(" · {peer_project}"));
-            }
+            // The peer's name leads to it while there is an agent to go to;
+            // a removed one is only a name, and a request for a new agent
+            // has none yet.
+            let reachable = first.kind != EntryKind::SpawnRequest && self.host.has_agent(peer, cx);
             let key = first.msg_id.clone();
             let count = indices.len();
             let folded = self.folds.get(&key) == Some(&count);
             let id = indices[0];
-            let mut heading = thread::heading(
+            let heading = thread::heading(
                 format!("thread-{id}-fold"),
-                title,
+                "",
                 folded,
                 cx.listener(move |this, _, _, cx| {
                     if folded {
@@ -107,53 +103,113 @@ impl Render for MessagesView {
                     }
                     cx.notify();
                 }),
-            )
-            .child(div().flex_1());
-            // A way to the peer while there is one to go to; a removed one
-            // is only a name, and a request for a new agent has none yet.
-            if first.kind != EntryKind::SpawnRequest && self.host.has_agent(peer, cx) {
-                let peer = peer.clone();
-                heading = heading.child(
-                    ui::button(SharedString::from(format!("thread-{id}-peer")))
-                        .child(format!("Go to {peer_name}"))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.host.select_agent(&peer, window, cx);
-                        })),
-                );
-            }
+            );
+            let who = if first.kind == EntryKind::SpawnRequest {
+                div().text_color(theme::fg()).child("A new agent")
+            } else {
+                div()
+                    .text_color(if reachable {
+                        theme::accent()
+                    } else {
+                        theme::fg()
+                    })
+                    .child(self.peer_name(
+                        format!("thread-{id}-peer"),
+                        peer,
+                        peer_name,
+                        reachable,
+                        cx,
+                    ))
+            };
+            let heading = heading.child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .child(who)
+                    .when(!peer_project.is_empty(), |who| {
+                        who.child(format!("· {peer_project}"))
+                    }),
+            );
             let mut card = thread::frame(theme::border(), Some(ground)).child(heading);
             if !folded {
                 for index in indices {
                     let message = &self.log[index];
-                    let ours = message.from == self.agent;
-                    let by = thread::author(
-                        message.from_name.clone(),
-                        if ours { theme::fg_dim() } else { theme::accent() },
-                    )
-                    .child(
+                    // Who wrote it is in the arrow alone: a thread is only
+                    // ever between this agent and the one its heading names.
+                    let (arrow, arrow_color) = if message.from == self.agent {
+                        ("→", theme::fg_dim())
+                    } else {
+                        ("←", theme::accent())
+                    };
+                    card = card.child(
                         div()
-                            .text_color(theme::fg_dim())
-                            .child(format!("{} UTC", clock(message.at))),
-                    )
-                    .when(message.rejected, |by| {
-                        by.child(div().text_color(theme::error()).child("rejected"))
-                    });
-                    let body = div()
-                        .text_color(if message.rejected {
-                            theme::fg_dim()
-                        } else {
-                            theme::fg()
-                        })
-                        .child(ui::selectable(
-                            ("message-text", index),
-                            message.text.clone(),
-                        ));
-                    card = card.child(thread::message(by, body, false));
+                            .flex()
+                            .items_start()
+                            .gap_2()
+                            .px_1()
+                            .text_sm()
+                            .child(div().text_color(arrow_color).child(arrow))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_color(if message.rejected {
+                                        theme::fg_dim()
+                                    } else {
+                                        theme::fg()
+                                    })
+                                    .child(ui::selectable(
+                                        ("message-text", index),
+                                        message.text.clone(),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_none()
+                                    .gap_2()
+                                    .text_xs()
+                                    .text_color(theme::fg_dim())
+                                    .when(message.rejected, |meta| {
+                                        meta.child(
+                                            div().text_color(theme::error()).child("rejected"),
+                                        )
+                                    })
+                                    .child(clock(message.at)),
+                            ),
+                    );
                 }
             }
             column = column.child(card);
         }
         column
+    }
+}
+
+impl MessagesView {
+    /// `name` of `peer`: a link to it where `reachable`.
+    fn peer_name(
+        &self,
+        id: String,
+        peer: &AgentId,
+        name: &str,
+        reachable: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let name = SharedString::from(name.to_string());
+        if !reachable {
+            return name.into_any_element();
+        }
+        let peer = peer.clone();
+        div()
+            .id(SharedString::from(id))
+            .cursor_pointer()
+            .hover(|s| s.underline())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.host.select_agent(&peer, window, cx);
+            }))
+            .child(name)
+            .into_any_element()
     }
 }
 

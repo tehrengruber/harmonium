@@ -16,6 +16,7 @@
 //! claude keeps in its MCP log.
 
 mod bridge;
+mod files;
 // Shared with the app, which includes the same file; see its docs.
 #[path = "../../mcp/protocol.rs"]
 mod protocol;

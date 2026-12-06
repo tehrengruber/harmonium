@@ -58,18 +58,25 @@ shlex = "1"
 # user's credentials, so no network support; libgit2 is built in, so no
 # version of it is needed on the system.
 git2 = { version = "0.20", default-features = false, features = ["vendored-libgit2"], optional = true }
+# Telling an image's format and size from its header, to refuse what is not
+# a plain image before showing it. The image crate gpui decodes with already,
+# so its features are gpui's.
+image = { version = "0.25", default-features = false, optional = true }
 # Only `harmonium-mcp` uses these: the MCP server an agent's claude spawns to
 # reach the app. Kept to the stdio server; no client, no macros, no HTTP.
 rmcp = { version = "3.11.0", default-features = false, features = ["server", "transport-io"], optional = true }
+# Files `harmonium-mcp` reads for a tool travel the socket as base64. The
+# version alacritty_terminal already builds.
+base64 = { version = "0.22", optional = true }
 tokio = { version = "1", features = ["rt", "macros", "net", "io-util", "io-std", "time", "sync"], optional = true }
 
 [features]
-default = ["collab", "agent-state", "review"]
+default = ["collab", "agent-state", "review", "file-view"]
 # harmonium-mcp, the channel through which harmonium reaches into an agent's
 # claude session: tools for it to call, messages put in front of it.
 # Everything it needs from the rest of harmonium goes through
 # `src/extension.rs`, which is what building without it checks.
-mcp = ["dep:rmcp", "dep:tokio"]
+mcp = ["dep:rmcp", "dep:tokio", "dep:base64"]
 # Agents messaging each other and spawning agents, as tools on `mcp`.
 collab = ["mcp"]
 # Reviewing an agent's diff and sending it the comments, over `mcp`. The
@@ -97,6 +104,9 @@ review = [
     "gpui-component/tree-sitter-make",
     "gpui-component/tree-sitter-cmake",
 ]
+# A tool for an agent to show the user a file in a tab of its own: images,
+# for now, and nothing that could carry anything but pixels.
+file-view = ["mcp", "dep:image"]
 # Each agent's row shows whether its claude is working, waiting for the user
 # or done, as its hooks report it.
 agent-state = []

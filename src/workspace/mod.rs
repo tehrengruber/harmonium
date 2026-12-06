@@ -63,8 +63,19 @@ const HISTORY_AUTOSAVE: std::time::Duration = std::time::Duration::from_secs(15)
 /// with a shell tab's.
 const EXTENSION_TAB_PREFIX: &str = "ext:";
 
+/// Marks a tab id as one an extension opened with [`Workspace::open_tab`].
+const OPENED_TAB_PREFIX: &str = "opened:";
+
 const MIN_SIDEBAR_WIDTH: f32 = 180.;
 const MAX_SIDEBAR_WIDTH: f32 = 600.;
+
+/// A tab an extension opened, see [`Workspace::open_tab`].
+struct OpenedTab {
+    /// Starts with [`OPENED_TAB_PREFIX`].
+    id: String,
+    title: SharedString,
+    view: gpui::AnyView,
+}
 
 /// Sidebar/tab drag payloads. Each is its own type so gpui only offers a
 /// drop to rows of the same kind.
@@ -265,6 +276,9 @@ pub struct Workspace {
     /// The views of extension tabs opened so far, by agent and tab kind.
     /// Kept until the agent is removed.
     extension_views: HashMap<(AgentId, SharedString), gpui::AnyView>,
+    /// Tabs extensions opened for an agent, in the order they were opened,
+    /// until the user closes them or the agent is removed. Never saved.
+    opened_tabs: HashMap<AgentId, Vec<OpenedTab>>,
     /// What each agent's session is doing, as extensions set it. An entry
     /// means the session is running *now*: [`Self::set_activity`] refuses
     /// one for any other, and it is dropped whenever the session starts,
@@ -350,6 +364,7 @@ impl Workspace {
             extensions: Vec::new(),
             extension_tab_kinds: Vec::new(),
             extension_views: HashMap::new(),
+            opened_tabs: HashMap::new(),
             activities: HashMap::new(),
             auto_answers: HashMap::new(),
             focus_handle: cx.focus_handle(),
@@ -429,6 +444,21 @@ impl Workspace {
             .filter_map(move |kind| Some((kind, (kind.label)(agent, cx)?)))
     }
 
+    /// The ids of `agent`'s tabs after its own, shells and extension tabs,
+    /// in the order they are shown when no drag is in flight.
+    fn tab_order(&self, agent: &AgentRecord, cx: &App) -> Vec<String> {
+        let present: Vec<String> = agent
+            .terminals
+            .iter()
+            .map(|tab| tab.id.clone())
+            .chain(
+                self.extension_tabs(&agent.id, cx)
+                    .map(|(kind, _)| format!("{EXTENSION_TAB_PREFIX}{}", kind.id)),
+            )
+            .collect();
+        state::arrange_tabs(&agent.tab_order, &present)
+    }
+
     /// The view of the extension tab `kind`, if `agent` has that tab and it
     /// has been opened.
     fn extension_view(&self, agent: &AgentId, kind: &str, cx: &App) -> Option<gpui::AnyView> {
@@ -478,6 +508,86 @@ impl Workspace {
         };
         let view = (tab.open)(agent, window, cx);
         self.extension_views.insert(key, view);
+    }
+
+    /// See [`crate::extension::Host::open_tab`].
+    pub(crate) fn open_tab(
+        &mut self,
+        agent: &AgentId,
+        title: SharedString,
+        view: gpui::AnyView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        if !self.has_agent(agent, cx) {
+            return None;
+        }
+        let id = format!("{OPENED_TAB_PREFIX}{}", uuid::Uuid::new_v4());
+        self.opened_tabs
+            .entry(agent.clone())
+            .or_default()
+            .push(OpenedTab { id: id.clone(), title, view });
+        self.reveal_opened_tab(agent, &id, window, cx);
+        Some(id)
+    }
+
+    /// See [`crate::extension::Host::replace_tab`].
+    pub(crate) fn replace_tab(
+        &mut self,
+        agent: &AgentId,
+        tab: &str,
+        title: SharedString,
+        view: gpui::AnyView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(opened) = self
+            .opened_tabs
+            .get_mut(agent)
+            .and_then(|tabs| tabs.iter_mut().find(|opened| opened.id == tab))
+        else {
+            return false;
+        };
+        opened.title = title;
+        opened.view = view;
+        self.reveal_opened_tab(agent, tab, window, cx);
+        true
+    }
+
+    /// Make the opened tab `tab` the one `agent` shows: now, if the agent is
+    /// selected, otherwise once the user comes to it, without taking them
+    /// away from the agent they are looking at.
+    fn reveal_opened_tab(
+        &mut self,
+        agent: &AgentId,
+        tab: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected.as_ref() == Some(agent) {
+            self.show_tab(agent.clone(), tab.to_string(), window, cx);
+        } else {
+            self.active_tabs.insert(agent.clone(), tab.to_string());
+            cx.notify();
+        }
+    }
+
+    /// The opened tab `tab` of `agent`'s, if it is still open.
+    fn opened_tab(&self, agent: &str, tab: &str) -> Option<&OpenedTab> {
+        self.opened_tabs.get(agent)?.iter().find(|opened| opened.id == tab)
+    }
+
+    fn close_opened_tab(&mut self, agent: &AgentId, tab: &str, cx: &mut Context<Self>) {
+        if let Some(tabs) = self.opened_tabs.get_mut(agent) {
+            tabs.retain(|opened| opened.id != tab);
+            if tabs.is_empty() {
+                self.opened_tabs.remove(agent);
+            }
+        }
+        if self.active_tabs.get(agent).is_some_and(|active| active == tab) {
+            self.active_tabs.insert(agent.clone(), agent.clone());
+        }
+        cx.notify();
     }
 
     pub(crate) fn extension_row(&self, agent: &AgentId, cx: &App) -> RowDecoration {
@@ -1912,6 +2022,7 @@ impl Workspace {
         self.inline_edit = None;
         if let Some(record) = self.state.agent_mut(&agent_id) {
             record.terminals.retain(|t| t.id != tab_id);
+            record.tab_order.retain(|id| *id != tab_id);
         }
         if self.active_tabs.get(&agent_id) == Some(&tab_id) {
             self.active_tabs.insert(agent_id.clone(), agent_id.clone());
@@ -2200,6 +2311,7 @@ impl Workspace {
         }
         self.inline_edit = None;
         self.extension_views.retain(|(agent, _), _| agent != id);
+        self.opened_tabs.remove(id);
         self.persist(cx);
         cx.emit(WorkspaceEvent::AgentRemoved { agent: id.clone() });
         cx.notify();
@@ -2549,6 +2661,7 @@ fn new_agent_record(
         env: state::Env::default(),
         env_presets,
         terminals: Vec::new(),
+        tab_order: Vec::new(),
         group: None,
     };
     record.set_runs(runs);
@@ -3278,6 +3391,7 @@ mod tests {
             resume_command: None,
             env: state::Env::default(),
             terminals,
+            tab_order: Vec::new(),
             env_presets: Vec::new(),
             group: None,
         };
@@ -3371,6 +3485,7 @@ mod tests {
                 resume_command: None,
                 env: state::Env::default(),
                 terminals: Vec::new(),
+                tab_order: Vec::new(),
                 env_presets: Vec::new(),
                 group: None,
             });
@@ -3957,6 +4072,55 @@ mod tests {
         assert!(drawn(cx, "tab:ext:notes").is_none(), "a tab its extension took away");
     }
 
+    /// Extension tabs move along the row like shell tabs, and keep their
+    /// place while their extension has them hidden; the session stays first.
+    #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "debug selectors are only recorded in debug builds")]
+    fn an_extension_tab_moves_among_the_shell_tabs(cx: &mut gpui::TestAppContext) {
+        let (workspace, cx) = one_agent(cx);
+        let shown = std::rc::Rc::new(std::cell::Cell::new(true));
+        let opened = std::rc::Rc::new(std::cell::Cell::new(0));
+        workspace.update(cx, |this, _| {
+            this.register_extension(Notes { shown: shown.clone(), opened });
+            this.unspawned_terminals = Some(Vec::new());
+            this.state.agent_mut("a1").unwrap().terminals = ["t1", "t2"]
+                .map(|id| TerminalTabRecord { id: id.into(), name: id.into(), cwd: None })
+                .into();
+        });
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| this.select_agent(&"a1".into(), window, cx))
+        });
+        let a1 = "a1".to_string();
+        let order = |cx: &mut gpui::VisualTestContext| {
+            workspace.read_with(cx, |this, cx| this.tab_order(this.state.agent("a1").unwrap(), cx))
+        };
+
+        workspace.update(cx, |this, cx| this.move_tab(&a1, "ext:notes", "t1", cx));
+        assert_eq!(order(cx), ["ext:notes", "t1", "t2"]);
+        cx.run_until_parked();
+        let xs = ["tab:agent", "tab:ext:notes", "tab:t1", "tab:t2"]
+            .map(|what| cx.debug_bounds(what).expect(what).origin.x);
+        assert!(xs.is_sorted(), "out of order: {xs:?}");
+
+        // Hidden, it is skipped; the shells move without it, and it comes
+        // back where it was.
+        shown.set(false);
+        assert_eq!(order(cx), ["t1", "t2"]);
+        workspace.update(cx, |this, cx| this.move_tab(&a1, "t2", "t1", cx));
+        shown.set(true);
+        assert_eq!(order(cx), ["ext:notes", "t2", "t1"]);
+
+        // A new shell lands after the shell it follows by default.
+        workspace.update(cx, |this, _| {
+            this.state.agent_mut("a1").unwrap().terminals.push(TerminalTabRecord {
+                id: "t3".into(),
+                name: "t3".into(),
+                cwd: None,
+            });
+        });
+        assert_eq!(order(cx), ["ext:notes", "t2", "t3", "t1"]);
+    }
+
     #[gpui::test]
     fn an_extension_tab_is_opened_when_selected_and_kept_until_its_agent_goes(
         cx: &mut gpui::TestAppContext,
@@ -4012,6 +4176,85 @@ mod tests {
         workspace.update(cx, |this, cx| this.remove_agent(&a1, cx)).unwrap();
         workspace.read_with(cx, |this, _| {
             assert!(this.extension_views.is_empty(), "the view outlived its agent")
+        });
+    }
+
+    #[gpui::test]
+    fn an_opened_tab_is_shown_until_closed_and_goes_with_its_agent(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (workspace, cx) = test_window(cx);
+        workspace.update(cx, |this, _| {
+            let mut project = ProjectRecord::new(PathBuf::from("/repo"));
+            project.agents.push(agent("a1", None));
+            project.agents.push(agent("a2", None));
+            this.state.projects.push(project);
+            this.unspawned_terminals = Some(Vec::new());
+        });
+        let (a1, a2): (AgentId, AgentId) = ("a1".into(), "a2".into());
+        let host = extension::Host::new(workspace.downgrade());
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| this.select_agent(&a2, window, cx))
+        });
+        let open = |cx: &mut gpui::VisualTestContext, agent: &AgentId| {
+            cx.update(|window, cx| {
+                let view = cx.new(|_| Blank).into();
+                host.open_tab(agent, "shot.png".into(), view, window, cx)
+            })
+        };
+
+        // Opened for an agent not on screen: it waits there as its shown
+        // tab, and the user stays where they are.
+        let first = open(cx, &a1).expect("a tab");
+        let second = open(cx, &a1).expect("another tab");
+        assert_ne!(first, second);
+        workspace.read_with(cx, |this, _| {
+            assert_eq!(this.selected.as_ref(), Some(&a2), "the user was taken away");
+            assert_eq!(this.active_tabs[&a1], second);
+            assert_eq!(this.opened_tabs[&a1].len(), 2);
+        });
+
+        // Replaced in place: same tab, new view, shown again.
+        workspace.update(cx, |this, _| {
+            this.active_tabs.insert(a1.clone(), a1.clone());
+        });
+        let replaced = cx.update(|window, cx| {
+            let view = cx.new(|_| Blank).into();
+            host.replace_tab(&a1, &first, "new.png".into(), view, window, cx)
+        });
+        assert!(replaced);
+        workspace.read_with(cx, |this, _| {
+            assert_eq!(this.active_tabs[&a1], first);
+            assert_eq!(this.opened_tabs[&a1].len(), 2, "replacing opened another");
+            assert_eq!(this.opened_tab(&a1, &first).unwrap().title.as_ref(), "new.png");
+        });
+        // Only the agent's own tabs.
+        let elsewhere = cx.update(|window, cx| {
+            let view = cx.new(|_| Blank).into();
+            host.replace_tab(&a2, &first, "x".into(), view, window, cx)
+        });
+        assert!(!elsewhere, "replaced another agent's tab");
+        workspace.update(cx, |this, _| {
+            this.active_tabs.insert(a1.clone(), second.clone());
+        });
+
+        // Closing the one shown falls back to the session.
+        workspace.update(cx, |this, cx| this.close_opened_tab(&a1, &second, cx));
+        workspace.read_with(cx, |this, _| {
+            assert_eq!(this.active_tabs[&a1], a1);
+            assert!(this.opened_tab(&a1, &first).is_some());
+            assert!(this.opened_tab(&a1, &second).is_none());
+        });
+        let closed = cx.update(|window, cx| {
+            let view = cx.new(|_| Blank).into();
+            host.replace_tab(&a1, &second, "x".into(), view, window, cx)
+        });
+        assert!(!closed, "a closed tab came back");
+
+        assert_eq!(open(cx, &"gone".into()), None, "a tab for an agent that is not there");
+        workspace.update(cx, |this, cx| this.remove_agent(&a1, cx)).unwrap();
+        workspace.read_with(cx, |this, _| {
+            assert!(this.opened_tabs.is_empty(), "the tab outlived its agent")
         });
     }
 
@@ -5301,6 +5544,7 @@ mod tests {
             resume_command: None,
             env: state::Env::default(),
             terminals: Vec::new(),
+            tab_order: Vec::new(),
             env_presets: Vec::new(),
             group: group.map(str::to_string),
         }

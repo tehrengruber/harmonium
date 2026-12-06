@@ -584,6 +584,7 @@ pub(crate) mod tests {
             resume_command: None,
             env: state::Env::default(),
             terminals: Vec::new(),
+            tab_order: Vec::new(),
             env_presets: vec![ENVIRONMENT.into()],
             group: None,
         }
@@ -751,6 +752,7 @@ pub(crate) mod tests {
                     description: String::new(),
                     input_schema: serde_json::json!({"type": "object"}),
                     waits_on_user: false,
+                    file_params: Vec::new(),
                 })
                 .into()
         }

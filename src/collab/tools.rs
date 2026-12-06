@@ -15,7 +15,8 @@ list_projects lists the projects harmonium manages. \
 spawn_agent starts a new agent, with your own command and environment, on a task in one of those projects; \
 harmonium asks the user to confirm it first, so the call can take a while and can come back declined. \
 close_after_merge closes you once another agent has merged your branch: harmonium checks with git, \
-without asking the user, that your commits are in that agent's checkout, and refuses otherwise.";
+without asking the user, that your commits are in that agent's checkout and that your branch has \
+no open pull request, and refuses otherwise.";
 
 pub fn tools() -> Vec<Tool> {
     let tool = |name: &str, description: &str, input_schema: Value, waits_on_user: bool| Tool {
@@ -23,6 +24,7 @@ pub fn tools() -> Vec<Tool> {
         description: description.into(),
         input_schema,
         waits_on_user,
+        file_params: Vec::new(),
     };
     vec![
         tool(
@@ -102,8 +104,9 @@ pub fn tools() -> Vec<Tool> {
              ends and its worktree is deleted; the branch is kept. Harmonium checks with git, \
              not with any agent, that this agent's HEAD and branch are both contained in the \
              commit `merged_into` has checked out, and makes the checks removing an agent by \
-             hand makes, such as no uncommitted changes; if any fails, nothing happens and the \
-             answer says why. The user is not asked. \
+             hand makes, such as no uncommitted changes. It also refuses while the branch has an \
+             open pull request on GitHub, which is where that branch is to be merged. If any \
+             check fails, nothing happens and the answer says why. The user is not asked. \
              On success this session ends, so make it your last call.",
             json!({
                 "type": "object",

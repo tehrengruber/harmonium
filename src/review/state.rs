@@ -239,6 +239,35 @@ pub fn tree_entries(
     Ok(found)
 }
 
+/// Every path `state` has a file or a link at, sorted: its tree's, less
+/// those deleted, and those it lists itself.
+pub fn paths(repo: &Repository, state: &State) -> Result<Vec<String>> {
+    let mut paths = BTreeSet::new();
+    if let Ok(tree) = repo.find_tree(Oid::from_str(&state.tree)?) {
+        tree.walk(git2::TreeWalkMode::PreOrder, |dir, entry| {
+            if entry.kind() == Some(ObjectType::Blob) {
+                paths.insert(format!("{dir}{}", entry.name().unwrap_or_default()));
+            }
+            git2::TreeWalkResult::Ok
+        })?;
+    }
+    for deleted in &state.deleted {
+        paths.remove(deleted);
+    }
+    paths.extend(
+        state
+            .listed()
+            .filter(|path| {
+                state
+                    .deleted
+                    .binary_search_by(|p| p.as_str().cmp(path))
+                    .is_err()
+            })
+            .map(str::to_string),
+    );
+    Ok(paths.into_iter().collect())
+}
+
 /// The tree of `commit`, or the empty tree when there is no such commit —
 /// a repository before its first.
 fn tree_of(repo: &Repository, commit: &str) -> Result<String> {
@@ -552,6 +581,18 @@ mod tests {
 
     fn states(repos: &Repos) -> PathBuf {
         states_dir(&repo(repos), AGENT)
+    }
+
+    #[test]
+    fn a_states_paths_are_its_trees_with_its_own_changes() {
+        let repos = Repos::new();
+        write(&repos.clone, "src/new.rs", "fn new() {}\n");
+        std::fs::remove_file(repos.clone.join("lib.rs")).unwrap();
+        let state = capture_as(&repos, 1, None);
+        assert_eq!(
+            paths(&repo(&repos), &state).unwrap(),
+            [".gitignore", "src/new.rs"]
+        );
     }
 
     #[test]

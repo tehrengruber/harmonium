@@ -2,6 +2,7 @@
 //! the app offers, each call one request to it.
 
 use crate::bridge::Bridge;
+use crate::files;
 use crate::protocol::{self, ChannelMessage, REQUEST_TIMEOUT};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, CustomNotification,
@@ -210,8 +211,23 @@ impl ServerHandler for HarmoniumServer {
             return Ok(tool_error(format!("unknown tool: {}", request.name)).into());
         }
         let timeout = offered.map_or(REQUEST_TIMEOUT, |tool| tool.timeout());
-        let params = request
-            .arguments
+        let mut arguments = request.arguments.unwrap_or_default();
+        let file_params = offered.map(|tool| tool.file_params.clone()).unwrap_or_default();
+        if !file_params.is_empty() {
+            // Claude starts this server in the agent's working directory.
+            let attached = tokio::task::spawn_blocking(move || {
+                let workdir = std::env::current_dir()
+                    .map_err(|error| format!("cannot tell the working directory: {error}"))?;
+                files::attach(&mut arguments, &file_params, &workdir).map(|()| arguments)
+            })
+            .await
+            .unwrap_or_else(|error| Err(format!("reading the file failed: {error}")));
+            arguments = match attached {
+                Ok(arguments) => arguments,
+                Err(message) => return Ok(tool_error(message).into()),
+            };
+        }
+        let params = Some(arguments)
             .filter(|arguments| !arguments.is_empty())
             .map(Value::Object);
         let result = match self.bridge.request(&request.name, params, timeout).await {

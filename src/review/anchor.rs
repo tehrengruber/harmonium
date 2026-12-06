@@ -159,6 +159,7 @@ fn follow(
         Some(&before),
         Some(&after),
         Some((start, end)),
+        super::diff::CONTEXT,
     )?
     .text;
     Ok(Anchor::Outdated {

@@ -72,12 +72,19 @@ struct Side<'a> {
 }
 
 /// What changed from `from` to `to`, both states of the repository `repo`
-/// kept under `states`.
-pub fn diff(repo: &Repository, states: &Path, from: &State, to: &State) -> Result<Diff> {
-    diff_paths(repo, states, from, to, None)
+/// kept under `states`; the files at the paths in `whole` with every line
+/// of theirs as context: the whole file, its changes in it.
+pub fn diff(
+    repo: &Repository,
+    states: &Path,
+    from: &State,
+    to: &State,
+    whole: &BTreeSet<String>,
+) -> Result<Diff> {
+    compare(repo, states, from, to, None, whole)
 }
 
-/// [`diff`], of only the paths in `only` when it is given: a rename is in
+/// [`diff`] without whole files, of only the paths in `only` when it is given: a rename is in
 /// when either end is.
 pub fn diff_paths(
     repo: &Repository,
@@ -86,6 +93,24 @@ pub fn diff_paths(
     to: &State,
     only: Option<&BTreeSet<String>>,
 ) -> Result<Diff> {
+    compare(repo, states, from, to, only, &BTreeSet::new())
+}
+
+/// Lines of context around a change, as git gives them.
+pub(super) const CONTEXT: u32 = 3;
+
+/// Context enough for any file: all of it.
+const WHOLE: u32 = 1 << 30;
+
+fn compare(
+    repo: &Repository,
+    states: &Path,
+    from: &State,
+    to: &State,
+    only: Option<&BTreeSet<String>>,
+    whole: &BTreeSet<String>,
+) -> Result<Diff> {
+    let context = |path: &str| if whole.contains(path) { WHOLE } else { CONTEXT };
     let wanted = |path: &str| only.is_none_or(|only| only.contains(path));
     let mut candidates: BTreeSet<String> = from
         .listed()
@@ -140,7 +165,7 @@ pub fn diff_paths(
         if (before.mode == SYMLINK) != (after.mode == SYMLINK) {
             continue;
         }
-        let mut change = section(&old, &new, Some(&before), Some(&after), None)?;
+        let mut change = section(&old, &new, Some(&before), Some(&after), None, context(&new))?;
         change.renamed_from = Some(old.clone());
         sections.insert(new.clone(), change);
         done.insert(old);
@@ -176,8 +201,8 @@ pub fn diff_paths(
             // A file became a symlink or the other way round: git shows the
             // one going and the other coming.
             (Some(b), Some(a)) if (b.mode == SYMLINK) != (a.mode == SYMLINK) => {
-                let going = section(path, path, Some(b), None, None)?;
-                let coming = section(path, path, None, Some(a), None)?;
+                let going = section(path, path, Some(b), None, None, CONTEXT)?;
+                let coming = section(path, path, None, Some(a), None, CONTEXT)?;
                 Section {
                     text: going.text + &coming.text,
                     added: going.added + coming.added,
@@ -185,7 +210,14 @@ pub fn diff_paths(
                     renamed_from: None,
                 }
             }
-            _ => section(path, path, before.as_ref(), after.as_ref(), None)?,
+            _ => section(
+                path,
+                path,
+                before.as_ref(),
+                after.as_ref(),
+                None,
+                context(path),
+            )?,
         };
         sections.insert(path.clone(), change);
     }
@@ -289,6 +321,7 @@ pub(super) fn section(
     before: Option<&Content>,
     after: Option<&Content>,
     only: Option<(u32, u32)>,
+    context: u32,
 ) -> Result<Section> {
     let mut section = Section::default();
     if old_path == new_path && before == after {
@@ -315,7 +348,7 @@ pub(super) fn section(
         return Ok(section);
     }
     let mut options = DiffOptions::new();
-    options.context_lines(3).indent_heuristic(true);
+    options.context_lines(context).indent_heuristic(true);
     let patch = Patch::from_buffers(
         old_bytes,
         Some(Path::new(old_path)),
@@ -424,7 +457,7 @@ mod tests {
 
         fn diff(&self, from: &State, to: &State) -> Diff {
             let repo = self.repo();
-            diff(&repo, &states_dir(&repo, AGENT), from, to).unwrap()
+            diff(&repo, &states_dir(&repo, AGENT), from, to, &BTreeSet::new()).unwrap()
         }
     }
 
@@ -439,6 +472,23 @@ mod tests {
 
     fn chmod(path: &Path, mode: u32) {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn a_file_asked_for_whole_has_every_line_around_its_change() {
+        let mut f = Fixture::new();
+        let lines: String = (1..=20).map(|n| format!("{n}\n")).collect();
+        write(f.dir(), "long.rs", &lines);
+        commit_all(f.dir(), "long");
+        let base = f.base();
+        write(f.dir(), "long.rs", &lines.replace("10\n", "ten\n"));
+        let now = f.capture();
+        let repo = f.repo();
+        let states = states_dir(&repo, AGENT);
+        let whole = BTreeSet::from(["long.rs".to_string()]);
+        let patch = diff(&repo, &states, &base, &now, &whole).unwrap().patch;
+        assert!(patch.contains("@@ -1,20 +1,20 @@"), "{patch}");
+        assert!(f.diff(&base, &now).patch.contains("@@ -7,7 +7,7 @@"));
     }
 
     #[test]
@@ -706,7 +756,9 @@ mod tests {
             ..empty
         };
         let now = capture(&repo, AGENT, StateId(2), None).unwrap();
-        let patch = diff(&repo, &states, &empty, &now).unwrap().patch;
+        let patch = diff(&repo, &states, &empty, &now, &BTreeSet::new())
+            .unwrap()
+            .patch;
         assert!(
             patch.contains("new file mode 100644\n--- /dev/null\n+++ b/first.rs\n"),
             "{patch}"

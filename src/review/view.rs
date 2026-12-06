@@ -153,7 +153,9 @@ impl ReviewTab {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let diff = cx.new(|cx| DiffState::new(Vec::<DiffFile>::new(), cx));
+        // Every line the patch has: it has three around each change, as
+        // git gives them, and a file asked for whole has all of its own.
+        let diff = cx.new(|cx| DiffState::new(Vec::<DiffFile>::new(), cx).with_context_lines(None));
         let reference = cx.new(|cx| InputState::new(window, cx).placeholder("any ref, e.g. v1.2"));
         let summary = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -1662,6 +1664,7 @@ impl Render for ReviewTab {
                     });
                 }
                 let added = review.added_files.clone();
+                let whole = review.whole_files.clone();
                 diff = diff.render_header_suffix(move |file, _, _| {
                     let path = file.path().clone();
                     // Part of the header line, not controls set on it.
@@ -1677,18 +1680,39 @@ impl Render for ReviewTab {
                     };
                     let removable =
                         file.status() == DiffFileStatus::Unchanged && added.contains(path.as_ref());
+                    // An added or deleted file is whole already.
+                    let wholeable = matches!(
+                        file.status(),
+                        DiffFileStatus::Modified | DiffFileStatus::Renamed
+                    );
+                    let is_whole = whole.contains(path.as_ref());
+                    let toggle = on_file.clone();
+                    let toggled = path.to_string();
                     let (comment, remove) = (on_file.clone(), on_file.clone());
                     let commented = path.clone();
                     let removed = path.to_string();
                     div()
                         .flex()
+                        .when(wholeable, |row| {
+                            let what = if is_whole { "Changes only" } else { "Expand" };
+                            row.child(link(what).on_click(move |_, _, cx| {
+                                let path = toggled.clone();
+                                toggle
+                                    .update(cx, |this, cx| {
+                                        this.review.update(cx, |review, cx| {
+                                            review.set_whole(path, !is_whole, cx)
+                                        })
+                                    })
+                                    .ok();
+                            }))
+                        })
                         .when(removable, |row| {
-                            row.child(link("Remove").on_click(move |_, _, cx| {
+                            row.child(link("Hide").on_click(move |_, _, cx| {
                                 let path = removed.clone();
                                 remove
                                     .update(cx, |this, cx| {
                                         this.review
-                                            .update(cx, |review, cx| review.remove_file(path, cx))
+                                            .update(cx, |review, cx| review.hide_file(path, cx))
                                     })
                                     .ok();
                             }))

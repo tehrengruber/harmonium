@@ -1,0 +1,2520 @@
+//! The Review tab: what the agent changed, the comments on it, and Send.
+
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    div, AnyElement, App, AppContext as _, ClickEvent, Context, Div, Entity, Focusable as _,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window,
+};
+use gpui_component::diff::{
+    Diff, DiffAnnotation, DiffChangeIndicator, DiffFile, DiffHunkSeparator, DiffLinePosition,
+    DiffLineRange, DiffMode, DiffSide, DiffState,
+};
+use gpui_component::input::{InputEvent, InputState, TextareaState};
+use gpui_component::radio::Radio;
+use gpui_component::select::{Select, SelectDelegate, SelectEvent, SelectItem, SelectState};
+use gpui_component::tab::TabBar;
+use gpui_component::ActiveTheme as _;
+use gpui_component::IndexPath;
+use gpui_component::Sizable as _;
+use std::ops::Not as _;
+
+use super::agent::{AgentReview, Shown};
+use super::anchor::{Anchor, Outdated};
+use super::message::{compared_from, utc};
+use super::repo::Base;
+use super::store::{
+    Asking, By, Message, Point, Review, ReviewId, Side, Target, Thread, ThreadId, Verdict, View,
+};
+use crate::extension::TabLabel;
+use crate::mcp::Mcp;
+use crate::{theme, ui};
+
+pub struct ReviewTab {
+    review: Entity<AgentReview>,
+    mcp: Mcp,
+    diff: Entity<DiffState>,
+    /// The version of what is shown that the diff holds.
+    shown_version: u64,
+    parse_error: Option<String>,
+    /// The patch the diff holds: it is given its files again only when
+    /// this changes, which would lose its scroll and folds.
+    patch: Option<String>,
+    /// The line last under the pointer: about where the user is reading,
+    /// returned to when new code is shown.
+    reading: Option<DiffLinePosition>,
+    split: bool,
+    /// Which of the tab's pages is shown.
+    page: Page,
+    /// The review being submitted: the message on it as a whole, and what
+    /// it decides.
+    summary: Entity<TextareaState>,
+    verdict: Verdict,
+    /// How many reviews there were when one was submitted, until it is
+    /// recorded: then the page goes back to the comparison.
+    submitted: Option<usize>,
+    clear_summary: bool,
+    /// Past reviews folded or unfolded by hand; the rest follow
+    /// [`Self::folded`]'s default.
+    folds: HashMap<ReviewId, bool>,
+    reference: Entity<InputState>,
+    /// The two ends of the comparison.
+    from: Entity<PointSelect>,
+    to: Entity<PointSelect>,
+    /// What the boxes offer and show, as last set: they are set again only
+    /// when the review changes them.
+    offered: (Vec<PointOption>, Vec<PointOption>, Option<View>),
+    /// Narrows the diff to the files whose path has this in it.
+    filter: Entity<InputState>,
+    /// Every file the diff has, before the filter.
+    files: Vec<DiffFile>,
+    editor: Option<Editor>,
+    /// Outdated threads opened to show what they were on.
+    opened: HashSet<ThreadId>,
+    /// The diffs drawn inside cards, by thread and kind, with the text each
+    /// was made from.
+    snippets: HashMap<(ThreadId, &'static str), (String, Snippet)>,
+    /// The draft whose delete waits to be confirmed.
+    deleting: Option<(ThreadId, usize)>,
+    /// Threads folded or unfolded by hand; the rest are folded when
+    /// resolved.
+    thread_folds: HashMap<SharedString, bool>,
+    _subscriptions: Vec<Subscription>,
+}
+
+/// The tab's pages: the comparison, with the drafts written on it, and
+/// the reviews sent so far.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Page {
+    Compare,
+    Past,
+    /// The review about to be sent: its message, its verdict, its comments.
+    Submit,
+}
+
+/// A comment being written.
+struct Editor {
+    what: Writing,
+    input: Entity<TextareaState>,
+    _submit: Subscription,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Writing {
+    /// Where a new thread starts.
+    New { target: Target, place: Place },
+    /// In this thread.
+    Reply(ThreadId),
+    /// This draft of this thread, again.
+    Edit(ThreadId, usize),
+}
+
+/// Where in the tab something is shown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// Under this line of the diff.
+    Line(DiffLinePosition),
+    /// Under this file's header.
+    File(SharedString),
+    /// In the panel above the diff.
+    Panel,
+}
+
+impl ReviewTab {
+    pub fn new(
+        review: Entity<AgentReview>,
+        mcp: Mcp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let diff = cx.new(|cx| DiffState::new(Vec::<DiffFile>::new(), cx));
+        let reference = cx.new(|cx| InputState::new(window, cx).placeholder("any ref, e.g. v1.2"));
+        let summary = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("What to say about the change as a whole…")
+                .auto_grow(3, 16)
+                .soft_wrap(true)
+        });
+        let mut subscriptions = vec![cx.observe(&review, |this, review, cx| {
+            this.sync(cx);
+            // A submitted review recorded: back to the comparison, with a
+            // fresh message for the next one.
+            let recorded = review
+                .read(cx)
+                .review
+                .as_ref()
+                .map_or(0, |r| r.reviews.len());
+            if this.submitted.is_some_and(|before| recorded > before) {
+                this.submitted = None;
+                this.page = Page::Compare;
+                this.clear_summary = true;
+            } else if this.submitted.is_some() && !review.read(cx).sending {
+                // It failed; the page says why.
+                this.submitted = None;
+            }
+            cx.notify();
+        })];
+        subscriptions.push(cx.subscribe(&reference, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.apply_reference(cx);
+            }
+        }));
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter files…"));
+        subscriptions.push(cx.subscribe(&filter, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.show_files(cx);
+                cx.notify();
+            }
+        }));
+        let new_select = |window: &mut Window, cx: &mut Context<Self>| {
+            cx.new(|cx| PointSelect::new(PointList::default(), None, window, cx).searchable(true))
+        };
+        let (from, to) = (new_select(window, cx), new_select(window, cx));
+        for (select, is_from) in [(&from, true), (&to, false)] {
+            subscriptions.push(cx.subscribe(
+                select,
+                move |this, _, event: &SelectEvent<PointList>, cx| {
+                    let SelectEvent::Confirm(Some(point)) = event else {
+                        return;
+                    };
+                    let point = point.clone();
+                    this.review.update(cx, |review, cx| {
+                        let Some(mut view) = review.review.as_ref().map(|r| r.view.clone()) else {
+                            return;
+                        };
+                        if is_from {
+                            view.from = point;
+                            // What it is compared to has to come after it.
+                            let order = |point: &Point| {
+                                review.review.as_ref().map_or(0, |r| r.order(point))
+                            };
+                            if order(&view.to) <= order(&view.from) {
+                                view.to = Point::Current;
+                            }
+                        } else {
+                            view.to = point;
+                        }
+                        review.set_view(view, cx);
+                    });
+                },
+            ));
+        }
+        let mut tab = Self {
+            review,
+            mcp,
+            from,
+            to,
+            offered: (Vec::new(), Vec::new(), None),
+            filter,
+            files: Vec::new(),
+            diff,
+            shown_version: u64::MAX,
+            parse_error: None,
+            patch: None,
+            reading: None,
+            split: false,
+            page: Page::Compare,
+            summary,
+            verdict: Verdict::RequestChanges,
+            submitted: None,
+            clear_summary: false,
+            folds: HashMap::new(),
+            reference,
+            editor: None,
+            opened: HashSet::new(),
+            snippets: HashMap::new(),
+            deleting: None,
+            thread_folds: HashMap::new(),
+            _subscriptions: subscriptions,
+        };
+        tab.sync(cx);
+        tab
+    }
+
+    /// Take in what the review shows now, if it changed.
+    fn sync(&mut self, cx: &mut Context<Self>) {
+        let review = self.review.read(cx);
+        if review.shown_version == self.shown_version {
+            return;
+        }
+        self.shown_version = review.shown_version;
+        let patch = review
+            .shown
+            .as_ref()
+            .map(|shown| shown.diff.patch.clone())
+            .unwrap_or_default();
+        // A comment written, answered or resolved changes what is shown,
+        // not the diff: it stays where it is scrolled to.
+        if self.patch.as_ref() == Some(&patch) {
+            return;
+        }
+        let files = match DiffFile::parse(&patch) {
+            Ok(files) => {
+                self.parse_error = None;
+                files
+            }
+            Err(error) => {
+                self.parse_error = Some(format!("cannot show the diff: {}", error.message()));
+                Vec::new()
+            }
+        };
+        self.files = files;
+        self.patch = Some(patch);
+        self.show_files(cx);
+    }
+
+    /// Back to about where the user was reading: the line last under the
+    /// pointer if the new code has it, else its file. The diff says no more
+    /// of where it was scrolled to.
+    fn return_to_reading(&mut self, cx: &mut Context<Self>) {
+        let Some(line) = self.reading.clone() else {
+            return;
+        };
+        self.diff.update(cx, |diff, cx| {
+            if diff.has_line(&line) {
+                diff.scroll_to_line(line, cx);
+            } else if diff.files().iter().any(|file| file.path() == line.path()) {
+                diff.scroll_to_file(line.path(), cx);
+            }
+        });
+    }
+
+    /// Give the diff the files the filter lets through, and go back to
+    /// where the user was reading in them.
+    fn show_files(&mut self, cx: &mut Context<Self>) {
+        let filter = ui::text(&self.filter, cx).to_lowercase();
+        let files: Vec<DiffFile> = self
+            .files
+            .iter()
+            .filter(|file| passes(file, &filter))
+            .cloned()
+            .collect();
+        self.diff.update(cx, |diff, cx| diff.set_files(files, cx));
+        self.return_to_reading(cx);
+    }
+
+    /// Whether the thread drawn as `card` is folded to its headline: as it
+    /// was folded by hand there, else when it is resolved.
+    fn folded_thread(&self, card: &SharedString, thread: &Thread) -> bool {
+        self.thread_folds
+            .get(card)
+            .copied()
+            .unwrap_or(thread.resolved)
+    }
+
+    /// `thread` drawn as `card`, showing `messages` of it: as a list shows
+    /// it, read and not acted on, under the lines it is about, `quote`.
+    fn card(
+        &self,
+        card: &SharedString,
+        thread: &Thread,
+        messages: Vec<(usize, Message, bool)>,
+        quote: Option<&Snippet>,
+    ) -> Card {
+        Card {
+            thread: thread.id,
+            heading: format!("Thread {} · {}", thread.id.0, location(&thread.target)),
+            messages,
+            quote: quote.cloned(),
+            live: false,
+            resolved: thread.resolved,
+            folded: self.folded_thread(card, thread),
+            unseen: 0,
+            outdated: None,
+            opened: false,
+            quotable: false,
+            quoted: None,
+            change: None,
+            target: thread.target.clone(),
+        }
+    }
+
+    /// Whether review `id` is folded away in the list. The one being
+    /// written and the newest sent are open until said otherwise, the
+    /// older ones folded.
+    fn folded(&self, id: ReviewId, review: &Review) -> bool {
+        self.folds
+            .get(&id)
+            .copied()
+            .unwrap_or_else(|| id.0 < review.reviews.len() as u32)
+    }
+
+    fn toggle_fold(&mut self, id: ReviewId, cx: &mut Context<Self>) {
+        let Some(review) = self.review.read(cx).review.clone() else {
+            return;
+        };
+        let folded = self.folded(id, &review);
+        self.folds.insert(id, !folded);
+        cx.notify();
+    }
+
+    /// The review about to be sent: the message on it as a whole, whether it
+    /// approves, and every draft that goes with it.
+    fn submit_page(
+        &mut self,
+        review: &Review,
+        quotes: &HashMap<ThreadId, Snippet>,
+        drawn: &Rc<Drawn>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if std::mem::take(&mut self.clear_summary) {
+            self.summary
+                .update(cx, |summary, cx| summary.set_value("", window, cx));
+        }
+        let agent = self.review.read(cx);
+        let sending = agent.sending;
+        let error = agent.error.clone();
+        let summary = ui::text(&self.summary, cx);
+        let empty = !review.has_drafts() && summary.is_empty();
+        let blocked = agent.cannot_send(cx).or_else(|| {
+            (self.verdict != Verdict::Approve && empty)
+                .then_some("say what this review is about: a message or a comment")
+        });
+        let this = cx.entity().downgrade();
+        let pick = |verdict: Verdict| {
+            let this = this.clone();
+            move |_: &bool, _: &mut Window, cx: &mut App| {
+                this.update(cx, |tab, cx| {
+                    tab.verdict = verdict;
+                    cx.notify();
+                })
+                .ok();
+            }
+        };
+        let mut page = div()
+            .id("submit-review")
+            .px_2()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(label("Overall message"))
+            .child(ui::field(&self.summary))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        Radio::new("verdict-approve")
+                            .label("Approve: the agent may commit")
+                            .checked(self.verdict == Verdict::Approve)
+                            .on_click(pick(Verdict::Approve)),
+                    )
+                    .child(
+                        Radio::new("verdict-changes")
+                            .label("Request changes: another round before it commits")
+                            .checked(self.verdict == Verdict::RequestChanges)
+                            .on_click(pick(Verdict::RequestChanges)),
+                    )
+                    .child(
+                        Radio::new("verdict-comment")
+                            .label("Comment: discussion only, no changes to the code")
+                            .checked(self.verdict == Verdict::Comment)
+                            .on_click(pick(Verdict::Comment)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .child(primary(
+                        "submit-send",
+                        if sending {
+                            "Sending…".into()
+                        } else {
+                            "Submit".into()
+                        },
+                        blocked,
+                        cx.listener(|this, _, _, cx| this.submit(cx)),
+                    ))
+                    .child(button("submit-cancel").child("Back").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.page = Page::Compare;
+                            cx.notify();
+                        },
+                    ))),
+            );
+        if let Some(error) = error {
+            page = page.child(div().text_sm().text_color(theme::error()).child(error));
+        }
+        // What the submit sends: the open threads with drafts not sent yet.
+        // What was sent now is in the current review under Past reviews; a
+        // resolved thread's drafts are held back.
+        let drafted: Vec<&Thread> = review.submitting().collect();
+        page = page.child(label(if drafted.is_empty() {
+            "No comments"
+        } else {
+            "Comments"
+        }));
+        // Each thread's drafts, under what was said in it before.
+        for thread in drafted {
+            let id = SharedString::from(format!("submit-{}", thread.id.0));
+            let messages = thread
+                .messages
+                .iter()
+                .cloned()
+                .enumerate()
+                .map(|(index, message)| {
+                    let context = !message.unsent();
+                    (index, message, context)
+                })
+                .collect();
+            let card = self.card(&id, thread, messages, quotes.get(&thread.id));
+            page = page.child(thread_card(drawn, &id, &card, false));
+        }
+        page.into_any_element()
+    }
+
+    fn submit(&mut self, cx: &mut Context<Self>) {
+        let summary = ui::text(&self.summary, cx);
+        let verdict = self.verdict;
+        let before = self
+            .review
+            .read(cx)
+            .review
+            .as_ref()
+            .map_or(0, |r| r.reviews.len());
+        self.submitted = Some(before);
+        self.review
+            .update(cx, |review, cx| review.send(verdict, summary, cx));
+        cx.notify();
+    }
+
+    /// Every review, newest first: the one being written, then those sent,
+    /// each the same way, with its threads.
+    fn past_reviews(
+        &self,
+        review: &Review,
+        quotes: &HashMap<ThreadId, Snippet>,
+        drawn: &Rc<Drawn>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut list = div()
+            .id("past-reviews")
+            .px_2()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_2();
+        let current = ReviewId(review.reviews.len() as u32 + 1);
+        let writing = review.writing().next().is_some();
+        if !writing && review.reviews.is_empty() {
+            return list
+                .child(
+                    div()
+                        .text_color(theme::fg_dim())
+                        .child("No review has been sent yet."),
+                )
+                .into_any_element();
+        }
+        if writing {
+            let header = Header {
+                id: current,
+                title: "Current review".into(),
+                tag: Some(("not submitted", theme::accent())),
+                meta: String::new(),
+                lines: Vec::new(),
+                summary: String::new(),
+            };
+            list = self.review_section(list, review, header, quotes, drawn, cx);
+        }
+        for (position, sent) in review.reviews.iter().enumerate().rev() {
+            let id = sent.id;
+            let from_is = compared_from(&review.reviews[..position], sent);
+            let lines = vec![format!(
+                "Compared state {} ({from_is}) with state {}.",
+                sent.from.0, sent.to.0
+            )];
+            let header = Header {
+                id,
+                title: format!("Review {}", id.0),
+                tag: sent.verdict.map(|verdict| match verdict {
+                    Verdict::Approve => ("approved", theme::ok()),
+                    Verdict::RequestChanges => ("changes requested", theme::warn()),
+                    Verdict::Comment => ("comments only", theme::fg_dim()),
+                }),
+                meta: format!("{} · {}", sent.reviewer, utc(sent.sent)),
+                lines,
+                summary: sent.summary.clone(),
+            };
+            list = self.review_section(list, review, header, quotes, drawn, cx);
+        }
+        list.into_any_element()
+    }
+
+    /// One review in the list: a header that folds it, what it compared and
+    /// decided, then a card for each thread it has messages in. A card
+    /// shows the review's messages and the agent's answers to them, up to
+    /// the next review's.
+    fn review_section(
+        &self,
+        list: Stateful<Div>,
+        review: &Review,
+        header: Header,
+        quotes: &HashMap<ThreadId, Snippet>,
+        drawn: &Rc<Drawn>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let id = header.id;
+        let (threads, count) = section(review, id);
+        let count = match count {
+            1 => "1 comment".to_string(),
+            n => format!("{n} comments"),
+        };
+        let folded = self.folded(id, review);
+        let meta = if header.meta.is_empty() {
+            count
+        } else {
+            format!("{} · {count}", header.meta)
+        };
+        let mut list = list.child(
+            ui::control(SharedString::from(format!("fold-review-{}", id.0)))
+                .flex()
+                .gap_2()
+                .text_color(theme::fg_dim())
+                .hover(|s| s.bg(theme::hover_bg()))
+                .child(if folded { "▸" } else { "▾" })
+                .child(div().text_color(theme::fg()).child(header.title))
+                .when_some(header.tag, |row, (tag, color)| {
+                    row.child(div().text_color(color).child(tag))
+                })
+                .child(meta)
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_fold(id, cx))),
+        );
+        if folded {
+            return list;
+        }
+        let mut body = div().pl_4().flex().flex_col().gap_2();
+        for line in header.lines {
+            body = body.child(div().text_sm().text_color(theme::fg_dim()).child(line));
+        }
+        if !header.summary.is_empty() {
+            body = body.child(div().text_sm().child(ui::selectable(
+                SharedString::from(format!("past-summary-{}", id.0)),
+                header.summary,
+            )));
+        }
+        for (thread, shown) in threads {
+            let card_id = SharedString::from(format!("past-{}-{}", id.0, thread.id.0));
+            let card = self.card(&card_id, thread, shown, quotes.get(&thread.id));
+            body = body.child(thread_card(drawn, &card_id, &card, false));
+        }
+        list = list.child(body);
+        list
+    }
+
+    /// The reviews the Past page shows open: the one being written, if
+    /// anything is, and those sent, unless folded.
+    fn open_sections(&self, review: &Review) -> Vec<ReviewId> {
+        let writing = review.writing().next().is_some();
+        let current = ReviewId(review.reviews.len() as u32 + 1);
+        writing
+            .then_some(current)
+            .into_iter()
+            .chain(review.reviews.iter().map(|sent| sent.id))
+            .filter(|id| !self.folded(*id, review))
+            .collect()
+    }
+
+    /// Compare against the ref typed beside the Ref chip; without one, go
+    /// type it.
+    fn use_reference(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.apply_reference(cx) {
+            window.focus(&self.reference.focus_handle(cx), cx);
+        }
+    }
+
+    /// Whether there was a ref typed to use.
+    fn apply_reference(&mut self, cx: &mut Context<Self>) -> bool {
+        let text = ui::text(&self.reference, cx);
+        if text.is_empty() {
+            return false;
+        }
+        self.review
+            .update(cx, |review, cx| review.set_base(Base::Ref(text), cx));
+        true
+    }
+
+    /// Keep the compare boxes in step with the review: the points it has,
+    /// and the two it compares.
+    fn offer_points(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(review) = self.review.read(cx).review.clone() else {
+            return;
+        };
+        let offered = (
+            from_points(&review),
+            to_points(&review),
+            Some(review.view.clone()),
+        );
+        if offered == self.offered {
+            return;
+        }
+        for (select, options, point) in [
+            (&self.from, &offered.0, &review.view.from),
+            (&self.to, &offered.1, &review.view.to),
+        ] {
+            select.update(cx, |select, cx| {
+                select.set_items(PointList::new(options.clone()), window, cx);
+                select.set_selected_value(point, window, cx);
+            });
+        }
+        self.offered = offered;
+    }
+
+    fn start(&mut self, what: Writing, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let text = text.to_string();
+        let input = cx.new(|cx| {
+            let mut state = TextareaState::new(window, cx)
+                .placeholder("Comment now, or add to the review… (ctrl-enter adds)")
+                .auto_grow(2, 12)
+                .soft_wrap(true);
+            if !text.is_empty() {
+                state.set_value(text, window, cx);
+            }
+            state
+        });
+        let submit = cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
+            if let InputEvent::PressEnter {
+                secondary: true, ..
+            } = event
+            {
+                this.save(false, cx);
+            }
+        });
+        window.focus(&input.focus_handle(cx), cx);
+        self.editor = Some(Editor {
+            what,
+            input,
+            _submit: submit,
+        });
+        cx.notify();
+    }
+
+    /// Start a comment on the lines picked in the diff.
+    fn on_lines(&mut self, range: &DiffLineRange, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(shown) = self.review.read(cx).shown.clone() else {
+            return;
+        };
+        let files = self.diff.read(cx).files().to_vec();
+        let Some((target, place)) = target_of(range, &files, &shown) else {
+            return;
+        };
+        self.start(Writing::New { target, place }, "", window, cx);
+    }
+
+    fn on_file(&mut self, path: SharedString, window: &mut Window, cx: &mut Context<Self>) {
+        self.start(
+            Writing::New {
+                target: Target::File {
+                    path: path.to_string(),
+                },
+                place: Place::File(path),
+            },
+            "",
+            window,
+            cx,
+        );
+    }
+
+    /// Write what the editor holds: as a question asked right away, or as
+    /// a comment for the next review.
+    fn save(&mut self, ask: bool, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor.take() else {
+            return;
+        };
+        let body = ui::text(&editor.input, cx);
+        if body.is_empty() {
+            cx.notify();
+            return;
+        }
+        self.review
+            .update(cx, |review, cx| match (editor.what, ask) {
+                (Writing::New { target, .. }, true) => review.ask(Asking::Target(target), body, cx),
+                (Writing::New { target, .. }, false) => review.comment(target, body, cx),
+                (Writing::Reply(id), true) => review.ask(Asking::Thread(id), body, cx),
+                (Writing::Reply(id), false) => review.reply(id, body, cx),
+                (Writing::Edit(id, index), _) => review.edit_draft(id, index, body, cx),
+            });
+        cx.notify();
+    }
+
+    fn cancel(&mut self, cx: &mut Context<Self>) {
+        self.editor = None;
+        cx.notify();
+    }
+
+    fn toolbar(&self, review: &Review, busy: bool, cx: &mut Context<Self>) -> Div {
+        let base = &review.base.base;
+        // Three groups that wrap as wholes, so no label is left on a line
+        // without what it labels.
+        let group = || div().flex().flex_none().items_center().gap_1();
+        let mut row = group().child(label("Base"));
+        // The default branch by its name, once a refresh has asked the
+        // project what it is.
+        let default_branch = self
+            .review
+            .read(cx)
+            .default_branch
+            .clone()
+            .unwrap_or_else(|| "Default branch".into());
+        for (id, title, choice) in [
+            ("base-pr", "PR base".to_string(), Base::PullRequest),
+            ("base-default", default_branch, Base::DefaultBranch),
+            ("base-head", "HEAD".to_string(), Base::Head),
+        ] {
+            let picked = *base == choice;
+            row = row.child(chip(id, picked).child(title).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    let choice = choice.clone();
+                    this.review
+                        .update(cx, |review, cx| review.set_base(choice, cx));
+                },
+            )));
+        }
+        let is_ref = matches!(base, Base::Ref(_));
+        row = row
+            .child(
+                chip("base-ref", is_ref)
+                    .child(match base {
+                        Base::Ref(reference) => format!("Ref {reference}"),
+                        _ => "Ref".into(),
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| this.use_reference(window, cx))),
+            )
+            .child(div().w_32().child(ui::field(&self.reference)));
+
+        let bases = row;
+        let compare = group()
+            .child(label("From"))
+            .child(
+                div()
+                    .w_40()
+                    .child(Select::new(&self.from).small().cleanable(false)),
+            )
+            .child(label("To"))
+            .child(
+                div()
+                    .w_40()
+                    .child(Select::new(&self.to).small().cleanable(false)),
+            );
+        let mut row = group().child(
+            button("review-refresh")
+                .child(if busy { "Refreshing…" } else { "Refresh" })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.review.update(cx, |review, cx| review.refresh(cx));
+                })),
+        );
+        let split = self.split;
+        row = row.child(
+            button("review-split")
+                .child(if split { "Unified" } else { "Split" })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.split = !this.split;
+                    let mode = if this.split {
+                        DiffMode::Split
+                    } else {
+                        DiffMode::Unified
+                    };
+                    this.diff.update(cx, |diff, cx| diff.set_mode(mode, cx));
+                    cx.notify();
+                })),
+        );
+        let title = match review.drafts().count() {
+            0 => "Submit review…".to_string(),
+            n => format!("Submit review ({n})…"),
+        };
+        let actions = row.child(primary(
+            "review-submit",
+            title,
+            review
+                .commenting()
+                .not()
+                .then_some("only a comparison to Current is reviewed"),
+            cx.listener(|this, _, _, cx| {
+                this.page = Page::Submit;
+                cx.notify();
+            }),
+        ));
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x_4()
+            .gap_y_1()
+            .child(bases)
+            .child(compare)
+            .child(div().flex_1())
+            .child(actions)
+    }
+
+    fn notes(&self, cx: &App) -> Vec<(SharedString, gpui::Hsla)> {
+        let agent = self.review.read(cx);
+        let mut notes = Vec::new();
+        let mut say = |text: String, color| notes.push((SharedString::from(text), color));
+        if let Some(error) = &agent.unreadable {
+            say(
+                format!("The saved review cannot be read, and is left as it is: {error}"),
+                theme::error(),
+            );
+        }
+        if let Some(error) = &agent.error {
+            say(error.clone(), theme::error());
+        }
+        if let Some(error) = &self.parse_error {
+            say(error.clone(), theme::error());
+        }
+        if let Some(error) = &agent.base_error {
+            say(format!("No base: {error}"), theme::warn());
+        }
+        if let Some(note) = agent
+            .review
+            .as_ref()
+            .and_then(|review| review.base.resolved.as_ref())
+            .and_then(|base| base.note.clone())
+        {
+            say(note, theme::warn());
+        }
+        if !self.mcp.connected(&agent.agent, cx) {
+            say(
+                "Not connected: the agent receives reviews over harmonium's MCP server, which its \
+                 session has not started. It needs the harmonium environment, a command that uses \
+                 \"${HARMONIUM_MCP_CLAUDE_FLAGS[@]}\", and a running session."
+                    .into(),
+                theme::warn(),
+            );
+        }
+        if let Some(shown) = &agent.shown {
+            if !shown.diff.not_comparable.is_empty() {
+                let paths: Vec<String> = shown
+                    .diff
+                    .not_comparable
+                    .iter()
+                    .map(|path| format!("{} ({})", path.path, reason(path.reason)))
+                    .collect();
+                say(
+                    format!(
+                        "Not compared, their content was not kept: {}",
+                        paths.join(", ")
+                    ),
+                    theme::fg_dim(),
+                );
+            }
+        }
+        if let Some(notice) = &agent.notice {
+            say(notice.clone(), theme::ok());
+        }
+        notes
+    }
+}
+
+fn reason(reason: super::state::OmitReason) -> &'static str {
+    match reason {
+        super::state::OmitReason::TooLarge => "over 10 MB",
+        super::state::OmitReason::NotAFile => "not a regular file",
+    }
+}
+
+fn label(text: &'static str) -> Div {
+    div().text_sm().text_color(theme::fg_dim()).child(text)
+}
+
+fn chip(id: impl Into<gpui::ElementId>, picked: bool) -> Stateful<Div> {
+    ui::control(id)
+        .bg(if picked {
+            theme::accent()
+        } else {
+            theme::selected_bg()
+        })
+        .border_color(if picked {
+            theme::accent()
+        } else {
+            theme::border()
+        })
+        .text_color(if picked {
+            theme::panel_bg()
+        } else {
+            theme::fg()
+        })
+        .hover(|s| s.opacity(0.85))
+}
+
+/// Who wrote a message, as a card labels it.
+fn said_by(message: &Message) -> String {
+    match (message.by, message.sent_now) {
+        (By::Agent, _) => "agent".into(),
+        (By::Draft, false) => "you · draft".into(),
+        (By::Draft, true) => "you · comment".into(),
+        (By::Review(id), false) => format!("you · review {}", id.0),
+        (By::Review(id), true) => format!("you · comment · review {}", id.0),
+    }
+}
+
+/// The button that does what the page is for, greyed out with the reason
+/// when it cannot.
+fn primary(
+    id: &'static str,
+    title: String,
+    blocked: Option<&'static str>,
+    click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let button = ui::control(id).px_3().child(title);
+    match blocked {
+        None => button
+            .bg(theme::accent())
+            .border_color(theme::accent())
+            .text_color(theme::panel_bg())
+            .hover(|s| s.opacity(0.9))
+            .on_click(click),
+        Some(why) => unavailable(button, why),
+    }
+}
+
+/// A button that cannot be pressed now, greyed out, with `why` as its
+/// tooltip.
+fn unavailable(button: Stateful<Div>, why: &'static str) -> Stateful<Div> {
+    button
+        .border_color(theme::border())
+        .text_color(theme::fg_dim())
+        .cursor_default()
+        .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(why).build(window, cx))
+}
+
+/// A square for one icon or glyph, the same for every such action, with
+/// what it does as its tooltip.
+/// Drawn as the sidebar draws its row actions: `tint`, and on hover its
+/// grey with `hover_tint`, set together, since a second hover style would
+/// replace the first.
+fn icon_button(
+    id: SharedString,
+    what: &'static str,
+    tint: gpui::Hsla,
+    hover_tint: gpui::Hsla,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .size_4()
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .rounded(theme::CORNER_RADIUS)
+        .text_color(tint)
+        .hover(move |s| s.bg(theme::selected_bg()).text_color(hover_tint))
+        .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(what).build(window, cx))
+}
+
+fn button(id: impl Into<gpui::ElementId>) -> Stateful<Div> {
+    ui::control(id)
+        .border_color(theme::border())
+        .text_color(theme::fg())
+        .hover(|s| s.bg(theme::hover_bg()))
+}
+
+/// What heads a review in the list.
+struct Header {
+    /// The review's number; for the one being written, the one it will get.
+    id: ReviewId,
+    title: String,
+    /// A label after the title: what the review decided, or that it is not
+    /// sent yet.
+    tag: Option<(&'static str, gpui::Hsla)>,
+    meta: String,
+    lines: Vec<String>,
+    summary: String,
+}
+
+/// A thread as the tab draws it.
+#[derive(Clone)]
+struct Card {
+    thread: ThreadId,
+    heading: String,
+    /// The messages shown: where each is in the thread, and whether it is
+    /// only there as context, dimmed.
+    messages: Vec<(usize, Message, bool)>,
+    /// The lines it is about, shown first: where the code around it is not.
+    quote: Option<Snippet>,
+    /// It can be answered, resolved, its drafts edited: in the comparison,
+    /// not in a list of what was or will be sent.
+    live: bool,
+    resolved: bool,
+    /// Shown as its heading alone.
+    folded: bool,
+    unseen: usize,
+    outdated: Option<(Outdated, String)>,
+    opened: bool,
+    /// Its lines can be quoted: it is on lines whose state has them.
+    quotable: bool,
+    /// For an outdated thread opened: the lines it was on, and what became
+    /// of them, each drawn as a diff.
+    quoted: Option<Snippet>,
+    change: Option<Snippet>,
+    target: Target,
+}
+
+/// A small diff drawn inside a card, and how many rows it has.
+#[derive(Clone)]
+struct Snippet {
+    state: Entity<DiffState>,
+    rows: usize,
+    /// Lines quoted, not a change: drawn as plain code.
+    quote: bool,
+}
+
+/// What the cards and the editor need while the diff draws them.
+struct Drawn {
+    tab: WeakEntity<ReviewTab>,
+    cards: HashMap<SharedString, Card>,
+    row_height: gpui::Pixels,
+    editor: Option<(Writing, Entity<TextareaState>)>,
+    /// Why a question cannot be asked now, if it cannot.
+    cannot_ask: Option<&'static str>,
+    /// What the diff is drawn on, and so every thread outside it too.
+    ground: gpui::Hsla,
+    /// The draft whose delete waits to be confirmed.
+    deleting: Option<(ThreadId, usize)>,
+    /// Comments can be written: the comparison is to the current code.
+    commenting: bool,
+}
+
+impl Render for ReviewTab {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.offer_points(window, cx);
+        let agent = self.review.read(cx);
+        let (review, busy, shown, unreadable) = (
+            agent.review.clone(),
+            agent.busy,
+            agent.shown.clone(),
+            agent.unreadable.is_some(),
+        );
+        let Some(review) = review else {
+            let text = if unreadable {
+                "The saved review cannot be read."
+            } else {
+                "Reading the review…"
+            };
+            return div()
+                .size_full()
+                .px_2()
+                .py_1()
+                .text_color(theme::fg_dim())
+                .children(
+                    self.notes(cx)
+                        .into_iter()
+                        .map(|(text, color)| div().text_sm().text_color(color).child(text)),
+                )
+                .child(text)
+                .into_any_element();
+        };
+        let files = self.diff.read(cx).files().to_vec();
+        let commenting = review.commenting();
+        // A comment on a file the filter hides is hidden with it.
+        let filter = ui::text(&self.filter, cx).to_lowercase();
+        let all_files = &self.files;
+        let filtered_out = |target: &Target| match target {
+            Target::Lines { path, .. } | Target::File { path } => {
+                all_files.iter().any(|file| names(file, path))
+                    && !all_files
+                        .iter()
+                        .any(|file| names(file, path) && passes(file, &filter))
+            }
+            Target::Overall => false,
+        };
+        let diff_state = self.diff.read(cx);
+        let has_line = |position: &DiffLinePosition| diff_state.has_line(position);
+
+        // Every thread, placed where it is: a resolved one folded, never
+        // gone.
+        let mut panel: Vec<SharedString> = Vec::new();
+        let mut cards: HashMap<SharedString, Card> = HashMap::new();
+        let mut annotations = Vec::new();
+        if let Some(shown) = &shown {
+            for (id, anchor) in &shown.anchors {
+                let Some(thread) = review.thread(*id) else {
+                    continue;
+                };
+                let drafting = thread.messages.iter().any(|m| m.by == By::Draft);
+                let placed = place(anchor, &thread.target, &files, &has_line);
+                if !shown_here(&placed, &thread.target, !drafting) || filtered_out(&thread.target) {
+                    continue;
+                }
+                let card_id = SharedString::from(format!("thread-{}", id.0));
+                let messages = thread
+                    .messages
+                    .iter()
+                    .cloned()
+                    .enumerate()
+                    .map(|(index, message)| (index, message, false))
+                    .collect();
+                // In the diff, where it is answered: the code is around it.
+                let card = Card {
+                    live: true,
+                    unseen: thread.unseen(),
+                    outdated: match anchor {
+                        Anchor::Outdated { reason, change, .. } => Some((*reason, change.clone())),
+                        _ => None,
+                    },
+                    opened: self.opened.contains(id),
+                    quotable: shown.quotes.contains_key(id),
+                    ..self.card(&card_id, thread, messages, None)
+                };
+                push(
+                    &mut annotations,
+                    &mut panel,
+                    &mut cards,
+                    card_id,
+                    placed,
+                    Some(card),
+                );
+            }
+        }
+        if let Some(Editor {
+            what: Writing::New { place, .. },
+            ..
+        }) = &self.editor
+        {
+            let place = match place {
+                Place::Line(position) if !has_line(position) => Place::Panel,
+                other => other.clone(),
+            };
+            push(
+                &mut annotations,
+                &mut panel,
+                &mut cards,
+                "editor".into(),
+                place,
+                None,
+            );
+        }
+
+        // The opened outdated threads' quotes and changes, as diffs: made
+        // once per text and kept while the thread stays open.
+        let quotes = shown
+            .as_ref()
+            .map(|shown| shown.quotes.clone())
+            .unwrap_or_default();
+        let quote_of = |thread: ThreadId, target: &Target| {
+            quotes
+                .get(&thread)
+                .and_then(|code| quote_patch(target, code))
+        };
+        let mut kept = HashMap::new();
+        for card in cards.values_mut() {
+            let Some((_, change)) = card.outdated.clone().filter(|_| card.opened) else {
+                continue;
+            };
+            let texts = [
+                ("quoted", quote_of(card.thread, &card.target)),
+                ("change", Some(change).filter(|change| !change.is_empty())),
+            ];
+            for (kind, text) in texts {
+                let Some(text) = text else {
+                    continue;
+                };
+                let key = (card.thread, kind);
+                let snippet = match self.snippets.remove(&key) {
+                    Some((held, snippet)) if held == text => snippet,
+                    _ => snippet(&text, kind == "quoted", cx),
+                };
+                match kind {
+                    "quoted" => card.quoted = Some(snippet.clone()),
+                    _ => card.change = Some(snippet.clone()),
+                }
+                kept.insert(key, (text, snippet));
+            }
+        }
+        // The quotes of the threads on the submit page or in the past
+        // reviews shown open, the same way.
+        let mut listed_quotes: HashMap<ThreadId, Snippet> = HashMap::new();
+        let listed: Vec<&Thread> = match self.page {
+            Page::Submit => review.submitting().collect(),
+            Page::Past => self
+                .open_sections(&review)
+                .into_iter()
+                .flat_map(|id| section(&review, id).0)
+                .map(|(thread, _)| thread)
+                .collect(),
+            Page::Compare => Vec::new(),
+        };
+        for thread in listed {
+            let Some(text) = quote_of(thread.id, &thread.target) else {
+                continue;
+            };
+            let key = (thread.id, "listed");
+            let snippet = match self.snippets.remove(&key) {
+                Some((held, snippet)) if held == text => snippet,
+                _ => snippet(&text, true, cx),
+            };
+            listed_quotes.insert(thread.id, snippet.clone());
+            kept.insert(key, (text, snippet));
+        }
+        self.snippets = kept;
+        let row_height = window.line_height();
+
+        let cannot_ask = self.review.read(cx).cannot_ask(cx);
+        let drawn = Rc::new(Drawn {
+            tab: cx.entity().downgrade(),
+            cards,
+            row_height,
+            editor: self
+                .editor
+                .as_ref()
+                .map(|editor| (editor.what.clone(), editor.input.clone())),
+            cannot_ask,
+            deleting: self.deleting,
+            ground: cx.theme().background,
+            commenting,
+        });
+
+        // The pages' tabs run edge to edge under the agent's, as a row of
+        // the same kind; what is under them sits close, with little room
+        // around it.
+        let tabs = // Submitting is a step of the comparison, so its tab stays on.
+            TabBar::new("review-pages")
+                .underline()
+                .small()
+                .pl_2()
+                .selected_index(match self.page {
+                    Page::Compare | Page::Submit => 0,
+                    Page::Past => 1,
+                })
+                .child(
+                    TabLabel {
+                        title: "Compare".into(),
+                        ..TabLabel::default()
+                    }
+                    .tab(),
+                )
+                .child(
+                    TabLabel {
+                        title: "Past reviews".into(),
+                        badge: u32::try_from(review.reviews.len()).ok().filter(|n| *n > 0),
+                        attention: false,
+                    }
+                    .tab(),
+                )
+                .on_click(cx.listener(|this, index: &usize, _, cx| {
+                    this.page = if *index == 1 {
+                        Page::Past
+                    } else {
+                        Page::Compare
+                    };
+                    cx.notify();
+                }));
+        let page = |tabs, content: Div| {
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(tabs)
+                // The line under the agent's tabs, under these too.
+                .child(div().h_px().bg(theme::border()))
+                .child(content)
+                .into_any_element()
+        };
+        // Text and controls get room at the sides; the diff runs to the
+        // edges.
+        let mut column = div().flex_1().min_h_0().flex().flex_col().gap_1().pt_1();
+
+        if self.page == Page::Past {
+            let content = column.child(self.past_reviews(&review, &listed_quotes, &drawn, cx));
+            return page(tabs, content);
+        }
+        if self.page == Page::Submit {
+            let content =
+                column.child(self.submit_page(&review, &listed_quotes, &drawn, window, cx));
+            return page(tabs, content);
+        }
+        column = column.child(div().px_2().child(self.toolbar(&review, busy, cx)));
+        for (text, color) in self.notes(cx) {
+            column = column.child(div().px_2().text_sm().text_color(color).child(text));
+        }
+
+        // Above the diff: threads on the change as a whole, and those with
+        // no place in it.
+        let tab = cx.entity().downgrade();
+        let mut top = div().flex().flex_col().gap_1().when(!commenting, |top| {
+            top.child(
+                div()
+                    .text_sm()
+                    .text_color(theme::fg_dim())
+                    .child("Comments are written comparing to Current."),
+            )
+        });
+        // Threads on the change as a whole, and those with no place left in
+        // the diff.
+        if !panel.is_empty() {
+            top = top.child(label("Not in the diff"));
+        }
+        for id in &panel {
+            top = top.child(draw(&drawn, id, false));
+        }
+        column = column.child(top.px_2());
+
+        let body: AnyElement = match &shown {
+            None if busy => div()
+                .px_2()
+                .text_color(theme::fg_dim())
+                .child("Comparing…")
+                .into_any_element(),
+            None => div()
+                .px_2()
+                .text_color(theme::fg_dim())
+                .child("Nothing to compare yet: the base or the code has not been captured.")
+                .into_any_element(),
+            Some(shown) if shown.diff.patch.is_empty() => div()
+                .px_2()
+                .text_color(theme::fg_dim())
+                .child(no_changes(&review, shown))
+                .into_any_element(),
+            Some(_) => {
+                let annotate = drawn.clone();
+                let on_file = tab.clone();
+                let on_lines = tab.clone();
+                let reading = tab.clone();
+                let mut diff = Diff::new(&self.diff)
+                    .on_line_hover(move |line, _, cx| {
+                        if let Some(line) = line {
+                            let line = line.clone();
+                            reading.update(cx, |this, _| this.reading = Some(line)).ok();
+                        }
+                    })
+                    .annotations(annotations)
+                    .render_annotation(move |annotation, _, _| {
+                        draw(&annotate, annotation.id_string(), true)
+                    });
+                // Comments are written on the code the agent works on now.
+                if commenting {
+                    diff = diff
+                        .on_add_annotation(move |range, window, cx| {
+                            on_lines
+                                .update(cx, |this, cx| this.on_lines(range, window, cx))
+                                .ok();
+                        })
+                        .render_header_suffix(move |file, _, _| {
+                            let path = file.path().clone();
+                            let tab = on_file.clone();
+                            // Part of the header line, not a control set on it.
+                            div()
+                                .id(SharedString::from(format!("comment-file-{path}")))
+                                .px_1()
+                                .text_xs()
+                                .text_color(theme::fg_dim())
+                                .cursor_pointer()
+                                .hover(|s| s.text_color(theme::accent()))
+                                .child("Comment")
+                                .on_click(move |_: &ClickEvent, window, cx| {
+                                    let path = path.clone();
+                                    tab.update(cx, |this, cx| this.on_file(path, window, cx))
+                                        .ok();
+                                })
+                        });
+                }
+                diff.into_any_element()
+            }
+        };
+        let content = column
+            .child(
+                div()
+                    .px_2()
+                    .child(div().w_64().child(ui::field(&self.filter))),
+            )
+            .child(div().flex_1().min_h_0().overflow_hidden().child(body));
+        page(tabs, content)
+    }
+}
+
+/// What review `id` shows of each thread it has messages in, and how many
+/// of those are its own: from its first message on, with the agent's
+/// answers, up to the next review's. The review being written, numbered
+/// as it will be, has what it would send and what was sent at once.
+fn section(review: &Review, id: ReviewId) -> (Vec<(&Thread, Vec<(usize, Message, bool)>)>, usize) {
+    let writing = id.0 as usize > review.reviews.len();
+    let ours = |thread: &Thread, message: &Message| {
+        if writing {
+            thread.writing(message)
+        } else {
+            message.by == By::Review(id)
+        }
+    };
+    let mut count = 0;
+    let threads = review
+        .threads
+        .iter()
+        .filter_map(|thread| {
+            let start = thread.messages.iter().position(|m| ours(thread, m))?;
+            let shown: Vec<(usize, Message, bool)> = thread.messages[start..]
+                .iter()
+                .take_while(|m| ours(thread, m) || m.by == By::Agent)
+                .enumerate()
+                .map(|(at, message)| (start + at, message.clone(), false))
+                .collect();
+            count += shown.iter().filter(|(_, m, _)| ours(thread, m)).count();
+            Some((thread, shown))
+        })
+        .collect();
+    (threads, count)
+}
+
+fn no_changes(review: &Review, shown: &Shown) -> String {
+    format!(
+        "No changes from {} to {} (code as of {}).",
+        point_label(review, &review.view.from).to_lowercase(),
+        point_label(review, &review.view.to).to_lowercase(),
+        utc(shown.taken)
+    )
+}
+
+/// A point as the compare boxes name it.
+fn point_label(review: &Review, point: &Point) -> String {
+    match point {
+        Point::Base => match &review.base.resolved {
+            Some(base) => format!("Base ({})", base.label),
+            None => "Base".into(),
+        },
+        Point::Ref(name) => format!("Ref {name}"),
+        Point::Review(id) => format!("Review {}", id.0),
+        Point::LastReview => match review.reviews.last() {
+            Some(last) => format!("Last review (Review {})", last.id.0),
+            None => "Last review".into(),
+        },
+        Point::Current => "Current".into(),
+    }
+}
+
+fn option(review: &Review, point: Point) -> PointOption {
+    PointOption {
+        label: point_label(review, &point).into(),
+        point,
+    }
+}
+
+/// What the From box offers: the base, each review sent, newest first,
+/// and the ref compared from, if one is. Not the current code: nothing
+/// comes after it.
+pub fn from_points(review: &Review) -> Vec<PointOption> {
+    let mut points = vec![option(review, Point::Base)];
+    // Whichever review is the newest: keeps the changes since the last
+    // review in sight as reviews go on.
+    if !review.reviews.is_empty() {
+        points.push(option(review, Point::LastReview));
+    }
+    if let Point::Ref(_) = &review.view.from {
+        points.push(option(review, review.view.from.clone()));
+    }
+    points.extend(
+        review
+            .reviews
+            .iter()
+            .rev()
+            .map(|sent| option(review, Point::Review(sent.id))),
+    );
+    points
+}
+
+/// What the To box offers: the points after the one compared from, the
+/// current code first.
+pub fn to_points(review: &Review) -> Vec<PointOption> {
+    let after = review.order(&review.view.from);
+    let mut points = vec![option(review, Point::Current)];
+    if let Point::Ref(_) = &review.view.to {
+        points.push(option(review, review.view.to.clone()));
+    }
+    points.extend(
+        review
+            .reviews
+            .iter()
+            .rev()
+            .map(|sent| Point::Review(sent.id))
+            .filter(|point| review.order(point) > after)
+            .map(|point| option(review, point)),
+    );
+    points
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PointOption {
+    label: SharedString,
+    point: Point,
+}
+
+impl SelectItem for PointOption {
+    type Value = Point;
+
+    fn title(&self) -> SharedString {
+        self.label.clone()
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.point
+    }
+}
+
+/// The points a compare box offers, narrowed by what is typed in its
+/// search, which is also offered as a ref of its own.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct PointList {
+    all: Vec<PointOption>,
+    shown: Vec<PointOption>,
+}
+
+impl PointList {
+    fn new(all: Vec<PointOption>) -> Self {
+        Self {
+            shown: all.clone(),
+            all,
+        }
+    }
+}
+
+/// `all` narrowed to what `query` names, led by `query` itself as a ref.
+pub fn matching(all: &[PointOption], query: &str) -> Vec<PointOption> {
+    let query = query.trim();
+    if query.is_empty() {
+        return all.to_vec();
+    }
+    let lower = query.to_lowercase();
+    let mut shown: Vec<PointOption> = all
+        .iter()
+        .filter(|option| option.label.to_lowercase().contains(&lower))
+        .cloned()
+        .collect();
+    let typed = Point::Ref(query.to_string());
+    if !shown.iter().any(|option| option.point == typed) {
+        shown.insert(
+            0,
+            PointOption {
+                label: format!("Ref {query}").into(),
+                point: typed,
+            },
+        );
+    }
+    shown
+}
+
+impl SelectDelegate for PointList {
+    type Item = PointOption;
+
+    fn items_count(&self, _: usize) -> usize {
+        self.shown.len()
+    }
+
+    fn item(&self, ix: IndexPath) -> Option<&Self::Item> {
+        self.shown.get(ix.row)
+    }
+
+    fn position<V>(&self, value: &V) -> Option<IndexPath>
+    where
+        Self::Item: SelectItem<Value = V>,
+        V: PartialEq,
+    {
+        self.shown
+            .iter()
+            .position(|option| option.value() == value)
+            .map(|ix| IndexPath::default().row(ix))
+    }
+
+    fn perform_search(&mut self, query: &str, _: &mut Window, _: &mut App) -> gpui::Task<()> {
+        self.shown = matching(&self.all, query);
+        gpui::Task::ready(())
+    }
+}
+
+type PointSelect = SelectState<PointList>;
+
+/// Put what `id` draws at `place`: a thread's `card`, or the editor.
+fn push(
+    annotations: &mut Vec<DiffAnnotation>,
+    panel: &mut Vec<SharedString>,
+    cards: &mut HashMap<SharedString, Card>,
+    id: SharedString,
+    place: Place,
+    card: Option<Card>,
+) {
+    match place {
+        Place::Line(position) => annotations.push(DiffAnnotation::line(id.clone(), position)),
+        Place::File(path) => annotations.push(DiffAnnotation::file(id.clone(), path)),
+        Place::Panel => panel.push(id.clone()),
+    }
+    if let Some(card) = card {
+        cards.insert(id, card);
+    }
+}
+
+trait IdString {
+    fn id_string(&self) -> SharedString;
+}
+
+impl IdString for DiffAnnotation {
+    fn id_string(&self) -> SharedString {
+        match self.id() {
+            gpui::ElementId::Name(name) => name.clone(),
+            other => other.to_string().into(),
+        }
+    }
+}
+
+/// Where a comment is, as its card heads it: the file, and the lines in it.
+fn location(target: &Target) -> String {
+    match target {
+        Target::Lines {
+            path, start, end, ..
+        } if start == end => format!("{path}:{start}"),
+        Target::Lines {
+            path, start, end, ..
+        } => format!("{path}:{start}–{end}"),
+        Target::File { path } => path.clone(),
+        Target::Overall => "Overall".into(),
+    }
+}
+
+/// What a thread sits in, wherever it is: a bar down its left side, in
+/// `mark`, the whole height of it. In the diff, on the diff's own ground;
+/// elsewhere on `ground`, the same as the diff's.
+fn frame(card: Div, in_diff: bool, mark: gpui::Hsla, ground: gpui::Hsla) -> Div {
+    card.flex()
+        .flex_col()
+        .gap_1()
+        .pl_2()
+        .pr_1()
+        .border_l_2()
+        .border_color(mark)
+        // The diff puts room above and below every card already; elsewhere
+        // nothing does.
+        .when(!in_diff, |card| card.py_1().bg(ground))
+}
+
+/// The editor: what is being written, and Comment (sent at once), Add to
+/// review and Cancel. A draft being edited is only saved, still a draft.
+fn editor(drawn: &Rc<Drawn>) -> AnyElement {
+    let Some((what, input)) = &drawn.editor else {
+        return div().into_any_element();
+    };
+    let editing = matches!(what, Writing::Edit(..));
+    let (ask, comment, cancel) = (drawn.tab.clone(), drawn.tab.clone(), drawn.tab.clone());
+    let mut buttons = div().flex().gap_1();
+    if !editing {
+        // Sent at once: the agent replies, or makes the change it asks for.
+        buttons = buttons.child(match drawn.cannot_ask {
+            None => button("editor-ask")
+                .child("Comment")
+                .on_click(move |_, _, cx| {
+                    ask.update(cx, |this, cx| this.save(true, cx)).ok();
+                }),
+            Some(why) => unavailable(ui::control("editor-ask").child("Comment"), why),
+        });
+    }
+    buttons = buttons
+        .child(
+            button("editor-comment")
+                .child(if editing { "Save" } else { "Add to review" })
+                .on_click(move |_, _, cx| {
+                    comment.update(cx, |this, cx| this.save(false, cx)).ok();
+                }),
+        )
+        .child(
+            button("editor-cancel")
+                .child("Cancel")
+                .on_click(move |_, _, cx| {
+                    cancel.update(cx, |this, cx| this.cancel(cx)).ok();
+                }),
+        );
+    // Room enough around the field for its focus ring to stay inside
+    // whatever holds the editor.
+    div()
+        .p_1()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(ui::field(input))
+        .child(buttons)
+        .into_any_element()
+}
+
+/// A message's text, set in as far as the editor's field sets its own: the
+/// editor's room, the field's border and its padding. A reply typed under a
+/// message starts where the message does.
+fn in_line_with_field(text: impl IntoElement) -> Div {
+    div().px_1().child(
+        div()
+            .px_1p5()
+            .border_x_1()
+            .border_color(gpui::transparent_black())
+            .child(text),
+    )
+}
+
+/// A thread or the editor, as the diff or the panel shows it.
+fn draw(drawn: &Rc<Drawn>, id: impl AsRef<str>, in_diff: bool) -> AnyElement {
+    let id = id.as_ref();
+    if id == "editor" {
+        return editor(drawn);
+    }
+    let Some(card) = drawn.cards.get(id) else {
+        return div().into_any_element();
+    };
+    thread_card(drawn, id, card, in_diff)
+}
+
+/// A thread, the same wherever it is shown: its headline, which folds it,
+/// then the messages `card` picks; with what acts on it where it is live.
+fn thread_card(drawn: &Rc<Drawn>, id: &str, card: &Card, in_diff: bool) -> AnyElement {
+    let thread = card.thread;
+    let tab = |drawn: &Rc<Drawn>| drawn.tab.clone();
+    let mut heading = div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .text_xs()
+        .text_color(theme::fg_dim())
+        .child({
+            // The headline folds the thread, or unfolds it.
+            let fold = tab(drawn);
+            let folded = card.folded;
+            div()
+                .id(SharedString::from(format!("{id}-fold")))
+                .flex()
+                .gap_1()
+                .cursor_pointer()
+                .text_color(theme::fg())
+                .hover(|s| s.text_color(theme::accent()))
+                .child(if folded { "▸" } else { "▾" })
+                .child(card.heading.clone())
+                .on_click({
+                    let key = SharedString::from(id.to_string());
+                    move |_, _, cx| {
+                        fold.update(cx, |this, cx| {
+                            this.thread_folds.insert(key.clone(), !folded);
+                            cx.notify();
+                        })
+                        .ok();
+                    }
+                })
+        });
+    if card.resolved {
+        heading = heading.child("resolved");
+    }
+    if let Some((reason, _)) = &card.outdated {
+        heading = heading.child(div().text_color(theme::warn()).child(match reason {
+            Outdated::Changed => "outdated: the lines changed",
+            Outdated::FileGone => "outdated: the file is gone",
+            Outdated::NotComparable => "outdated: the file is not compared",
+        }));
+    }
+    if card.unseen > 0 && card.live {
+        let seen = tab(drawn);
+        heading = heading.child(
+            div()
+                .id(SharedString::from(format!("{id}-seen")))
+                .text_color(theme::accent())
+                .cursor_pointer()
+                .child(format!("{} new", card.unseen))
+                .on_click(move |_, _, cx| {
+                    seen.update(cx, |this, cx| {
+                        this.review
+                            .update(cx, |review, cx| review.mark_seen(thread, cx));
+                    })
+                    .ok();
+                }),
+        );
+    }
+    heading = heading.child(div().flex_1());
+    let to_show = card
+        .outdated
+        .as_ref()
+        .is_some_and(|(_, change)| card.quotable || !change.is_empty());
+    if to_show && !card.resolved && card.live {
+        let open = tab(drawn);
+        heading = heading.child(
+            button(SharedString::from(format!("{id}-open")))
+                .child(if card.opened { "Hide" } else { "Show" })
+                .on_click(move |_, _, cx| {
+                    open.update(cx, |this, cx| {
+                        if !this.opened.remove(&thread) {
+                            this.opened.insert(thread);
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+                }),
+        );
+    }
+    if drawn.commenting && !card.resolved && card.live {
+        let reply = tab(drawn);
+        heading = heading.child(
+            button(SharedString::from(format!("{id}-reply")))
+                .child("Reply")
+                .on_click(move |_, window, cx| {
+                    reply
+                        .update(cx, |this, cx| {
+                            this.review
+                                .update(cx, |review, cx| review.mark_seen(thread, cx));
+                            this.start(Writing::Reply(thread), "", window, cx);
+                        })
+                        .ok();
+                }),
+        );
+    }
+    let toggle = tab(drawn);
+    let resolved = card.resolved;
+    heading = heading.when(card.live, |heading| {
+        heading.child(
+            button(SharedString::from(format!("{id}-resolve")))
+                .child(if resolved { "Reopen" } else { "Resolve" })
+                .on_click(move |_, _, cx| {
+                    toggle
+                        .update(cx, |this, cx| {
+                            this.review.update(cx, |review, cx| {
+                                review.mark_seen(thread, cx);
+                                if resolved {
+                                    review.reopen(thread, cx);
+                                } else {
+                                    review.resolve(thread, cx);
+                                }
+                            });
+                        })
+                        .ok();
+                }),
+        )
+    });
+    let mark = if card.messages.iter().any(|(_, message, _)| message.unsent()) {
+        theme::accent()
+    } else {
+        theme::border()
+    };
+    let mut card_box = frame(div(), in_diff, mark, drawn.ground).child(heading);
+    // A folded thread is its heading alone; a resolved one is dimmed.
+    if card.folded {
+        return card_box
+            .when(card.resolved, |card| card.opacity(0.7))
+            .into_any_element();
+    }
+    if let Some(quote) = &card.quote {
+        card_box = card_box.child(small_diff(quote, drawn.row_height));
+    }
+    let editing = drawn.editor.as_ref().map(|(what, _)| what.clone());
+    for (index, message, dim) in &card.messages {
+        let (index, dim) = (*index, *dim);
+        if editing == Some(Writing::Edit(thread, index)) {
+            card_box = card_box.child(editor(drawn));
+            continue;
+        }
+        let mut by = div()
+            .flex()
+            .gap_2()
+            .text_xs()
+            .text_color(if message.by == By::Agent {
+                theme::accent()
+            } else {
+                theme::fg_dim()
+            })
+            .child(said_by(message));
+        if card.live && message.unsent() && drawn.deleting == Some((thread, index)) {
+            // A draft is gone once deleted: asked first, in its place.
+            let (confirm, keep) = (tab(drawn), tab(drawn));
+            by = by
+                .child(div().text_color(theme::fg()).child("Delete this draft?"))
+                .child(
+                    button(SharedString::from(format!("{id}-{index}-confirm")))
+                        .text_color(theme::error())
+                        .child("Delete")
+                        .on_click(move |_, _, cx| {
+                            confirm
+                                .update(cx, |this, cx| {
+                                    this.deleting = None;
+                                    this.review.update(cx, |review, cx| {
+                                        review.delete_draft(thread, index, cx)
+                                    });
+                                })
+                                .ok();
+                        }),
+                )
+                .child(
+                    button(SharedString::from(format!("{id}-{index}-keep")))
+                        .child("Keep")
+                        .on_click(move |_, _, cx| {
+                            keep.update(cx, |this, cx| {
+                                this.deleting = None;
+                                cx.notify();
+                            })
+                            .ok();
+                        }),
+                );
+        } else if card.live && message.unsent() {
+            let (edit, delete) = (tab(drawn), tab(drawn));
+            let body = message.body.clone();
+            by = by
+                .child(
+                    icon_button(
+                        SharedString::from(format!("{id}-{index}-edit")),
+                        "Edit draft",
+                        theme::fg_dim(),
+                        theme::fg_dim(),
+                    )
+                    // The sidebar's own: an svg takes no colour from its
+                    // parent, so it is given its own.
+                    .child(
+                        gpui::svg()
+                            .path("icons/pencil.svg")
+                            .size_3()
+                            .text_color(theme::fg_dim()),
+                    )
+                    .on_click(move |_, window, cx| {
+                        let body = body.clone();
+                        edit.update(cx, |this, cx| {
+                            this.start(Writing::Edit(thread, index), &body, window, cx)
+                        })
+                        .ok();
+                    }),
+                )
+                .child(
+                    icon_button(
+                        SharedString::from(format!("{id}-{index}-delete")),
+                        "Delete draft",
+                        theme::fg_dim(),
+                        theme::error(),
+                    )
+                    .child("×")
+                    .on_click(move |_, _, cx| {
+                        delete
+                            .update(cx, |this, cx| {
+                                this.deleting = Some((thread, index));
+                                cx.notify();
+                            })
+                            .ok();
+                    }),
+                );
+        }
+        card_box = card_box.child(
+            div()
+                .flex()
+                .flex_col()
+                .when(dim, |row| row.opacity(0.6))
+                .child(in_line_with_field(by))
+                .child(in_line_with_field(div().text_sm().child(ui::selectable(
+                    SharedString::from(format!("{id}-{index}-body")),
+                    message.body.clone(),
+                )))),
+        );
+    }
+    if editing == Some(Writing::Reply(thread)) {
+        card_box = card_box.child(editor(drawn));
+    }
+    if card.opened {
+        for (title, snippet) in [
+            ("Commented on", &card.quoted),
+            ("Changed since", &card.change),
+        ] {
+            if let Some(snippet) = snippet {
+                card_box = card_box
+                    .child(label(title))
+                    .child(small_diff(snippet, drawn.row_height));
+            }
+        }
+    }
+    card_box.into_any_element()
+}
+
+/// A small diff of `patch`, for inside a card.
+fn snippet(patch: &str, quote: bool, cx: &mut Context<ReviewTab>) -> Snippet {
+    let files = DiffFile::parse(patch).unwrap_or_default();
+    // A file's rows: its hunks' lines and their headers, the most a card
+    // shows before it scrolls.
+    let rows = patch
+        .lines()
+        .skip_while(|line| !line.starts_with("@@"))
+        .count();
+    let state = cx.new(|cx| DiffState::new(files, cx).with_context_lines(None));
+    Snippet { state, rows, quote }
+}
+
+fn small_diff(snippet: &Snippet, row_height: gpui::Pixels) -> AnyElement {
+    let rows = snippet.rows.clamp(1, 16) as f32;
+    div()
+        .h(row_height * (rows + 0.5))
+        .rounded(theme::CORNER_RADIUS)
+        .border_1()
+        .border_color(theme::border())
+        .overflow_hidden()
+        .child({
+            let diff = Diff::new(&snippet.state)
+                .header_visible(false)
+                .sticky_header(false)
+                .hunk_separator(DiffHunkSeparator::Simple);
+            if snippet.quote {
+                diff.change_indicator(DiffChangeIndicator::None)
+                    .change_background(false)
+            } else {
+                diff
+            }
+        })
+        .into_any_element()
+}
+
+/// The lines a comment quotes as a diff that adds them, numbered as they
+/// were and highlighted as the file's language is: a diff of unchanged
+/// lines alone is one the diff view folds away. Drawn without the marks of
+/// a change (see [`small_diff`]).
+fn quote_patch(target: &Target, code: &[String]) -> Option<String> {
+    let Target::Lines { path, start, .. } = target else {
+        return None;
+    };
+    if code.is_empty() {
+        return None;
+    }
+    let count = code.len();
+    let mut patch = format!(
+        "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -{before},0 +{start},{count} @@\n",
+        before = start - 1
+    );
+    for line in code {
+        patch.push('+');
+        patch.push_str(line);
+        patch.push('\n');
+    }
+    Some(patch)
+}
+
+/// Whether `file` is the file at `path`, by any of the names it has in the
+/// diff: before a rename and after.
+fn names(file: &DiffFile, path: &str) -> bool {
+    [
+        Some(file.path()),
+        file.original_path(),
+        file.modified_path(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|name| name.as_ref() == path)
+}
+
+/// Whether `file` is one the filter `lower`, in lower case, lets through:
+/// its path, or the one it had before a rename, has it in it.
+pub fn passes(file: &DiffFile, lower: &str) -> bool {
+    [
+        Some(file.path()),
+        file.original_path(),
+        file.modified_path(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|path| path.to_lowercase().contains(lower))
+}
+
+/// Whether a comment placed at `place` is shown in this comparison. One
+/// sent about code the comparison does not have is left out: it is shown
+/// where its code is. A draft always is, because it waits on the user, and
+/// so is a comment on the whole change.
+pub fn shown_here(place: &Place, target: &Target, sent: bool) -> bool {
+    !sent || *place != Place::Panel || *target == Target::Overall
+}
+
+/// Where a comment goes in the tab: under its line or file when the diff
+/// has them, else in the panel above it.
+pub fn place(
+    anchor: &Anchor,
+    target: &Target,
+    files: &[DiffFile],
+    has_line: &dyn Fn(&DiffLinePosition) -> bool,
+) -> Place {
+    let file = |path: &str| -> Option<SharedString> {
+        files
+            .iter()
+            .find(|file| names(file, path))
+            .map(|file| file.path().clone())
+    };
+    let line = |side: Side, path: &str, line: u32| -> Place {
+        let Some(found) = file(path) else {
+            return Place::Panel;
+        };
+        let position = DiffLinePosition::new(found.clone(), side_of(side), line as usize);
+        if has_line(&position) {
+            Place::Line(position)
+        } else {
+            Place::File(found)
+        }
+    };
+    let written = match target {
+        Target::Lines { path, .. } | Target::File { path } => Some(path.as_str()),
+        Target::Overall => None,
+    };
+    match anchor {
+        Anchor::Overall => Place::Panel,
+        Anchor::File { path } => file(path).map_or(Place::Panel, Place::File),
+        Anchor::Lines {
+            side, path, end, ..
+        } => line(*side, path, *end),
+        Anchor::Outdated {
+            near: Some(near), ..
+        } => line(near.side, &near.path, near.line),
+        Anchor::Outdated { near: None, .. } => {
+            written.and_then(file).map_or(Place::Panel, Place::File)
+        }
+    }
+}
+
+fn side_of(side: Side) -> DiffSide {
+    match side {
+        Side::Old => DiffSide::Original,
+        Side::New => DiffSide::Modified,
+    }
+}
+
+/// What a comment on lines picked in the diff is on: the state shown on
+/// the side its end is on, and the path that side has.
+pub fn target_of(
+    range: &DiffLineRange,
+    files: &[DiffFile],
+    shown: &Shown,
+) -> Option<(Target, Place)> {
+    let side = range.end_side();
+    let (start, end) = if range.side() == side {
+        (
+            range.start().min(range.end()),
+            range.start().max(range.end()),
+        )
+    } else {
+        (range.end(), range.end())
+    };
+    let file = files.iter().find(|file| file.path() == range.path())?;
+    let (state, ours, path) = match side {
+        DiffSide::Modified => (
+            shown.to,
+            Side::New,
+            file.modified_path().unwrap_or(file.path()).to_string(),
+        ),
+        DiffSide::Original => (
+            shown.from,
+            Side::Old,
+            file.original_path().unwrap_or(file.path()).to_string(),
+        ),
+    };
+    let position = DiffLinePosition::new(range.path().clone(), side, end);
+    Some((
+        Target::Lines {
+            state,
+            side: ours,
+            path,
+            start: u32::try_from(start.max(1)).ok()?,
+            end: u32::try_from(end.max(1)).ok()?,
+        },
+        Place::Line(position),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::review::anchor::Near;
+    use crate::review::diff::Diff as Patch;
+    use crate::review::state::StateId;
+
+    const PATCH: &str = "diff --git a/old.rs b/new.rs\nrename from old.rs\nrename to new.rs\n--- a/old.rs\n+++ b/new.rs\n@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n three\ndiff --git a/lib.rs b/lib.rs\n--- a/lib.rs\n+++ b/lib.rs\n@@ -1 +1 @@\n-a\n+b\n";
+
+    fn files() -> Vec<DiffFile> {
+        DiffFile::parse(PATCH).unwrap()
+    }
+
+    fn shown() -> Shown {
+        Shown {
+            from: StateId(1),
+            to: StateId(2),
+            diff: Patch::default(),
+            anchors: Vec::new(),
+            quotes: HashMap::new(),
+            taken: 0,
+        }
+    }
+
+    fn on(path: &str) -> Target {
+        Target::Lines {
+            state: StateId(2),
+            side: Side::New,
+            path: path.into(),
+            start: 1,
+            end: 1,
+        }
+    }
+
+    #[test]
+    fn comments_go_under_their_line_their_file_or_the_panel() {
+        let files = files();
+        let all = |_: &DiffLinePosition| true;
+        let none = |_: &DiffLinePosition| false;
+        let lines = Anchor::Lines {
+            side: Side::New,
+            path: "new.rs".into(),
+            start: 2,
+            end: 2,
+        };
+        assert_eq!(
+            place(&lines, &on("new.rs"), &files, &all),
+            Place::Line(DiffLinePosition::new("new.rs", DiffSide::Modified, 2))
+        );
+        assert_eq!(
+            place(&lines, &on("new.rs"), &files, &none),
+            Place::File("new.rs".into()),
+            "a line the diff does not show"
+        );
+        let removed = Anchor::Lines {
+            side: Side::Old,
+            path: "old.rs".into(),
+            start: 2,
+            end: 2,
+        };
+        assert_eq!(
+            place(&removed, &on("old.rs"), &files, &all),
+            Place::Line(DiffLinePosition::new("new.rs", DiffSide::Original, 2)),
+            "the file by its name before the rename"
+        );
+        assert_eq!(
+            place(
+                &Anchor::File {
+                    path: "lib.rs".into()
+                },
+                &on("lib.rs"),
+                &files,
+                &all
+            ),
+            Place::File("lib.rs".into())
+        );
+        assert_eq!(
+            place(
+                &Anchor::File {
+                    path: "gone.rs".into()
+                },
+                &on("gone.rs"),
+                &files,
+                &all
+            ),
+            Place::Panel
+        );
+        assert_eq!(
+            place(&Anchor::Overall, &Target::Overall, &files, &all),
+            Place::Panel
+        );
+        let near = Anchor::Outdated {
+            reason: Outdated::Changed,
+            near: Some(Near {
+                side: Side::New,
+                path: "lib.rs".into(),
+                line: 1,
+            }),
+            change: String::new(),
+        };
+        assert_eq!(
+            place(&near, &on("lib.rs"), &files, &all),
+            Place::Line(DiffLinePosition::new("lib.rs", DiffSide::Modified, 1))
+        );
+        let gone = Anchor::Outdated {
+            reason: Outdated::FileGone,
+            near: None,
+            change: String::new(),
+        };
+        assert_eq!(
+            place(&gone, &on("lib.rs"), &files, &all),
+            Place::File("lib.rs".into())
+        );
+        assert_eq!(place(&gone, &on("other.rs"), &files, &all), Place::Panel);
+    }
+
+    #[test]
+    fn a_quote_is_drawn_as_its_lines_numbered_as_they_were() {
+        let target = Target::Lines {
+            state: StateId(1),
+            side: Side::New,
+            path: "src/lib.rs".into(),
+            start: 40,
+            end: 41,
+        };
+        let code = vec!["let a = 1;".to_string(), "let b = 2;".to_string()];
+        let patch = quote_patch(&target, &code).unwrap();
+        let files = DiffFile::parse(&patch).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path().as_ref(), "src/lib.rs");
+        let lines: Vec<(usize, String)> = files[0]
+            .source_lines()
+            .map(|(position, text)| (position.line(), text.to_string()))
+            .collect();
+        assert_eq!(
+            lines,
+            [(40, "let a = 1;".into()), (41, "let b = 2;".into())]
+        );
+        assert_eq!(quote_patch(&Target::Overall, &code), None);
+        assert_eq!(quote_patch(&target, &[]), None);
+    }
+
+    fn reviewed(sent: u32) -> Review {
+        let mut review = Review::default();
+        for id in 1..=sent {
+            review.reviews.push(crate::review::store::SentReview {
+                id: ReviewId(id),
+                sent: 0,
+                from: StateId(1),
+                to: StateId(id + 1),
+                base_label: "main".into(),
+                reviewer: "T".into(),
+                verdict: None,
+                summary: String::new(),
+                sending: Vec::new(),
+            });
+        }
+        review
+    }
+
+    fn titles(options: &[PointOption]) -> Vec<String> {
+        options
+            .iter()
+            .map(|option| option.label.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn to_offers_only_what_comes_after_from_and_from_never_the_current_code() {
+        let mut review = reviewed(3);
+        assert_eq!(
+            titles(&from_points(&review)),
+            [
+                "Base",
+                "Last review (Review 3)",
+                "Review 3",
+                "Review 2",
+                "Review 1"
+            ]
+        );
+        assert_eq!(
+            titles(&to_points(&review)),
+            ["Current", "Review 3", "Review 2", "Review 1"]
+        );
+        review.view.from = Point::Review(ReviewId(2));
+        assert_eq!(titles(&to_points(&review)), ["Current", "Review 3"]);
+        review.view.from = Point::LastReview;
+        assert_eq!(
+            titles(&to_points(&review)),
+            ["Current"],
+            "after the newest review"
+        );
+        review.view.from = Point::Ref("v1".into());
+        review.view.to = Point::Ref("v2".into());
+        assert_eq!(
+            titles(&from_points(&review)),
+            [
+                "Base",
+                "Last review (Review 3)",
+                "Ref v1",
+                "Review 3",
+                "Review 2",
+                "Review 1"
+            ]
+        );
+        assert_eq!(titles(&to_points(&review))[..2], ["Current", "Ref v2"]);
+    }
+
+    #[test]
+    fn what_is_typed_in_a_compare_box_is_offered_as_a_ref_first() {
+        let review = reviewed(2);
+        let all = from_points(&review);
+        assert_eq!(titles(&matching(&all, "")), titles(&all));
+        assert_eq!(
+            titles(&matching(&all, "review 2")),
+            ["Ref review 2", "Last review (Review 2)", "Review 2"]
+        );
+        let typed = matching(&all, " origin/main ");
+        assert_eq!(typed[0].point, Point::Ref("origin/main".into()));
+        assert_eq!(typed.len(), 1);
+    }
+
+    #[test]
+    fn sent_comments_on_code_not_compared_are_left_out() {
+        let file = Target::File {
+            path: "gone.rs".into(),
+        };
+        assert!(
+            !shown_here(&Place::Panel, &file, true),
+            "sent, nowhere to go"
+        );
+        assert!(
+            shown_here(&Place::Panel, &file, false),
+            "a draft waits on the user"
+        );
+        assert!(
+            shown_here(&Place::Panel, &Target::Overall, true),
+            "on the whole change"
+        );
+        assert!(shown_here(&Place::File("gone.rs".into()), &file, true));
+    }
+
+    #[test]
+    fn lines_picked_are_on_the_state_shown_on_their_side() {
+        let files = files();
+        let after = DiffLineRange::new("new.rs", DiffSide::Modified, 3, 2);
+        let (target, place) = target_of(&after, &files, &shown()).unwrap();
+        assert_eq!(
+            target,
+            Target::Lines {
+                state: StateId(2),
+                side: Side::New,
+                path: "new.rs".into(),
+                start: 2,
+                end: 3
+            }
+        );
+        assert_eq!(
+            place,
+            Place::Line(DiffLinePosition::new("new.rs", DiffSide::Modified, 3)),
+            "under the last line picked"
+        );
+        let before = DiffLineRange::new("new.rs", DiffSide::Original, 2, 2);
+        let (target, _) = target_of(&before, &files, &shown()).unwrap();
+        assert_eq!(
+            target,
+            Target::Lines {
+                state: StateId(1),
+                side: Side::Old,
+                path: "old.rs".into(),
+                start: 2,
+                end: 2
+            },
+            "the file as the state before names it"
+        );
+        let across = DiffLineRange::new("new.rs", DiffSide::Original, 2, 3)
+            .with_end_side(DiffSide::Modified);
+        let (target, _) = target_of(&across, &files, &shown()).unwrap();
+        assert!(
+            matches!(
+                target,
+                Target::Lines {
+                    side: Side::New,
+                    start: 3,
+                    end: 3,
+                    ..
+                }
+            ),
+            "{target:?}"
+        );
+        assert!(target_of(
+            &DiffLineRange::new("nowhere.rs", DiffSide::Modified, 1, 1),
+            &files,
+            &shown()
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn the_tab_counts_drafts_in_its_badge() {
+        assert_eq!(super::super::label(0, 0).badge, None);
+        assert_eq!(super::super::label(3, 0).badge, Some(3));
+        assert_eq!(super::super::label(3, 0).title.as_ref(), "Review");
+        assert!(!super::super::label(3, 0).attention);
+        assert!(super::super::label(0, 1).attention, "an answer not seen");
+    }
+}

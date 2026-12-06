@@ -131,6 +131,22 @@ impl Mcp {
         self.hub
             .update(cx, |hub, cx| hub.deliver(to, message, done, cx));
     }
+
+    /// Whether `agent`'s session has the server up and listening: a message
+    /// would reach it now.
+    pub fn connected(&self, agent: &AgentId, cx: &App) -> bool {
+        self.hub.read(cx).listening(agent)
+    }
+
+    /// Call `heard` whenever an agent's session connects or goes, for as
+    /// long as the subscription is kept.
+    pub fn on_connections_changed(
+        &self,
+        cx: &mut App,
+        heard: impl Fn(&mut App) + 'static,
+    ) -> gpui::Subscription {
+        cx.observe(&self.hub, move |_, cx| heard(cx))
+    }
 }
 
 /// Whether `agent` has the server.
@@ -434,6 +450,7 @@ impl Hub {
                 if let Some(conn) = self.conns.get_mut(&conn) {
                     conn.ready = true;
                 }
+                cx.notify();
                 for (message, done) in self.undelivered.remove(&agent).unwrap_or_default() {
                     self.hand_over(&agent, message, done, cx);
                 }
@@ -479,6 +496,7 @@ impl Hub {
         if let Some(agent) = closed.agent {
             if self.agents.get(&agent) == Some(&conn) {
                 self.agents.remove(&agent);
+                cx.notify();
             }
         }
         let providers = self.providers.clone();
@@ -504,12 +522,7 @@ impl Hub {
             cx.defer(move |cx| done(Err(error), cx));
             return;
         }
-        let listening = self
-            .agents
-            .get(&to.id)
-            .and_then(|conn| self.conns.get(conn))
-            .is_some_and(|conn| conn.ready);
-        if listening {
+        if self.listening(&to.id) {
             self.hand_over(&to.id, message, done, cx);
             return;
         }
@@ -520,6 +533,13 @@ impl Hub {
         let host = self.host.clone();
         let agent = to.id.clone();
         cx.defer(move |cx| host.ensure_running(&agent, cx));
+    }
+
+    fn listening(&self, agent: &AgentId) -> bool {
+        self.agents
+            .get(agent)
+            .and_then(|conn| self.conns.get(conn))
+            .is_some_and(|conn| conn.ready)
     }
 
     fn hand_over(
@@ -844,6 +864,37 @@ pub(crate) mod tests {
         );
         assert!(matches!(b.try_recv(), Ok(AppMessage::Message(m)) if m.text == "hello"));
         assert_eq!(*outcome.borrow(), Some(Ok(())));
+    }
+
+    /// An agent is connected once its server said ready, until the
+    /// connection goes, and whoever listens hears both.
+    #[gpui::test]
+    fn connections_are_known_and_heard_as_they_come_and_go(cx: &mut TestAppContext) {
+        let (fixture, cx) = with_echo(cx);
+        let heard = Rc::new(RefCell::new(0));
+        let count = heard.clone();
+        let mcp = fixture.mcp.clone();
+        let _listening =
+            cx.update(|_, cx| mcp.on_connections_changed(cx, move |_| *count.borrow_mut() += 1));
+        let connected = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| fixture.mcp.connected(&"a".to_string(), cx))
+        };
+        assert!(!connected(cx));
+        let _a = fixture.hello(1, "a", "t-a", cx);
+        assert!(!connected(cx), "not before it is ready");
+        fixture.event(
+            ServerEvent::Received {
+                conn: 1,
+                message: ClientMessage::Ready,
+            },
+            cx,
+        );
+        assert!(connected(cx));
+        let after_ready = *heard.borrow();
+        assert!(after_ready >= 1);
+        fixture.close(1, cx);
+        assert!(!connected(cx));
+        assert!(*heard.borrow() > after_ready);
     }
 
     #[gpui::test]

@@ -1,5 +1,5 @@
 // Without every extension registered, part of the API they use goes unused.
-#![cfg_attr(not(all(feature = "collab", feature = "agent-state")), allow(dead_code))]
+#![cfg_attr(not(all(feature = "collab", feature = "agent-state", feature = "review")), allow(dead_code))]
 
 #[cfg(feature = "agent-state")]
 mod agent_state;
@@ -16,6 +16,8 @@ mod log;
 #[cfg(feature = "mcp")]
 mod mcp;
 mod planner;
+#[cfg(feature = "review")]
+mod review;
 mod shell;
 mod shell_syntax;
 mod text;
@@ -180,11 +182,18 @@ fn main() {
                 #[cfg_attr(not(any(feature = "mcp", feature = "agent-state")), allow(unused_variables))]
                 let host = extension::Host::new(workspace.downgrade());
                 #[cfg(feature = "mcp")]
-                #[cfg_attr(not(feature = "collab"), allow(unused_variables))]
+                #[cfg_attr(
+                    not(any(feature = "collab", feature = "review")),
+                    allow(unused_variables)
+                )]
                 let mcp = mcp::install(&host, window, cx);
                 #[cfg(feature = "collab")]
                 if let Some(mcp) = &mcp {
                     collab::install(&host, mcp, cx);
+                }
+                #[cfg(feature = "review")]
+                if let Some(mcp) = &mcp {
+                    review::install(&host, mcp, cx);
                 }
                 #[cfg(feature = "agent-state")]
                 agent_state::install(&host, window, cx);

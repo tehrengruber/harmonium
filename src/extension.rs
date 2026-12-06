@@ -14,7 +14,13 @@
 
 use std::path::PathBuf;
 
-use gpui::{AnyView, App, SharedString, Subscription, WeakEntity, Window};
+use gpui::{
+    div, AnyView, App, InteractiveElement as _, ParentElement as _, SharedString, Styled as _,
+    Subscription, WeakEntity, Window,
+};
+use gpui_component::tab::Tab;
+
+use crate::theme;
 
 use crate::state::{AgentId, Env, EnvPresetRecord, WorkspaceMode};
 use crate::workspace::Workspace;
@@ -163,6 +169,36 @@ pub struct TabLabel {
     pub badge: Option<u32>,
     /// Something in the tab wants the user.
     pub attention: bool,
+}
+
+impl TabLabel {
+    /// This label as a tab for a gpui-component `TabBar`, the way the
+    /// agent's tab row shows it: the title, then the badge as a count, or a
+    /// dot for attention without one. An extension's own tab rows use it
+    /// too, so they look like harmonium's.
+    pub fn tab(&self) -> Tab {
+        // Padded on the tab itself, not inside it: the underline variant
+        // draws the selection under the tab's own box, so this widens it
+        // from the label's width to the whole tab.
+        let tab = Tab::new().label(self.title.clone()).px_1p5();
+        let tint = if self.attention { theme::accent() } else { theme::fg_dim() };
+        match self.badge {
+            Some(count) => tab.suffix(
+                div()
+                    .debug_selector(|| "tab-badge".into())
+                    .px_1()
+                    .rounded_sm()
+                    .bg(theme::selected_bg())
+                    .text_xs()
+                    .text_color(tint)
+                    .child(SharedString::from(count.to_string())),
+            ),
+            None if self.attention => {
+                tab.suffix(div().text_xs().text_color(theme::accent()).child("●"))
+            }
+            None => tab,
+        }
+    }
 }
 
 #[derive(Default, Clone, Debug, PartialEq)]
@@ -404,7 +440,7 @@ mod tests {
     /// compiled out by feature, so nothing may name one but those built on
     /// it — and the line in `main.rs` that registers it.
     const EXTENSIONS: &[(&str, &[&str])] =
-        &[("mcp", &[]), ("collab", &["mcp"]), ("agent_state", &[])];
+        &[("mcp", &[]), ("collab", &["mcp"]), ("review", &["mcp"]), ("agent_state", &[])];
 
     /// What harmonium is made of besides the extensions and what they may
     /// use: its model (`state`), the log, the theme and shared widgets.

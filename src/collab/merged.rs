@@ -1,5 +1,6 @@
 //! Whether one agent's work is in another agent's checkout, asked of git
-//! rather than of either agent.
+//! rather than of either agent — and, of GitHub, whether its branch still
+//! has a pull request waiting to be merged.
 
 use std::path::Path;
 use std::process::Command;
@@ -8,7 +9,9 @@ use crate::extension::AgentInfo;
 
 /// The commit `into` has checked out, if it contains everything `agent`
 /// has committed: the HEAD of its worktree and the tip of its branch, which
-/// differ when the worktree is on something else. Otherwise why not.
+/// differ when the worktree is on something else — and if its branch has no
+/// open pull request, whose merge would otherwise still be to come.
+/// Otherwise why not.
 pub fn merged_into(agent: &AgentInfo, into: &AgentInfo) -> Result<String, String> {
     if agent.id == into.id {
         return Err("that is this agent".into());
@@ -58,7 +61,43 @@ pub fn merged_into(agent: &AgentInfo, into: &AgentInfo) -> Result<String, String
             ));
         }
     }
+    open_pull_request(&agent.workdir, branch)?;
     Ok(target)
+}
+
+/// An error naming the open pull request of `branch`, if it has one. Without
+/// `gh` or a GitHub remote there is no pull request to wait for; when `gh`
+/// cannot tell otherwise, nothing is assumed.
+fn open_pull_request(dir: &Path, branch: &str) -> Result<(), String> {
+    let out = match Command::new("gh")
+        .args(["pr", "list", "--state", "open", "--head", branch])
+        .args(["--json", "number,url", "--jq", ".[] | \"#\\(.number) \\(.url)\""])
+        .current_dir(dir)
+        .output()
+    {
+        Ok(out) => out,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("cannot run gh: {error}")),
+    };
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        if stderr.contains("none of the git remotes") || stderr.contains("no git remotes") {
+            return Ok(());
+        }
+        return Err(format!(
+            "cannot tell whether branch {branch} has an open pull request: {}",
+            stderr.trim()
+        ));
+    }
+    let prs = String::from_utf8_lossy(&out.stdout);
+    let prs: Vec<&str> = prs.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if prs.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "branch {branch} has an open pull request ({}): it is to be merged there, not closed",
+        prs.join(", ")
+    ))
 }
 
 fn short(commit: &str) -> &str {
@@ -99,5 +138,21 @@ fn is_ancestor(dir: &Path, commit: &str, of: &str) -> Result<bool, String> {
             "git merge-base failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn without_a_github_remote_there_is_no_pull_request_to_wait_for() {
+        let dir = crate::state::data_dir().join(format!("pr-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q"]).unwrap();
+        assert_eq!(open_pull_request(&dir, "feature"), Ok(()));
+        git(&dir, &["remote", "add", "origin", "/nowhere/at/all"]).unwrap();
+        assert_eq!(open_pull_request(&dir, "feature"), Ok(()));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

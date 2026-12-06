@@ -2,11 +2,15 @@
 //! down its left side, a headline that folds it and carries what acts on
 //! it, then each message, who said it above what was said.
 
+use std::sync::Arc;
+
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, App, ClickEvent, Div, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window,
+    div, App, ClickEvent, Div, ElementId, Hsla, ImageCacheError, ImageSource,
+    InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window,
 };
+use gpui_component::text::{SelectionFormat, TextView};
 
 use crate::theme;
 
@@ -88,4 +92,27 @@ fn in_line_with_field(text: impl IntoElement) -> Div {
             .border_color(gpui::transparent_black())
             .child(text),
     )
+}
+
+/// What a message says, rendered as Markdown: selectable, copied as its
+/// source. Its text is an agent's, so it is kept inert: no image is loaded,
+/// from the network or from disk, and only web and mail links stay links,
+/// the rest drawn as their text, so no click hands the system a path or a
+/// scheme to open.
+pub fn markdown(id: impl Into<ElementId>, text: impl Into<SharedString>) -> TextView {
+    TextView::markdown(id, text)
+        .selectable(true)
+        .selection_format(SelectionFormat::Source)
+        .image_source(|_| {
+            ImageSource::Custom(Arc::new(|_, _| {
+                Some(Err(ImageCacheError::Asset("images are not shown".into())))
+            }))
+        })
+        .link(|link, _| {
+            let url = link.url.to_ascii_lowercase();
+            ["https://", "http://", "mailto:"]
+                .iter()
+                .any(|scheme| url.starts_with(scheme))
+                .then(|| link.clone())
+        })
 }

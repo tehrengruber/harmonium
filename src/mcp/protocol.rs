@@ -79,6 +79,9 @@
 //! If the connection drops, outstanding requests fail and `harmonium-mcp`
 //! reconnects (sending a fresh hello) with backoff.
 //!
+//! A tool's [`file_params`](Tool::file_params) arrive as [`FileArg`]s, not as
+//! the paths the agent gave: `harmonium-mcp` reads the files.
+//!
 //! Self-contained — serde, serde_json and std only — so that both sides
 //! compile this one file: the app as part of `mcp`, `harmonium-mcp` with
 //! `#[path = "../../mcp/protocol.rs"] mod protocol;`.
@@ -126,6 +129,35 @@ pub struct Tool {
     /// It may wait on the user, so it gets [`USER_TIMEOUT`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub waits_on_user: bool,
+    /// Arguments that name a file, as a string. `harmonium-mcp` reads each
+    /// such file itself and sends a [`FileArg`] in the string's place; see
+    /// [`FileArg`] for why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_params: Vec<String>,
+}
+
+/// The largest file `harmonium-mcp` sends as a [`FileArg`].
+pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// A file an agent named in one of a tool's [`Tool::file_params`], as
+/// `harmonium-mcp` read it.
+///
+/// **The app never opens a path an agent gives it.** It runs outside the
+/// agent's sandbox, with the user's full access, and would read whatever the
+/// path means *there*: files the sandbox hides from the agent, or other files
+/// at the same path. `harmonium-mcp` runs inside the sandbox — claude spawns
+/// it — so reading the file there gives the app exactly what the agent could
+/// read anyway, and no more.
+///
+/// The agent can also reach the socket with its own token and send any
+/// bytes it likes, so the app treats `content` as untrusted input and `path`
+/// as a label to show, never as something to open.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct FileArg {
+    /// Absolute and symlinks resolved, as the agent's sandbox sees it.
+    pub path: String,
+    /// The bytes, base64 (standard alphabet, padded).
+    pub content: String,
 }
 
 impl Tool {

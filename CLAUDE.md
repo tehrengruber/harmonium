@@ -51,6 +51,24 @@
 - `HARMONIUM_AGENT_BIN` replaces the agent command entirely, which is the
   easiest way to put a scripted or cheap stand-in in the agent tab.
 
+## Showing agents' files to the user: keep it safe
+
+`show_file` (`src/file_view/mod.rs`) puts something an agent chose in front of
+the user, from an app that runs outside every agent's sandbox. **Read the
+rules at the top of `src/file_view/mod.rs` before changing it or adding a kind of
+file**, and keep to them:
+
+- **Harmonium never opens a path an agent names.** The tool lists the
+  argument in `file_params`; `harmonium-mcp`, inside the agent's sandbox,
+  reads the file and sends its bytes (`FileArg` in `src/mcp/protocol.rs`).
+  Opening it in the app would read past the sandbox with the user's access.
+- **The bytes are untrusted** — an agent can send anything over the socket —
+  and are checked by content, never by name.
+- **Only inert content is shown**: plain images for now. Nothing that can run
+  code, load other files or reach the network (no SVG, HTML, PDF).
+- **Size and dimensions are capped** before decoding — per frame only, so
+  animated images remain a memory risk (see the module docs).
+
 ## Sandbox: what is actually mounted
 
 Sessions run inside claude-container-isolation

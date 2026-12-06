@@ -136,7 +136,11 @@ It is opt-in, and nothing about it is added to a command behind your back. An
 agent takes part when it has the **harmonium** environment ticked (offered
 next to your own under Extends, and listed with them in Settings →
 Environments, exactly as it is applied). That environment only provides
-variables, so the preset's command has to use them:
+variables, so the preset's command has to use them. The presets a fresh
+install starts with do, in their commands where you can see and edit them, and
+extend it (and **agent state**, whose arrays they name the same way); a preset
+saved before they did is brought up to them the first time harmonium starts,
+unless you had changed its command. A command of your own spells it out:
 
 ```
 claude "${HARMONIUM_MCP_CLAUDE_FLAGS[@]}"

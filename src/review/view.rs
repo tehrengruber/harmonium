@@ -35,7 +35,8 @@ use super::store::{
 };
 use crate::extension::TabLabel;
 use crate::mcp::Mcp;
-use crate::{theme, ui};
+use crate::ui::button;
+use crate::{theme, thread, ui};
 
 pub struct ReviewTab {
     review: Entity<AgentReview>,
@@ -1083,7 +1084,7 @@ fn chip(id: impl Into<gpui::ElementId>, picked: bool) -> Stateful<Div> {
         .bg(if picked {
             theme::accent()
         } else {
-            theme::selected_bg()
+            theme::raised()
         })
         .border_color(if picked {
             theme::accent()
@@ -1091,11 +1092,17 @@ fn chip(id: impl Into<gpui::ElementId>, picked: bool) -> Stateful<Div> {
             theme::border()
         })
         .text_color(if picked {
-            theme::panel_bg()
+            theme::on_accent()
         } else {
             theme::fg()
         })
-        .hover(|s| s.opacity(0.85))
+        .hover(move |s| {
+            if picked {
+                s.opacity(0.85)
+            } else {
+                s.bg(theme::hover_bg())
+            }
+        })
 }
 
 /// Who wrote a message, as a card labels it.
@@ -1122,7 +1129,7 @@ fn primary(
         None => button
             .bg(theme::accent())
             .border_color(theme::accent())
-            .text_color(theme::panel_bg())
+            .text_color(theme::on_accent())
             .hover(|s| s.opacity(0.9))
             .on_click(click),
         Some(why) => unavailable(button, why),
@@ -1162,13 +1169,6 @@ fn icon_button(
         .text_color(tint)
         .hover(move |s| s.bg(theme::selected_bg()).text_color(hover_tint))
         .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(what).build(window, cx))
-}
-
-fn button(id: impl Into<gpui::ElementId>) -> Stateful<Div> {
-    ui::control(id)
-        .border_color(theme::border())
-        .text_color(theme::fg())
-        .hover(|s| s.bg(theme::hover_bg()))
 }
 
 /// What the file tree says of a file.
@@ -1865,22 +1865,6 @@ fn location(target: &Target) -> String {
     }
 }
 
-/// What a thread sits in, wherever it is: a bar down its left side, in
-/// `mark`, the whole height of it. In the diff, on the diff's own ground;
-/// elsewhere on `ground`, the same as the diff's.
-fn frame(card: Div, in_diff: bool, mark: gpui::Hsla, ground: gpui::Hsla) -> Div {
-    card.flex()
-        .flex_col()
-        .gap_1()
-        .pl_2()
-        .pr_1()
-        .border_l_2()
-        .border_color(mark)
-        // The diff puts room above and below every card already; elsewhere
-        // nothing does.
-        .when(!in_diff, |card| card.py_1().bg(ground))
-}
-
 /// The editor: what is being written, and Comment (sent at once), Add to
 /// review and Cancel. A draft being edited is only saved, still a draft.
 fn editor(drawn: &Rc<Drawn>) -> AnyElement {
@@ -1928,19 +1912,6 @@ fn editor(drawn: &Rc<Drawn>) -> AnyElement {
         .into_any_element()
 }
 
-/// A message's text, set in as far as the editor's field sets its own: the
-/// editor's room, the field's border and its padding. A reply typed under a
-/// message starts where the message does.
-fn in_line_with_field(text: impl IntoElement) -> Div {
-    div().px_1().child(
-        div()
-            .px_1p5()
-            .border_x_1()
-            .border_color(gpui::transparent_black())
-            .child(text),
-    )
-}
-
 /// A thread or the editor, as the diff or the panel shows it.
 fn draw(drawn: &Rc<Drawn>, id: impl AsRef<str>, in_diff: bool) -> AnyElement {
     let id = id.as_ref();
@@ -1958,36 +1929,21 @@ fn draw(drawn: &Rc<Drawn>, id: impl AsRef<str>, in_diff: bool) -> AnyElement {
 fn thread_card(drawn: &Rc<Drawn>, id: &str, card: &Card, in_diff: bool) -> AnyElement {
     let thread = card.thread;
     let tab = |drawn: &Rc<Drawn>| drawn.tab.clone();
-    let mut heading = div()
-        .flex()
-        .items_center()
-        .gap_2()
-        .text_xs()
-        .text_color(theme::fg_dim())
-        .child({
-            // The headline folds the thread, or unfolds it.
-            let fold = tab(drawn);
-            let folded = card.folded;
-            div()
-                .id(SharedString::from(format!("{id}-fold")))
-                .flex()
-                .gap_1()
-                .cursor_pointer()
-                .text_color(theme::fg())
-                .hover(|s| s.text_color(theme::accent()))
-                .child(if folded { "▸" } else { "▾" })
-                .child(card.heading.clone())
-                .on_click({
-                    let key = SharedString::from(id.to_string());
-                    move |_, _, cx| {
-                        fold.update(cx, |this, cx| {
-                            this.thread_folds.insert(key.clone(), !folded);
-                            cx.notify();
-                        })
-                        .ok();
-                    }
-                })
-        });
+    let fold = tab(drawn);
+    let folded = card.folded;
+    let key = SharedString::from(id.to_string());
+    let mut heading = thread::heading(
+        format!("{id}-fold"),
+        card.heading.clone(),
+        folded,
+        move |_, _, cx| {
+            fold.update(cx, |this, cx| {
+                this.thread_folds.insert(key.clone(), !folded);
+                cx.notify();
+            })
+            .ok();
+        },
+    );
     if card.resolved {
         heading = heading.child("resolved");
     }
@@ -2079,7 +2035,7 @@ fn thread_card(drawn: &Rc<Drawn>, id: &str, card: &Card, in_diff: bool) -> AnyEl
     } else {
         theme::border()
     };
-    let mut card_box = frame(div(), in_diff, mark, drawn.ground).child(heading);
+    let mut card_box = thread::frame(mark, (!in_diff).then_some(drawn.ground)).child(heading);
     // A folded thread is its heading alone; a resolved one is dimmed.
     if card.folded {
         return card_box
@@ -2096,16 +2052,14 @@ fn thread_card(drawn: &Rc<Drawn>, id: &str, card: &Card, in_diff: bool) -> AnyEl
             card_box = card_box.child(editor(drawn));
             continue;
         }
-        let mut by = div()
-            .flex()
-            .gap_2()
-            .text_xs()
-            .text_color(if message.by == By::Agent {
+        let mut by = thread::author(
+            said_by(message),
+            if message.by == By::Agent {
                 theme::accent()
             } else {
                 theme::fg_dim()
-            })
-            .child(said_by(message));
+            },
+        );
         if card.live && message.unsent() && drawn.deleting == Some((thread, index)) {
             // A draft is gone once deleted: asked first, in its place.
             let (confirm, keep) = (tab(drawn), tab(drawn));
@@ -2182,17 +2136,14 @@ fn thread_card(drawn: &Rc<Drawn>, id: &str, card: &Card, in_diff: bool) -> AnyEl
                     }),
                 );
         }
-        card_box = card_box.child(
-            div()
-                .flex()
-                .flex_col()
-                .when(dim, |row| row.opacity(0.6))
-                .child(in_line_with_field(by))
-                .child(in_line_with_field(div().text_sm().child(ui::selectable(
-                    SharedString::from(format!("{id}-{index}-body")),
-                    message.body.clone(),
-                )))),
-        );
+        card_box = card_box.child(thread::message(
+            by,
+            ui::selectable(
+                SharedString::from(format!("{id}-{index}-body")),
+                message.body.clone(),
+            ),
+            dim,
+        ));
     }
     if editing == Some(Writing::Reply(thread)) {
         card_box = card_box.child(editor(drawn));

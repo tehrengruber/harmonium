@@ -13,7 +13,9 @@ The first message to an agent may wait for the user to allow it.
 list_agents lists the agents you can message (scope \"project\" by default, \"all\" for every project). \
 list_projects lists the projects harmonium manages. \
 spawn_agent starts a new agent, with your own command and environment, on a task in one of those projects; \
-harmonium asks the user to confirm it first, so the call can take a while and can come back declined.";
+harmonium asks the user to confirm it first, so the call can take a while and can come back declined. \
+close_after_merge closes you once another agent has merged your branch: harmonium checks with git, \
+without asking the user, that your commits are in that agent's checkout, and refuses otherwise.";
 
 pub fn tools() -> Vec<Tool> {
     let tool = |name: &str, description: &str, input_schema: Value, waits_on_user: bool| Tool {
@@ -94,6 +96,27 @@ pub fn tools() -> Vec<Tool> {
             }),
             true,
         ),
+        tool(
+            "close_after_merge",
+            "Close this agent once its branch has been merged into another agent's: its session \
+             ends and its worktree is deleted; the branch is kept. Harmonium checks with git, \
+             not with any agent, that this agent's HEAD and branch are both contained in the \
+             commit `merged_into` has checked out, and makes the checks removing an agent by \
+             hand makes, such as no uncommitted changes; if any fails, nothing happens and the \
+             answer says why. The user is not asked. \
+             On success this session ends, so make it your last call.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "merged_into": {
+                        "type": "string",
+                        "description": "Id of the agent whose branch your branch was merged into, from list_agents."
+                    }
+                },
+                "required": ["merged_into"]
+            }),
+            false,
+        ),
     ]
 }
 
@@ -104,6 +127,7 @@ pub enum Request {
     ListProjects,
     SendMessage(SendMessageParams),
     SpawnAgent(SpawnAgentParams),
+    CloseAfterMerge(CloseAfterMergeParams),
 }
 
 impl Request {
@@ -114,6 +138,9 @@ impl Request {
             "list_projects" => Self::ListProjects,
             "send_message" => Self::SendMessage(serde_json::from_value(params).map_err(invalid)?),
             "spawn_agent" => Self::SpawnAgent(serde_json::from_value(params).map_err(invalid)?),
+            "close_after_merge" => {
+                Self::CloseAfterMerge(serde_json::from_value(params).map_err(invalid)?)
+            }
             other => return Err(format!("unknown tool: {other}")),
         })
     }
@@ -158,6 +185,13 @@ pub struct SpawnAgentParams {
     /// planner would pick.
     #[serde(default)]
     pub base_branch: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct CloseAfterMergeParams {
+    /// The agent whose checkout must contain the caller's work, by id or a
+    /// name only it has.
+    pub merged_into: String,
 }
 
 /// The spawn dialog's Workspace row; same names as the app's own
@@ -276,6 +310,15 @@ pub struct SpawnAgentResult {
     pub name: String,
 }
 
+/// Result of `close_after_merge`, should the session still be there to
+/// read it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct CloseAfterMergeResult {
+    /// The commit found to contain this agent's work.
+    pub merged_into_commit: String,
+    pub merged_into_name: String,
+}
+
 #[cfg(test)]
 mod tests {
     /// The description is all an agent knows about the values, so it has to
@@ -306,6 +349,7 @@ mod tests {
             let args = match tool.name.as_str() {
                 "send_message" => json!({"to": "a", "text": "t"}),
                 "spawn_agent" => json!({"project": "p", "task": "t"}),
+                "close_after_merge" => json!({"merged_into": "b"}),
                 _ => json!({}),
             };
             assert!(Request::parse(&tool.name, args).is_ok(), "{}", tool.name);

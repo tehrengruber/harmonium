@@ -2153,33 +2153,35 @@ impl Workspace {
     /// Remove an agent and delete the worktree it was working in — but only
     /// once that worktree is clean. Deleting a task kills its terminals and
     /// its checkout with no undo, so uncommitted work blocks the whole
-    /// operation rather than being thrown away. The branch survives either
-    /// way, so anything committed is still reachable afterwards.
-    fn remove_agent(&mut self, id: AgentId, cx: &mut Context<Self>) {
-        let Some(record) = self.state.agent(&id).cloned() else {
-            return;
+    /// operation rather than being thrown away, and the refusal is returned
+    /// for the caller to show. The branch survives either way, so anything
+    /// committed is still reachable afterwards.
+    ///
+    /// The one way an agent is removed: the sidebar's × and an agent closing
+    /// itself (`Host::remove_agent`) both come here, so a check that should
+    /// stop a removal belongs here and holds for both.
+    pub(crate) fn remove_agent(&mut self, id: &AgentId, cx: &mut Context<Self>) -> Result<(), String> {
+        let Some(record) = self.state.agent(id).cloned() else {
+            return Err(format!("no agent {id}"));
         };
-        if let Some((repo, workdir)) = self.owned_worktree(&id, &record) {
+        if let Some((repo, workdir)) = self.owned_worktree(id, &record) {
             match git::is_dirty(&workdir) {
                 Ok(true) => {
-                    self.show_error(format!(
-                            "{}: worktree has uncommitted changes — commit or discard them in {} first",
-                            record.name,
-                            workdir.display()
-                        ), cx);
-                    return;
+                    return Err(format!(
+                        "{}: worktree has uncommitted changes — commit or discard them in {} first",
+                        record.name,
+                        workdir.display()
+                    ));
                 }
                 Err(error) => {
-                    self.show_error(format!("{}: cannot check the worktree: {error:#}", record.name), cx);
-                    return;
+                    return Err(format!("{}: cannot check the worktree: {error:#}", record.name));
                 }
                 Ok(false) => {}
             }
             // Before the teardown below: if git refuses, nothing has been
             // killed yet and the agent is left exactly as it was.
             if let Err(error) = git::remove_worktree(&repo, &workdir) {
-                self.show_error(format!("{}: cannot remove the worktree: {error:#}", record.name), cx);
-                return;
+                return Err(format!("{}: cannot remove the worktree: {error:#}", record.name));
             }
             log::info(format!(
                 "agent {}: worktree {} removed, branch {} kept",
@@ -2194,13 +2196,14 @@ impl Workspace {
         self.status = None;
         self.teardown_agent(&record, cx);
         for project in &mut self.state.projects {
-            project.agents.retain(|a| a.id != id);
+            project.agents.retain(|a| a.id != *id);
         }
         self.inline_edit = None;
-        self.extension_views.retain(|(agent, _), _| *agent != id);
+        self.extension_views.retain(|(agent, _), _| agent != id);
         self.persist(cx);
-        cx.emit(WorkspaceEvent::AgentRemoved { agent: id });
+        cx.emit(WorkspaceEvent::AgentRemoved { agent: id.clone() });
         cx.notify();
+        Ok(())
     }
 
     fn active_terminal(&self, agent_id: &str) -> Option<&Entity<TerminalView>> {
@@ -2596,7 +2599,7 @@ impl Render for Workspace {
             .relative()
             .flex()
             .size_full()
-            .bg(theme::bg())
+            .bg(theme::surface())
             .text_size(theme::ui_font_size(cx))
             .font_family(theme::ui_font().family.clone())
             .on_action(cx.listener(Self::new_terminal_tab))
@@ -3856,7 +3859,7 @@ mod tests {
             this.commit_inline_edit(&EditTarget::Agent(a1.clone()), "renamed", cx);
             this.commit_inline_edit(&EditTarget::Agent(a1.clone()), "renamed", cx);
         });
-        workspace.update(cx, |this, cx| this.remove_agent(a1.clone(), cx));
+        workspace.update(cx, |this, cx| this.remove_agent(&a1, cx)).unwrap();
         assert_eq!(
             *heard.borrow(),
             [
@@ -4006,7 +4009,7 @@ mod tests {
             assert_eq!(this.extension_views.len(), 1);
         });
 
-        workspace.update(cx, |this, cx| this.remove_agent(a1.clone(), cx));
+        workspace.update(cx, |this, cx| this.remove_agent(&a1, cx)).unwrap();
         workspace.read_with(cx, |this, _| {
             assert!(this.extension_views.is_empty(), "the view outlived its agent")
         });

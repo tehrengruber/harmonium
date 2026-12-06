@@ -1,0 +1,90 @@
+//! A thread of messages, drawn the same wherever harmonium shows one: a bar
+//! down its left side, a headline that folds it and carries what acts on
+//! it, then each message, who said it above what was said.
+
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    div, App, ClickEvent, Div, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window,
+};
+
+use crate::theme;
+
+/// What a thread sits in: a bar down its left side, in `mark`, the whole
+/// height of it. On `ground` where nothing around it puts room above and
+/// below; `None` where something does, as a diff does around its cards.
+pub fn frame(mark: Hsla, ground: Option<Hsla>) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .pl_2()
+        .pr_1()
+        .border_l_2()
+        .border_color(mark)
+        .when_some(ground, |card, ground| card.py_1().bg(ground))
+}
+
+/// The headline: `title` behind a fold marker, the two together folding the
+/// thread or unfolding it through `toggle`. What else the caller adds goes
+/// after them, a spacer first for what belongs on the right.
+pub fn heading(
+    id: impl Into<SharedString>,
+    title: impl Into<SharedString>,
+    folded: bool,
+    toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .text_xs()
+        .text_color(theme::fg_dim())
+        .child(
+            div()
+                .id(id.into())
+                .flex()
+                .gap_1()
+                .cursor_pointer()
+                .text_color(theme::fg())
+                .hover(|s| s.text_color(theme::accent()))
+                .child(if folded { "▸" } else { "▾" })
+                .child(title.into())
+                .on_click(toggle),
+        )
+}
+
+/// The line over a message naming who said it, in `color`; the caller adds
+/// what else belongs beside the name.
+pub fn author(who: impl Into<SharedString>, color: Hsla) -> Div {
+    div()
+        .flex()
+        .gap_2()
+        .text_xs()
+        .text_color(color)
+        .child(who.into())
+}
+
+/// One message: `by` (see [`author`]) over `body`, dimmed where it is only
+/// there as context.
+pub fn message(by: impl IntoElement, body: impl IntoElement, dim: bool) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .when(dim, |row| row.opacity(0.6))
+        .child(in_line_with_field(by))
+        .child(in_line_with_field(div().text_sm().child(body)))
+}
+
+/// A message's text, set in as far as an editor's field sets its own: the
+/// editor's room, the field's border and its padding. A reply typed under a
+/// message starts where the message does.
+fn in_line_with_field(text: impl IntoElement) -> Div {
+    div().px_1().child(
+        div()
+            .px_1p5()
+            .border_x_1()
+            .border_color(gpui::transparent_black())
+            .child(text),
+    )
+}

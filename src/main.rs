@@ -24,6 +24,7 @@ mod text;
 mod state;
 mod terminal;
 mod theme;
+mod thread;
 mod ui;
 mod workspace;
 

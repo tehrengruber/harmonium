@@ -5,6 +5,7 @@
 //! the user where it has to and reaches the rest of harmonium only through
 //! [`crate::extension`].
 
+mod merged;
 mod store;
 mod tools;
 mod view;
@@ -25,7 +26,8 @@ use crate::state::{self, AgentId};
 
 use store::{EntryKind, LoggedMessage, MessageLog, Parent, Store};
 use tools::{
-    ListAgentsResult, ListProjectsResult, Request, Scope, SendMessageResult, SpawnAgentResult,
+    CloseAfterMergeResult, ListAgentsResult, ListProjectsResult, Request, Scope, SendMessageResult,
+    SpawnAgentResult,
 };
 use view::MessagesView;
 
@@ -387,6 +389,27 @@ impl Collab {
                     ..LoggedMessage::from_agent(&caller)
                 };
                 self.ask_to_spawn(spawn, caller, entry, reply, window, cx);
+            }
+            Request::CloseAfterMerge(params) => {
+                let agents = self.host.agents(cx);
+                let into = match find_agent(&agents, &params.merged_into) {
+                    Ok(into) => into,
+                    Err(error) => return self.answer::<()>(reply, Err(error), cx),
+                };
+                // No user to ask: git has said the work is safe elsewhere,
+                // and the removal makes every check the user's × makes.
+                let closed = merged::merged_into(&caller, into).and_then(|commit| {
+                    self.host.remove_agent(&caller.id, cx)?;
+                    log::info(format!(
+                        "agent {}: closed itself, its work merged into {} at {commit}",
+                        caller.name, into.name
+                    ));
+                    Ok(CloseAfterMergeResult {
+                        merged_into_commit: commit,
+                        merged_into_name: into.name.clone(),
+                    })
+                });
+                self.answer(reply, closed, cx);
             }
         }
     }
@@ -900,6 +923,109 @@ mod tests {
             .map(|agent| (agent.id.as_str(), agent.is_self))
             .collect();
         assert_eq!(ids, [("a", true), ("b", false)]);
+    }
+
+    /// Run git in `dir`, which has to work.
+    fn git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// A repository with agent `a` on `feature`, which has a commit of its
+    /// own, `b` on `lead` and `c` on `other`, all forked from `main`, and
+    /// `m` in the repository's own checkout.
+    fn merge_fixture(cx: &mut TestAppContext) -> (Fixture, PathBuf, &mut VisualTestContext) {
+        let root = state::data_dir().join(format!("merge-{}", uuid::Uuid::new_v4().simple()));
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "start"]);
+        let mut agents = Vec::new();
+        for (id, branch) in [("a", "feature"), ("b", "lead"), ("c", "other")] {
+            let workdir = root.join(branch);
+            git(&repo, &["worktree", "add", "-q", "-b", branch, &workdir.to_string_lossy()]);
+            agents.push(state::AgentRecord {
+                branch: Some(branch.into()),
+                workdir,
+                ..record(id)
+            });
+        }
+        agents.push(state::AgentRecord {
+            workdir: repo.clone(),
+            ..record("m")
+        });
+        git(&root.join("feature"), &["commit", "-q", "--allow-empty", "-m", "the work"]);
+        let (server, cx) = Server::new_at(repo, agents, cx);
+        let dir = state::data_dir().join(format!("collab-{}", uuid::Uuid::new_v4().simple()));
+        let collab = cx.update(|_, cx| {
+            let host = Host::new(server.workspace.downgrade());
+            let collab = new(&host, &server.mcp, Paths::new(&dir), cx);
+            host.register_extension(CollabExtension { collab: collab.clone() }, cx);
+            collab
+        });
+        (Fixture { server, collab }, root, cx)
+    }
+
+    /// Ask, over `conn`'s connection, to be closed as merged into `into`.
+    fn close(
+        fixture: &Fixture,
+        conn: &std::sync::mpsc::Receiver<AppMessage>,
+        into: &str,
+        cx: &mut VisualTestContext,
+    ) -> Result<serde_json::Value, String> {
+        fixture
+            .server
+            .call(1, 9, "close_after_merge", json!({"merged_into": into}), cx);
+        response(conn).1
+    }
+
+    fn has(fixture: &Fixture, agent: &str, cx: &mut VisualTestContext) -> bool {
+        fixture.server.workspace.read_with(cx, |workspace, cx| {
+            workspace.agents(cx).iter().any(|info| info.id == agent)
+        })
+    }
+
+    #[gpui::test]
+    fn an_agent_closes_itself_only_once_git_finds_its_work_merged(cx: &mut TestAppContext) {
+        let (fixture, root, cx) = merge_fixture(cx);
+        let a = fixture.server.connect(1, "a", "t-a", cx);
+
+        let error = close(&fixture, &a, "b", cx).unwrap_err();
+        assert!(error.contains("not merged into agent-b"), "{error}");
+        assert!(has(&fixture, "a", cx));
+
+        git(&root.join("lead"), &["merge", "-q", "--no-edit", "feature"]);
+        // Merged into b, but not into c, whatever a says.
+        let error = close(&fixture, &a, "c", cx).unwrap_err();
+        assert!(error.contains("not merged into agent-c"), "{error}");
+        // Nor are uncommitted changes thrown away.
+        std::fs::write(root.join("feature/later"), "more").unwrap();
+        let error = close(&fixture, &a, "b", cx).unwrap_err();
+        assert!(error.contains("uncommitted"), "{error}");
+        assert!(has(&fixture, "a", cx));
+        std::fs::remove_file(root.join("feature/later")).unwrap();
+
+        let closed: CloseAfterMergeResult =
+            serde_json::from_value(close(&fixture, &a, "b", cx).unwrap()).unwrap();
+        assert_eq!(closed.merged_into_name, "agent-b");
+        assert!(!has(&fixture, "a", cx), "the agent is still there");
+        assert!(!root.join("feature").exists(), "its worktree is still there");
+        git(&root.join("repo"), &["rev-parse", "--verify", "refs/heads/feature"]);
+    }
+
+    #[gpui::test]
+    fn an_agent_in_the_repository_checkout_has_nothing_to_be_merged(cx: &mut TestAppContext) {
+        let (fixture, _root, cx) = merge_fixture(cx);
+        let m = fixture.server.connect(1, "m", "t-m", cx);
+        let error = close(&fixture, &m, "b", cx).unwrap_err();
+        assert!(error.contains("own checkout"), "{error}");
+        assert!(has(&fixture, "m", cx));
     }
 
     fn agent(id: &str, name: &str) -> AgentInfo {

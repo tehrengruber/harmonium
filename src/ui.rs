@@ -132,3 +132,11 @@ impl TextState for TextareaState {
             .into_any_element()
     }
 }
+
+/// A plain button: bordered, greyed on hover.
+pub fn button(id: impl Into<ElementId>) -> Stateful<Div> {
+    control(id)
+        .border_color(theme::border())
+        .text_color(theme::fg())
+        .hover(|s| s.bg(theme::hover_bg()))
+}

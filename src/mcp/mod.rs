@@ -602,11 +602,21 @@ pub(crate) mod tests {
             agents: Vec<AgentRecord>,
             cx: &mut TestAppContext,
         ) -> (Self, &mut VisualTestContext) {
+            Self::new_at("/repos/p".into(), agents, cx)
+        }
+
+        /// [`Self::new`] with the project at `path`, for a test that needs
+        /// a real repository there.
+        pub fn new_at(
+            path: PathBuf,
+            agents: Vec<AgentRecord>,
+            cx: &mut TestAppContext,
+        ) -> (Self, &mut VisualTestContext) {
             cx.update(gpui_component::init);
             let dir = state::data_dir().join(format!("mcp-{}", uuid::Uuid::new_v4().simple()));
             let (state_file, mut state) =
                 StateFile::load_from(dir.join("state.json")).expect("a state file of its own");
-            let mut project = ProjectRecord::new("/repos/p".into());
+            let mut project = ProjectRecord::new(path);
             project.agents = agents;
             let ids: Vec<AgentId> = project.agents.iter().map(|a| a.id.clone()).collect();
             state.projects = vec![project];

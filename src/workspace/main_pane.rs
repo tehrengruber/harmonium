@@ -250,7 +250,7 @@ impl Workspace {
             .flex_1()
             .min_w_0()
             .h_full()
-            .bg(theme::bg());
+            .bg(theme::surface());
 
         match selected {
             None => {

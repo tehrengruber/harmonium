@@ -103,7 +103,7 @@ impl Workspace {
             .flex_col()
             .flex_none()
             .h(px(180.))
-            .bg(theme::panel_bg())
+            .bg(theme::panel())
             .border_t_1()
             .border_color(theme::border())
             .child(

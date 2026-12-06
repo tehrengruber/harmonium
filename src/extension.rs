@@ -406,6 +406,14 @@ impl Host {
         self.update(cx, |workspace, cx| workspace.set_activity(agent, activity, cx));
     }
 
+    /// Remove the agent as the user's × does, without asking: its session
+    /// ends and its worktree is deleted; the branch is kept. Refused, with
+    /// why, whenever the × would refuse — uncommitted changes, for one.
+    pub fn remove_agent(&self, agent: &AgentId, cx: &mut App) -> Result<(), String> {
+        self.update(cx, |workspace, cx| workspace.remove_agent(agent, cx))
+            .unwrap_or_else(|| Err("harmonium is closing".into()))
+    }
+
     // The Host's own, with no workspace method behind them.
 
     /// Hear every [`WorkspaceEvent`], each after the update that caused it.

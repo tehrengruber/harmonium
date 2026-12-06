@@ -843,7 +843,11 @@ impl Workspace {
                                                     .into(),
                                             ),
                                             "Remove",
-                                            move |this, _, cx| this.remove_agent(id.clone(), cx),
+                                            move |this, _, cx| {
+                                                if let Err(error) = this.remove_agent(&id, cx) {
+                                                    this.show_error(error, cx);
+                                                }
+                                            },
                                             window,
                                             cx,
                                         )

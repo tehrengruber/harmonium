@@ -36,6 +36,8 @@ pub struct Review {
     pub refs: BTreeMap<String, StateId>,
     /// Files shown in full beside the change, unchanged or not, by path.
     pub added_files: BTreeSet<String>,
+    /// Changed files shown whole, their changes in them, by path.
+    pub whole_files: BTreeSet<String>,
 }
 
 /// The base picked, and what it was found to be.
@@ -631,8 +633,17 @@ impl Review {
         self.added_files.insert(path);
     }
 
-    pub fn remove_file(&mut self, path: &str) {
+    pub fn hide_file(&mut self, path: &str) {
         self.added_files.remove(path);
+    }
+
+    /// Show the changed file at `path` whole, or its changes only.
+    pub fn set_whole(&mut self, path: String, whole: bool) {
+        if whole {
+            self.whole_files.insert(path);
+        } else {
+            self.whole_files.remove(&path);
+        }
     }
 
     /// The files shown in full beside the change: those added, and those
@@ -1141,7 +1152,7 @@ mod tests {
             ["README.md", "lib.rs"]
         );
         review.resolve(thread).unwrap();
-        review.remove_file("README.md");
+        review.hide_file("README.md");
         assert!(review.files_in_full().is_empty());
     }
 

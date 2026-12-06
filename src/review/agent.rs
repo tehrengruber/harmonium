@@ -466,9 +466,17 @@ impl AgentReview {
         });
     }
 
-    pub fn remove_file(&mut self, path: String, cx: &mut Context<Self>) {
+    /// Show the changed file at `path` whole, or its changes only.
+    pub fn set_whole(&mut self, path: String, whole: bool, cx: &mut Context<Self>) {
         self.edit(cx, |review| {
-            review.remove_file(&path);
+            review.set_whole(path, whole);
+            Ok(())
+        });
+    }
+
+    pub fn hide_file(&mut self, path: String, cx: &mut Context<Self>) {
+        self.edit(cx, |review| {
+            review.hide_file(&path);
             Ok(())
         });
     }
@@ -787,7 +795,7 @@ pub fn show(review: &Review, workdir: &Path, agent: &str) -> Result<Option<Shown
     let gone = |id: StateId| anyhow::anyhow!("state {} is gone", id.0);
     let from_state = load(from)?.ok_or_else(|| gone(from))?;
     let to_state = load(to)?.ok_or_else(|| gone(to))?;
-    let diff = diff::diff(&repo, &states, &from_state, &to_state)?;
+    let diff = diff::diff(&repo, &states, &from_state, &to_state, &review.whole_files)?;
     let changed: std::collections::HashSet<&str> = diff
         .files
         .iter()

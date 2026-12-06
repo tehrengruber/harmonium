@@ -356,6 +356,8 @@ impl Workspace {
         }
     }
 
+    /// Move tab `from` to where `to` is shown, among the tabs after the
+    /// agent's own.
     pub(super) fn move_tab(
         &mut self,
         agent: &AgentId,
@@ -364,14 +366,20 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.drag_target = None;
-        let Some(record) = self.state.agent_mut(agent) else {
+        let Some(mut order) = self.state.agent(agent).map(|record| self.tab_order(record, cx)) else {
             return;
         };
-        let index = |id: &str| record.terminals.iter().position(|tab| tab.id == id);
+        let index = |id: &str| order.iter().position(|tab| tab == id);
         let (Some(from), Some(to)) = (index(from), index(to)) else {
             return;
         };
-        Self::reorder(&mut record.terminals, from, to);
+        Self::reorder(&mut order, from, to);
+        let Some(record) = self.state.agent_mut(agent) else {
+            return;
+        };
+        // Extension tabs missing just now keep their places among the rest.
+        state::place_missing_tabs(&mut order, &record.tab_order);
+        record.tab_order = order;
         self.persist(cx);
         cx.notify();
     }

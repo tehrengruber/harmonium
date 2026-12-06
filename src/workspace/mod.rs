@@ -3075,6 +3075,7 @@ mod tests {
                 env: state::test_env(env),
                 extends: extends.iter().map(|name| name.to_string()).collect(),
                 agents_only: false,
+                valid_for: Default::default(),
                 setup: String::new(),
             };
             this.state.settings.env_presets = vec![
@@ -3640,6 +3641,7 @@ mod tests {
                 ]),
                 extends: Vec::new(),
                 agents_only: false,
+                valid_for: Default::default(),
                 setup: "mkdir -p $HARMONIUM_TASK_WORKDIR/private".into(),
             }];
             let agent = &mut this.state.projects[0].agents[0];
@@ -3743,6 +3745,7 @@ mod tests {
                 env: state::Env::default(),
                 extends: Vec::new(),
                 agents_only: false,
+                valid_for: Default::default(),
                 setup: "echo 'no such directory' >&2; exit 3".into(),
             }];
             let agent = &mut this.state.projects[0].agents[0];

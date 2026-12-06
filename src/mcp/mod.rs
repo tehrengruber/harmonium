@@ -50,7 +50,8 @@ pub const ENVIRONMENT: &str = "harmonium";
 /// stands for all of them.
 const FLAGS_VAR: &str = "HARMONIUM_MCP_CLAUDE_FLAGS";
 
-/// claude-isol's flags that mount the control directory, an array too.
+/// claude-isol's flags that mount the control directory and bring the
+/// socket in, an array too.
 const SANDBOX_VAR: &str = "HARMONIUM_CLAUDE_ISOL_FLAGS";
 
 /// What a command needs to say to have the server: claude's flags, and for
@@ -267,6 +268,9 @@ fn environment(paths: &Paths) -> ProvidedEnvironment {
             var(
                 "HARMONIUM_MCP_CONFIG",
                 "$HARMONIUM_CONTROL_DIR/agents/$HARMONIUM_TASK_AGENT_ID.json".into()),
+            state::EnvVar::literal(
+                "HARMONIUM_MCP_SOCKET",
+                paths.socket.to_string_lossy().into_owned()),
             // Each flag in `--flag=value` form: claude's options take any
             // number of values, and spaced out, the task after them would be
             // read as one more. An array, so a path with a space in it
@@ -280,10 +284,15 @@ fn environment(paths: &Paths) -> ProvidedEnvironment {
                 )),
         ]),
         // An addition rather than fixed: it is claude-isol's, and someone
-        // sandboxing another way says something else.
+        // sandboxing another way says something else. The socket is named
+        // apart from the directory holding it: under `--vm` the directory is
+        // a virtiofs share, which carries the socket's file but not a
+        // connection to it.
         default_additions: state::Env::from_vars([var(
             SANDBOX_VAR,
-            "(-v \"$HARMONIUM_CONTROL_DIR:$HARMONIUM_CONTROL_DIR\")".into())]),
+            "(-v \"$HARMONIUM_CONTROL_DIR:$HARMONIUM_CONTROL_DIR\" \
+              --socket \"$HARMONIUM_MCP_SOCKET\")"
+                .into())]),
         // The config and the flags naming it are one agent's.
         agent_only: vec!["HARMONIUM_MCP_CONFIG".into(), FLAGS_VAR.into()],
     }
@@ -965,14 +974,16 @@ pub(crate) mod tests {
         let names: Vec<&str> = env.vars().iter().map(|var| var.name.as_str()).collect();
         assert_eq!(
             names,
-            ["HARMONIUM_CONTROL_DIR", "HARMONIUM_MCP_CONFIG", FLAGS_VAR, SANDBOX_VAR]
+            [
+                "HARMONIUM_CONTROL_DIR",
+                "HARMONIUM_MCP_CONFIG",
+                "HARMONIUM_MCP_SOCKET",
+                FLAGS_VAR,
+                SANDBOX_VAR
+            ]
         );
         assert_eq!(AGENT_FLAGS, format!("\"${{{FLAGS_VAR}[@]}}\""));
         assert_eq!(SANDBOX_FLAGS, format!("\"${{{SANDBOX_VAR}[@]}}\""));
-        assert_eq!(
-            env.vars()[3].value,
-            "(-v \"$HARMONIUM_CONTROL_DIR:$HARMONIUM_CONTROL_DIR\")"
-        );
         // Run as harmonium runs it, with the program printing what it was
         // given in its place: values filled in against the ones before them
         // and the agent's own id, the flags written into the command, bash
@@ -990,22 +1001,37 @@ pub(crate) mod tests {
             std::slice::from_ref(&env),
             &[("HARMONIUM_TASK_AGENT_ID".to_string(), "1".to_string())],
         );
-        let argv =
-            crate::shell::bash_command(&vars.prelude(), &format!("printf '%s\\n' {AGENT_FLAGS}"));
-        let output = std::process::Command::new(&argv[0])
-            .args(&argv[1..])
-            .arg("--continue")
-            .envs(vars.env())
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let printed = |flags: &str| {
+            let argv =
+                crate::shell::bash_command(&vars.prelude(), &format!("printf '%s\\n' {flags}"));
+            let output = std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .arg("--continue")
+                .envs(vars.env())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8(output.stdout).unwrap().lines().map(String::from).collect::<Vec<_>>()
+        };
         assert_eq!(
-            String::from_utf8(output.stdout).unwrap().lines().collect::<Vec<_>>(),
+            printed(AGENT_FLAGS),
             [
                 format!("--mcp-config={}", config.display()),
                 "--dangerously-load-development-channels=server:harmonium".into(),
                 "--allowedTools=mcp__harmonium".into(),
                 "--continue".to_string(),
+            ]
+        );
+        // claude-isol's: the directory mounted, and the socket the config
+        // names brought in on its own.
+        assert_eq!(
+            printed(SANDBOX_FLAGS),
+            [
+                "-v".to_string(),
+                format!("{control}:{control}"),
+                "--socket".into(),
+                socket,
+                "--continue".into(),
             ]
         );
         let _ = std::fs::remove_dir_all(dir);

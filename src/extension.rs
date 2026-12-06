@@ -176,7 +176,10 @@ impl TabLabel {
     /// dot for attention without one. An extension's own tab rows use it
     /// too, so they look like harmonium's.
     pub fn tab(&self) -> Tab {
-        let tab = Tab::new().label(self.title.clone());
+        // Padded on the tab itself, not inside it: the underline variant
+        // draws the selection under the tab's own box, so this widens it
+        // from the label's width to the whole tab.
+        let tab = Tab::new().label(self.title.clone()).px_1p5();
         let tint = if self.attention { theme::accent() } else { theme::fg_dim() };
         match self.badge {
             Some(count) => tab.suffix(

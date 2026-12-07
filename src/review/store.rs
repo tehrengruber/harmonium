@@ -494,6 +494,27 @@ impl Review {
         Ok(())
     }
 
+    /// The draft in thread `id` that says `body` reached the agent as a
+    /// comment: it is that comment now, written when it was sent. A draft
+    /// changed meanwhile stays a draft.
+    pub fn asked_draft(
+        &mut self,
+        id: ThreadId,
+        body: &str,
+        suggestion: Option<String>,
+        now: u64,
+    ) -> Result<()> {
+        let sent = Self::draft(body, suggestion, now, true);
+        let thread = self.thread_mut(id)?;
+        if let Some(draft) = thread.messages.iter().position(|message| {
+            message.unsent() && message.body == sent.body && message.suggestion == sent.suggestion
+        }) {
+            thread.messages.remove(draft);
+        }
+        thread.messages.push(sent);
+        Ok(())
+    }
+
     /// Remove thread `id` if nothing is in it.
     pub fn drop_empty(&mut self, id: ThreadId) {
         self.threads
@@ -1158,6 +1179,27 @@ mod tests {
             "both are the review's"
         );
         assert!(review.writing().next().is_none());
+    }
+
+    #[test]
+    fn a_draft_sent_now_is_the_comment_sent_in_its_place() {
+        let mut review = compared();
+        let id = review.comment(lines(1), "first", None, 1).unwrap();
+        review.reply(id, "second", None, 2).unwrap();
+        review.edit_draft(id, 0, "first, edited", None).unwrap();
+        assert_eq!(
+            review.ask_in(Asking::Thread(id), "first, edited", None).unwrap(),
+            id
+        );
+        review.asked_draft(id, "first, edited", None, 3).unwrap();
+        let thread = review.thread(id).unwrap();
+        let said: Vec<_> = thread
+            .messages
+            .iter()
+            .map(|message| (message.body.as_str(), message.sent_now, message.written))
+            .collect();
+        assert_eq!(said, [("second", false, 2), ("first, edited", true, 3)]);
+        assert_eq!(review.drafts().count(), 1, "the other stays a draft");
     }
 
     #[test]

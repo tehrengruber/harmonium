@@ -477,6 +477,23 @@ impl AgentReview {
         self.edit(cx, |review| review.edit_draft(id, index, &body, suggestion));
     }
 
+    /// Send draft `index` of thread `id` now, as `body`: saved first, so a
+    /// comment that does not reach the agent stays a draft, as written.
+    pub fn send_draft(
+        &mut self,
+        id: ThreadId,
+        index: usize,
+        body: String,
+        suggestion: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.cannot_ask(cx).is_some() {
+            return;
+        }
+        self.edit_draft(id, index, body.clone(), suggestion.clone(), cx);
+        self.send_ask(Asking::Thread(id), body, suggestion, true, cx);
+    }
+
     pub fn delete_draft(&mut self, id: ThreadId, index: usize, cx: &mut Context<Self>) {
         self.edit(cx, |review| review.delete_draft(id, index));
     }
@@ -545,6 +562,18 @@ impl AgentReview {
         suggestion: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.send_ask(at, question, suggestion, false, cx);
+    }
+
+    /// Send `question` now; `draft`, when it is a draft's text.
+    fn send_ask(
+        &mut self,
+        at: Asking,
+        question: String,
+        suggestion: Option<String>,
+        draft: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.cannot_ask(cx).is_some() {
             return;
         }
@@ -594,7 +623,7 @@ impl AgentReview {
                 })
                 .await;
             this.update(cx, |this, cx| {
-                this.deliver_ask(info, id, question, suggestion, composed, cx)
+                this.deliver_ask(info, id, question, suggestion, draft, composed, cx)
             })
             .ok();
         })
@@ -607,6 +636,7 @@ impl AgentReview {
         id: ThreadId,
         question: String,
         suggestion: Option<String>,
+        draft: bool,
         composed: Result<(String, String)>,
         cx: &mut Context<Self>,
     ) {
@@ -641,7 +671,11 @@ impl AgentReview {
                 this.update(cx, |this, cx| match delivered {
                     Ok(()) => {
                         this.edit(cx, |review| {
-                            review.asked(id, &question, suggestion, state_now())
+                            if draft {
+                                review.asked_draft(id, &question, suggestion, state_now())
+                            } else {
+                                review.asked(id, &question, suggestion, state_now())
+                            }
                         });
                         this.notice = Some(format!("Commented in thread {}.", id.0));
                     }

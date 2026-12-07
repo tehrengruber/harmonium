@@ -198,16 +198,16 @@ mod tests {
     use repo::tests::{write, Repos};
     use serde_json::json;
 
-    struct Fixture {
+    pub(super) struct Fixture {
         server: Server,
-        reviews: Entity<Reviews>,
-        repos: Repos,
+        pub(super) reviews: Entity<Reviews>,
+        pub(super) repos: Repos,
         dir: PathBuf,
     }
 
     /// Agent `a` working in a repository of its own, and `b` in none,
     /// reviewing on the server.
-    fn fixture(cx: &mut TestAppContext) -> (Fixture, &mut VisualTestContext) {
+    pub(super) fn fixture(cx: &mut TestAppContext) -> (Fixture, &mut VisualTestContext) {
         let repos = Repos::new();
         let mut a = record("a");
         a.workdir = repos.clone.clone();
@@ -253,7 +253,11 @@ mod tests {
 
     /// Open `agent`'s tab, as far as the review is concerned, and let it
     /// settle.
-    fn open(fixture: &Fixture, agent: &str, cx: &mut VisualTestContext) -> Entity<AgentReview> {
+    pub(super) fn open(
+        fixture: &Fixture,
+        agent: &str,
+        cx: &mut VisualTestContext,
+    ) -> Entity<AgentReview> {
         let review = review(fixture, agent, cx);
         cx.update(|_, cx| review.update(cx, |review, cx| review.activate(cx)));
         cx.run_until_parked();

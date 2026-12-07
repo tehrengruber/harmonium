@@ -5,9 +5,10 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, AnyElement, App, AppContext as _, ClickEvent, Context, Div, Entity, Focusable as _,
-    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window,
+    div, point, px, AnyElement, App, AppContext as _, ClickEvent, Context, Div, Entity,
+    FocusHandle, Focusable as _, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent,
+    MouseDownEvent, ParentElement as _, Render, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window,
 };
 use gpui_component::diff::{
     Diff, DiffAnnotation, DiffChangeIndicator, DiffEvent, DiffFile, DiffFileStatus,
@@ -19,6 +20,7 @@ use gpui_component::input::{
 use gpui_component::list::ListItem;
 use gpui_component::radio::Radio;
 use gpui_component::resizable::{h_resizable, resizable_panel, ResizableState};
+use gpui_component::scroll::{Scrollbar, ScrollbarAxis, ScrollbarMode};
 use gpui_component::select::{Select, SelectDelegate, SelectEvent, SelectItem, SelectState};
 use gpui_component::tab::TabBar;
 use gpui_component::tree::{tree, TreeEvent, TreeState};
@@ -59,6 +61,18 @@ pub struct ReviewTab {
     split: bool,
     /// Which of the tab's pages is shown.
     page: Page,
+    /// Where the pages other than the comparison are scrolled to. An
+    /// element keeps that only while it is drawn, so without these going
+    /// to another tab or page and back would start them at the top again.
+    conversation_scroll: ScrollHandle,
+    past_scroll: ScrollHandle,
+    submit_scroll: ScrollHandle,
+    /// Held by those pages, rather than by anything on them, while they
+    /// take Page Up and Page Down.
+    page_focus: FocusHandle,
+    /// What had focus as a press on a page began: a press that leaves it
+    /// there landed on nothing that takes focus, and gives it to the page.
+    focus_at_press: Option<FocusHandle>,
     /// The review being submitted: the message on it as a whole, and what
     /// it decides.
     summary: Entity<TextareaState>,
@@ -329,6 +343,11 @@ impl ReviewTab {
             reading: None,
             split: false,
             page: Page::Compare,
+            conversation_scroll: ScrollHandle::default(),
+            past_scroll: ScrollHandle::default(),
+            submit_scroll: ScrollHandle::default(),
+            page_focus: cx.focus_handle(),
+            focus_at_press: None,
             summary,
             verdict: Verdict::RequestChanges,
             submitted: None,
@@ -548,6 +567,61 @@ impl ReviewTab {
         cx.notify();
     }
 
+    /// `list`, a page scrolled by `scroll`, with a scrollbar beside it and
+    /// moved a screen at a time by Page Up and Page Down.
+    fn scroller(&self, list: AnyElement, scroll: &ScrollHandle, cx: &Context<Self>) -> Div {
+        let keys = scroll.clone();
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .track_focus(&self.page_focus)
+            .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                this.focus_at_press = window.focused(cx);
+            }))
+            .on_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                if window.focused(cx) == this.focus_at_press.take() {
+                    window.focus(&this.page_focus, cx);
+                }
+            }))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                if !this.page_focus.is_focused(window) {
+                    return;
+                }
+                let screen = keys.bounds().size.height;
+                let offset = keys.offset();
+                let y = match event.keystroke.key.as_str() {
+                    "pageup" => (offset.y + screen).min(px(0.)),
+                    "pagedown" => (offset.y - screen).max(-keys.max_offset().y),
+                    _ => return,
+                };
+                keys.set_offset(point(offset.x, y));
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .child(list)
+            // The bar sits in a still box over the scroller: inside it, it
+            // would be laid out in content space and slide away with what
+            // it scrolls.
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .child(
+                        Scrollbar::new(scroll)
+                            .id("review-page-scrollbar")
+                            .axis(ScrollbarAxis::Vertical)
+                            // Drawn only while the page overflows.
+                            .mode(ScrollbarMode::Always),
+                    ),
+            )
+    }
+
     /// The review about to be sent: the message on it as a whole, whether it
     /// approves, and every draft that goes with it.
     fn submit_page(
@@ -584,6 +658,7 @@ impl ReviewTab {
         };
         let mut page = div()
             .id("submit-review")
+            .track_scroll(&self.submit_scroll)
             .px_2()
             .flex_1()
             .min_h_0()
@@ -695,6 +770,7 @@ impl ReviewTab {
     ) -> AnyElement {
         let mut list = div()
             .id("past-reviews")
+            .track_scroll(&self.past_scroll)
             .px_2()
             .flex_1()
             .min_h_0()
@@ -1961,12 +2037,15 @@ impl Render for ReviewTab {
                     }
                     .tab(),
                 )
-                .on_click(cx.listener(|this, index: &usize, _, cx| {
+                .on_click(cx.listener(|this, index: &usize, window, cx| {
                     this.page = match *index {
                         1 => Page::Conversation,
                         2 => Page::Past,
                         _ => Page::Compare,
                     };
+                    if this.page != Page::Compare {
+                        window.focus(&this.page_focus, cx);
+                    }
                     cx.notify();
                 }));
         let page = |tabs, content: Div| {
@@ -1985,16 +2064,20 @@ impl Render for ReviewTab {
         let mut column = div().flex_1().min_h_0().flex().flex_col().gap_1().pt_1();
 
         if self.page == Page::Conversation {
-            let content = column.child(conversation_page(&drawn, &conversation));
+            let list = conversation_page(&drawn, &conversation)
+                .track_scroll(&self.conversation_scroll)
+                .into_any_element();
+            let content = column.child(self.scroller(list, &self.conversation_scroll, cx));
             return page(tabs, content);
         }
         if self.page == Page::Past {
-            let content = column.child(self.past_reviews(&review, &listed_quotes, &drawn, cx));
+            let list = self.past_reviews(&review, &listed_quotes, &drawn, cx);
+            let content = column.child(self.scroller(list, &self.past_scroll, cx));
             return page(tabs, content);
         }
         if self.page == Page::Submit {
-            let content =
-                column.child(self.submit_page(&review, &listed_quotes, &drawn, window, cx));
+            let list = self.submit_page(&review, &listed_quotes, &drawn, window, cx);
+            let content = column.child(self.scroller(list, &self.submit_scroll.clone(), cx));
             return page(tabs, content);
         }
         column = column.child(div().px_2().child(self.toolbar(&review, busy, cx)));
@@ -3490,5 +3573,86 @@ mod tests {
         assert_eq!(super::super::label(3, 0).title.as_ref(), "Review");
         assert!(!super::super::label(3, 0).attention);
         assert!(super::super::label(0, 1).attention, "an answer not seen");
+    }
+
+    /// The Conversation page keeps where it is scrolled to while another
+    /// page is shown, and moves a screen at a time on Page Up and Down.
+    #[gpui::test]
+    fn the_conversation_scrolls_by_page_and_stays_where_it_was(cx: &mut gpui::TestAppContext) {
+        use crate::review::repo::tests::write;
+        use crate::review::store::{Side, Target};
+
+        let (fixture, cx) = super::super::tests::fixture(cx);
+        let lines: String = (1..=60).map(|n| format!("line {n}\n")).collect();
+        write(&fixture.repos.clone, "lib.rs", &lines);
+        let review = super::super::tests::open(&fixture, "a", cx);
+        let to = review.read_with(cx, |review, _| review.shown.as_ref().unwrap().to);
+        cx.update(|_, cx| {
+            review.update(cx, |review, cx| {
+                for line in 1..=60 {
+                    let target = Target::Lines {
+                        state: to,
+                        side: Side::New,
+                        path: "lib.rs".into(),
+                        start: line,
+                        end: line,
+                    };
+                    review.comment(target, format!("Comment {line}"), None, cx);
+                }
+            })
+        });
+        cx.run_until_parked();
+
+        let mcp = cx.update(|_, cx| fixture.reviews.read(cx).shared.mcp.clone());
+        let holder = Rc::new(std::cell::RefCell::new(None));
+        let keep = holder.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let tab = cx.new(|cx| ReviewTab::new(review, mcp, window, cx));
+            *keep.borrow_mut() = Some(tab.clone());
+            gpui_component::Root::new(tab, window, cx)
+        });
+        let tab = holder.borrow_mut().take().unwrap();
+        let show = |page: Page, cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                tab.update(cx, |tab, cx| {
+                    tab.page = page;
+                    window.focus(&tab.page_focus, cx);
+                    cx.notify();
+                })
+            });
+            cx.run_until_parked();
+        };
+        let at = |cx: &mut gpui::VisualTestContext| {
+            tab.read_with(cx, |tab, _| {
+                let scroll = &tab.conversation_scroll;
+                (
+                    -scroll.offset().y,
+                    scroll.bounds().size.height,
+                    scroll.max_offset().y,
+                )
+            })
+        };
+
+        show(Page::Conversation, cx);
+        let (top, screen, max) = at(cx);
+        assert_eq!(top, px(0.));
+        assert!(max > screen * 2., "{max:?} to scroll in {screen:?}");
+
+        cx.simulate_keystrokes("pagedown");
+        cx.run_until_parked();
+        assert_eq!(at(cx).0, screen, "a screen down");
+        cx.simulate_keystrokes("pagedown pageup");
+        cx.run_until_parked();
+        assert_eq!(at(cx).0, screen, "down and up again");
+
+        show(Page::Compare, cx);
+        show(Page::Conversation, cx);
+        assert_eq!(at(cx).0, screen, "where it was before the comparison");
+
+        for _ in 0..100 {
+            cx.simulate_keystrokes("pagedown");
+        }
+        cx.run_until_parked();
+        assert_eq!(at(cx).0, max, "no further than the end");
     }
 }

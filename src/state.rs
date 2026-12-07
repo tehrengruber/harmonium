@@ -1507,6 +1507,10 @@ pub struct SettingsRecord {
     /// preset extends. Unlike those, these may be ones extensions provide.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub planner_env_presets: Vec<String>,
+    /// Move a project to the top of the sidebar whenever one of its agents
+    /// finishes a turn, so the projects with something new to read gather
+    /// at the top.
+    pub raise_project_on_turn_finish: bool,
 }
 
 pub const DEFAULT_SIDEBAR_WIDTH: f32 = 280.;
@@ -1530,6 +1534,7 @@ impl Default for SettingsRecord {
             env_presets: Vec::new(),
             env_additions: Default::default(),
             planner_env_presets: Vec::new(),
+            raise_project_on_turn_finish: false,
         }
     }
 }

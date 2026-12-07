@@ -2406,6 +2406,7 @@ pub struct SettingsValues {
     /// What was added to each environment an extension provides; `None`
     /// where that is still the default, so a later default reaches it.
     pub env_additions: Vec<(String, Option<Env>)>,
+    pub raise_project_on_turn_finish: bool,
 }
 
 pub struct SettingsDialog {
@@ -2429,6 +2430,7 @@ pub struct SettingsDialog {
     pub extra_sections: Vec<gpui::AnyView>,
     /// Environments harmonium provides, listed after the user's.
     provided_environments: Vec<ProvidedInputs>,
+    raise_project_on_turn_finish: bool,
     subscriptions: Vec<Subscription>,
 }
 
@@ -2562,6 +2564,7 @@ impl SettingsDialog {
             env_preset_inputs,
             extra_sections: Vec::new(),
             provided_environments: Vec::new(),
+            raise_project_on_turn_finish: settings.raise_project_on_turn_finish,
             subscriptions,
         };
         this.refresh_parent_options(window, cx);
@@ -3047,6 +3050,7 @@ impl SettingsDialog {
                     (provided.name.to_string(), changed.then_some(added))
                 })
                 .collect(),
+            raise_project_on_turn_finish: self.raise_project_on_turn_finish,
         }
     }
 
@@ -3659,6 +3663,16 @@ impl Render for SettingsDialog {
                 dialog_body("settings-body", SETTINGS_WIDTH)
                     .child(self.render_font_size_row(cx))
                     .child(self.render_theme_row(cx))
+                    .child(
+                        Checkbox::new("raise-project-on-turn-finish")
+                            .small()
+                            .checked(self.raise_project_on_turn_finish)
+                            .label("Move a project to the top when an agent finishes a turn")
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.raise_project_on_turn_finish = *checked;
+                                cx.notify();
+                            })),
+                    )
                     .child(section("Fonts"))
                     .child(field("Terminal", &self.terminal_font))
                     .child(field("UI", &self.ui_font))

@@ -620,8 +620,28 @@ impl Workspace {
             None => self.activities.remove(agent),
         };
         if before != activity {
+            let turn_finished = activity == Some(Activity::Done)
+                && matches!(before, Some(Activity::Working | Activity::Waiting));
+            if turn_finished && self.state.settings.raise_project_on_turn_finish {
+                self.raise_project_of(agent, cx);
+            }
             cx.emit(WorkspaceEvent::ActivityChanged { agent: agent.to_string(), activity });
             cx.notify();
+        }
+    }
+
+    /// Move the project holding `agent` to the top of the sidebar.
+    fn raise_project_of(&mut self, agent: &str, cx: &mut Context<Self>) {
+        let Some(index) = self
+            .state
+            .projects
+            .iter()
+            .position(|project| project.agents.iter().any(|record| record.id == agent))
+        else {
+            return;
+        };
+        if index != 0 {
+            self.move_project(index, 0, cx);
         }
     }
 
@@ -1433,6 +1453,7 @@ impl Workspace {
             planner_env_presets,
             preset_renames,
             env_renames,
+            raise_project_on_turn_finish,
         } = values;
         self.state.settings.presets = presets;
         // Agents follow presets by name, so a renamed one takes its agents
@@ -1483,6 +1504,7 @@ impl Workspace {
         self.state.settings.planner_model = planner_model;
         self.state.settings.terminal_font = terminal_font;
         self.state.settings.ui_font = ui_font;
+        self.state.settings.raise_project_on_turn_finish = raise_project_on_turn_finish;
         self.apply_fonts(cx);
         self.close_dialog(window, cx);
         self.persist(cx);
@@ -3915,6 +3937,35 @@ mod tests {
         assert_eq!(reported(&workspace, cx).activity, None, "torn down");
     }
 
+    /// With the setting on, a finished turn moves the agent's project to the
+    /// top; with it off, or for word that is no turn ending, nothing moves.
+    #[gpui::test]
+    fn a_finished_turn_raises_the_project(cx: &mut gpui::TestAppContext) {
+        let _ptys = crate::terminal::tests::RealPtys::allow(&cx.executor());
+        let (workspace, cx) = one_agent(cx);
+        workspace.update(cx, |this, _| {
+            this.state.projects.insert(0, ProjectRecord::new(PathBuf::from("/other")));
+        });
+        let first = |cx: &mut gpui::VisualTestContext| {
+            workspace.read_with(cx, |this, _| this.state.projects[0].path.clone())
+        };
+        start(&workspace, "sleep 30", cx);
+
+        set(&workspace, Some(Activity::Working), cx);
+        set(&workspace, Some(Activity::Done), cx);
+        assert_eq!(first(cx), PathBuf::from("/other"), "off by default");
+
+        workspace.update(cx, |this, _| this.state.settings.raise_project_on_turn_finish = true);
+        set(&workspace, None, cx);
+        set(&workspace, Some(Activity::Done), cx);
+        assert_eq!(first(cx), PathBuf::from("/other"), "no turn was running");
+
+        set(&workspace, Some(Activity::Working), cx);
+        assert_eq!(first(cx), PathBuf::from("/other"), "a turn starting is no news");
+        set(&workspace, Some(Activity::Done), cx);
+        assert_eq!(first(cx), PathBuf::from("/repo"), "raised");
+    }
+
     /// Everything `host` delivers, recorded by a handler that also reads
     /// harmonium through the host, which it may: it runs after the update.
     fn listen(
@@ -5007,6 +5058,7 @@ mod tests {
                         ("scratch".into(), "cluster".into()),
                     ],
                     env_additions: Vec::new(),
+                    raise_project_on_turn_finish: false,
                 };
                 this.save_settings(values, window, cx);
             })

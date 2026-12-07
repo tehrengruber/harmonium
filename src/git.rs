@@ -86,10 +86,9 @@ pub(crate) fn sanitize_for_path(branch: &str) -> String {
 /// new worktree somewhere else after a toolchain update. (Existing ones are
 /// found through `git worktree list`, wherever they are.)
 pub(crate) fn worktrees_dir(repo: &Path) -> PathBuf {
-    use std::os::unix::ffi::OsStrExt as _;
     let hash = repo
         .as_os_str()
-        .as_bytes()
+        .as_encoded_bytes()
         .iter()
         .fold(0x811c_9dc5_u32, |hash, byte| {
             (hash ^ u32::from(*byte)).wrapping_mul(0x0100_0193)

@@ -10,10 +10,12 @@
 #[path = "../../file_view/pdf_protocol.rs"]
 mod protocol;
 
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter};
 use std::os::fd::FromRawFd;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use hayro::hayro_interpret::util::TransformExt;
 use hayro::hayro_interpret::InterpreterSettings;
@@ -26,8 +28,77 @@ use memmap2::MmapMut;
 
 use protocol::{LoadError, Request};
 
+/// The most this allocates: 1.5 GiB. Counted here because macOS refuses
+/// every memory `setrlimit`; on Linux it sits under the address-space limit,
+/// leaving room for code, stacks and the shared memory.
+const HEAP_LIMIT: usize = 3 << 29;
+
+/// The system allocator, held to [`HEAP_LIMIT`]: past it an allocation
+/// fails, which ends the process.
+struct Capped;
+
+static ALLOCATED: AtomicUsize = AtomicUsize::new(0);
+
+/// Count `bytes` more, unless that goes past the limit.
+fn reserve(bytes: usize) -> bool {
+    let before = ALLOCATED.fetch_add(bytes, Ordering::Relaxed);
+    if before.saturating_add(bytes) > HEAP_LIMIT {
+        ALLOCATED.fetch_sub(bytes, Ordering::Relaxed);
+        return false;
+    }
+    true
+}
+
+/// `ptr`, an allocation of `bytes` just made, with them given back if it failed.
+fn counted(ptr: *mut u8, bytes: usize) -> *mut u8 {
+    if ptr.is_null() {
+        ALLOCATED.fetch_sub(bytes, Ordering::Relaxed);
+    }
+    ptr
+}
+
+// SAFETY: every call goes to the system allocator as it came; only the
+// count is ours.
+unsafe impl GlobalAlloc for Capped {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if !reserve(layout.size()) {
+            return std::ptr::null_mut();
+        }
+        counted(unsafe { System.alloc(layout) }, layout.size())
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        if !reserve(layout.size()) {
+            return std::ptr::null_mut();
+        }
+        counted(unsafe { System.alloc_zeroed(layout) }, layout.size())
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) };
+        ALLOCATED.fetch_sub(layout.size(), Ordering::Relaxed);
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let grown = new_size.saturating_sub(layout.size());
+        if !reserve(grown) {
+            return std::ptr::null_mut();
+        }
+        let new = counted(unsafe { System.realloc(ptr, layout, new_size) }, grown);
+        if !new.is_null() {
+            ALLOCATED.fetch_sub(layout.size().saturating_sub(new_size), Ordering::Relaxed);
+        }
+        new
+    }
+}
+
+#[global_allocator]
+static HEAP: Capped = Capped;
+
 fn main() -> ExitCode {
     // When memory runs short, the kernel is to end this before the app.
+    // Linux alone lets a process ask for that.
+    #[cfg(target_os = "linux")]
     let _ = std::fs::write("/proc/self/oom_score_adj", "1000");
     match run() {
         Ok(()) => ExitCode::SUCCESS,

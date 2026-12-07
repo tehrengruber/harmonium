@@ -103,7 +103,7 @@ pub fn install(host: &Host, mcp: &Mcp, cx: &mut App) {
     // The comment editor's: ctrl-enter adds to the review, this sends at
     // once. Text fields know no such key; elsewhere it is ctrl-enter.
     cx.bind_keys([gpui::KeyBinding::new(
-        "ctrl-shift-enter",
+        crate::platform::keys::SEND_NOW,
         gpui_component::input::Enter {
             secondary: true,
             shift: true,

@@ -68,9 +68,8 @@ image = { version = "0.25", default-features = false, optional = true }
 # the app, since a document can exhaust it. Pure Rust, reading nothing but
 # the bytes it is given — no files, no network, no scripts.
 hayro = { version = "0.9", optional = true }
-# Starting `harmonium-pdf` under limits, and the shared memory its pixels
-# come back through. Both already built for gpui.
-libc = { version = "0.2", optional = true }
+# How `src/platform` asks the system; already built for gpui.
+libc = "0.2"
 memmap2 = { version = "0.9", optional = true }
 # Only `harmonium-mcp` uses these: the MCP server an agent's claude spawns to
 # reach the app. Kept to the stdio server; no client, no macros, no HTTP.
@@ -79,6 +78,12 @@ rmcp = { version = "3.11.0", default-features = false, features = ["server", "tr
 # version alacritty_terminal already builds.
 base64 = { version = "0.22", optional = true }
 tokio = { version = "1", features = ["rt", "macros", "net", "io-util", "io-std", "time", "sync"], optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Compiling gpui's Metal shaders at build time takes Apple's `metal`
+# compiler, which comes only with the whole of Xcode; at startup they are
+# compiled by the system, and the Command Line Tools are enough to build.
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15", features = ["runtime_shaders"] }
 
 [features]
 default = ["collab", "agent-state", "review", "file-view"]
@@ -116,7 +121,7 @@ review = [
 ]
 # A tool for an agent to show the user a file in a tab of its own: images,
 # and PDFs rendered to pixels; nothing else.
-file-view = ["mcp", "dep:image", "dep:hayro", "dep:libc", "dep:memmap2"]
+file-view = ["mcp", "dep:image", "dep:hayro", "dep:memmap2"]
 # Each agent's row shows whether its claude is working, waiting for the user
 # or done, as its hooks report it.
 agent-state = []

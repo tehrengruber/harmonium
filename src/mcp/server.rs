@@ -20,15 +20,12 @@ pub enum ServerEvent {
     Closed { conn: ConnId },
 }
 
-/// `sun_path` is 108 bytes, terminator included.
-const MAX_SOCKET_PATH: usize = 107;
-
 /// Listen on `path`, replacing a socket a previous run left behind — the
 /// session lock already guarantees no other harmonium is using it.
 pub fn listen(path: &Path) -> anyhow::Result<UnboundedReceiver<ServerEvent>> {
     let length = path.as_os_str().len();
     anyhow::ensure!(
-        length <= MAX_SOCKET_PATH,
+        length <= crate::platform::MAX_SOCKET_PATH,
         "socket path {} is {length} bytes, more than a Unix socket allows",
         path.display()
     );

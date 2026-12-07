@@ -455,8 +455,11 @@ pub fn resolve_workspace(repo: &Path, plan: &TaskPlan, task: &str) -> Result<Wor
                 });
             }
 
-            let dir = worktrees_dir(repo).join(sanitize_for_path(&branch));
-            std::fs::create_dir_all(dir.parent().unwrap())?;
+            let parent = worktrees_dir(repo);
+            std::fs::create_dir_all(&parent)?;
+            // As git will report it, so the next look for this branch's
+            // worktree finds it under the same name.
+            let dir = crate::platform::real_path(parent).join(sanitize_for_path(&branch));
             let dir_str = dir.to_string_lossy().into_owned();
 
             if mode == PlanMode::ExistingBranch {

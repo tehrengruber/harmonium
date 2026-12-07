@@ -2999,7 +2999,7 @@ mod tests {
         let mut argv = argv.to_vec();
         argv[3] = format!("command_not_found_handle() {{ printf '%s\n' \"$@\"; }}; {}", argv[3]);
         assert_eq!(argv[0], shell::bash_path(), "spawned by path, not found through PATH");
-        let output = std::process::Command::new("/bin/bash")
+        let output = std::process::Command::new(shell::bash_path())
             .args(&argv[1..])
             .args(extra)
             .envs(vars.iter().cloned())
@@ -3892,13 +3892,13 @@ mod tests {
             })
         };
 
-        cx.simulate_keystrokes("ctrl-shift-p");
+        cx.simulate_keystrokes(crate::platform::keys::FOCUS_FILTER);
         assert!(filter_focused(cx), "a fresh window ignored the shortcut");
 
         // Whatever had the keyboard is gone.
         cx.update(|window, cx| window.blur(cx));
         cx.run_until_parked();
-        cx.simulate_keystrokes("ctrl-shift-p");
+        cx.simulate_keystrokes(crate::platform::keys::FOCUS_FILTER);
         assert!(filter_focused(cx), "the shortcut died with the focus");
     }
 

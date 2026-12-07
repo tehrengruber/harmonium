@@ -132,10 +132,41 @@ jobs:
           path: packaging/arch/*.pkg.tar.zst
           if-no-files-found: error
 
+  macos:
+    name: macOS (universal .app)
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release
+
+      - name: Build Harmonium.app
+        run: packaging/macos/bundle.sh dist
+
+      - name: Inspect the app
+        run: |
+          set -eux
+          for bin in dist/Harmonium.app/Contents/MacOS/*; do lipo -archs "$bin"; done
+          codesign --verify --deep --strict dist/Harmonium.app
+          plutil -lint dist/Harmonium.app/Contents/Info.plist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: harmonium-macos
+          path: dist/*.zip
+          if-no-files-found: error
+
   release:
     name: Attach packages to the release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [ubuntu, arch]
+    needs: [ubuntu, arch, macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write

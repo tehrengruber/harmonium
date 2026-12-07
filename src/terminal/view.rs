@@ -46,11 +46,9 @@ impl TerminalView {
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
 
-        // Paste with ctrl-shift-v (the terminal ignores ctrl-shift chords).
-        if keystroke.modifiers.control
-            && keystroke.modifiers.shift
-            && keystroke.key == "v"
-        {
+        // Paste with ctrl-shift-v, cmd-v on macOS: chords the terminal
+        // leaves to the app.
+        if crate::platform::keys::is_paste(keystroke) {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                 self.terminal.update(cx, |terminal, _| terminal.paste(&text));
             }
@@ -58,11 +56,8 @@ impl TerminalView {
             return;
         }
 
-        // Copy the mouse selection with ctrl-shift-c.
-        if keystroke.modifiers.control
-            && keystroke.modifiers.shift
-            && keystroke.key == "c"
-        {
+        // Copy the mouse selection with ctrl-shift-c, cmd-c on macOS.
+        if crate::platform::keys::is_copy(keystroke) {
             let selected = self
                 .terminal
                 .update(cx, |terminal, _| terminal.selection_text());

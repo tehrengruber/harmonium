@@ -86,6 +86,19 @@ pub struct AgentReview {
     generation: u64,
     /// Calls waiting for the review to be read.
     waiting_calls: Vec<(Request, Reply)>,
+    /// Threads commented in at once whose answer has not come yet. Not
+    /// saved: it only says what is under way in this run.
+    pub asked: HashMap<ThreadId, Asked>,
+}
+
+/// Where a comment sent at once is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asked {
+    /// On its way to the agent.
+    Sending,
+    /// The agent has it, and has not answered in the thread or ended its
+    /// turn since.
+    Answering,
 }
 
 #[derive(Default)]
@@ -131,6 +144,7 @@ impl AgentReview {
             pending: Pending::default(),
             generation: 0,
             waiting_calls: Vec::new(),
+            asked: HashMap::new(),
         }
     }
 
@@ -188,6 +202,16 @@ impl AgentReview {
         self.kick(cx);
     }
 
+    /// The agent's turn ended: what it was asked and did not answer in the
+    /// thread, it will not answer without being asked again.
+    pub fn turn_ended(&mut self, cx: &mut Context<Self>) {
+        let before = self.asked.len();
+        self.asked.retain(|_, asked| *asked == Asked::Sending);
+        if self.asked.len() != before {
+            cx.notify();
+        }
+    }
+
     /// Answer one of the review tools.
     pub fn call(&mut self, request: Request, reply: Reply, cx: &mut Context<Self>) {
         if self.loading || (self.review.is_none() && self.unreadable.is_none() && !self.looked) {
@@ -211,6 +235,9 @@ impl AgentReview {
         if request.changes() {
             let answer = self.agent_change(&request);
             if answer.is_ok() {
+                if let Request::Reply { thread, .. } | Request::Resolve(thread) = &request {
+                    self.asked.remove(thread);
+                }
                 self.changed(cx);
             }
             self.shared.mcp.answer(reply, answer, cx);
@@ -598,6 +625,7 @@ impl AgentReview {
             .borrow()
             .get(&info.project_path)
             .cloned();
+        self.asked.insert(id, Asked::Sending);
         self.notice = None;
         self.error = None;
         cx.notify();
@@ -643,6 +671,7 @@ impl AgentReview {
         let (reviewer, text) = match composed {
             Ok(composed) => composed,
             Err(error) => {
+                self.asked.remove(&id);
                 self.edit(cx, |review| {
                     review.drop_empty(id);
                     Ok(())
@@ -670,6 +699,7 @@ impl AgentReview {
             Box::new(move |delivered, cx| {
                 this.update(cx, |this, cx| match delivered {
                     Ok(()) => {
+                        this.asked.insert(id, Asked::Answering);
                         this.edit(cx, |review| {
                             if draft {
                                 review.asked_draft(id, &question, suggestion, state_now())
@@ -680,6 +710,7 @@ impl AgentReview {
                         this.notice = Some(format!("Commented in thread {}.", id.0));
                     }
                     Err(error) => {
+                        this.asked.remove(&id);
                         this.edit(cx, |review| {
                             review.drop_empty(id);
                             Ok(())

@@ -27,7 +27,7 @@ use gpui_component::IndexPath;
 use gpui_component::Sizable as _;
 use std::ops::Not as _;
 
-use super::agent::{AgentReview, Shown};
+use super::agent::{AgentReview, Asked, Shown};
 use super::anchor::{Anchor, Outdated};
 use super::file_tree;
 use super::message::{compared_from, language, suggestion_hunk, utc};
@@ -97,6 +97,8 @@ pub struct ReviewTab {
     show_tree: bool,
     tree_panel: Entity<ResizableState>,
     editor: Option<Editor>,
+    /// Each open thread's reply, always there under it, by thread.
+    replies: HashMap<ThreadId, Editor>,
     /// The diffs drawn inside cards, by thread and kind, with the text each
     /// was made from.
     snippets: HashMap<(ThreadId, String), (String, Snippet)>,
@@ -137,6 +139,22 @@ struct Editor {
     _submit: Subscription,
 }
 
+impl Editor {
+    fn parts(&self, cx: &App) -> EditorParts {
+        EditorParts {
+            what: self.what.clone(),
+            input: self.input.clone(),
+            suggestion: self.suggestion.clone(),
+            suggestion_rows: self
+                .suggestion
+                .as_ref()
+                .map_or(0, |code| code.read(cx).value().lines().count()),
+            suggestible: self.code.is_some(),
+            confirming: self.confirming,
+        }
+    }
+}
+
 /// What the editor asks before doing, since it loses what was written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Confirm {
@@ -146,11 +164,19 @@ enum Confirm {
     DropSuggestion,
 }
 
+/// Which editor: the one opened to start a thread or edit a draft, or a
+/// thread's reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Which {
+    Opened,
+    Reply(ThreadId),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Writing {
     /// Where a new thread starts.
     New { target: Target, place: Place },
-    /// In this thread.
+    /// In this thread, in the reply under it.
     Reply(ThreadId),
     /// This draft of this thread, again.
     Edit(ThreadId, usize),
@@ -165,6 +191,15 @@ pub enum Place {
     File(SharedString),
     /// In the panel above the diff.
     Panel,
+}
+
+impl Writing {
+    fn which(&self) -> Which {
+        match self {
+            Writing::Reply(id) => Which::Reply(*id),
+            _ => Which::Opened,
+        }
+    }
 }
 
 impl ReviewTab {
@@ -301,6 +336,7 @@ impl ReviewTab {
             folds: HashMap::new(),
             reference,
             editor: None,
+            replies: HashMap::new(),
             snippets: HashMap::new(),
             deleting: None,
             thread_folds: HashMap::new(),
@@ -823,19 +859,42 @@ impl ReviewTab {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let editor = self.new_editor(what, text, suggestion, window, cx);
+        window.focus(&editor.input.focus_handle(cx), cx);
+        self.editor = Some(editor);
+        cx.notify();
+    }
+
+    /// An editor for `what`, holding `text` and the code `suggestion`.
+    fn new_editor(
+        &self,
+        what: Writing,
+        text: &str,
+        suggestion: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Editor {
         let text = text.to_string();
         let code = self.code_for(&what, cx);
+        let placeholder = match what {
+            Writing::Reply(_) => {
+                "Reply: add to the review (ctrl-enter), or comment now (ctrl-shift-enter)…"
+            }
+            _ => "Add to the review (ctrl-enter), or comment now (ctrl-shift-enter)…",
+        };
         let input = cx.new(|cx| {
+            // One line until more is written.
             let mut state = TextareaState::new(window, cx)
-                .placeholder("Add to the review (ctrl-enter), or comment now (ctrl-shift-enter)…")
-                .auto_grow(2, 12)
+                .placeholder(placeholder)
+                .auto_grow(1, 12)
                 .soft_wrap(true);
             if !text.is_empty() {
                 state.set_value(text, window, cx);
             }
             state
         });
-        let submit = cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
+        let which = what.which();
+        let submit = cx.subscribe(&input, move |this, _, event: &InputEvent, cx| {
             if let InputEvent::PressEnter {
                 secondary: true,
                 shift,
@@ -846,23 +905,64 @@ impl ReviewTab {
                 if *shift && !now {
                     return;
                 }
-                this.save(now, cx);
+                this.save(which, now, cx);
             }
         });
-        window.focus(&input.focus_handle(cx), cx);
         let suggestion = match (suggestion, &code) {
             (Some(text), Some((_, language))) => Some(code_editor(text, language, window, cx)),
             _ => None,
         };
-        self.editor = Some(Editor {
+        Editor {
             what,
             input,
             code,
             suggestion,
             confirming: None,
             _submit: submit,
-        });
-        cx.notify();
+        }
+    }
+
+    fn editor_mut(&mut self, which: Which) -> Option<&mut Editor> {
+        match which {
+            Which::Opened => self.editor.as_mut(),
+            Which::Reply(id) => self.replies.get_mut(&id),
+        }
+    }
+
+    /// Put `which` away: the opened one closes, a reply starts again empty
+    /// the next time it is drawn.
+    fn drop_editor(&mut self, which: Which) {
+        match which {
+            Which::Opened => self.editor = None,
+            Which::Reply(id) => {
+                self.replies.remove(&id);
+            }
+        }
+    }
+
+    /// Give every open thread drawn live its reply, and let those of
+    /// threads gone go.
+    fn keep_replies(&mut self, threads: &[ThreadId], window: &mut Window, cx: &mut Context<Self>) {
+        let known: HashSet<ThreadId> = self
+            .review
+            .read(cx)
+            .review
+            .as_ref()
+            .map(|review| review.threads.iter().map(|thread| thread.id).collect())
+            .unwrap_or_default();
+        self.replies.retain(|id, _| known.contains(id));
+        for &id in threads {
+            if !self.replies.contains_key(&id) {
+                let editor = self.new_editor(Writing::Reply(id), "", None, window, cx);
+                self.replies.insert(id, editor);
+            } else if self.replies[&id].code.is_none() {
+                // The comparison may not have been there to take it from.
+                let code = self.code_for(&Writing::Reply(id), cx);
+                if let Some(editor) = self.replies.get_mut(&id) {
+                    editor.code = code;
+                }
+            }
+        }
     }
 
     /// The lines a comment being written is on, as they are, and the
@@ -914,8 +1014,8 @@ impl ReviewTab {
     /// Suggest code in place of the lines the comment is on, starting from
     /// them as they are; or no longer.
     /// One with the code changed asks first.
-    fn toggle_suggestion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(editor) = &mut self.editor else {
+    fn toggle_suggestion(&mut self, which: Which, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor_mut(which) else {
             return;
         };
         let changed = match (&editor.suggestion, &editor.code) {
@@ -964,8 +1064,8 @@ impl ReviewTab {
 
     /// Write what the editor holds: as a question asked right away, or as
     /// a comment for the next review.
-    fn save(&mut self, ask: bool, cx: &mut Context<Self>) {
-        let Some(editor) = self.editor.take() else {
+    fn save(&mut self, which: Which, ask: bool, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor_mut(which) else {
             return;
         };
         let body = ui::text(&editor.input, cx);
@@ -973,47 +1073,52 @@ impl ReviewTab {
             .suggestion
             .as_ref()
             .map(|code| code.read(cx).value().to_string());
+        let what = editor.what.clone();
         if body.is_empty() && suggestion.is_none() {
+            // An empty reply stays where it is, ready.
+            if which == Which::Opened {
+                self.drop_editor(which);
+            }
             cx.notify();
             return;
         }
-        self.review
-            .update(cx, |review, cx| match (editor.what, ask) {
-                (Writing::New { target, .. }, true) => {
-                    review.ask(Asking::Target(target), body, suggestion, cx)
-                }
-                (Writing::New { target, .. }, false) => {
-                    review.comment(target, body, suggestion, cx)
-                }
-                (Writing::Reply(id), true) => review.ask(Asking::Thread(id), body, suggestion, cx),
-                (Writing::Reply(id), false) => review.reply(id, body, suggestion, cx),
-                (Writing::Edit(id, index), true) => {
-                    review.send_draft(id, index, body, suggestion, cx)
-                }
-                (Writing::Edit(id, index), false) => {
-                    review.edit_draft(id, index, body, suggestion, cx)
-                }
-            });
+        self.drop_editor(which);
+        self.review.update(cx, |review, cx| match (what, ask) {
+            (Writing::New { target, .. }, true) => {
+                review.ask(Asking::Target(target), body, suggestion, cx)
+            }
+            (Writing::New { target, .. }, false) => review.comment(target, body, suggestion, cx),
+            (Writing::Reply(id), true) => {
+                review.mark_seen(id, cx);
+                review.ask(Asking::Thread(id), body, suggestion, cx)
+            }
+            (Writing::Reply(id), false) => {
+                review.mark_seen(id, cx);
+                review.reply(id, body, suggestion, cx)
+            }
+            (Writing::Edit(id, index), true) => review.send_draft(id, index, body, suggestion, cx),
+            (Writing::Edit(id, index), false) => review.edit_draft(id, index, body, suggestion, cx),
+        });
         cx.notify();
     }
 
     /// Close the editor; when something is written in it, ask first.
-    fn cancel(&mut self, cx: &mut Context<Self>) {
-        let Some(editor) = &mut self.editor else {
+    fn cancel(&mut self, which: Which, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor_mut(which) else {
             return;
         };
         let written = !ui::text(&editor.input, cx).is_empty() || editor.suggestion.is_some();
         if written && editor.confirming != Some(Confirm::Discard) {
             editor.confirming = Some(Confirm::Discard);
         } else {
-            self.editor = None;
+            self.drop_editor(which);
         }
         cx.notify();
     }
 
     /// Go on writing after all.
-    fn keep_writing(&mut self, cx: &mut Context<Self>) {
-        if let Some(editor) = &mut self.editor {
+    fn keep_writing(&mut self, which: Which, cx: &mut Context<Self>) {
+        if let Some(editor) = self.editor_mut(which) {
             editor.confirming = None;
         }
         cx.notify();
@@ -1523,6 +1628,8 @@ struct Drawn {
     cards: HashMap<SharedString, Card>,
     row_height: gpui::Pixels,
     editor: Option<EditorParts>,
+    /// Each open thread's reply.
+    replies: HashMap<ThreadId, EditorParts>,
     /// Each suggestion, by thread and where in it, as a diff.
     suggested: HashMap<(ThreadId, usize), Snippet>,
     /// Why a question cannot be asked now, if it cannot.
@@ -1531,8 +1638,8 @@ struct Drawn {
     ground: gpui::Hsla,
     /// The draft whose delete waits to be confirmed.
     deleting: Option<(ThreadId, usize)>,
-    /// Comments can be written: the comparison is to the current code.
-    commenting: bool,
+    /// Threads commented in at once, waiting for the agent.
+    asked: HashMap<ThreadId, Asked>,
 }
 
 impl Render for ReviewTab {
@@ -1790,27 +1897,30 @@ impl Render for ReviewTab {
         }
         let row_height = window.line_height();
 
+        let replying: Vec<ThreadId> = cards
+            .values()
+            .filter(|card| card.live && !card.resolved && commenting)
+            .map(|card| card.thread)
+            .collect();
+        self.keep_replies(&replying, window, cx);
+        // Only where comments can be written: kept, not shown, elsewhere.
+        let replies = replying
+            .iter()
+            .filter_map(|id| Some((*id, self.replies.get(id)?.parts(cx))))
+            .collect();
         let cannot_ask = self.review.read(cx).cannot_ask(cx);
+        let asked = self.review.read(cx).asked.clone();
         let drawn = Rc::new(Drawn {
             tab: cx.entity().downgrade(),
             cards,
             row_height,
-            editor: self.editor.as_ref().map(|editor| EditorParts {
-                what: editor.what.clone(),
-                input: editor.input.clone(),
-                suggestion: editor.suggestion.clone(),
-                suggestion_rows: editor
-                    .suggestion
-                    .as_ref()
-                    .map_or(0, |code| code.read(cx).value().lines().count()),
-                suggestible: editor.code.is_some(),
-                confirming: editor.confirming,
-            }),
+            editor: self.editor.as_ref().map(|editor| editor.parts(cx)),
+            replies,
             suggested,
             cannot_ask,
             deleting: self.deleting,
             ground: cx.theme().background,
-            commenting,
+            asked,
         });
 
         let open_threads = review.threads.iter().filter(|t| !t.resolved).count();
@@ -2435,10 +2545,27 @@ fn location(target: &Target) -> String {
 /// The editor: what is being written, and Add to review (Save, for a draft
 /// being edited), Comment now (sent at once) and Cancel.
 fn editor(drawn: &Rc<Drawn>) -> AnyElement {
-    let Some(parts) = &drawn.editor else {
-        return div().into_any_element();
-    };
+    match &drawn.editor {
+        Some(parts) => editor_of(drawn, parts, None),
+        None => div().into_any_element(),
+    }
+}
+
+/// The editor `parts` are of, with `trailing` at the end of its buttons. A
+/// reply, always there, has no Cancel, and its Comment now spins while the
+/// thread waits for the agent's answer: still to be pressed again.
+fn editor_of(drawn: &Rc<Drawn>, parts: &EditorParts, trailing: Option<AnyElement>) -> AnyElement {
     let (what, input) = (&parts.what, &parts.input);
+    let which = what.which();
+    let key = match which {
+        Which::Opened => "editor".to_string(),
+        Which::Reply(id) => format!("reply-{}", id.0),
+    };
+    let id = |name: &str| SharedString::from(format!("{key}-{name}"));
+    let waiting = match which {
+        Which::Reply(thread) => drawn.asked.contains_key(&thread),
+        Which::Opened => false,
+    };
     let editing = matches!(what, Writing::Edit(..));
     let (ask, comment, cancel) = (drawn.tab.clone(), drawn.tab.clone(), drawn.tab.clone());
     let suggest = drawn.tab.clone();
@@ -2454,53 +2581,71 @@ fn editor(drawn: &Rc<Drawn>) -> AnyElement {
         buttons = buttons
             .child(div().text_sm().child(question))
             .child(
-                button("editor-confirm")
+                button(id("confirm"))
                     .text_color(theme::error())
                     .child(action)
                     .on_click(move |_, window, cx| {
                         confirm
                             .update(cx, |this, cx| match confirming {
-                                Confirm::Discard => this.cancel(cx),
-                                Confirm::DropSuggestion => this.toggle_suggestion(window, cx),
+                                Confirm::Discard => this.cancel(which, cx),
+                                Confirm::DropSuggestion => {
+                                    this.toggle_suggestion(which, window, cx)
+                                }
                             })
                             .ok();
                     }),
             )
             .child(
-                button("editor-keep")
+                button(id("keep"))
                     .child("Keep writing")
                     .on_click(move |_, _, cx| {
-                        keep.update(cx, |this, cx| this.keep_writing(cx)).ok();
+                        keep.update(cx, |this, cx| this.keep_writing(which, cx))
+                            .ok();
                     }),
             );
     } else {
         buttons = buttons.child(
-            button("editor-comment")
+            button(id("comment"))
                 .child(if editing { "Save" } else { "Add to review" })
                 .on_click(move |_, _, cx| {
-                    comment.update(cx, |this, cx| this.save(false, cx)).ok();
+                    comment
+                        .update(cx, |this, cx| this.save(which, false, cx))
+                        .ok();
                 }),
         );
         // Sent at once: the agent replies, or makes the change it asks for.
+        let comment_now = || {
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .when(waiting, |label| label.child(thread::spinner()))
+                .child("Comment now")
+        };
         buttons = buttons
             .child(match drawn.cannot_ask {
-                None => button("editor-ask")
-                    .child("Comment now")
+                None => button(id("ask"))
+                    .child(comment_now())
                     .on_click(move |_, _, cx| {
-                        ask.update(cx, |this, cx| this.save(true, cx)).ok();
+                        ask.update(cx, |this, cx| this.save(which, true, cx)).ok();
                     }),
-                Some(why) => unavailable(ui::control("editor-ask").child("Comment now"), why),
+                Some(why) => unavailable(ui::control(id("ask")).child(comment_now()), why),
             })
-            .child(
-                button("editor-cancel")
-                    .child("Cancel")
-                    .on_click(move |_, _, cx| {
-                        cancel.update(cx, |this, cx| this.cancel(cx)).ok();
-                    }),
-            )
+            .when(which == Which::Opened, |buttons| {
+                buttons.child(
+                    button(id("cancel"))
+                        .child("Cancel")
+                        .on_click(move |_, _, cx| {
+                            cancel.update(cx, |this, cx| this.cancel(which, cx)).ok();
+                        }),
+                )
+            })
+            .when(parts.suggestible || trailing.is_some(), |buttons| {
+                buttons.child(div().flex_1())
+            })
             .when(parts.suggestible, |buttons| {
-                buttons.child(div().flex_1()).child(
-                    button("editor-suggest")
+                buttons.child(
+                    button(id("suggest"))
                         .child(if parts.suggestion.is_some() {
                             "No suggestion"
                         } else {
@@ -2508,12 +2653,13 @@ fn editor(drawn: &Rc<Drawn>) -> AnyElement {
                         })
                         .on_click(move |_, window, cx| {
                             suggest
-                                .update(cx, |this, cx| this.toggle_suggestion(window, cx))
+                                .update(cx, |this, cx| this.toggle_suggestion(which, window, cx))
                                 .ok();
                         }),
                 )
             });
     }
+    buttons = buttons.children(trailing);
     // Room enough around the field for its focus ring to stay inside
     // whatever holds the editor.
     div()
@@ -2596,53 +2742,41 @@ fn thread_card(drawn: &Rc<Drawn>, id: &str, card: &Card, in_diff: bool) -> AnyEl
                 }),
         );
     }
+    // On its reply's Comment now; in the heading while folded, where that
+    // is not shown.
+    if let Some(asked) = drawn.asked.get(&thread).filter(|_| card.live && folded) {
+        heading = heading.child(thread::progress(match asked {
+            Asked::Sending => "sending",
+            Asked::Answering => "waiting for the agent",
+        }));
+    }
     heading = heading.child(div().flex_1());
-    // Under the last message, where it was read; in the heading only
-    // while the thread is folded to it.
+    // Under the last message, where it was read, beside the reply; in the
+    // heading only while the thread is folded to it.
     let answering = {
-        let replying = drawn.commenting && !card.resolved;
-        let (reply, toggle) = (tab(drawn), tab(drawn));
+        let toggle = tab(drawn);
         let resolved = card.resolved;
         let id = id.to_string();
         move |at: &str| {
-            let reply = reply.clone();
             let toggle = toggle.clone();
-            div()
-                .flex()
-                .gap_1()
-                .when(replying, |row| {
-                    row.child(
-                        button(SharedString::from(format!("{id}-reply{at}")))
-                            .child("Reply")
-                            .on_click(move |_, window, cx| {
-                                reply
-                                    .update(cx, |this, cx| {
-                                        this.review
-                                            .update(cx, |review, cx| review.mark_seen(thread, cx));
-                                        this.start(Writing::Reply(thread), "", None, window, cx);
-                                    })
-                                    .ok();
-                            }),
-                    )
-                })
-                .child(
-                    button(SharedString::from(format!("{id}-resolve{at}")))
-                        .child(if resolved { "Reopen" } else { "Resolve" })
-                        .on_click(move |_, _, cx| {
-                            toggle
-                                .update(cx, |this, cx| {
-                                    this.review.update(cx, |review, cx| {
-                                        review.mark_seen(thread, cx);
-                                        if resolved {
-                                            review.reopen(thread, cx);
-                                        } else {
-                                            review.resolve(thread, cx);
-                                        }
-                                    });
-                                })
-                                .ok();
-                        }),
-                )
+            div().flex().gap_1().child(
+                button(SharedString::from(format!("{id}-resolve{at}")))
+                    .child(if resolved { "Reopen" } else { "Resolve" })
+                    .on_click(move |_, _, cx| {
+                        toggle
+                            .update(cx, |this, cx| {
+                                this.review.update(cx, |review, cx| {
+                                    review.mark_seen(thread, cx);
+                                    if resolved {
+                                        review.reopen(thread, cx);
+                                    } else {
+                                        review.resolve(thread, cx);
+                                    }
+                                });
+                            })
+                            .ok();
+                    }),
+            )
         }
     };
     heading = heading.when(card.live && card.folded, |heading| {
@@ -2788,8 +2922,16 @@ fn thread_card(drawn: &Rc<Drawn>, id: &str, card: &Card, in_diff: bool) -> AnyEl
         }
     }
     // Answered last, after all there is to read.
-    if editing == Some(Writing::Reply(thread)) {
-        card_box = card_box.child(editor(drawn));
+    if let Some(reply) = drawn
+        .replies
+        .get(&thread)
+        .filter(|_| card.live && !card.resolved)
+    {
+        card_box = card_box.child(editor_of(
+            drawn,
+            reply,
+            Some(answering("").into_any_element()),
+        ));
     } else if card.live {
         card_box = card_box.child(answering(""));
     }

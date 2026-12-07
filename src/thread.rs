@@ -10,7 +10,9 @@ use gpui::{
     InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window,
 };
+use gpui_component::spinner::Spinner;
 use gpui_component::text::{SelectionFormat, TextView};
+use gpui_component::{Icon, Sizable as _};
 
 use crate::theme;
 
@@ -79,6 +81,29 @@ pub fn message(by: impl IntoElement, body: impl IntoElement, dim: bool) -> Div {
         .when(dim, |row| row.opacity(0.6))
         .child(in_line_with_field(by))
         .child(in_line_with_field(div().text_sm().child(body)))
+}
+
+/// Something under way in the thread, said in `text` beside a spinner,
+/// where the next message will be.
+pub fn progress(text: impl Into<SharedString>) -> Div {
+    in_line_with_field(
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_xs()
+            .text_color(theme::fg_dim())
+            .child(spinner())
+            .child(text.into()),
+    )
+}
+
+/// What spins while something is under way.
+pub fn spinner() -> Spinner {
+    Spinner::new()
+        .icon(Icon::default().path("icons/loader.svg"))
+        .color(theme::fg_dim())
+        .xsmall()
 }
 
 /// A message's text, set in as far as an editor's field sets its own: the

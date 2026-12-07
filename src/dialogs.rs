@@ -164,7 +164,7 @@ fn text_field<V: 'static>(
 /// The same for a box of up to `rows` lines that wraps and grows with what
 /// is typed. Enter adds a line here, so only ctrl-enter submits.
 fn text_area<V: 'static>(
-    placeholder: &'static str,
+    placeholder: impl Into<SharedString>,
     value: &str,
     rows: usize,
     submit: impl Fn(&mut V, &mut Context<V>) + 'static,
@@ -713,7 +713,7 @@ impl NewAgentDialog {
         // ctrl-enter reaches this.
         let mut subscriptions = Vec::new();
         let input = text_area(
-            "Describe the task… (ctrl-enter to spawn)",
+            crate::platform::keys::label("Describe the task… (secondary-enter to spawn)"),
             "",
             MAX_TASK_ROWS,
             |_, cx| cx.emit(NewAgentEvent::Spawn),
@@ -1499,11 +1499,11 @@ impl Render for AgentDialog {
                     );
                 }
                 body = body.children(self.render_env_presets(cx));
-                "Runs the preset as it is when the session starts, so editing \
+                String::from("Runs the preset as it is when the session starts, so editing \
                  the preset reaches this agent. Customize gives it a command \
                  and environment of its own instead, starting from the \
                  preset's. Changes take effect the next time this agent's \
-                 session starts."
+                 session starts.")
             }
             None => {
                 body = body
@@ -1534,11 +1534,11 @@ impl Render for AgentDialog {
                     )
                     .children(self.render_env_presets(cx))
                     .child(self.env.clone());
-                "Long commands wrap; enter adds a line and ctrl-enter saves. \
+                crate::platform::keys::label("Long commands wrap; enter adds a line and secondary-enter saves. \
                  Using a preset drops this command and environment, and the \
                  agent follows the preset from then on. An extended \
                  environment is applied ahead of this one. Changes take \
-                 effect the next time this agent's session starts."
+                 effect the next time this agent's session starts.")
             }
         };
         body = body.child(

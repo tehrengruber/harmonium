@@ -215,7 +215,8 @@ pub(super) mod tests {
                 uuid::Uuid::new_v4().simple()
             ));
             std::fs::create_dir_all(&path).unwrap();
-            Self(path)
+            // As git names it: macOS's temporary directory is a symlink.
+            Self(path.canonicalize().unwrap())
         }
     }
 

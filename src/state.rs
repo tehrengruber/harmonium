@@ -1689,13 +1689,7 @@ pub fn data_dir() -> PathBuf {
     if cfg!(test) {
         return std::env::temp_dir().join(format!("harmonium-test-data-{}", std::process::id()));
     }
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        return Path::new(&xdg).join("harmonium");
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        return Path::new(&home).join(".local/share/harmonium");
-    }
-    PathBuf::from(".harmonium")
+    crate::platform::default_data_dir()
 }
 
 /// Directory where per-terminal scrollback history files are stored.

@@ -11,7 +11,7 @@
 
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -20,8 +20,9 @@ use memmap2::Mmap;
 
 use crate::file_view::pdf_protocol::{self as protocol, LoadError, Loaded, Request};
 
-/// The renderer's address space. A page at its largest takes a few hundred
-/// MB; a document that asks for more is one built to.
+/// The renderer's address space, where the system can limit it. A page at
+/// its largest takes a few hundred MB; a document that asks for more is one
+/// built to. Its heap is held to [`protocol::HEAP_LIMIT`] everywhere.
 pub const MEMORY_LIMIT: u64 = 2 << 30;
 
 /// The renderer's CPU time before the kernel ends it. Not per page: one that
@@ -233,8 +234,8 @@ fn limit(shm: i32) -> io::Result<()> {
         // A duplicate is not marked to close.
         check(unsafe { libc::dup2(shm, protocol::SHM_FD) })?;
     }
+    crate::platform::limit_memory(MEMORY_LIMIT)?;
     for (resource, value) in [
-        (libc::RLIMIT_AS, MEMORY_LIMIT),
         (libc::RLIMIT_CPU, CPU_SECONDS),
         (libc::RLIMIT_CORE, 0),
     ] {
@@ -248,16 +249,8 @@ fn limit(shm: i32) -> io::Result<()> {
 /// gets it at [`protocol::SHM_FD`] alone, and no other process harmonium
 /// starts sees it.
 fn shared_memory() -> io::Result<File> {
-    // SAFETY: a valid C string; the descriptor returned is ours.
-    let fd = unsafe { libc::memfd_create(c"harmonium-pdf".as_ptr(), libc::MFD_CLOEXEC) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: just created, and owned by nothing else.
-    let file = unsafe { File::from_raw_fd(fd) };
     // Sparse: only the pages a render touches take memory.
-    file.set_len(protocol::SHM_BYTES as u64)?;
-    Ok(file)
+    crate::platform::shared_memory(c"harmonium-pdf", protocol::SHM_BYTES as u64)
 }
 
 /// `harmonium-pdf`, installed beside the app. Tests run from somewhere

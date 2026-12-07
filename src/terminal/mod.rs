@@ -452,7 +452,7 @@ impl Terminal {
         }
     }
 
-    /// Where the shell in this terminal currently is, read from `/proc`.
+    /// Where the shell in this terminal currently is, as the kernel tracks it.
     ///
     /// The shell cannot be asked — a `pwd` would have to be typed into its
     /// input and read back out of its output — but the kernel tracks the same
@@ -471,9 +471,7 @@ impl Terminal {
     /// `readlink` costs nothing by comparison: the kernel answers it out of
     /// the dentry cache without touching the filesystem at all.
     pub fn cwd(&self) -> Option<PathBuf> {
-        let cwd = std::fs::read_link(format!("/proc/{}/cwd", self.pid)).ok()?;
-        let deleted = cwd.as_os_str().as_encoded_bytes().ends_with(b" (deleted)");
-        (!deleted).then_some(cwd)
+        crate::platform::process_cwd(self.pid)
     }
 
     /// Skip the history write on drop, leaving any file on disk untouched.
@@ -1092,8 +1090,8 @@ fn keystroke_to_bytes(keystroke: &Keystroke, mode: TermMode) -> Option<Vec<u8>> 
     let mods = keystroke.modifiers;
     let app_cursor = mode.contains(TermMode::APP_CURSOR);
 
-    // Leave ctrl-shift-* chords (except paste, handled by the view) to the app.
-    if mods.control && mods.shift {
+    // Leave the app's chords (paste among them, handled by the view) to it.
+    if crate::platform::keys::is_app_chord(&mods) {
         return None;
     }
 
@@ -1187,7 +1185,11 @@ fn keystroke_to_bytes(keystroke: &Keystroke, mode: TermMode) -> Option<Vec<u8>> 
                     return None;
                 }
             } else {
-                let text = keystroke.key_char.clone().or_else(|| {
+                // With alt as meta, the key itself follows the ESC, not
+                // what macOS composes from option and the key.
+                let meta_key = (mods.alt && crate::platform::keys::ALT_IS_META && key.chars().count() == 1)
+                    .then(|| if mods.shift { key.to_uppercase() } else { key.to_string() });
+                let text = meta_key.or_else(|| keystroke.key_char.clone()).or_else(|| {
                     // Fall back to the raw key for simple printable keys when
                     // key_char is absent (e.g. alt-<letter> on some platforms).
                     (key.chars().count() == 1 && mods.alt).then(|| key.to_string())
@@ -1459,6 +1461,8 @@ pub(crate) mod tests {
         let moved = root.join("moved");
         std::fs::create_dir_all(&start).expect("temp dirs");
         std::fs::create_dir_all(&moved).expect("temp dirs");
+        // As the kernel names it: macOS's temporary directory is a symlink.
+        let moved = moved.canonicalize().expect("temp dirs");
 
         // `exec`, as the shell tabs themselves do, so this also pins down that
         // the pid survives one shell replacing another.

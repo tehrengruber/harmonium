@@ -26,6 +26,7 @@ mod log;
 #[cfg(feature = "mcp")]
 mod mcp;
 mod planner;
+mod platform;
 #[cfg(feature = "review")]
 mod review;
 mod shell;
@@ -80,6 +81,8 @@ fn load_state_or_exit() -> (state::StateFile, state::AppState) {
 }
 
 fn main() {
+    // Before anything reads the environment, and before any thread exists.
+    platform::inherit_login_environment();
     env_logger::init();
     // Before any state is read: the presets a fresh install starts with, and
     // those brought up on load, name the environments compiled in.
@@ -136,6 +139,11 @@ fn main() {
     // Before anything is opened: a state file we can't read is fatal, and the
     // message for it belongs on the terminal, not behind a window.
     let (state_file, state) = load_state_or_exit();
+    if let Some(problem) = shell::bash_problem() {
+        eprintln!("harmonium: {problem}");
+        fatal::show("Harmonium can't start", vec![problem.into()]);
+        std::process::exit(1);
+    }
 
     // gpui never quits on its own when the last window closes, so that is
     // ours to do. It must not happen inside gpui's window teardown: on X11
@@ -164,7 +172,7 @@ fn main() {
         })
         .detach();
 
-        cx.bind_keys([KeyBinding::new("ctrl-q", Quit, None)]);
+        cx.bind_keys([KeyBinding::new(platform::keys::QUIT, Quit, None)]);
         cx.on_action(|_: &Quit, cx| cx.quit());
 
         // New shell tab for the selected agent, handled by the workspace.
@@ -172,7 +180,7 @@ fn main() {
         // wins over the focused terminal's keyboard passthrough; excluding
         // the Input context keeps it inert while a dialog field has the keyboard.
         cx.bind_keys([KeyBinding::new(
-            "ctrl-shift-t",
+            platform::keys::NEW_TERMINAL_TAB,
             NewTerminalTab,
             Some("!Input"),
         )]);
@@ -181,7 +189,7 @@ fn main() {
         // a focused text field, so it can't fire while the search box itself
         // has the keyboard.
         cx.bind_keys([KeyBinding::new(
-            "ctrl-shift-f",
+            platform::keys::SEARCH_TERMINAL,
             SearchTerminal,
             Some("!Input"),
         )]);

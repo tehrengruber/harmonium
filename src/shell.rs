@@ -2,7 +2,7 @@
 //! one function that runs a script and collects what it printed.
 
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -17,23 +17,61 @@ pub const TIMEOUT: Duration = Duration::from_secs(60);
 /// an unquoted value never reaches the filesystem.
 pub const STRICT: &str = "-euf";
 
-/// Where bash is, found once through harmonium's own `PATH`.
+/// The oldest bash that runs what harmonium writes: before 4.4, `set -u`
+/// calls an empty array unbound, and `"${FLAGS[@]}"` with no flags fails.
+pub const MIN_BASH: (u32, u32) = (4, 4);
+
+/// Where bash is, found once: the first on harmonium's own `PATH`, then in
+/// the places the system knows of besides, that is at least [`MIN_BASH`].
 ///
 /// Not the name `bash`, because the environment being resolved is handed to
 /// the process that runs it: a value that sets `PATH` — a perfectly
 /// reasonable thing to set — would otherwise leave every value after it
 /// unable to find the shell that resolves it.
 pub fn bash_path() -> &'static str {
-    static PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    PATH.get_or_init(|| {
-        std::env::var_os("PATH")
-            .iter()
-            .flat_map(|paths| std::env::split_paths(paths).collect::<Vec<_>>())
-            .map(|dir| dir.join("bash"))
-            .find(|candidate| candidate.is_file())
-            .map(|candidate| candidate.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "/bin/bash".to_string())
+    found_bash().as_ref().map_or("/bin/bash", String::as_str)
+}
+
+/// Why harmonium can't run its commands, if it can't: no bash new enough.
+pub fn bash_problem() -> Option<String> {
+    found_bash().is_none().then(|| {
+        format!(
+            "Harmonium runs commands with bash {}.{} or newer, and found none{}. {}",
+            MIN_BASH.0,
+            MIN_BASH.1,
+            if Path::new("/bin/bash").is_file() { " (/bin/bash is older)" } else { "" },
+            crate::platform::INSTALL_BASH,
+        )
     })
+}
+
+fn found_bash() -> &'static Option<String> {
+    static FOUND: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    FOUND.get_or_init(|| {
+        let on_path = std::env::var_os("PATH")
+            .map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
+            .unwrap_or_default();
+        on_path
+            .into_iter()
+            .chain(crate::platform::BASH_DIRS.iter().map(PathBuf::from))
+            .map(|dir| dir.join("bash"))
+            .filter(|candidate| candidate.is_file())
+            .find(|candidate| bash_version(candidate).is_some_and(|version| version >= MIN_BASH))
+            .map(|candidate| candidate.to_string_lossy().into_owned())
+    })
+}
+
+/// The major and minor version of the bash at `path`.
+fn bash_version(path: &Path) -> Option<(u32, u32)> {
+    let output = Command::new(path)
+        .args(["-c", "echo ${BASH_VERSINFO[0]} ${BASH_VERSINFO[1]}"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let text = String::from_utf8(output.stdout).ok()?;
+    let mut words = text.split_whitespace().map(|word| word.parse::<u32>().ok());
+    Some((words.next()??, words.next()??))
 }
 
 /// How `command` — a command line as the user wrote it — is run: the

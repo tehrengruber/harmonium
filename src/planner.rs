@@ -455,8 +455,13 @@ pub fn resolve_workspace(repo: &Path, plan: &TaskPlan, task: &str) -> Result<Wor
                 });
             }
 
-            let dir = worktrees_dir(repo).join(sanitize_for_path(&branch));
-            std::fs::create_dir_all(dir.parent().unwrap())?;
+            let parent = worktrees_dir(repo);
+            std::fs::create_dir_all(&parent)?;
+            // Through any symlink on the way, as git reports it: otherwise
+            // the next look for this branch's worktree finds it under
+            // another name. macOS's temporary directory is one.
+            let parent = parent.canonicalize().unwrap_or(parent);
+            let dir = parent.join(sanitize_for_path(&branch));
             let dir_str = dir.to_string_lossy().into_owned();
 
             if mode == PlanMode::ExistingBranch {

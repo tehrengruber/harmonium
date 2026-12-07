@@ -28,6 +28,12 @@ use std::ops::RangeInclusive;
 /// The descriptor the shared memory is at in the renderer.
 pub const SHM_FD: i32 = 3;
 
+/// The most the renderer allocates. It counts this itself, since it is the
+/// one limit every system can hold it to: macOS refuses every memory
+/// `setrlimit`. Under the address space Linux gives it as well, which leaves
+/// room for the code, the stacks and the shared memory.
+pub const HEAP_LIMIT: usize = 3 << 29;
+
 /// Longer documents are refused.
 pub const MAX_PAGES: usize = 200;
 

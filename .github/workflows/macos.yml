@@ -1,0 +1,70 @@
+name: macOS
+
+# Build, test, bundle and launch on a GitHub macOS runner: an Apple-silicon
+# VM whose paravirtual GPU has Metal, which gpui needs to open a window at all.
+# Uploads a screenshot of the running app, its log and Harmonium.app.
+on:
+  push:
+    branches: ['macos-*']
+  workflow_dispatch:
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  macos:
+    name: build, test & launch (macOS arm64)
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: A bash new enough for harmonium (>= 4.4)
+        run: |
+          brew install bash
+          "$(brew --prefix)/bin/bash" --version | head -1
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build (debug, all targets)
+        run: cargo build --locked --all-targets
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Bundle Harmonium.app (release)
+        run: packaging/macos/bundle.sh "$RUNNER_TEMP"
+
+      - name: Launch the app and screenshot it
+        run: |
+          set -eux
+          # Never the runner's real data dir; start from an empty state.
+          export HARMONIUM_DATA_DIR="$RUNNER_TEMP/harmonium-data"
+          RUST_LOG=info "$RUNNER_TEMP/Harmonium.app/Contents/MacOS/harmonium" \
+            >"$RUNNER_TEMP/harmonium.log" 2>&1 &
+          app=$!
+          sleep 20
+          screencapture -x "$RUNNER_TEMP/screenshot.png"
+          kill -0 "$app"  # still alive: the window opened and it did not crash
+          sleep 5
+          screencapture -x "$RUNNER_TEMP/screenshot-later.png"
+          kill "$app"
+          ! grep -q "failed to open window" "$RUNNER_TEMP/harmonium.log"
+
+      - name: Upload screenshots, log and app
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-artifacts
+          path: |
+            ${{ runner.temp }}/screenshot*.png
+            ${{ runner.temp }}/harmonium.log
+            ${{ runner.temp }}/Harmonium.app
+          if-no-files-found: warn

@@ -468,11 +468,17 @@ impl Workspace {
             .collect()
     }
 
-    /// The user's environments followed by those extensions offer: what
-    /// the dialogs list to tick, and what an agent's are looked up in.
+    /// The user's environments and those extensions offer, in the order
+    /// the user put them: what the dialogs list to tick, and what an
+    /// agent's are looked up in.
     fn offered_environments(&self, cx: &App) -> Vec<state::EnvPresetRecord> {
         let mut offered = self.state.settings.env_presets.clone();
         offered.extend(self.provided_environments(cx));
+        state::sort_by_environment_order(
+            &mut offered,
+            &self.state.settings.environment_order,
+            |environment| &environment.name,
+        );
         offered
     }
 
@@ -1513,6 +1519,7 @@ impl Workspace {
             presets,
             env_presets,
             env_additions,
+            environment_order,
             planner_preset,
             planner_env_presets,
             preset_renames,
@@ -1554,6 +1561,7 @@ impl Workspace {
         planner_env_presets.retain(exists);
         self.state.settings.planner_env_presets = planner_env_presets;
         self.state.settings.env_presets = env_presets;
+        self.state.settings.environment_order = environment_order;
         self.state.settings.planner_preset = planner_preset;
         // The preset the next spawn form opens on follows a rename too; one
         // that is gone falls back to the form's own default.
@@ -5493,6 +5501,7 @@ mod tests {
                             ..Default::default()
                         })
                         .into(),
+                    environment_order: Vec::new(),
                     planner_preset: None,
                     planner_env_presets: Vec::new(),
                     preset_renames: vec![("old".into(), "new".into())],

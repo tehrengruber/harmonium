@@ -1169,6 +1169,15 @@ fn preset_lineage<'a>(name: &'a str, presets: &'a [PresetRecord]) -> Vec<&'a str
 /// or a cycle, is logged and skipped — the alternative is an agent that
 /// either does not start or starts with half an environment and no word
 /// about it.
+/// Sort `items` into `order`, by the names `name` gives them. One `order`
+/// does not name keeps its place among the others, after all that it does.
+pub fn sort_by_environment_order<T>(items: &mut [T], order: &[String], name: impl Fn(&T) -> &str) {
+    items.sort_by_key(|item| {
+        let name = name(item);
+        order.iter().position(|held| held == name).unwrap_or(usize::MAX)
+    });
+}
+
 pub fn resolve_env_presets(names: &[String], presets: &[EnvPresetRecord]) -> EnvChain {
     env_presets_in_order(names, presets).into_iter().map(|preset| preset.env.clone()).collect()
 }
@@ -1649,6 +1658,12 @@ pub struct SettingsRecord {
     /// not in here has the extension's default additions.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub env_additions: std::collections::BTreeMap<String, Env>,
+    /// Every environment, the user's and those extensions provide, by name
+    /// in the order the user put them: how they are listed everywhere and
+    /// the order they are applied in. One not in here comes after those
+    /// that are, the user's before the provided.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub environment_order: Vec<String>,
     /// Environments the planner runs with, beside the user's own that its
     /// preset extends. Unlike those, these may be ones extensions provide.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1679,6 +1694,7 @@ impl Default for SettingsRecord {
             log_panel_open: false,
             env_presets: Vec::new(),
             env_additions: Default::default(),
+            environment_order: Vec::new(),
             planner_env_presets: Vec::new(),
             raise_project_on_turn_finish: false,
         }
@@ -1716,6 +1732,7 @@ impl AppState {
             rename(&mut preset.valid_for.environments);
         }
         rename(&mut settings.planner_env_presets);
+        rename(&mut settings.environment_order);
         if let Some(additions) = settings.env_additions.remove(old) {
             settings.env_additions.entry(new.to_string()).or_insert(additions);
             changed = true;
@@ -2906,6 +2923,14 @@ mod tests {
         assert_eq!(chain_text(&resolved.env), "K=v");
     }
 
+    #[test]
+    fn environments_sort_into_the_saved_order_and_unknown_ones_after() {
+        let mut names = vec!["a", "b", "c", "d"];
+        let order = ["c".to_string(), "gone".to_string(), "a".to_string()];
+        sort_by_environment_order(&mut names, &order, |name| name);
+        assert_eq!(names, ["c", "a", "b", "d"]);
+    }
+
     fn env_preset(name: &str, env: &str, extends: &[&str]) -> EnvPresetRecord {
         EnvPresetRecord {
             name: name.to_string(),
@@ -3795,6 +3820,7 @@ mod tests {
         state.settings.presets[0].command = "claude ${OLD_FLAGS}".into();
         state.settings.presets[0].env_presets = vec!["old".into()];
         state.settings.planner_env_presets = vec!["old".into()];
+        state.settings.environment_order = vec!["mine".into(), "old".into()];
         state.settings.env_presets.push(EnvPresetRecord {
             name: "mine".into(),
             env: Env::default(),
@@ -3822,6 +3848,7 @@ mod tests {
         assert_eq!(settings.presets[0].env_presets, ["new"]);
         assert_eq!(settings.planner_env_presets, ["new"]);
         assert_eq!(settings.env_presets[0].extends, ["new"]);
+        assert_eq!(settings.environment_order, ["mine", "new"]);
         assert!(!settings.env_additions.contains_key("old"));
         assert_eq!(settings.env_additions["new"].vars()[0].value, "$NEW_FLAGS");
         assert_eq!(

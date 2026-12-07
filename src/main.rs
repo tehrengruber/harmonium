@@ -26,6 +26,7 @@ mod log;
 #[cfg(feature = "mcp")]
 mod mcp;
 mod planner;
+mod reorder;
 #[cfg(feature = "review")]
 mod review;
 mod shell;

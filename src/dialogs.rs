@@ -29,6 +29,7 @@ use gpui_component::WindowExt as _;
 
 use crate::extension::ProvidedEnvironment;
 use crate::planner;
+use crate::reorder::ReorderList;
 use crate::state;
 use crate::state::{Env, EnvPresetRecord, PresetRecord, Runs, SettingsRecord, WorkspaceMode};
 use crate::theme;
@@ -2428,6 +2429,15 @@ struct ProvidedInputs {
     default_additions: Env,
 }
 
+/// An environment card in the settings dialog, in the order they are shown:
+/// a row of the user's, or one harmonium provides, by index into the list
+/// of its kind.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum EnvSlot {
+    Own(usize),
+    Provided(usize),
+}
+
 /// One named-environment row in the settings dialog.
 struct EnvPresetInputs {
     name: Entity<InputState>,
@@ -2495,6 +2505,8 @@ pub struct SettingsValues {
     /// What was added to each environment an extension provides; `None`
     /// where that is still the default, so a later default reaches it.
     pub env_additions: Vec<(String, Option<Env>)>,
+    /// See [`SettingsRecord::environment_order`].
+    pub environment_order: Vec<String>,
     pub raise_project_on_turn_finish: bool,
 }
 
@@ -2507,6 +2519,9 @@ pub struct SettingsDialog {
     terminal_font: Entity<InputState>,
     ui_font: Entity<InputState>,
     preset_inputs: Vec<PresetInputs>,
+    /// The preset rows in the order shown and saved. Rows themselves stay
+    /// where they are, since what refers to one holds its index.
+    preset_list: ReorderList<usize>,
     /// Which preset row the planner should run through, as an index into
     /// `preset_inputs` so a rename in the same visit still points at the
     /// row the user picked. `None` is the built-in `claude -p`.
@@ -2520,8 +2535,14 @@ pub struct SettingsDialog {
     env_preset_inputs: Vec<EnvPresetInputs>,
     /// Sections extensions contribute, drawn after harmonium's own.
     pub extra_sections: Vec<gpui::AnyView>,
-    /// Environments harmonium provides, listed after the user's.
+    /// Environments harmonium provides.
     provided_environments: Vec<ProvidedInputs>,
+    /// Every environment card, the user's and the provided, in the order
+    /// shown and saved.
+    env_list: ReorderList<EnvSlot>,
+    /// The order saved, by name, to place the provided environments among
+    /// the user's once they are known.
+    saved_env_order: Vec<String>,
     raise_project_on_turn_finish: bool,
     subscriptions: Vec<Subscription>,
 }
@@ -2656,13 +2677,19 @@ impl SettingsDialog {
             planner_model,
             terminal_font,
             ui_font,
+            preset_list: ReorderList::new("preset-list", (0..preset_inputs.len()).collect()),
             preset_inputs,
             planner_preset_row,
             default_preset_row,
             planner_environments,
+            env_list: ReorderList::new(
+                "env-list",
+                (0..env_preset_inputs.len()).map(EnvSlot::Own).collect(),
+            ),
             env_preset_inputs,
             extra_sections: Vec::new(),
             provided_environments: Vec::new(),
+            saved_env_order: settings.environment_order.clone(),
             raise_project_on_turn_finish: settings.raise_project_on_turn_finish,
             subscriptions,
         };
@@ -2702,7 +2729,23 @@ impl SettingsDialog {
                 }
             })
             .collect();
+        self.env_list.order.retain(|slot| matches!(slot, EnvSlot::Own(_)));
+        self.env_list.order.extend((0..self.provided_environments.len()).map(EnvSlot::Provided));
+        let names: Vec<String> =
+            self.env_list.order.iter().map(|slot| self.env_slot_name(*slot, cx)).collect();
+        let mut named: Vec<(EnvSlot, String)> = self.env_list.order.iter().copied().zip(names).collect();
+        state::sort_by_environment_order(&mut named, &self.saved_env_order, |(_, name)| name);
+        self.env_list.order = named.into_iter().map(|(slot, _)| slot).collect();
         cx.notify();
+    }
+
+    /// The name an environment card goes by now, empty for a row of the
+    /// user's not named yet.
+    fn env_slot_name(&self, slot: EnvSlot, cx: &App) -> String {
+        match slot {
+            EnvSlot::Own(row) => self.env_preset_inputs[row].name.read(cx).value().trim().to_string(),
+            EnvSlot::Provided(index) => self.provided_environments[index].name.to_string(),
+        }
     }
 
     /// One text field, wired to the same save-on-enter handling as the
@@ -3081,7 +3124,8 @@ impl SettingsDialog {
         let mut planner_preset = None;
         let mut default_preset = None;
         let mut preset_renames = Vec::new();
-        for (row, inputs) in self.preset_inputs.iter().enumerate() {
+        for &row in &self.preset_list.order {
+            let inputs = &self.preset_inputs[row];
             let Some(name) = saved_name[row].clone() else {
                 continue;
             };
@@ -3171,6 +3215,17 @@ impl SettingsDialog {
                     (provided.name.to_string(), changed.then_some(added))
                 })
                 .collect(),
+            environment_order: self
+                .env_list
+                .order
+                .iter()
+                .filter_map(|slot| match *slot {
+                    EnvSlot::Own(row) => env_names[row].clone(),
+                    EnvSlot::Provided(index) => {
+                        Some(self.provided_environments[index].name.to_string())
+                    }
+                })
+                .collect(),
             raise_project_on_turn_finish: self.raise_project_on_turn_finish,
         }
     }
@@ -3181,6 +3236,7 @@ impl SettingsDialog {
             Self::make_preset_inputs(&PresetRecord::default(), &mut subscriptions, window, cx);
         // Typing should land in the row that was just added.
         window.focus(&inputs.name.focus_handle(cx), cx);
+        self.preset_list.order.push(self.preset_inputs.len());
         self.preset_inputs.push(inputs);
         self.subscriptions.extend(subscriptions);
         self.refresh_parent_options(window, cx);
@@ -3191,6 +3247,12 @@ impl SettingsDialog {
     fn remove_preset_row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index < self.preset_inputs.len() {
             self.preset_inputs.remove(index);
+        }
+        self.preset_list.order.retain(|row| *row != index);
+        for row in &mut self.preset_list.order {
+            if *row > index {
+                *row -= 1;
+            }
         }
         // Every row above the removed one has shifted down, and anything
         // pointing at those rows has to follow.
@@ -3277,12 +3339,106 @@ impl SettingsDialog {
             .child(theme_chip("Dark", theme::ThemeMode::Dark, cx))
     }
 
+    /// The agent preset at `position` in the order shown.
+    fn render_preset_card(&self, position: usize, lifted: bool, cx: &Context<Self>) -> gpui::AnyElement {
+        let index = self.preset_list.order[position];
+        let inputs = &self.preset_inputs[index];
+        let label = |text: &'static str| setting_label(text);
+        Self::card_frame(lifted)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(self.preset_list.grip(position, cx, |this| &mut this.preset_list))
+                    .child(label("Name"))
+                    .child(div().flex_1().min_w_0().child(ui::field(&inputs.name)))
+                    .child(
+                        row_button(("preset-remove", index), "×", true).on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                this.remove_preset_row(index, window, cx);
+                            }),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    // The command box grows downwards, so its label
+                    // sits at the top rather than drifting down the
+                    // side of it as the command gets longer.
+                    .items_start()
+                    .gap_2()
+                    // Tagged so a test can measure the row: the panel
+                    // around it is capped at a share of the window and
+                    // is that tall whatever is in it, so the row's own
+                    // height is the only place a wrap shows.
+                    .debug_selector(|| "preset-command".into())
+                    .child(label("Command").pt_0p5())
+                    .child(div().flex_1().min_w_0().child(ui::field(&inputs.command))),
+            )
+            .child(Self::render_cli_rows(index, &inputs.cli))
+            .child(inputs.env.clone())
+            .children(self.render_environments(EnvHolder::Preset(index), cx))
+            .child(self.render_preset_parent_row(index, cx))
+            .into_any_element()
+    }
+
+    /// The box every preset and environment card is drawn in; `lifted`
+    /// while it is being dragged.
+    fn card_frame(lifted: bool) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .rounded(theme::CORNER_RADIUS)
+            .border_1()
+            .border_color(if lifted { theme::accent() } else { theme::border() })
+            .when(lifted, |card| card.bg(theme::raised()).shadow_lg())
+    }
+
+    /// The card at `position`, the user's or a provided one.
+    fn render_env_card(&self, position: usize, lifted: bool, cx: &Context<Self>) -> gpui::AnyElement {
+        match self.env_list.order[position] {
+            EnvSlot::Own(row) => self.render_env_preset_row(row, position, lifted, cx),
+            EnvSlot::Provided(index) => {
+                let provided = &self.provided_environments[index];
+                Self::card_frame(lifted)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(self.env_list.grip(position, cx, |this| &mut this.env_list))
+                            .child(setting_label("Name"))
+                            .child(div().flex_1().text_sm().child(provided.name.clone()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::fg_dim())
+                                    .child("provided by harmonium"),
+                            ),
+                    )
+                    .child(provided.fixed.clone())
+                    .child(provided.additions.clone())
+                    .into_any_element()
+            }
+        }
+    }
+
     /// One named environment: its name, what it extends, and its variables.
     ///
     /// What it extends is a row of chips rather than a dropdown, because
     /// several are allowed at once — that is the difference between these
     /// and an agent preset, which has one parent and a `Select` to pick it.
-    fn render_env_preset_row(&self, row: usize, cx: &Context<Self>) -> gpui::AnyElement {
+    fn render_env_preset_row(
+        &self,
+        row: usize,
+        position: usize,
+        lifted: bool,
+        cx: &Context<Self>,
+    ) -> gpui::AnyElement {
         let inputs = &self.env_preset_inputs[row];
         let mut extends = div()
             .flex()
@@ -3305,19 +3461,13 @@ impl SettingsDialog {
             );
         }
 
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .p_2()
-            .rounded(theme::CORNER_RADIUS)
-            .border_1()
-            .border_color(theme::border())
+        Self::card_frame(lifted)
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
+                    .child(self.env_list.grip(position, cx, |this| &mut this.env_list))
                     .child(setting_label("Name"))
                     .child(div().flex_1().min_w_0().child(ui::field(&inputs.name)))
                     .child(
@@ -3474,6 +3624,7 @@ impl SettingsDialog {
             setup_open: false,
         };
         window.focus(&inputs.name.focus_handle(cx), cx);
+        self.env_list.order.push(EnvSlot::Own(self.env_preset_inputs.len()));
         self.env_preset_inputs.push(inputs);
         self.subscriptions.extend(subscriptions);
         self.refresh_valid_for_options(window, cx);
@@ -3503,6 +3654,14 @@ impl SettingsDialog {
                     return;
                 }
                 this.env_preset_inputs.remove(row);
+                this.env_list.order.retain(|slot| *slot != EnvSlot::Own(row));
+                for slot in &mut this.env_list.order {
+                    if let EnvSlot::Own(other) = slot {
+                        if *other > row {
+                            *other -= 1;
+                        }
+                    }
+                }
                 let holders = this
                     .preset_inputs
                     .iter_mut()
@@ -3554,23 +3713,22 @@ impl SettingsDialog {
             EnvHolder::Preset(row) => Some(row),
             EnvHolder::Planner => self.planner_preset_row,
         };
-        let mut offered: Vec<(EnvChoice, String)> = self
-            .env_preset_inputs
+        self.env_list.order
             .iter()
-            .enumerate()
-            .filter(|(other, inputs)| {
-                held.contains(&EnvChoice::Row(*other))
-                    || (!inputs.agents_only && self.env_valid_for_preset(*other, preset))
+            .filter_map(|slot| match *slot {
+                EnvSlot::Own(other) => {
+                    let inputs = &self.env_preset_inputs[other];
+                    let offered = held.contains(&EnvChoice::Row(other))
+                        || (!inputs.agents_only && self.env_valid_for_preset(other, preset));
+                    let name = inputs.name.read(cx).value().trim().to_string();
+                    (offered && !name.is_empty()).then_some((EnvChoice::Row(other), name))
+                }
+                EnvSlot::Provided(index) => {
+                    let name = self.provided_environments[index].name.to_string();
+                    Some((EnvChoice::Provided(name.clone()), name))
+                }
             })
-            .map(|(other, inputs)| {
-                (EnvChoice::Row(other), inputs.name.read(cx).value().trim().to_string())
-            })
-            .filter(|(_, name)| !name.is_empty())
-            .collect();
-        offered.extend(self.provided_environments.iter().map(|provided| {
-            (EnvChoice::Provided(provided.name.to_string()), provided.name.to_string())
-        }));
-        offered
+            .collect()
     }
 
     fn held_environments(&self, holder: EnvHolder) -> &Vec<EnvChoice> {
@@ -3735,7 +3893,8 @@ impl SettingsDialog {
             .gap_2()
             .child(setting_label(label))
             .child(preset_chip(none_label.into(), None, cx));
-        for (index, inputs) in self.preset_inputs.iter().enumerate() {
+        for &index in &self.preset_list.order {
+            let inputs = &self.preset_inputs[index];
             // A template is a fragment to extend, not a command to run.
             if inputs.template {
                 continue;
@@ -3776,6 +3935,9 @@ impl FirstFocus for SettingsDialog {
 
 impl Render for SettingsDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A drag let go off a list puts the order back.
+        self.env_list.settle(cx);
+        self.preset_list.settle(cx);
         let section = |text: &'static str| {
             div().text_color(theme::fg()).text_sm().mt_2().child(text)
         };
@@ -3787,56 +3949,6 @@ impl Render for SettingsDialog {
                 .child(setting_label(text))
                 .child(div().flex_1().min_w_0().child(ui::field(input)))
         };
-        let mut preset_list = div().flex().flex_col().gap_2();
-        for (index, inputs) in self.preset_inputs.iter().enumerate() {
-            let label = |text: &'static str| setting_label(text);
-            preset_list = preset_list.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .p_2()
-                    .rounded(theme::CORNER_RADIUS)
-                    .border_1()
-                    .border_color(theme::border())
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(label("Name"))
-                            .child(div().flex_1().min_w_0().child(ui::field(&inputs.name)))
-                            .child(
-                                row_button(("preset-remove", index), "×", true).on_click(
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.remove_preset_row(index, window, cx);
-                                    }),
-                                ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            // The command box grows downwards, so its label
-                            // sits at the top rather than drifting down the
-                            // side of it as the command gets longer.
-                            .items_start()
-                            .gap_2()
-                            // Tagged so a test can measure the row: the panel
-                            // around it is capped at a share of the window and
-                            // is that tall whatever is in it, so the row's own
-                            // height is the only place a wrap shows.
-                            .debug_selector(|| "preset-command".into())
-                            .child(label("Command").pt_0p5())
-                            .child(div().flex_1().min_w_0().child(ui::field(&inputs.command))),
-                    )
-                    .child(Self::render_cli_rows(index, &inputs.cli))
-                    .child(inputs.env.clone())
-                    .children(self.render_environments(EnvHolder::Preset(index), cx))
-                    .child(self.render_preset_parent_row(index, cx)),
-            );
-        }
-
         // Title and buttons stay fixed; everything in between scrolls, so
         // the dialog never outgrows the window.
         dialog_frame(window)
@@ -3899,7 +4011,9 @@ impl Render for SettingsDialog {
                             .child("The task description is appended to the command, after the prompt flag if there is one. Env holds variables given to the agent, its resumes and its shell tabs. Use claude-isol for sandboxed runs (github.com/tehrengruber/claude-container-isolation)."),
                     )
                     .child(self.render_preset_pick_row(PresetPick::Spawn, cx))
-                    .child(preset_list)
+                    .child(self.preset_list.render(cx, |this| &mut this.preset_list, |position, lifted| {
+                        self.render_preset_card(position, lifted, cx)
+                    }))
                     .child(
                         ui::control("preset-add")
                             .px_2()
@@ -3923,35 +4037,8 @@ impl Render for SettingsDialog {
                             .text_xs()
                             .child("Named sets of variables an agent can be given several of, each able to build on others. Applied ahead of the agent's own environment, in the order listed here, and re-read on every session start — so a fix here reaches every agent extending it."),
                     )
-                    .children(
-                        (0..self.env_preset_inputs.len())
-                            .map(|row| self.render_env_preset_row(row, cx)),
-                    )
-                    .children(self.provided_environments.iter().map(|provided| {
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .p_2()
-                            .rounded(theme::CORNER_RADIUS)
-                            .border_1()
-                            .border_color(theme::border())
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(setting_label("Name"))
-                                    .child(div().flex_1().text_sm().child(provided.name.clone()))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme::fg_dim())
-                                            .child("provided by harmonium"),
-                                    ),
-                            )
-                            .child(provided.fixed.clone())
-                            .child(provided.additions.clone())
+                    .child(self.env_list.render(cx, |this| &mut this.env_list, |position, lifted| {
+                        self.render_env_card(position, lifted, cx)
                     }))
                     .child(
                         ui::control("env-preset-add")
@@ -4332,6 +4419,106 @@ mod tests {
             values.env_additions,
             [("provided".to_string(), Some(state::test_env("C=4 D=5")))]
         );
+    }
+
+    /// Environments are listed, and saved, in the order the user put them,
+    /// the provided ones among the user's; a new one goes at the end.
+    #[gpui::test]
+    fn environments_keep_the_order_they_are_put_in(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let settings = SettingsRecord {
+            env_presets: vec![EnvPresetRecord {
+                name: "own".into(),
+                env: state::Env::default(),
+                extends: Vec::new(),
+                agents_only: false,
+                valid_for: Default::default(),
+                setup: String::new(),
+            }],
+            environment_order: vec!["provided".into(), "own".into()],
+            ..SettingsRecord::default()
+        };
+        let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let keep = holder.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let dialog = cx.new(|cx| SettingsDialog::new(&settings, window, cx));
+            *keep.borrow_mut() = Some(dialog.clone());
+            gpui_component::Root::new(gpui::AnyView::from(dialog), window, cx)
+        });
+        let dialog = holder.borrow().clone().expect("the dialog was built");
+        let provided = ProvidedEnvironment {
+            name: "provided".into(),
+            fixed: state::Env::default(),
+            default_additions: state::Env::default(),
+            agent_only: Vec::new(),
+        };
+        cx.update(|window, cx| {
+            dialog.update(cx, |dialog, cx| {
+                dialog.show_provided_environments(&[provided], &Default::default(), window, cx);
+                dialog.add_env_preset_row(window, cx);
+                dialog.env_preset_inputs[1]
+                    .name
+                    .update(cx, |state, cx| state.set_value("new".to_string(), window, cx));
+            })
+        });
+        let order = |dialog: &Entity<SettingsDialog>, cx: &mut gpui::VisualTestContext| {
+            dialog.read_with(cx, |dialog, cx| dialog.values(cx).environment_order)
+        };
+        assert_eq!(order(&dialog, cx), ["provided", "own", "new"]);
+
+        dialog.update(cx, |dialog, _| {
+            dialog.env_list.move_item(2, 1);
+            dialog.env_list.move_item(0, 1);
+            // Past either end, nothing moves.
+            dialog.env_list.move_item(0, 3);
+            dialog.env_list.move_item(3, 0);
+        });
+        assert_eq!(order(&dialog, cx), ["new", "provided", "own"]);
+        let offered: Vec<String> = dialog.read_with(cx, |dialog, cx| {
+            dialog
+                .environment_options(EnvHolder::Planner, cx)
+                .into_iter()
+                .map(|(_, name)| name)
+                .collect()
+        });
+        assert_eq!(offered, ["new", "provided", "own"]);
+    }
+
+    /// Presets are saved in the order they are dragged into, which is the
+    /// order the spawn dialog offers them in, and a removed one leaves the
+    /// rest in theirs.
+    #[gpui::test]
+    fn presets_keep_the_order_they_are_put_in(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let preset = |name: &str| PresetRecord {
+            name: name.into(),
+            command: "claude".into(),
+            ..PresetRecord::default()
+        };
+        let settings = SettingsRecord {
+            presets: vec![preset("a"), preset("b"), preset("c")],
+            ..SettingsRecord::default()
+        };
+        let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let keep = holder.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let dialog = cx.new(|cx| SettingsDialog::new(&settings, window, cx));
+            *keep.borrow_mut() = Some(dialog.clone());
+            gpui_component::Root::new(gpui::AnyView::from(dialog), window, cx)
+        });
+        let dialog = holder.borrow().clone().expect("the dialog was built");
+        let names = |dialog: &Entity<SettingsDialog>, cx: &mut gpui::VisualTestContext| {
+            dialog.read_with(cx, |dialog, cx| {
+                dialog.values(cx).presets.into_iter().map(|preset| preset.name).collect::<Vec<_>>()
+            })
+        };
+
+        dialog.update(cx, |dialog, _| dialog.preset_list.move_item(2, 0));
+        assert_eq!(names(&dialog, cx), ["c", "a", "b"]);
+        cx.update(|window, cx| {
+            dialog.update(cx, |dialog, cx| dialog.remove_preset_row(0, window, cx))
+        });
+        assert_eq!(names(&dialog, cx), ["c", "b"]);
     }
 
     #[gpui::test]

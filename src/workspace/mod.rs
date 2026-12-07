@@ -75,6 +75,9 @@ struct OpenedTab {
     id: String,
     title: SharedString,
     view: gpui::AnyView,
+    /// Opened or replaced since the user last had it on screen: its tab and
+    /// its agent's row say so.
+    unseen: bool,
 }
 
 /// Sidebar/tab drag payloads. Each is its own type so gpui only offers a
@@ -526,7 +529,7 @@ impl Workspace {
         self.opened_tabs
             .entry(agent.clone())
             .or_default()
-            .push(OpenedTab { id: id.clone(), title, view });
+            .push(OpenedTab { id: id.clone(), title, view, unseen: true });
         self.reveal_opened_tab(agent, &id, window, cx);
         Some(id)
     }
@@ -550,6 +553,7 @@ impl Workspace {
         };
         opened.title = title;
         opened.view = view;
+        opened.unseen = true;
         self.reveal_opened_tab(agent, tab, window, cx);
         true
     }
@@ -569,6 +573,23 @@ impl Workspace {
         } else {
             self.active_tabs.insert(agent.clone(), tab.to_string());
             cx.notify();
+        }
+    }
+
+    /// Whether any tab opened for `agent` has something the user has not
+    /// seen.
+    fn has_unseen_tab(&self, agent: &AgentId) -> bool {
+        self.opened_tabs.get(agent).is_some_and(|tabs| tabs.iter().any(|opened| opened.unseen))
+    }
+
+    /// The user has `agent`'s tab `tab` on screen now.
+    fn mark_tab_seen(&mut self, agent: &AgentId, tab: &str) {
+        if let Some(opened) = self
+            .opened_tabs
+            .get_mut(agent)
+            .and_then(|tabs| tabs.iter_mut().find(|opened| opened.id == tab))
+        {
+            opened.unseen = false;
         }
     }
 
@@ -597,6 +618,7 @@ impl Workspace {
             row.subtitle = row.subtitle.or(more.subtitle);
             row.attention |= more.attention;
         }
+        row.attention |= self.has_unseen_tab(agent);
         row
     }
 
@@ -2380,6 +2402,9 @@ impl Workspace {
         let id = agent.clone();
         self.selected = Some(id.clone());
         self.inline_edit = None;
+        if let Some(tab) = self.active_tabs.get(&id).cloned() {
+            self.mark_tab_seen(&id, &tab);
+        }
         if self.reveal_agent(&id) {
             self.persist(cx);
         }
@@ -2403,6 +2428,7 @@ impl Workspace {
         if let Some(kind) = tab_id.strip_prefix(EXTENSION_TAB_PREFIX) {
             self.open_extension_view(&agent_id, kind, window, cx);
         }
+        self.mark_tab_seen(&agent_id, &tab_id);
         self.active_tabs.insert(agent_id.clone(), tab_id);
         self.inline_edit = None;
         match self.active_terminal(&agent_id) {
@@ -4285,6 +4311,36 @@ mod tests {
             host.replace_tab(&a2, &first, "x".into(), view, window, cx)
         });
         assert!(!elsewhere, "replaced another agent's tab");
+
+        // Unseen until on screen: coming to the agent sees the tab it
+        // shows, clicking the other sees that one.
+        workspace.read_with(cx, |this, cx| {
+            assert!(this.opened_tabs[&a1].iter().all(|opened| opened.unseen));
+            assert!(this.extension_row(&a1, cx).attention, "the agent's row does not say so");
+        });
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| this.select_agent(&a1, window, cx))
+        });
+        workspace.read_with(cx, |this, cx| {
+            assert!(!this.opened_tab(&a1, &first).unwrap().unseen, "shown but still unseen");
+            assert!(this.opened_tab(&a1, &second).unwrap().unseen);
+            assert!(this.extension_row(&a1, cx).attention);
+        });
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| this.show_tab(a1.clone(), second.clone(), window, cx))
+        });
+        workspace.read_with(cx, |this, cx| {
+            assert!(!this.extension_row(&a1, cx).attention, "everything seen but still marked");
+        });
+        // Replaced while on screen: seen at once.
+        cx.update(|window, cx| {
+            let view = cx.new(|_| Blank).into();
+            host.replace_tab(&a1, &second, "newer.png".into(), view, window, cx)
+        });
+        workspace.read_with(cx, |this, _| {
+            assert!(!this.opened_tab(&a1, &second).unwrap().unseen);
+        });
+
         workspace.update(cx, |this, _| {
             this.active_tabs.insert(a1.clone(), second.clone());
         });

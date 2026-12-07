@@ -1515,6 +1515,7 @@ impl Workspace {
             env_additions,
             planner_preset,
             planner_env_presets,
+            default_preset,
             preset_renames,
             env_renames,
             raise_project_on_turn_finish,
@@ -1555,6 +1556,7 @@ impl Workspace {
         self.state.settings.planner_env_presets = planner_env_presets;
         self.state.settings.env_presets = env_presets;
         self.state.settings.planner_preset = planner_preset;
+        self.state.settings.default_preset = default_preset;
         // The preset the next spawn form opens on follows a rename too; one
         // that is gone falls back to the form's own default.
         let settings = &mut self.state.settings;
@@ -5495,6 +5497,7 @@ mod tests {
                         .into(),
                     planner_preset: None,
                     planner_env_presets: Vec::new(),
+                    default_preset: Some("new".into()),
                     preset_renames: vec![("old".into(), "new".into())],
                     env_renames: vec![
                         ("cluster".into(), "scratch".into()),
@@ -5511,6 +5514,7 @@ mod tests {
             assert_eq!(preset("renamed").as_deref(), Some("new"));
             assert_eq!(preset("orphaned").as_deref(), Some("doomed"));
             assert_eq!(this.state.settings.last_spawned_preset.as_deref(), Some("new"));
+            assert_eq!(this.state.settings.default_preset.as_deref(), Some("new"));
             assert_eq!(this.state.agent("renamed").unwrap().env_presets, ["scratch", "cluster"]);
         });
     }

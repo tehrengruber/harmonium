@@ -734,12 +734,14 @@ impl NewAgentDialog {
             .filter(|(_, preset)| !preset.template)
             .map(|(index, preset)| (index, preset.resolved(&settings.presets)))
             .collect();
-        // The last preset used, unless it has since become a template or
-        // gone away — then the first one that can still be spawned.
-        let preset = settings
-            .last_spawned_preset
-            .as_deref()
-            .and_then(|name| selectable_presets.iter().find(|(_, preset)| preset.name == name))
+        // The default preset, else the last one used — each unless it has
+        // since become a template or gone away — else the first one that can
+        // still be spawned.
+        let spawnable = |name: Option<&str>| {
+            name.and_then(|name| selectable_presets.iter().find(|(_, preset)| preset.name == name))
+        };
+        let preset = spawnable(settings.default_preset.as_deref())
+            .or_else(|| spawnable(settings.last_spawned_preset.as_deref()))
             .or(selectable_presets.first())
             .map(|(index, _)| *index);
         let picked = preset.and_then(|index| {
@@ -2479,6 +2481,9 @@ pub struct SettingsValues {
     /// row after empty rows are dropped. `None` is the built-in `claude -p`.
     pub planner_preset: Option<String>,
     pub planner_env_presets: Vec<String>,
+    /// Name of the preset the spawn dialog opens on, resolved like
+    /// `planner_preset`. `None` opens on the last one used.
+    pub default_preset: Option<String>,
     /// Presets saved under another name than they were opened with, as
     /// `(old, new)`. A preset whose row was removed is not in here: what
     /// followed it is left naming it, and says so when it is started.
@@ -2506,6 +2511,9 @@ pub struct SettingsDialog {
     /// `preset_inputs` so a rename in the same visit still points at the
     /// row the user picked. `None` is the built-in `claude -p`.
     planner_preset_row: Option<usize>,
+    /// Which preset row the spawn dialog opens on, kept by row like
+    /// `planner_preset_row`. `None` is the last one used.
+    default_preset_row: Option<usize>,
     planner_environments: Vec<EnvChoice>,
     /// One row per named environment: its name, its variables, and which
     /// other rows it is built on.
@@ -2636,6 +2644,12 @@ impl SettingsDialog {
                 .iter()
                 .position(|preset| preset.name == name)
         });
+        let default_preset_row = settings.default_preset.as_deref().and_then(|name| {
+            settings
+                .presets
+                .iter()
+                .position(|preset| preset.name == name)
+        });
         let mut this = Self {
             focus_handle: cx.focus_handle(),
             planner_command,
@@ -2644,6 +2658,7 @@ impl SettingsDialog {
             ui_font,
             preset_inputs,
             planner_preset_row,
+            default_preset_row,
             planner_environments,
             env_preset_inputs,
             extra_sections: Vec::new(),
@@ -3064,6 +3079,7 @@ impl SettingsDialog {
         };
         let mut presets: Vec<PresetRecord> = Vec::new();
         let mut planner_preset = None;
+        let mut default_preset = None;
         let mut preset_renames = Vec::new();
         for (row, inputs) in self.preset_inputs.iter().enumerate() {
             let Some(name) = saved_name[row].clone() else {
@@ -3074,6 +3090,9 @@ impl SettingsDialog {
             }
             if self.planner_preset_row == Some(row) && !inputs.template {
                 planner_preset = Some(name.clone());
+            }
+            if self.default_preset_row == Some(row) && !inputs.template {
+                default_preset = Some(name.clone());
             }
             let env = inputs.env.read(cx).value(cx);
             presets.push(PresetRecord {
@@ -3140,6 +3159,7 @@ impl SettingsDialog {
             env_presets,
             planner_preset,
             planner_env_presets: self.planner_environments.iter().filter_map(env_name).collect(),
+            default_preset,
             preset_renames,
             env_renames,
             env_additions: self
@@ -3181,10 +3201,12 @@ impl SettingsDialog {
                 other => other,
             };
         }
-        if self.planner_preset_row == Some(index) {
-            self.planner_preset_row = None;
-        } else if let Some(row) = self.planner_preset_row.filter(|row| *row > index) {
-            self.planner_preset_row = Some(row - 1);
+        for picked in [&mut self.planner_preset_row, &mut self.default_preset_row] {
+            *picked = match *picked {
+                Some(row) if row == index => None,
+                Some(row) if row > index => Some(row - 1),
+                other => other,
+            };
         }
         for inputs in &mut self.env_preset_inputs {
             renumber_valid_for(&mut inputs.valid_for, ValidTarget::Preset(index));
@@ -3678,35 +3700,43 @@ impl SettingsDialog {
             .into_any_element()
     }
 
-    /// Picks which agent preset the planner runs through. Reads the preset
-    /// *rows* rather than the saved list, so a name edited in this same visit
-    /// is what you choose from.
-    fn render_planner_preset_row(&self, cx: &Context<Self>) -> gpui::AnyElement {
-        let selected = self.planner_preset_row;
+    /// Picks which agent preset the planner runs through, or the spawn
+    /// dialog opens on: `pick` is which of the two. Reads the preset *rows*
+    /// rather than the saved list, so a name edited in this same visit is
+    /// what you choose from.
+    fn render_preset_pick_row(&self, pick: PresetPick, cx: &Context<Self>) -> gpui::AnyElement {
+        let (id, label, none_label, selected) = match pick {
+            PresetPick::Planner => {
+                ("planner-preset", "Preset", "Default (claude)", self.planner_preset_row)
+            }
+            PresetPick::Spawn => {
+                ("default-preset", "Spawn with", "Last used", self.default_preset_row)
+            }
+        };
         let preset_chip = |label: SharedString, row: Option<usize>, cx: &Context<Self>| {
-            chip(
-                ("planner-preset", row.map(|r| r + 1).unwrap_or(0)),
-                row == selected,
-            )
-            // A long preset name must not widen the dialog past the
-            // window: the chip is capped and its label ellipsized.
-            .max_w_full()
-            .truncate()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.planner_preset_row = row;
-                cx.notify();
-            }))
-            .child(label)
+            chip((id, row.map(|r| r + 1).unwrap_or(0)), row == selected)
+                // A long preset name must not widen the dialog past the
+                // window: the chip is capped and its label ellipsized.
+                .max_w_full()
+                .truncate()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    match pick {
+                        PresetPick::Planner => this.planner_preset_row = row,
+                        PresetPick::Spawn => this.default_preset_row = row,
+                    }
+                    cx.notify();
+                }))
+                .child(label)
         };
         let mut row = div()
             .flex()
             .flex_wrap()
             .items_center()
             .gap_2()
-            .child(setting_label("Preset"))
-            .child(preset_chip("Default (claude)".into(), None, cx));
+            .child(setting_label(label))
+            .child(preset_chip(none_label.into(), None, cx));
         for (index, inputs) in self.preset_inputs.iter().enumerate() {
-            // A template is a fragment to extend, not a command to plan with.
+            // A template is a fragment to extend, not a command to run.
             if inputs.template {
                 continue;
             }
@@ -3724,6 +3754,13 @@ impl SettingsDialog {
         }
         row.into_any_element()
     }
+}
+
+/// Which preset choice a row of chips in the settings dialog makes.
+#[derive(Clone, Copy)]
+enum PresetPick {
+    Planner,
+    Spawn,
 }
 
 impl FirstFocus for SettingsDialog {
@@ -3832,7 +3869,7 @@ impl Render for SettingsDialog {
                             .text_xs()
                             .child("Derives the branch and agent name from the task description."),
                     )
-                    .child(self.render_planner_preset_row(cx))
+                    .child(self.render_preset_pick_row(PresetPick::Planner, cx))
                     .children(self.render_environments(EnvHolder::Planner, cx))
                     .child(field("Command", &self.planner_command))
                     .child(field("Model", &self.planner_model))
@@ -3861,6 +3898,7 @@ impl Render for SettingsDialog {
                             .text_xs()
                             .child("The task description is appended to the command, after the prompt flag if there is one. Env holds variables given to the agent, its resumes and its shell tabs. Use claude-isol for sandboxed runs (github.com/tehrengruber/claude-container-isolation)."),
                     )
+                    .child(self.render_preset_pick_row(PresetPick::Spawn, cx))
                     .child(preset_list)
                     .child(
                         ui::control("preset-add")
@@ -4558,6 +4596,47 @@ mod tests {
             );
             assert!(!dialog.values(cx).env_presets[1].agents_only);
         });
+    }
+
+    /// The spawn dialog opens on the default preset ahead of the last one
+    /// used, and on the last one used while the default cannot be spawned.
+    #[gpui::test]
+    fn the_spawn_dialog_opens_on_the_default_preset(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let preset = |name: &str, template: bool| PresetRecord {
+            name: name.into(),
+            command: "claude".into(),
+            template,
+            ..PresetRecord::default()
+        };
+        let opens_on = |default: Option<&str>, cx: &mut gpui::TestAppContext| {
+            let settings = SettingsRecord {
+                presets: vec![
+                    preset("first", false),
+                    preset("last", false),
+                    preset("default", false),
+                    preset("fragment", true),
+                ],
+                last_spawned_preset: Some("last".into()),
+                default_preset: default.map(Into::into),
+                ..SettingsRecord::default()
+            };
+            let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let keep = holder.clone();
+            let (_root, cx) = cx.add_window_view(move |window, cx| {
+                let dialog = cx.new(|cx| {
+                    NewAgentDialog::new(PathBuf::from("/repo"), None, &settings, Vec::new(), window, cx)
+                });
+                *keep.borrow_mut() = Some(dialog.clone());
+                gpui_component::Root::new(gpui::AnyView::from(dialog), window, cx)
+            });
+            let dialog = holder.borrow().clone().expect("the dialog was built");
+            dialog.read_with(cx, |dialog, cx| dialog.overrides(cx)).0
+        };
+        assert_eq!(opens_on(Some("default"), cx), Runs::Preset("default".into()));
+        assert_eq!(opens_on(None, cx), Runs::Preset("last".into()));
+        assert_eq!(opens_on(Some("fragment"), cx), Runs::Preset("last".into()));
+        assert_eq!(opens_on(Some("gone"), cx), Runs::Preset("last".into()));
     }
 
     /// The spawn dialog fills its command and environment from the picked

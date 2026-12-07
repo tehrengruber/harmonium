@@ -1627,6 +1627,11 @@ pub struct SettingsRecord {
     /// never written back.
     #[serde(rename = "last_preset", skip_serializing)]
     pub legacy_last_preset: Option<usize>,
+    /// Name of the preset the spawn dialog always opens on, ahead of
+    /// `last_spawned_preset`. `None` — or a name no spawnable preset has —
+    /// opens on the last one used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_preset: Option<String>,
     pub theme: crate::theme::ThemeMode,
     /// Name of the agent preset the planner runs through, so planning happens
     /// with the same binary, wrapper and environment as the work itself.
@@ -1670,6 +1675,7 @@ impl Default for SettingsRecord {
             presets: default_presets(),
             last_spawned_preset: None,
             legacy_last_preset: None,
+            default_preset: None,
             theme: crate::theme::ThemeMode::default(),
             planner_preset: None,
             planner_command: String::new(),

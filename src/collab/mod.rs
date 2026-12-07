@@ -853,7 +853,11 @@ mod tests {
             assert!(form.task(cx).contains("agent-a"), "the task does not say who asked");
             assert_eq!(
                 form.overrides(cx).0,
-                crate::state::Runs::Own { command: "claude".into(), env: state::Env::default() }
+                crate::state::Runs::Own {
+                    command: "claude".into(),
+                    env: state::Env::default(),
+                    cli: Default::default()
+                }
             );
             assert_eq!(form.workspace_mode, state::WorkspaceMode::NewWorktree);
             assert_eq!(form.base_branch(cx).as_deref(), Some("session-collaboration"));

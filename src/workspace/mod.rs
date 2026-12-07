@@ -1853,7 +1853,10 @@ impl Workspace {
         // Whatever the status line said came before this spawn.
         self.status = None;
         match launch {
-            Ok(launch) => self.start_agent(&id, Some(launch.start), vec![task], Vec::new(), cx),
+            // The task goes after the prompt flag, if the CLI wants one.
+            Ok(launch) => {
+                self.start_agent(&id, Some(launch.with_task()), vec![task], Vec::new(), cx)
+            }
             // The preset was removed while the planner ran. The agent is
             // there, with its worktree; it starts once it is given another.
             Err(message) => self.show_error(message, cx),
@@ -2797,6 +2800,7 @@ fn new_agent_record(
         // Never written: derived from `command` by `resume_command()`.
         resume_command: None,
         env: state::Env::default(),
+        cli: state::AgentCli::default(),
         env_presets,
         terminals: Vec::new(),
         tab_order: Vec::new(),
@@ -3379,6 +3383,7 @@ mod tests {
             parent: parent.map(str::to_string),
             template: false,
             env_presets: Vec::new(),
+            cli: Default::default(),
         };
         let mut root = preset("root", "ROOT=grandparent MODE=sandbox", None);
         root.command = "wrapper".to_string();
@@ -3536,6 +3541,7 @@ mod tests {
             tab_order: Vec::new(),
             env_presets: Vec::new(),
             group: None,
+            cli: Default::default(),
         };
         workspace.update(cx, |this, _| {
             let mut project = ProjectRecord::new(PathBuf::from("/repo"));
@@ -3630,6 +3636,7 @@ mod tests {
                 tab_order: Vec::new(),
                 env_presets: Vec::new(),
                 group: None,
+                cli: Default::default(),
             });
             this.state.projects.push(project);
         });
@@ -3649,6 +3656,7 @@ mod tests {
                     &crate::state::Runs::Own {
                         command: "claude --x".into(),
                         env: state::test_env("MODE=sandbox"),
+                        cli: Default::default(),
                     },
                     &[],
                     window,
@@ -4064,6 +4072,64 @@ mod tests {
         assert_eq!(
             planner(cx),
             ["isol", "-v", "/x:/x", "--", "claude", "/repo", "-p", "--model", "haiku", "the prompt"]
+        );
+    }
+
+    /// opencode as it is exec'd, argument by argument: its task after
+    /// `--prompt` and as one argument however many words it has, `--continue`
+    /// to resume, and `run --model provider/model` to plan.
+    #[gpui::test]
+    fn an_opencode_preset_runs_with_its_own_flags(cx: &mut gpui::TestAppContext) {
+        let (workspace, cx) = one_agent(cx);
+        workspace.update(cx, |this, _| {
+            this.state.settings.presets.push(PresetRecord {
+                name: "oc".into(),
+                command: "opencode".into(),
+                cli: state::AgentCli {
+                    prompt_flag: Some("--prompt".into()),
+                    oneshot_flags: Some("run".into()),
+                    ..Default::default()
+                },
+                ..PresetRecord::default()
+            });
+            this.state.settings.planner_preset = Some("oc".into());
+            this.state.settings.planner_model = "anthropic/claude-haiku-4-5".into();
+            this.state.agent_mut("a1").unwrap().preset = Some("oc".into());
+        });
+        let argv = |first: bool, cx: &mut gpui::VisualTestContext| {
+            workspace.read_with(cx, |this, cx| {
+                let launch = this
+                    .state
+                    .agent("a1")
+                    .unwrap()
+                    .launch(&this.state.settings.presets)
+                    .unwrap();
+                let (command, task) = match first {
+                    true => (launch.with_task(), vec!["fix the $bug".to_string()]),
+                    false => (launch.resume, Vec::new()),
+                };
+                let prepared = this
+                    .launch_plan("a1", Some(&command), task, cx)
+                    .unwrap()
+                    .resolve();
+                received(&prepared.argv, &prepared.env, &[]).unwrap()
+            })
+        };
+        assert_eq!(argv(true, cx), ["opencode", "--prompt", "fix the $bug"]);
+        assert_eq!(argv(false, cx), ["opencode", "--continue"]);
+        let planner = workspace.read_with(cx, |this, cx| {
+            let settings = this.planner_settings(Path::new("/repo"), cx)();
+            received(&settings.preset_argv, &settings.env, &["the prompt"]).unwrap()
+        });
+        assert_eq!(
+            planner,
+            [
+                "opencode",
+                "run",
+                "--model",
+                "anthropic/claude-haiku-4-5",
+                "the prompt"
+            ]
         );
     }
 
@@ -5315,7 +5381,11 @@ mod tests {
         assert_eq!(followed.preset.as_deref(), Some("probe"));
         assert_eq!(followed.command, None);
         assert_eq!(state::env_text(followed.env.vars()), "");
-        let customized = spawn(state::Runs::Own { command: "claude --x".into(), env: state::test_env("MODE=own") });
+        let customized = spawn(state::Runs::Own {
+            command: "claude --x".into(),
+            env: state::test_env("MODE=own"),
+            cli: Default::default(),
+        });
         assert_eq!(customized.preset, None);
         assert_eq!(customized.command.as_deref(), Some("claude --x"));
         assert_eq!(state::env_text(customized.env.vars()), "MODE=own");
@@ -5363,7 +5433,11 @@ mod tests {
         assert_eq!(linked.command, None);
         assert_eq!(state::env_text(linked.env.vars()), "");
         let own = save(
-            crate::state::Runs::Own { command: "claude --probe".into(), env: state::test_env("MODE=x") },
+            crate::state::Runs::Own {
+                command: "claude --probe".into(),
+                env: state::test_env("MODE=x"),
+                cli: Default::default(),
+            },
             cx,
         );
         assert_eq!(own.preset, None);
@@ -5508,6 +5582,7 @@ mod tests {
                     parent: None,
                     template: false,
                     env_presets: Vec::new(),
+                    cli: Default::default(),
                 })
                 .collect();
             cx.notify();
@@ -5627,6 +5702,7 @@ mod tests {
                     parent: None,
                     template: false,
                     env_presets: Vec::new(),
+                    cli: Default::default(),
                 }];
                 cx.notify();
             });
@@ -5968,6 +6044,7 @@ mod tests {
             tab_order: Vec::new(),
             env_presets: Vec::new(),
             group: group.map(str::to_string),
+            cli: Default::default(),
         }
     }
 

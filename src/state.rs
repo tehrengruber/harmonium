@@ -39,6 +39,10 @@ pub struct AgentRecord {
     /// no `preset`; one that has takes the preset's instead.
     #[serde(default, skip_serializing_if = "Env::is_empty")]
     pub env: Env,
+    /// How this agent's CLI takes its task and resume flag, when it has no
+    /// `preset`: carried over from the one it was customized away from.
+    #[serde(flatten)]
+    pub cli: AgentCli,
     /// Extra terminal tabs opened next to the agent tab. Persisted so the
     /// same tabs reappear after a restart; each restarts as a fresh shell
     /// in the agent's workdir.
@@ -606,12 +610,15 @@ impl PresetRecord {
                 command: self.command.clone(),
                 env: vec![self.env.clone()],
                 env_presets: self.env_presets.clone(),
+                cli: self.cli.clone(),
             };
         };
         let mut command = root.command.clone();
         let mut env_presets = root.env_presets.clone();
+        let mut cli = root.cli.clone();
         for preset in chain {
             command = splice_parent_command(&preset.command, &command);
+            cli = preset.cli.over(&cli);
             for name in &preset.env_presets {
                 if !env_presets.contains(name) {
                     env_presets.push(name.clone());
@@ -627,6 +634,7 @@ impl PresetRecord {
             // one place that runs bash over them.
             env: self.env_chain(presets),
             env_presets,
+            cli,
         }
     }
 
@@ -747,12 +755,98 @@ fn splice_parent_command(command: &str, parent: &str) -> String {
 }
 
 /// Appended to a preset's command to resume its session instead of starting a
-/// new one. Every agent CLI harmonium ships a preset for spells it this way.
+/// new one: claude's spelling, and what [`AgentCli::resume_flag`] defaults to.
 pub const RESUME_FLAG: &str = "--continue";
 
-/// Flags that put an agent CLI in non-interactive print mode for planning.
-/// `--model` is appended after these, then the prompt.
-pub const PLANNER_FLAGS: [&str; 1] = ["-p"];
+/// Flags that make claude run once on a prompt and exit; what
+/// [`AgentCli::oneshot_flags`] defaults to.
+pub const ONESHOT_FLAGS: &str = "-p";
+
+/// The flag claude takes a model with; what [`AgentCli::model_flag`]
+/// defaults to.
+pub const MODEL_FLAG: &str = "--model";
+
+/// How an agent CLI is told what harmonium appends to its command: the task,
+/// that it should resume, that it should run one-shot, and with which model.
+///
+/// Each is `None` to take it from the preset extended, and at the root of the
+/// chain claude's spelling — so a preset saved before these existed, which
+/// has none of them, runs exactly as it did. Unset ones are not written, for
+/// the same reason. The resume, one-shot and model flags are appended to the
+/// command as text and word-split with it, so they may name variables; the
+/// prompt flag goes in front of the task, which is one argument of its own.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentCli {
+    /// Put in front of the task on a first start. Empty: the task is a
+    /// positional argument, as claude takes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_flag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_flag: Option<String>,
+    /// Make the CLI run one-shot: no TUI, the prompt as an argument, the
+    /// answer on stdout, and exit — what the planner runs it as. Come right
+    /// after the command, so a subcommand (`run`) works here too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oneshot_flags: Option<String>,
+    /// Followed by the model for a one-shot run; the interactive session is
+    /// not given one. Empty: no model is passed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_flag: Option<String>,
+}
+
+impl AgentCli {
+    /// These over `base`: whatever this one leaves unset, `base` says.
+    pub fn over(&self, base: &AgentCli) -> AgentCli {
+        let pick =
+            |own: &Option<String>, base: &Option<String>| own.clone().or_else(|| base.clone());
+        AgentCli {
+            prompt_flag: pick(&self.prompt_flag, &base.prompt_flag),
+            resume_flag: pick(&self.resume_flag, &base.resume_flag),
+            oneshot_flags: pick(&self.oneshot_flags, &base.oneshot_flags),
+            model_flag: pick(&self.model_flag, &base.model_flag),
+        }
+    }
+
+    pub fn prompt_flag(&self) -> &str {
+        self.prompt_flag.as_deref().unwrap_or("").trim()
+    }
+
+    pub fn resume_flag(&self) -> &str {
+        self.resume_flag.as_deref().unwrap_or(RESUME_FLAG).trim()
+    }
+
+    pub fn oneshot_flags(&self) -> &str {
+        self.oneshot_flags
+            .as_deref()
+            .unwrap_or(ONESHOT_FLAGS)
+            .trim()
+    }
+
+    pub fn model_flag(&self) -> &str {
+        self.model_flag.as_deref().unwrap_or(MODEL_FLAG).trim()
+    }
+
+    /// `command` resuming its session rather than starting a new one.
+    pub fn resuming(&self, command: &str) -> String {
+        words(command.trim(), self.resume_flag())
+    }
+
+    /// `command` as a first start runs it: with the prompt flag, which the
+    /// task then follows.
+    pub fn prompting(&self, command: &str) -> String {
+        words(command.trim(), self.prompt_flag())
+    }
+
+    /// `command` run one-shot, as the planner runs it: with `model` when
+    /// there is one and a flag to give it with. The prompt goes after.
+    pub fn oneshot(&self, command: &str, model: &str) -> String {
+        let command = words(command.trim(), self.oneshot_flags());
+        match (self.model_flag(), model.trim()) {
+            ("", _) | (_, "") => command,
+            (flag, model) => format!("{command} {flag} {model}"),
+        }
+    }
+}
 
 /// Which workspace a new agent gets. The task description always decides the
 /// agent's *name*; this only decides where it works.
@@ -802,17 +896,15 @@ pub struct Resolved {
     pub command: String,
     pub env: EnvChain,
     pub env_presets: Vec<String>,
+    /// The nearest setting of each along the chain; unset ones are claude's.
+    pub cli: AgentCli,
 }
 
 impl Resolved {
     /// The command line that runs this preset's agent as the planner: print
     /// mode, a model, and (appended by the planner itself) the prompt.
     pub fn planner_command(&self, model: &str) -> String {
-        format!(
-            "{} {} --model {model}",
-            self.command.trim(),
-            PLANNER_FLAGS.join(" ")
-        )
+        self.cli.oneshot(&self.command, model)
     }
 }
 
@@ -824,6 +916,16 @@ pub struct Launch {
     pub start: String,
     pub resume: String,
     pub env: EnvChain,
+    /// How the CLI is told the rest; see [`Self::with_task`].
+    pub cli: AgentCli,
+}
+
+impl Launch {
+    /// The first start of a new agent's session: the command, with the
+    /// prompt flag the task (appended as its own argument) has to follow.
+    pub fn with_task(&self) -> String {
+        self.cli.prompting(&self.start)
+    }
 }
 
 impl AgentRecord {
@@ -840,6 +942,7 @@ impl AgentRecord {
                 start: self.start_command(),
                 resume: self.resume_command(),
                 env: vec![self.env.clone()],
+                cli: self.cli.clone(),
             });
         };
         let Some(preset) = presets.iter().find(|preset| preset.name == name) else {
@@ -849,10 +952,12 @@ impl AgentRecord {
                 self.name
             ));
         };
-        let start = or_default_command(&preset.resolved(presets).command);
+        let resolved = preset.resolved(presets);
+        let start = or_default_command(&resolved.command);
         Ok(Launch {
-            resume: with_resume_flag(&start),
+            resume: resolved.cli.resuming(&start),
             start,
+            cli: resolved.cli,
             // The chain, uncollapsed: a value of the preset's that overrides
             // one of its parent's reads it from the entry above, the way it
             // would in a shell.
@@ -870,11 +975,11 @@ impl AgentRecord {
     /// only when the spawn command is missing, and dropped on the next save.
     pub fn resume_command(&self) -> String {
         match self.command.as_deref().map(str::trim) {
-            Some(command) if !command.is_empty() => with_resume_flag(command),
+            Some(command) if !command.is_empty() => self.cli.resuming(command),
             _ => self
                 .resume_command
                 .clone()
-                .unwrap_or_else(|| with_resume_flag(DEFAULT_AGENT_COMMAND)),
+                .unwrap_or_else(|| self.cli.resuming(DEFAULT_AGENT_COMMAND)),
         }
     }
 
@@ -895,6 +1000,7 @@ impl AgentRecord {
             None => Runs::Own {
                 command: self.command.clone().unwrap_or_default(),
                 env: self.env.clone(),
+                cli: self.cli.clone(),
             },
         }
     }
@@ -910,11 +1016,13 @@ impl AgentRecord {
                 self.preset = Some(preset);
                 self.command = None;
                 self.env = Env::default();
+                self.cli = AgentCli::default();
             }
-            Runs::Own { command, env } => {
+            Runs::Own { command, env, cli } => {
                 self.preset = None;
                 self.command = (!command.trim().is_empty()).then_some(command);
                 self.env = env;
+                self.cli = cli;
             }
         }
     }
@@ -928,8 +1036,13 @@ pub enum Runs {
     /// preset reaches the agent.
     Preset(String),
     /// A command and environment of the agent's own, which no preset edit
-    /// reaches. An empty command is [`DEFAULT_AGENT_COMMAND`].
-    Own { command: String, env: Env },
+    /// reaches. An empty command is [`DEFAULT_AGENT_COMMAND`]. `cli` is the
+    /// preset's it was customized away from, as that command still needs it.
+    Own {
+        command: String,
+        env: Env,
+        cli: AgentCli,
+    },
 }
 
 /// What an agent runs when nothing says otherwise: no preset, or a preset
@@ -942,11 +1055,6 @@ pub fn or_default_command(command: &str) -> String {
         "" => DEFAULT_AGENT_COMMAND.to_string(),
         command => command.to_string(),
     }
-}
-
-/// `command` resuming its session rather than starting a new one.
-pub fn with_resume_flag(command: &str) -> String {
-    format!("{} {RESUME_FLAG}", command.trim())
 }
 
 /// A named bundle of environment variables, extendable and attachable.
@@ -1210,6 +1318,9 @@ pub struct PresetRecord {
     /// preset adds its own to its parent's.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env_presets: Vec<String>,
+    /// How the CLI this runs takes what harmonium appends; see [`AgentCli`].
+    #[serde(flatten)]
+    pub cli: AgentCli,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -1258,7 +1369,35 @@ fn program_available(program: &str) -> bool {
 /// it. This is a one-time seeding decision — installing `claude-isol` later
 /// doesn't retro-add them, since persisted presets are the user's own list.
 pub fn default_presets() -> Vec<PresetRecord> {
-    seeded_presets(program_available(ISOLATION_WRAPPER), seeded_environments())
+    seeded_presets(
+        program_available(ISOLATION_WRAPPER),
+        program_available(OPENCODE_COMMAND),
+        seeded_environments(),
+    )
+}
+
+/// The program opencode (opencode.ai) runs as.
+const OPENCODE_COMMAND: &str = "opencode";
+
+/// opencode, which spells two of the four things differently from claude:
+/// its TUI takes the task as `--prompt` (a positional argument is a
+/// directory to open), and it runs one-shot with the `run` subcommand,
+/// whose `--model` wants `provider/model`. All four are set rather than
+/// inherited from claude's spelling, so the settings dialog shows what
+/// opencode takes. It extends none of the seeded environments: what they
+/// provide are claude's flags.
+fn opencode_preset() -> PresetRecord {
+    PresetRecord {
+        name: OPENCODE_COMMAND.into(),
+        command: OPENCODE_COMMAND.into(),
+        cli: AgentCli {
+            prompt_flag: Some("--prompt".into()),
+            resume_flag: Some("--continue".into()),
+            oneshot_flags: Some("run".into()),
+            model_flag: Some("--model".into()),
+        },
+        ..PresetRecord::default()
+    }
 }
 
 /// An environment the seeded presets extend, and what a command names to
@@ -1287,8 +1426,8 @@ fn seeded_environments() -> &'static [SeededEnvironment] {
     SEEDED_ENVIRONMENTS.get().map_or(&[], Vec::as_slice)
 }
 
-/// The seeded list, with whether the sandbox wrapper is installed and the
-/// environments to extend passed in rather than looked up.
+/// The seeded list, with whether the sandbox wrapper and opencode are
+/// installed and the environments to extend passed in rather than looked up.
 ///
 /// Split out so the sandbox presets can be tested on a machine that doesn't
 /// have `claude-isol`: asking `program_available` inside meant every
@@ -1296,6 +1435,7 @@ fn seeded_environments() -> &'static [SeededEnvironment] {
 /// a test that cannot fail is not covering anything.
 fn seeded_presets(
     isolation_available: bool,
+    opencode_available: bool,
     environments: &[SeededEnvironment],
 ) -> Vec<PresetRecord> {
     // The isolated presets mount the main repository at its own path (see
@@ -1315,6 +1455,7 @@ fn seeded_presets(
         parent: None,
         template: false,
         env_presets: environment_names(environments),
+        cli: AgentCli::default(),
     }];
     if isolation_available {
         // The wrapper, the mounts and the environments, which both sandboxes
@@ -1330,6 +1471,7 @@ fn seeded_presets(
             parent: None,
             template: true,
             env_presets: environment_names(environments),
+            cli: AgentCli::default(),
         });
         // What is left of each sandbox once the shared part is inherited:
         // its flag, the separator and claude's flags.
@@ -1342,8 +1484,12 @@ fn seeded_presets(
                 parent: Some(ISOLATION_BASE_PRESET.into()),
                 template: false,
                 env_presets: Vec::new(),
+                cli: AgentCli::default(),
             });
         }
+    }
+    if opencode_available {
+        presets.push(opencode_preset());
     }
     presets
 }
@@ -2036,6 +2182,7 @@ mod tests {
                     terminals: Vec::new(),
                     tab_order: Vec::new(),
                     group,
+                    cli: Default::default(),
                 }
             })
             .collect();
@@ -2178,6 +2325,7 @@ mod tests {
             parent: None,
             template: false,
             env_presets: Vec::new(),
+            cli: Default::default(),
         }
     }
 
@@ -2193,6 +2341,199 @@ mod tests {
             wrapped.planner_command("haiku"),
             "claude-isol -v /r:/r -- -p --model haiku"
         );
+    }
+
+    fn opencode_cli() -> AgentCli {
+        opencode_preset().cli
+    }
+
+    /// What claude's spelling has always been, for a preset that sets none
+    /// of the four: the task positional, `--continue`, `-p --model`.
+    #[test]
+    fn an_unset_cli_is_spelled_as_claude_spells_it() {
+        let plain = preset("claude", None);
+        let launch = record(Some("p"), None, "")
+            .launch(std::slice::from_ref(&plain))
+            .unwrap();
+        assert_eq!(
+            launch.with_task(),
+            "claude",
+            "the task follows as its own argument"
+        );
+        assert_eq!(launch.resume, format!("claude {RESUME_FLAG}"));
+        assert_eq!(
+            plain.resolved(&[]).planner_command("haiku"),
+            "claude -p --model haiku"
+        );
+    }
+
+    #[test]
+    fn opencode_takes_its_task_resume_and_plan_its_own_way() {
+        let opencode = opencode_preset();
+        let presets = std::slice::from_ref(&opencode);
+        let launch = record(Some("opencode"), None, "").launch(presets).unwrap();
+        // A positional argument would be a directory to open.
+        assert_eq!(launch.with_task(), "opencode --prompt");
+        assert_eq!(launch.start, "opencode", "a fresh restart is given no task");
+        assert_eq!(launch.resume, "opencode --continue");
+        assert_eq!(
+            opencode
+                .resolved(presets)
+                .planner_command("anthropic/claude-haiku-4-5"),
+            "opencode run --model anthropic/claude-haiku-4-5"
+        );
+    }
+
+    /// The planner's model, or the flag for it, left empty passes none — the
+    /// CLI's own default — rather than a bare flag that would take the prompt
+    /// as its model.
+    #[test]
+    fn an_empty_model_or_model_flag_passes_no_model() {
+        let opencode = opencode_preset().resolved(&[]);
+        assert_eq!(opencode.planner_command(""), "opencode run");
+        let flagless = PresetRecord {
+            cli: AgentCli {
+                model_flag: Some(String::new()),
+                ..opencode_cli()
+            },
+            ..opencode_preset()
+        };
+        assert_eq!(
+            flagless.resolved(&[]).planner_command("x/y"),
+            "opencode run"
+        );
+    }
+
+    /// Each flag comes from the nearest preset in the chain that sets it,
+    /// and claude's spelling only where none does — so wrapping opencode in
+    /// a preset of one's own does not quietly turn it back into claude.
+    #[test]
+    fn a_preset_inherits_each_flag_it_leaves_unset() {
+        let child = |name: &str, cli: AgentCli| PresetRecord {
+            name: name.into(),
+            command: format!("${PARENT_COMMAND_VAR} --auto"),
+            parent: Some("opencode".into()),
+            cli,
+            ..PresetRecord::default()
+        };
+        let presets = [
+            opencode_preset(),
+            child("plain child", AgentCli::default()),
+            child(
+                "own resume",
+                AgentCli {
+                    resume_flag: Some("--session $HARMONIUM_TASK_AGENT_ID".into()),
+                    ..AgentCli::default()
+                },
+            ),
+        ];
+        let inherited = presets[1].resolved(&presets);
+        assert_eq!(inherited.cli, opencode_cli());
+        assert_eq!(
+            inherited.planner_command("m/x"),
+            "opencode --auto run --model m/x"
+        );
+
+        let overridden = presets[2].resolved(&presets).cli;
+        assert_eq!(
+            overridden.resume_flag(),
+            "--session $HARMONIUM_TASK_AGENT_ID"
+        );
+        assert_eq!(
+            overridden.prompt_flag(),
+            "--prompt",
+            "the rest is still opencode's"
+        );
+
+        // A root that sets nothing is claude, whatever its command says.
+        assert_eq!(preset("opencode", None).resolved(&[]).cli.prompt_flag(), "");
+    }
+
+    /// A state file from before the flags existed has none of them: it loads,
+    /// runs exactly as it did, and is written back without them.
+    #[test]
+    fn a_state_saved_before_the_cli_flags_loads_unchanged() {
+        let json = r#"{
+            "projects": [{"path": "/repo", "name": "repo", "agents": [
+                {"id": "a", "name": "one", "description": "", "workdir": "/w",
+                 "preset": "plain"},
+                {"id": "b", "name": "two", "description": "", "workdir": "/w2",
+                 "command": "claude --x"}
+            ]}],
+            "settings": {"presets": [
+                {"name": "plain", "command": "claude"},
+                {"name": "child", "command": "$HARMONIUM_PARENT_PRESET_CMD --y", "parent": "plain"}
+            ]}
+        }"#;
+        let state = parse_state_with(json, &[]).unwrap();
+        let presets = &state.settings.presets;
+        assert!(presets
+            .iter()
+            .all(|preset| preset.cli == AgentCli::default()));
+        let agents = &state.projects[0].agents;
+        assert!(agents.iter().all(|agent| agent.cli == AgentCli::default()));
+
+        let launch = agents[0].launch(presets).unwrap();
+        assert_eq!(
+            (launch.with_task().as_str(), launch.resume.as_str()),
+            ("claude", "claude --continue")
+        );
+        assert_eq!(agents[1].resume_command(), "claude --x --continue");
+        assert_eq!(
+            presets[1].resolved(presets).planner_command("haiku"),
+            "claude --y -p --model haiku"
+        );
+
+        let written = serde_json::to_string(&state).unwrap();
+        for key in ["prompt_flag", "resume_flag", "oneshot_flags", "model_flag"] {
+            assert!(
+                !written.contains(key),
+                "`{key}` written for a preset that sets none: {written}"
+            );
+        }
+    }
+
+    /// What is set is written and read back, on a preset and on an agent
+    /// customized away from one — whose own command still needs it.
+    #[test]
+    fn set_flags_survive_a_save() {
+        let opencode = opencode_preset();
+        let stored = serde_json::to_string(&opencode).unwrap();
+        assert!(stored.contains(r#""prompt_flag":"--prompt""#), "{stored}");
+        assert_eq!(
+            serde_json::from_str::<PresetRecord>(&stored).unwrap(),
+            opencode
+        );
+
+        let mut agent = record(None, None, "");
+        agent.set_runs(Runs::Own {
+            command: "opencode".into(),
+            env: Env::default(),
+            cli: opencode_cli(),
+        });
+        let agent: AgentRecord =
+            serde_json::from_str(&serde_json::to_string(&agent).unwrap()).unwrap();
+        assert_eq!(agent.cli, opencode_cli());
+        let launch = agent.launch(&[]).unwrap();
+        assert_eq!(launch.with_task(), "opencode --prompt");
+        assert_eq!(launch.resume, "opencode --continue");
+
+        // Following a preset again, it holds none of its own.
+        let mut linked = agent;
+        linked.set_runs(Runs::Preset("p".into()));
+        assert_eq!(linked.cli, AgentCli::default());
+    }
+
+    #[test]
+    fn opencode_is_seeded_only_where_it_is_installed() {
+        let named =
+            |presets: Vec<PresetRecord>| presets.iter().any(|preset| preset.name == "opencode");
+        assert!(named(seeded_presets(false, true, ENVIRONMENTS)));
+        assert!(!named(seeded_presets(true, false, ENVIRONMENTS)));
+        // The environments seeded are claude's flags; opencode takes none.
+        let opencode = seeded_presets(false, true, ENVIRONMENTS).pop().unwrap();
+        assert!(opencode.env_presets.is_empty());
+        assert_eq!(opencode.command, "opencode");
     }
 
     #[test]
@@ -2279,6 +2620,7 @@ mod tests {
             parent: parent.map(str::to_string),
             template: false,
             env_presets: Vec::new(),
+            cli: Default::default(),
         }
     }
 
@@ -2458,7 +2800,7 @@ mod tests {
     /// presets built on it are not.
     #[test]
     fn the_shipped_isolation_base_is_a_template_and_its_children_are_not() {
-        let presets = seeded_presets(true, ENVIRONMENTS);
+        let presets = seeded_presets(true, false, ENVIRONMENTS);
         let base = presets
             .iter()
             .find(|p| p.name == ISOLATION_BASE_PRESET)
@@ -2789,6 +3131,7 @@ mod tests {
             tab_order: Vec::new(),
             env_presets: Vec::new(),
             group: None,
+            cli: Default::default(),
         }
     }
 
@@ -2831,11 +3174,13 @@ mod tests {
             start: "wrapper --".into(),
             resume: format!("wrapper -- {RESUME_FLAG}"),
             env: vec![test_env("HOST=one"), test_env("MODE=sandbox")],
+            cli: Default::default(),
         };
         let own_expected = Launch {
             start: "wrapper --".into(),
             resume: format!("wrapper -- {RESUME_FLAG}"),
             env: vec![test_env("HOST=one MODE=sandbox")],
+            cli: Default::default(),
         };
         assert_eq!(following.launch(&presets).unwrap(), expected);
         assert_eq!(following_with_leftovers.launch(&presets).unwrap(), expected);
@@ -2851,6 +3196,7 @@ mod tests {
                 start: "wrapper --mount /x --".into(),
                 resume: format!("wrapper --mount /x -- {RESUME_FLAG}"),
                 env: vec![test_env("HOST=two"), test_env("MODE=sandbox")],
+                cli: Default::default(),
             },
             "the edit reaches the agent that follows the preset"
         );
@@ -2923,6 +3269,7 @@ mod tests {
             tab_order: Vec::new(),
             env_presets: Vec::new(),
             group: None,
+            cli: Default::default(),
         };
 
         let spawned = agent(Some("  claude-isol -v /r:/r --  "), None);
@@ -3192,19 +3539,30 @@ mod tests {
                 })
                 .count()
         };
-        assert_eq!(running_the_wrapper(&seeded_presets(true, ENVIRONMENTS)), 3);
-        assert_eq!(running_the_wrapper(&seeded_presets(false, ENVIRONMENTS)), 0);
+        assert_eq!(
+            running_the_wrapper(&seeded_presets(true, false, ENVIRONMENTS)),
+            3
+        );
+        assert_eq!(
+            running_the_wrapper(&seeded_presets(false, false, ENVIRONMENTS)),
+            0
+        );
         // The plain preset is there either way.
-        for presets in [seeded_presets(true, ENVIRONMENTS), seeded_presets(false, ENVIRONMENTS)]
-        {
-            assert!(presets.iter().any(|preset| preset.name == "claude-code"
-                && preset.command.starts_with("claude ")));
+        for presets in [
+            seeded_presets(true, false, ENVIRONMENTS),
+            seeded_presets(false, false, ENVIRONMENTS),
+        ] {
+            assert!(presets.iter().any(
+                |preset| preset.name == "claude-code" && preset.command.starts_with("claude ")
+            ));
         }
         // And the real list is one of the two, whichever this machine is.
         let shipped = default_presets().len();
-        let (with, without) =
-            (seeded_presets(true, &[]).len(), seeded_presets(false, &[]).len());
-        assert!(shipped == with || shipped == without);
+        let counts: Vec<usize> = [(true, true), (true, false), (false, true), (false, false)]
+            .iter()
+            .map(|(isolation, opencode)| seeded_presets(*isolation, *opencode, &[]).len())
+            .collect();
+        assert!(counts.contains(&shipped), "{shipped} not in {counts:?}");
     }
 
     /// Environments as the extensions hand them over, spelled out: core's
@@ -3227,7 +3585,7 @@ mod tests {
     /// claude-isol's in front of its `--` and claude's behind it.
     #[test]
     fn seeded_presets_name_the_environments_they_extend() {
-        let presets = seeded_presets(true, ENVIRONMENTS);
+        let presets = seeded_presets(true, false, ENVIRONMENTS);
         for preset in presets.iter().filter(|preset| !preset.template) {
             let resolved = preset.resolved(&presets);
             assert_eq!(resolved.env_presets, ["harmonium", "agent state"], "{}", preset.name);
@@ -3254,7 +3612,7 @@ mod tests {
     /// Built without any extension, the presets are what they always were.
     #[test]
     fn seeded_presets_without_environments_name_none() {
-        let presets = seeded_presets(true, &[]);
+        let presets = seeded_presets(true, false, &[]);
         let commands: Vec<String> =
             presets.iter().map(|preset| preset.resolved(&presets).command).collect();
         assert_eq!(
@@ -3273,7 +3631,7 @@ mod tests {
     /// `--continue` lands after the flags rather than in place of them.
     #[test]
     fn resuming_a_seeded_preset_keeps_its_flags() {
-        let presets = seeded_presets(true, ENVIRONMENTS);
+        let presets = seeded_presets(true, false, ENVIRONMENTS);
         for preset in presets.iter().filter(|preset| !preset.template) {
             let mut agent = project(&[], &["a"]).agents.remove(0);
             agent.set_runs(Runs::Preset(preset.name.clone()));
@@ -3291,7 +3649,7 @@ mod tests {
     /// no arguments rather than an error.
     #[test]
     fn seeded_commands_run_with_the_environments_unticked() {
-        let presets = seeded_presets(true, ENVIRONMENTS);
+        let presets = seeded_presets(true, false, ENVIRONMENTS);
         for preset in presets.iter().filter(|preset| !preset.template) {
             let command = preset.resolved(&presets).command;
             // The program prints what it is given in its place.
@@ -3327,7 +3685,7 @@ mod tests {
     /// environments; one the user has changed keeps what they wrote.
     #[test]
     fn seeded_presets_saved_before_the_flags_are_migrated_unless_customised() {
-        let current = seeded_presets(true, ENVIRONMENTS);
+        let current = seeded_presets(true, false, ENVIRONMENTS);
         let state = parse_state_with(
             r#"{"projects": [], "settings": {"presets": [
                 {"name": "claude-code", "command": "claude"},
@@ -3431,6 +3789,7 @@ mod tests {
             tab_order: Vec::new(),
             env_presets: vec!["gpu".into(), "old".into()],
             group: None,
+            cli: Default::default(),
         });
         state.projects.push(project);
         state.settings.presets[0].command = "claude ${OLD_FLAGS}".into();

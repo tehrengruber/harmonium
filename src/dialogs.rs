@@ -947,7 +947,17 @@ impl NewAgentDialog {
                     Some(preset) if command.is_empty() => preset.command.clone(),
                     _ => state::or_default_command(&command),
                 };
-                Runs::Own { command, env: self.env.read(cx).value(cx) }
+                // Customized from the picked preset, so most likely still
+                // the CLI it runs, which takes its task the way it does.
+                let cli = self
+                    .picked()
+                    .map(|preset| preset.cli.clone())
+                    .unwrap_or_default();
+                Runs::Own {
+                    command,
+                    env: self.env.read(cx).value(cx),
+                    cli,
+                }
             }
         };
         (runs, self.attached.clone())
@@ -1248,6 +1258,10 @@ pub struct AgentDialog {
     /// because it is half of what a command means: the remote presets put
     /// the host in here and reference it from the command line.
     env: Entity<EnvEditor>,
+    /// How the agent's own command takes its task and resume flag: the
+    /// preset's it was customized away from. Not shown — it goes with the
+    /// command, which is edited, not with anything to edit here.
+    cli: state::AgentCli,
     /// The named environments on offer, snapshotted when the dialog opened.
     env_presets: Vec<EnvPresetRecord>,
     /// The whole saved preset list, templates included, to tell which of
@@ -1330,6 +1344,7 @@ impl AgentDialog {
             picked: None,
             linked: None,
             env,
+            cli: state::AgentCli::default(),
             env_presets: env_presets.to_vec(),
             all_presets: presets.to_vec(),
             attached: Vec::new(),
@@ -1411,6 +1426,7 @@ impl AgentDialog {
             return;
         };
         self.linked = None;
+        self.cli = preset.cli;
         self.command
             .update(cx, |state, cx| state.set_value(preset.command, window, cx));
         self.env
@@ -1446,8 +1462,9 @@ impl AgentDialog {
                     select.set_selected_value(&picked.unwrap_or(usize::MAX), window, cx)
                 });
             }
-            Runs::Own { command, env } => {
+            Runs::Own { command, env, cli } => {
                 self.linked = None;
+                self.cli = cli.clone();
                 self.command
                     .update(cx, |state, cx| state.set_value(command.clone(), window, cx));
                 self.env
@@ -1466,6 +1483,7 @@ impl AgentDialog {
                 None => Runs::Own {
                     command: self.command.read(cx).value().trim().to_string(),
                     env: self.env.read(cx).value(cx),
+                    cli: self.cli.clone(),
                 },
             },
             env_presets: self.attached.clone(),
@@ -2343,6 +2361,43 @@ struct PresetInputs {
     template: bool,
     /// Environments this preset extends; see [`PresetRecord::env_presets`].
     environments: Vec<EnvChoice>,
+    cli: CliInputs,
+}
+
+/// What each of a preset's [`state::AgentCli`] fields is for, shown on
+/// hovering its label: prompt, resume, one-shot, model.
+const CLI_HELP: [&str; 4] = [
+    "Put in front of the task when a new agent starts, e.g. --prompt for opencode. \
+     Empty: the task is passed as a plain argument, as claude takes it.",
+    "Added to the command to continue the agent's last session instead of starting \
+     a new one, e.g. --continue.",
+    "Make the agent run once on a prompt and exit, printing its answer: what the \
+     planner runs it as. -p for claude, run for opencode.",
+    "Comes before the planner's model in a one-shot run, e.g. --model. \
+     Empty: no model is passed and the agent uses its own default.",
+];
+
+/// A preset's [`state::AgentCli`], one field each. Empty is unset: taken
+/// from the preset extended, or claude's spelling, which the placeholders
+/// show.
+struct CliInputs {
+    prompt_flag: Entity<InputState>,
+    resume_flag: Entity<InputState>,
+    oneshot_flags: Entity<InputState>,
+    model_flag: Entity<InputState>,
+}
+
+impl CliInputs {
+    fn value(&self, cx: &App) -> state::AgentCli {
+        let set =
+            |input: &Entity<InputState>| Some(ui::text(input, cx)).filter(|text| !text.is_empty());
+        state::AgentCli {
+            prompt_flag: set(&self.prompt_flag),
+            resume_flag: set(&self.resume_flag),
+            oneshot_flags: set(&self.oneshot_flags),
+            model_flag: set(&self.model_flag),
+        }
+    }
 }
 
 /// An environment a preset row extends: one of the rows below, held as a
@@ -2801,7 +2856,23 @@ impl SettingsDialog {
                 cx.notify();
             },
         ));
+        let mut flag = |placeholder: &'static str, value: &Option<String>| {
+            Self::make_input(
+                placeholder,
+                value.as_deref().unwrap_or(""),
+                subscriptions,
+                window,
+                cx,
+            )
+        };
+        let cli = CliInputs {
+            prompt_flag: flag("positional", &preset.cli.prompt_flag),
+            resume_flag: flag(state::RESUME_FLAG, &preset.cli.resume_flag),
+            oneshot_flags: flag(state::ONESHOT_FLAGS, &preset.cli.oneshot_flags),
+            model_flag: flag(state::MODEL_FLAG, &preset.cli.model_flag),
+        };
         PresetInputs {
+            cli,
             saved_as: (!preset.name.is_empty()).then(|| preset.name.clone()),
             name,
             command,
@@ -3017,6 +3088,7 @@ impl SettingsDialog {
                 parent: inputs
                     .parent_row
                     .and_then(|parent| saved_name.get(parent).cloned().flatten()),
+                cli: inputs.cli.value(cx),
             });
         }
         let env_presets: Vec<EnvPresetRecord> = self
@@ -3526,6 +3598,53 @@ impl SettingsDialog {
         Some(chips.into_any_element())
     }
 
+    /// How the preset's CLI takes what harmonium appends to its command, two
+    /// to a row: each is a word or two, and four rows of them would bury the
+    /// command they belong to. Each label says on hover what its flag is for.
+    fn render_cli_rows(row: usize, cli: &CliInputs) -> gpui::AnyElement {
+        let label = |text: &'static str, help: &'static str| {
+            setting_label(text)
+                .id(SharedString::from(format!("preset-cli-{row}-{text}")))
+                .tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(help).build(window, cx)
+                })
+        };
+        let pair = |left: (&'static str, &'static str),
+                    a: &Entity<InputState>,
+                    right: (&'static str, &'static str),
+                    b: &Entity<InputState>| {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(label(left.0, left.1))
+                .child(div().flex_1().min_w_0().child(ui::field(a)))
+                .child(label(right.0, right.1))
+                .child(div().flex_1().min_w_0().child(ui::field(b)))
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .debug_selector(|| "preset-cli".into())
+            .child(pair(
+                ("Prompt flag", CLI_HELP[0]),
+                &cli.prompt_flag,
+                ("Resume flag", CLI_HELP[1]),
+                &cli.resume_flag,
+            ))
+            .child(pair(
+                ("One-shot flags", CLI_HELP[2]),
+                &cli.oneshot_flags,
+                ("Model flag", CLI_HELP[3]),
+                &cli.model_flag,
+            ))
+            .child(div().text_color(theme::fg_dim()).text_xs().child(
+                "Left empty: as the preset it extends has them, or claude's (shown greyed).",
+            ))
+            .into_any_element()
+    }
+
     /// Picks which preset row `row` extends, and whether it is a template.
     /// A chain that loops back on itself is caught when the preset is
     /// resolved, which is the only place the whole chain is known.
@@ -3674,6 +3793,7 @@ impl Render for SettingsDialog {
                             .child(label("Command").pt_0p5())
                             .child(div().flex_1().min_w_0().child(ui::field(&inputs.command))),
                     )
+                    .child(Self::render_cli_rows(index, &inputs.cli))
                     .child(inputs.env.clone())
                     .children(self.render_environments(EnvHolder::Preset(index), cx))
                     .child(self.render_preset_parent_row(index, cx)),
@@ -3739,7 +3859,7 @@ impl Render for SettingsDialog {
                         div()
                             .text_color(theme::fg_dim())
                             .text_xs()
-                            .child("The task description is appended to the command. Env holds variables given to the agent, its resumes and its shell tabs. Use claude-isol for sandboxed runs (github.com/tehrengruber/claude-container-isolation)."),
+                            .child("The task description is appended to the command, after the prompt flag if there is one. Env holds variables given to the agent, its resumes and its shell tabs. Use claude-isol for sandboxed runs (github.com/tehrengruber/claude-container-isolation)."),
                     )
                     .child(preset_list)
                     .child(
@@ -3869,6 +3989,7 @@ mod tests {
                 parent: None,
                 template: false,
                 env_presets: Vec::new(),
+                cli: Default::default(),
             }],
             ..SettingsRecord::default()
         };
@@ -3885,7 +4006,11 @@ mod tests {
 
     /// What an agent with a command of its own runs.
     fn own(command: &str, env: &str) -> Runs {
-        Runs::Own { command: command.into(), env: state::test_env(env) }
+        Runs::Own {
+            command: command.into(),
+            env: state::test_env(env),
+            cli: Default::default(),
+        }
     }
 
     /// An agent dialog over `presets`, in a window shaped like the real one.
@@ -3923,6 +4048,7 @@ mod tests {
             parent: parent.map(str::to_string),
             template: parent.is_none(),
             env_presets: if parent.is_some() { vec!["cluster".into()] } else { Vec::new() },
+            cli: Default::default(),
         };
         vec![
             preset("site base", "slurm-run $SITE_HOST", "SALLOC_ACCOUNT=proj01", None),
@@ -4450,6 +4576,7 @@ mod tests {
             parent: None,
             template: false,
             env_presets: Vec::new(),
+            cli: Default::default(),
         };
         let settings = SettingsRecord {
             presets: vec![
@@ -4593,6 +4720,148 @@ mod tests {
                 "{preset:?}"
             );
         }
+    }
+
+    fn opencode_cli() -> state::AgentCli {
+        state::AgentCli {
+            prompt_flag: Some("--prompt".into()),
+            oneshot_flags: Some("run".into()),
+            ..Default::default()
+        }
+    }
+
+    /// The flags are edited where the command is, an empty field is an unset
+    /// one, and a preset that sets none comes back setting none — which is
+    /// what keeps it out of state.json.
+    #[gpui::test]
+    fn the_settings_dialog_edits_a_presets_cli_flags(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let settings = SettingsRecord {
+            presets: vec![
+                PresetRecord {
+                    name: "claude".into(),
+                    command: "claude".into(),
+                    ..PresetRecord::default()
+                },
+                PresetRecord {
+                    name: "oc".into(),
+                    command: "opencode".into(),
+                    cli: opencode_cli(),
+                    ..PresetRecord::default()
+                },
+            ],
+            ..SettingsRecord::default()
+        };
+        let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let keep = holder.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let dialog = cx.new(|cx| SettingsDialog::new(&settings, window, cx));
+            *keep.borrow_mut() = Some(dialog.clone());
+            gpui_component::Root::new(gpui::AnyView::from(dialog), window, cx)
+        });
+        let dialog = holder.borrow().clone().expect("the dialog was built");
+        let cli = |cx: &mut gpui::VisualTestContext| {
+            let values = dialog.read_with(cx, |dialog, cx| dialog.values(cx));
+            values
+                .presets
+                .into_iter()
+                .map(|preset| preset.cli)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(cli(cx), [state::AgentCli::default(), opencode_cli()]);
+
+        let type_in = |row: usize,
+                       pick: fn(&CliInputs) -> &Entity<InputState>,
+                       text: &str,
+                       cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                dialog.update(cx, |dialog, cx| {
+                    pick(&dialog.preset_inputs[row].cli).update(cx, |state, cx| {
+                        state.set_value(text.to_string(), window, cx)
+                    });
+                })
+            });
+        };
+        type_in(
+            1,
+            |cli| &cli.resume_flag,
+            " --session $HARMONIUM_TASK_AGENT_ID ",
+            cx,
+        );
+        type_in(1, |cli| &cli.prompt_flag, "  ", cx);
+        let edited = &cli(cx)[1];
+        assert_eq!(
+            edited.resume_flag.as_deref(),
+            Some("--session $HARMONIUM_TASK_AGENT_ID")
+        );
+        assert_eq!(
+            edited.prompt_flag, None,
+            "blank is unset, not an empty flag"
+        );
+        assert_eq!(edited.oneshot_flags.as_deref(), Some("run"));
+    }
+
+    /// A command customized from the picked preset is still that preset's
+    /// CLI, so it takes the task and resumes the way the preset said —
+    /// in the spawn dialog and in Edit agent alike.
+    #[gpui::test]
+    fn a_command_customized_from_a_preset_keeps_its_cli(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let oc = PresetRecord {
+            name: "oc".into(),
+            command: "opencode".into(),
+            cli: opencode_cli(),
+            ..PresetRecord::default()
+        };
+        let settings = SettingsRecord {
+            presets: vec![oc.clone()],
+            ..SettingsRecord::default()
+        };
+        let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let keep = holder.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let dialog = cx.new(|cx| {
+                NewAgentDialog::new(
+                    PathBuf::from("/repo"),
+                    None,
+                    &settings,
+                    Vec::new(),
+                    window,
+                    cx,
+                )
+            });
+            *keep.borrow_mut() = Some(dialog.clone());
+            gpui_component::Root::new(gpui::AnyView::from(dialog), window, cx)
+        });
+        let dialog = holder.borrow().clone().expect("the dialog was built");
+        let request = crate::extension::SpawnRequest {
+            task: "t".into(),
+            preset: Some("oc".into()),
+            ..Default::default()
+        };
+        cx.update(|window, cx| {
+            dialog.update(cx, |dialog, cx| dialog.prefill(&request, window, cx))
+        });
+        dialog.update(cx, |dialog, cx| dialog.customize(cx));
+        let (runs, _) = dialog.read_with(cx, |dialog, cx| dialog.overrides(cx));
+        let Runs::Own { cli, .. } = runs else {
+            panic!("customized: {runs:?}")
+        };
+        assert_eq!(cli, opencode_cli());
+
+        let (agent, cx) = agent_over(cx, vec![oc]);
+        cx.update(|window, cx| {
+            agent.update(cx, |dialog, cx| {
+                dialog.set_values("a", &Runs::Preset("oc".into()), &[], window, cx);
+                dialog.customize(window, cx);
+            })
+        });
+        let Runs::Own { cli, command, .. } =
+            agent.read_with(cx, |dialog, cx| dialog.values(cx)).runs
+        else {
+            panic!("customized")
+        };
+        assert_eq!((command.as_str(), cli), ("opencode", opencode_cli()));
     }
 
     /// A view with nothing in it but somewhere to put the answer, so the

@@ -603,6 +603,7 @@ pub(crate) mod tests {
             tab_order: Vec::new(),
             env_presets: vec![ENVIRONMENT.into()],
             group: None,
+            cli: Default::default(),
         }
     }
 

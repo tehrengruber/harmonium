@@ -48,6 +48,7 @@ mod sidebar;
 
 #[cfg(test)]
 use sidebar::{filter_project, Filtered};
+pub(crate) use sidebar::init as init_filter_keys;
 
 /// Lines the log field grows to before it scrolls. The buffer it shows
 /// holds 500 entries, and a wrapped one costs more than a row — so this is
@@ -148,13 +149,33 @@ enum DragTarget {
     },
 }
 
-/// One row under an expanded project, in the order they are drawn.
-enum SidebarItem {
-    /// Index into the project's `agents`.
-    Agent(usize),
-    /// Index into the project's `groups`.
-    Header(usize),
-    NewGroup,
+/// One row of the sidebar's list, as [`Workspace::sidebar_rows`] lays them
+/// out. Indices into the state, which drawing the row reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SidebarRow {
+    /// The line saying there are no projects yet.
+    NoProjects,
+    /// `expanded` as drawn, which a filter can force.
+    Project { project: usize, expanded: bool },
+    /// The line under an open project that holds neither agents nor groups.
+    NoAgents { project: usize },
+    /// `agent` indexes the project's `agents`.
+    Agent { project: usize, agent: usize },
+    /// `group` indexes the project's `groups`.
+    GroupHeader { project: usize, group: usize },
+    NewGroup { project: usize },
+    /// The line saying the filter left nothing.
+    NothingMatches,
+    NewProject,
+}
+
+/// An agent opened before its terminal was up, waiting for that terminal to
+/// take the keyboard. See [`Workspace::select_agent`].
+struct PendingFocus {
+    agent: AgentId,
+    /// Sent once the terminal exists. Dropped unsent when a newer selection
+    /// takes its place, which ends the wait.
+    ready: futures::channel::oneshot::Sender<()>,
 }
 
 /// Prompts an extension asked to have answered on a freshly launched
@@ -259,11 +280,17 @@ pub struct Workspace {
     /// Narrows the list to what matches it. Not saved: a filter is where you
     /// are looking right now, not how the sidebar is set up.
     filter: Entity<InputState>,
+    /// The agent tab/shift-tab in the filter has moved to, which enter opens
+    /// instead of the first match. Forgotten whenever the filter changes.
+    filter_highlight: Option<AgentId>,
     /// The log panel's contents, held in a field so they can be selected.
     /// Rewritten only when something is actually logged, so a selection
     /// survives for as long as nothing new arrives.
     log_text: Entity<TextareaState>,
     _filter_subscription: Subscription,
+    /// See [`Self::focus_active_terminal`].
+    _focus_lost_subscription: Subscription,
+    pending_focus: Option<PendingFocus>,
     /// Scroll position of the log panel, so new output can pin to the bottom.
     log_scroll: ScrollHandle,
     /// Log version last rendered, and the task polling for more output while
@@ -333,10 +360,19 @@ impl Workspace {
         // Filtering is live, so every keystroke has to redraw the list; the
         // input owns no part of the saved state, which is why nothing here
         // persists.
-        let filter_subscription = cx.subscribe(&filter, |_, _, event: &InputEvent, cx| {
+        let filter_subscription = cx.subscribe(&filter, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
+                this.filter_highlight = None;
                 cx.notify();
             }
+        });
+        // With nothing focused, gpui hands a key binding's action to the
+        // window's root alone, which is above this view: the workspace's own
+        // shortcuts would do nothing until something was clicked. So the
+        // keyboard never stays nowhere — not at start, and not when what had
+        // it goes away, like a closed dialog or a removed agent's terminal.
+        let focus_lost_subscription = cx.on_focus_lost(window, |this, window, cx| {
+            this.focus_active_terminal(window, cx)
         });
         let mut workspace = Self {
             state,
@@ -358,7 +394,10 @@ impl Workspace {
             hovered_row: None,
             sidebar_scroll: ScrollHandle::new(),
             filter,
+            filter_highlight: None,
             _filter_subscription: filter_subscription,
+            _focus_lost_subscription: focus_lost_subscription,
+            pending_focus: None,
             log_scroll: ScrollHandle::new(),
             log_version: log::version(),
             log_text,
@@ -381,6 +420,7 @@ impl Workspace {
             workspace.start_log_polling(window, cx);
         }
         workspace.start_history_autosave(cx);
+        workspace.focus_active_terminal(window, cx);
         cx.on_app_quit(|this, cx| {
             this.persist(cx);
             std::future::ready(())
@@ -1447,13 +1487,15 @@ impl Workspace {
     /// before a dialog took it. Separate from closing one, because a dialog
     /// answered on top of another must leave the keyboard to the panel it
     /// uncovers instead.
+    /// With no terminal to go to, the workspace itself takes the keyboard,
+    /// so that its shortcuts still reach it.
     fn focus_active_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(id) = self.selected.clone() {
-            if let Some(view) = self.active_terminal(&id) {
-                let handle = view.focus_handle(cx);
-                window.focus(&handle, cx);
-            }
-        }
+        let terminal = self
+            .selected
+            .clone()
+            .and_then(|id| self.active_terminal(&id))
+            .map(|view| view.focus_handle(cx));
+        window.focus(&terminal.unwrap_or_else(|| self.focus_handle.clone()), cx);
         cx.notify();
     }
 
@@ -2133,6 +2175,17 @@ impl Workspace {
                 self.terminals.insert(id.to_string(), view);
                 self.terminal_subscriptions
                     .insert(id.to_string(), subscription);
+                // The one an agent's selection is waiting for — its active
+                // tab — is up.
+                if self
+                    .pending_focus
+                    .as_ref()
+                    .is_some_and(|pending| self.active_terminal(&pending.agent).is_some())
+                {
+                    if let Some(pending) = self.pending_focus.take() {
+                        pending.ready.send(()).ok();
+                    }
+                }
             }
             Err(error) => {
                 self.show_error(format!("Failed to spawn terminal: {error}"), cx);
@@ -2275,6 +2328,9 @@ impl Workspace {
         if self.selected.as_ref() == Some(id) {
             self.selected = None;
         }
+        if self.pending_focus.as_ref().is_some_and(|pending| &pending.agent == id) {
+            self.pending_focus = None;
+        }
     }
 
     /// The worktree an agent owns outright, as `(repository, worktree)` —
@@ -2411,10 +2467,39 @@ impl Workspace {
         // Saved agents get their processes spawned the first time they are
         // looked at, not all at once during startup.
         self.restore_agent(&id, cx);
+        // Whatever an earlier selection was still waiting for is moot.
+        self.pending_focus = None;
         if let Some(view) = self.active_terminal(&id) {
             let handle = view.focus_handle(cx);
             window.focus(&handle, cx);
+            cx.notify();
+            return;
         }
+        // The terminal is still starting. Until it is up the keyboard waits
+        // on the workspace: out of wherever it was, so nothing typed meanwhile
+        // lands there — in the filter, say — and still where the workspace's
+        // own shortcuts reach.
+        window.focus(&self.focus_handle, cx);
+        let (ready, started) = futures::channel::oneshot::channel();
+        self.pending_focus = Some(PendingFocus { agent: id.clone(), ready });
+        cx.spawn_in(window, async move |this, cx| {
+            if started.await.is_err() {
+                return;
+            }
+            this.update_in(cx, |this, window, cx| {
+                // Only if nobody has put the keyboard anywhere else — a
+                // dialog, the filter — in the meantime. Another agent opened
+                // meanwhile, or this one removed, has already called it off.
+                if !this.focus_handle.is_focused(window) {
+                    return;
+                }
+                if let Some(view) = this.active_terminal(&id) {
+                    window.focus(&view.focus_handle(cx), cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
         cx.notify();
     }
 
@@ -2765,6 +2850,7 @@ impl Render for Workspace {
             .font_family(theme::ui_font().family.clone())
             .on_action(cx.listener(Self::new_terminal_tab))
             .on_action(cx.listener(Self::search_terminal))
+            .on_action(cx.listener(Self::focus_filter))
             .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
                 if this.resizing_sidebar {
                     if event.pressed_button == Some(gpui::MouseButton::Left) {
@@ -3397,7 +3483,10 @@ mod tests {
     fn test_window(
         cx: &mut gpui::TestAppContext,
     ) -> (Entity<Workspace>, &mut gpui::VisualTestContext) {
-        cx.update(gpui_component::init);
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            init_filter_keys(cx);
+        });
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let session = state::data_dir()
             .join(format!(
@@ -3680,6 +3769,225 @@ mod tests {
             !drawn(cx, "agent:unrelated-one"),
             "clearing the filter left the project unfolded"
         );
+    }
+
+    /// The keyboard way through the filter: tab steps through the agents it
+    /// shows in the order they are drawn — a group's after the ungrouped,
+    /// whatever order they were added in — and wraps; shift-tab steps back;
+    /// enter opens the highlighted one and empties the filter.
+    #[gpui::test]
+    fn tab_steps_through_the_filters_matches_and_enter_opens_one(cx: &mut gpui::TestAppContext) {
+        let (workspace, cx) = test_window(cx);
+        workspace.update(cx, |this, cx| {
+            this.unspawned_terminals = Some(Vec::new());
+            let mut first = ProjectRecord::new(PathBuf::from("/repos/first"));
+            first.name = "first".into();
+            first.groups = vec![AgentGroup::new("g")];
+            first.agents = vec![
+                agent("grouped-hit", Some("g")),
+                agent("loose-hit", None),
+                agent("miss", None),
+            ];
+            let mut second = ProjectRecord::new(PathBuf::from("/repos/second"));
+            second.name = "second".into();
+            second.agents = vec![agent("other-hit", None)];
+            this.state.projects = vec![first, second];
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.filter
+                    .update(cx, |state, cx| state.set_value("hit".to_string(), window, cx));
+                window.focus(&this.filter.focus_handle(cx), cx);
+            })
+        });
+        cx.run_until_parked();
+
+        let highlight = |cx: &mut gpui::VisualTestContext| {
+            workspace.read_with(cx, |this, _| this.filter_highlight.clone())
+        };
+        let id = |name: &str| Some(AgentId::from(name));
+        cx.simulate_keystrokes("tab");
+        assert_eq!(highlight(cx), id("loose-hit"), "ungrouped rows are drawn first");
+        cx.simulate_keystrokes("tab");
+        assert_eq!(highlight(cx), id("grouped-hit"));
+        cx.simulate_keystrokes("tab");
+        assert_eq!(highlight(cx), id("other-hit"), "then the next project's");
+        cx.simulate_keystrokes("tab");
+        assert_eq!(highlight(cx), id("loose-hit"), "the last wraps to the first");
+        cx.simulate_keystrokes("shift-tab");
+        assert_eq!(highlight(cx), id("other-hit"), "and back");
+
+        cx.simulate_keystrokes("enter");
+        workspace.read_with(cx, |this, cx| {
+            assert_eq!(this.selected, id("other-hit"), "enter opens the highlighted match");
+            assert_eq!(this.filter.read(cx).value(), "", "and empties the filter");
+            assert_eq!(this.filter_highlight, None);
+        });
+
+        // Without a highlight, enter takes the first match.
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.filter
+                    .update(cx, |state, cx| state.set_value("hit".to_string(), window, cx));
+                window.focus(&this.filter.focus_handle(cx), cx);
+            })
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        workspace.read_with(cx, |this, _| assert_eq!(this.selected, id("loose-hit")));
+
+        // Escape gives up: the filter empties and nothing else is opened.
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.filter
+                    .update(cx, |state, cx| state.set_value("hit".to_string(), window, cx));
+                window.focus(&this.filter.focus_handle(cx), cx);
+            })
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("tab escape");
+        workspace.read_with(cx, |this, cx| {
+            assert_eq!(this.filter.read(cx).value(), "", "escape empties the filter");
+            assert_eq!(this.filter_highlight, None);
+            assert_eq!(this.selected, id("loose-hit"), "and opens nothing");
+        });
+    }
+
+    /// The shortcut into the filter works before anything has been clicked,
+    /// and after whatever had the keyboard has gone — with nothing focused,
+    /// gpui would hand it to the window's root and not to the workspace.
+    #[gpui::test]
+    fn the_filter_shortcut_works_with_nothing_clicked_and_after_focus_is_lost(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (workspace, cx) = test_window(cx);
+        cx.run_until_parked();
+        let filter_focused = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                workspace.read(cx).filter.focus_handle(cx).is_focused(window)
+            })
+        };
+
+        cx.simulate_keystrokes("ctrl-shift-p");
+        assert!(filter_focused(cx), "a fresh window ignored the shortcut");
+
+        // Whatever had the keyboard is gone.
+        cx.update(|window, cx| window.blur(cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-shift-p");
+        assert!(filter_focused(cx), "the shortcut died with the focus");
+    }
+
+    /// An agent opened before its terminal is up: the keyboard waits on the
+    /// workspace — not in the filter it was opened from — and moves into the
+    /// terminal once it starts, unless something else happened meanwhile.
+    #[gpui::test]
+    fn the_keyboard_follows_an_opened_agent_into_its_terminal_once_it_starts(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (workspace, cx) = test_window(cx);
+        let _ptys = crate::terminal::tests::RealPtys::allow(&cx.executor());
+        workspace.update(cx, |this, _| {
+            let mut project = ProjectRecord::new(std::env::temp_dir());
+            for name in ["plain", "superseded", "chosen", "interrupted", "removed"] {
+                let mut record = agent(name, None);
+                record.workdir = std::env::temp_dir();
+                record.command = Some("/bin/true".into());
+                project.agents.push(record);
+            }
+            this.state.projects.push(project);
+        });
+        cx.run_until_parked();
+        let select = |cx: &mut gpui::VisualTestContext, name: &str| {
+            let id = AgentId::from(name);
+            cx.update(|window, cx| workspace.update(cx, |this, cx| this.select_agent(&id, window, cx)));
+        };
+        let focused = |cx: &mut gpui::VisualTestContext, name: &str| {
+            cx.update(|window, cx| {
+                let this = workspace.read(cx);
+                match name {
+                    "filter" => this.filter.focus_handle(cx).is_focused(window),
+                    "workspace" => this.focus_handle.is_focused(window),
+                    agent => this
+                        .terminals
+                        .get(agent)
+                        .is_some_and(|view| view.focus_handle(cx).is_focused(window)),
+                }
+            })
+        };
+
+        // Opened from the filter: out of it at once, into the terminal later.
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| window.focus(&this.filter.focus_handle(cx), cx))
+        });
+        select(cx, "plain");
+        assert!(focused(cx, "workspace"), "the keyboard stayed in the filter");
+        cx.run_until_parked();
+        assert!(focused(cx, "plain"), "the started terminal did not get the keyboard");
+
+        // Another agent opened before the first one's terminal is up.
+        select(cx, "superseded");
+        select(cx, "chosen");
+        cx.run_until_parked();
+        assert!(focused(cx, "chosen"), "the later selection lost the keyboard");
+
+        // The keyboard put somewhere else while the terminal starts.
+        select(cx, "interrupted");
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| window.focus(&this.filter.focus_handle(cx), cx))
+        });
+        cx.run_until_parked();
+        assert!(focused(cx, "filter"), "the terminal took the keyboard back from the filter");
+
+        // The agent removed while its terminal starts.
+        select(cx, "removed");
+        workspace.update(cx, |this, cx| {
+            let record = this.state.agent("removed").unwrap().clone();
+            this.teardown_agent(&record, cx);
+        });
+        cx.run_until_parked();
+        assert!(focused(cx, "workspace"), "a removed agent's terminal took the keyboard");
+    }
+
+    /// A match below the fold is no use highlighted where it cannot be seen:
+    /// stepping to it scrolls the list to show it.
+    #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "debug selectors are only recorded in debug builds")]
+    fn tab_scrolls_the_highlighted_match_into_view(cx: &mut gpui::TestAppContext) {
+        let (workspace, cx) = test_window(cx);
+        workspace.update(cx, |this, cx| {
+            let mut project = ProjectRecord::new(PathBuf::from("/repos/many"));
+            project.name = "many".into();
+            project.agents = (0..200).map(|i| agent(&format!("hit-{i}"), None)).collect();
+            this.state.projects = vec![project];
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.filter
+                    .update(cx, |state, cx| state.set_value("hit".to_string(), window, cx));
+                window.focus(&this.filter.focus_handle(cx), cx);
+            })
+        });
+        cx.run_until_parked();
+
+        let visible = |cx: &mut gpui::VisualTestContext, what: &'static str| {
+            let list = workspace.read_with(cx, |this, _| this.sidebar_scroll.bounds());
+            let row = cx.debug_bounds(what).expect("the row is drawn");
+            row.top() >= list.top() && row.bottom() <= list.bottom()
+        };
+        assert!(!visible(cx, "agent:hit-199"), "the test needs a list taller than the window");
+
+        // Shift-tab from nothing goes to the last match, at the very bottom.
+        cx.simulate_keystrokes("shift-tab");
+        cx.run_until_parked();
+        assert!(visible(cx, "agent:hit-199"), "the highlighted row was left off screen");
+
+        // And wrapping round brings the top back.
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+        assert!(visible(cx, "agent:hit-0"));
     }
 
     /// The flip the drag preview hangs on is "is the row I am over above the

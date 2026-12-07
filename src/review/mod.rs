@@ -52,11 +52,15 @@ impl Reviews {
             }
             WorkspaceEvent::ActivityChanged {
                 agent,
-                activity: Some(Activity::Done | Activity::Waiting),
+                activity: Some(activity @ (Activity::Done | Activity::Waiting)),
             } => {
                 // A turn ended: what it did is worth a look.
                 if let Some(review) = self.agents.get(agent).cloned() {
                     review.update(cx, |review, cx| {
+                        // Waiting on the user, it may still answer after.
+                        if *activity == Activity::Done {
+                            review.turn_ended(cx);
+                        }
                         if review.active {
                             review.refresh(cx);
                         }
@@ -494,6 +498,12 @@ mod tests {
                 "sent, and part of the review being written"
             );
         });
+        let asked = |cx: &mut VisualTestContext| {
+            review.read_with(cx, |review, _| {
+                review.asked.get(&store::ThreadId(1)).copied()
+            })
+        };
+        assert_eq!(asked(cx), Some(agent::Asked::Answering));
 
         assert!(tool_call(
             &fixture,
@@ -504,6 +514,7 @@ mod tests {
             cx
         )
         .is_ok());
+        assert_eq!(asked(cx), None, "answered");
         assert!(tool_call(
             &fixture,
             &a,
@@ -558,7 +569,41 @@ mod tests {
         cx.run_until_parked();
         review.read_with(cx, |review, _| {
             assert!(review.review.as_ref().unwrap().threads.is_empty());
+            assert!(review.asked.is_empty());
         });
+    }
+
+    #[gpui::test]
+    fn a_question_waits_for_its_answer_until_the_turn_ends(cx: &mut TestAppContext) {
+        let (fixture, cx) = fixture(cx);
+        write(&fixture.repos.clone, "lib.rs", "changed\n");
+        let review = open(&fixture, "a", cx);
+        let _a = fixture.server.connect(1, "a", "t-a", cx);
+        cx.update(|_, cx| {
+            review.update(cx, |review, cx| {
+                review.ask(
+                    store::Asking::Target(store::Target::Overall),
+                    "Hm?".into(),
+                    None,
+                    cx,
+                )
+            })
+        });
+        cx.run_until_parked();
+        let asked = |cx: &mut VisualTestContext| {
+            review.read_with(cx, |review, _| {
+                review.asked.get(&store::ThreadId(1)).copied()
+            })
+        };
+        assert_eq!(asked(cx), Some(agent::Asked::Answering));
+        let activity = |activity| WorkspaceEvent::ActivityChanged {
+            agent: "a".into(),
+            activity: Some(activity),
+        };
+        hear(&fixture, activity(Activity::Waiting), cx);
+        assert_eq!(asked(cx), Some(agent::Asked::Answering), "may answer after");
+        hear(&fixture, activity(Activity::Done), cx);
+        assert_eq!(asked(cx), None, "the turn ended without an answer");
     }
 
     #[gpui::test]

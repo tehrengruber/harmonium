@@ -41,7 +41,8 @@ assets = [
 gpui = { package = "gpui-pre", version = "=0.3.15" }
 # The platform layer — windows, Wayland/X11, rendering — is a crate of its own.
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15", features = ["font-kit", "wayland", "x11"] }
-gpui-component = "0.12.0"
+# Bash is highlighted wherever a command or a value is typed, review or not.
+gpui-component = { version = "0.12.0", features = ["tree-sitter-bash"] }
 # gpui-component's own foundation, the same one it draws `Root` with: named
 # for `SelectableText`, which it does not re-export.
 gpui-base = "0.12.0"

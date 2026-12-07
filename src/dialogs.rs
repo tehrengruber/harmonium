@@ -23,7 +23,7 @@ use gpui_component::searchable_list::SearchableGroup;
 use gpui_component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 use gpui_component::Disableable as _;
 use gpui_component::Sizable as _;
-use gpui_component::input::{InputEvent, InputState, TextareaState};
+use gpui_component::input::{EditorState, InputEvent, InputState, TextareaState};
 use gpui_component::scroll::{Scrollbar, ScrollbarAxis, ScrollbarMode};
 use gpui_component::WindowExt as _;
 
@@ -181,6 +181,33 @@ fn text_area<V: 'static>(
             .placeholder(placeholder)
             .auto_grow(1, rows)
             .soft_wrap(true);
+        if !value.is_empty() {
+            state.set_value(value, window, cx);
+        }
+        state
+    });
+    subscriptions.push(cx.subscribe(&input, move |this, _, event: &InputEvent, cx| {
+        if let InputEvent::PressEnter { secondary: true, .. } = event {
+            submit(this, cx);
+        }
+    }));
+    input
+}
+
+/// [`text_area`] for bash — a command, a variable's value, a setup script —
+/// highlighted as bash (see [`ui::shell_state`]). How far it grows is the
+/// caller's to say again where it is drawn, with [`ui::shell_field`].
+fn shell_area<V: 'static>(
+    placeholder: &'static str,
+    value: &str,
+    submit: impl Fn(&mut V, &mut Context<V>) + 'static,
+    subscriptions: &mut Vec<Subscription>,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) -> Entity<EditorState> {
+    let value = value.to_string();
+    let input = cx.new(|cx| {
+        let mut state = ui::shell_state(placeholder, window, cx);
         if !value.is_empty() {
             state.set_value(value, window, cx);
         }
@@ -688,7 +715,7 @@ pub struct NewAgentDialog {
     /// Prefilled from the preset and editable, because a task often needs
     /// one more mount or one more flag and that is not a reason to edit the
     /// preset itself.
-    command: Entity<TextareaState>,
+    command: Entity<EditorState>,
     /// Likewise its environment.
     env: Entity<EnvEditor>,
     /// Named environments on offer, and which of them this task takes.
@@ -751,10 +778,9 @@ impl NewAgentDialog {
                 .find(|(at, _)| *at == index)
                 .map(|(_, preset)| preset)
         });
-        let command = text_area(
+        let command = shell_area(
             "Command — the task is appended",
             picked.map_or(state::DEFAULT_AGENT_COMMAND, |preset| preset.command.as_str()),
-            MAX_TASK_ROWS,
             |_, cx| cx.emit(NewAgentEvent::Spawn),
             &mut subscriptions,
             window,
@@ -1042,7 +1068,7 @@ impl Render for NewAgentDialog {
                         .items_start()
                         .gap_2()
                         .child(setting_label("Command").pt_0p5())
-                        .child(div().flex_1().min_w_0().child(ui::field(&self.command))),
+                        .child(div().flex_1().min_w_0().child(ui::shell_field(&self.command, MAX_TASK_ROWS))),
                 )
                 .children(self.render_env_presets(cx))
                 .child(self.env.clone());
@@ -1244,7 +1270,11 @@ type PresetSelect = SelectState<SearchableVec<PresetOption>>;
 /// first.
 pub struct AgentDialog {
     name: Entity<InputState>,
-    command: Entity<TextareaState>,
+    command: Entity<EditorState>,
+    /// How far the command grows. Measured once, when the dialog opens: a
+    /// window resized under an open dialog leaves the cap behind, and the
+    /// body's scroll is what catches that.
+    command_rows: usize,
     /// Picks a preset: for an agent that follows one, the one it follows;
     /// for one with its own command, the one Use links it to.
     preset: Entity<PresetSelect>,
@@ -1294,13 +1324,9 @@ impl AgentDialog {
         let mut subscriptions = Vec::new();
         let save = |_: &mut Self, cx: &mut Context<Self>| cx.emit(AgentEvent::Save);
         let name = text_field("Agent name", "", save, &mut subscriptions, window, cx);
-        let command = text_area(
+        let command = shell_area(
             "Command — the task, --continue or the planner's flags are appended",
             "",
-            // Measured once, when the dialog opens: a window resized under an
-            // open dialog leaves the cap behind, and the body's scroll is
-            // what catches that.
-            max_growth_rows(AGENT_DIALOG_CHROME, window),
             save,
             &mut subscriptions,
             window,
@@ -1342,6 +1368,7 @@ impl AgentDialog {
         Self {
             name,
             command,
+            command_rows: max_growth_rows(AGENT_DIALOG_CHROME, window),
             preset,
             presets: offered,
             picked: None,
@@ -1557,7 +1584,11 @@ impl Render for AgentDialog {
             }
             None => {
                 body = body
-                    .child(row("Command", ui::field(&self.command), true))
+                    .child(row(
+                        "Command",
+                        ui::shell_field(&self.command, self.command_rows).into_any_element(),
+                        true,
+                    ))
                     // Under the field it replaces: the way back to
                     // following a preset.
                     .child(
@@ -2118,7 +2149,7 @@ type ValidForSelect = ComboboxState<SearchableVec<SearchableGroup<ValidForOption
 /// the `NAME=value` word it is stored as.
 struct EnvInputs {
     name: Entity<InputState>,
-    value: Entity<TextareaState>,
+    value: Entity<EditorState>,
     /// See [`state::EnvVar::expand`].
     expand: bool,
 }
@@ -2214,10 +2245,9 @@ impl EnvEditor {
         let subs = &mut self.subscriptions;
         EnvInputs {
             name: text_field("NAME", name, submit, subs, window, cx),
-            value: text_area(
+            value: shell_area(
                 "value",
                 value,
-                MAX_ENV_VALUE_ROWS,
                 submit,
                 subs,
                 window,
@@ -2299,7 +2329,11 @@ impl Render for EnvEditor {
                             .flex_none()
                             .child(env_field(&var.name, read_only)),
                     )
-                    .child(div().flex_1().min_w_0().child(env_field(&var.value, read_only)))
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            ui::shell_field(&var.value, MAX_ENV_VALUE_ROWS).readonly(read_only),
+                        ),
+                    )
                     .child(
                         Checkbox::new(id("env-expand", slot))
                             .small()
@@ -2352,7 +2386,7 @@ struct PresetInputs {
     /// agents following the preset can be taken along.
     saved_as: Option<String>,
     name: Entity<InputState>,
-    command: Entity<TextareaState>,
+    command: Entity<EditorState>,
     env: Entity<EnvEditor>,
     /// Row of the preset this one extends, held as an index rather than a
     /// name so renaming the parent in this same visit still points at it.
@@ -2456,7 +2490,7 @@ struct EnvPresetInputs {
     valid_for: Vec<ValidTarget>,
     valid_for_select: Entity<ValidForSelect>,
     /// See [`EnvPresetRecord::setup`].
-    setup: Entity<TextareaState>,
+    setup: Entity<EditorState>,
     /// Whether the script is shown whole. Only ever asked of a script with
     /// more lines than [`SETUP_PREVIEW_LINES`]; a short one is always whole.
     setup_open: bool,
@@ -2514,7 +2548,7 @@ pub struct SettingsDialog {
     /// Focus target for the panel itself, so the modal always owns the
     /// keyboard even when it has no input to focus (no presets yet).
     focus_handle: FocusHandle,
-    planner_command: Entity<InputState>,
+    planner_command: Entity<EditorState>,
     planner_model: Entity<InputState>,
     terminal_font: Entity<InputState>,
     ui_font: Entity<InputState>,
@@ -2565,7 +2599,7 @@ impl SettingsDialog {
                     .position(|candidate| candidate.name == name)
             });
         }
-        let planner_command = Self::make_input(
+        let planner_command = Self::make_area(
             "Full command; leave empty to use the model below",
             &settings.planner_command,
             &mut subscriptions,
@@ -2608,7 +2642,6 @@ impl SettingsDialog {
                 setup: Self::make_area(
                     "Setup (bash, run before an agent starts)",
                     &preset.setup,
-                    MAX_SETUP_ROWS,
                     &mut subscriptions,
                     window,
                     cx,
@@ -2772,22 +2805,20 @@ impl SettingsDialog {
         )
     }
 
-    /// The same as a box that wraps and grows, for the fields holding a
-    /// command, which is long enough often enough that scrolling it sideways
-    /// through a one-line slot means never seeing the half that isn't under
-    /// the cursor.
+    /// The same as a box of bash that wraps and grows, for the fields
+    /// holding a command or a script, which is long enough often enough that
+    /// scrolling it sideways through a one-line slot means never seeing the
+    /// half that isn't under the cursor.
     fn make_area(
         placeholder: &'static str,
         value: &str,
-        rows: usize,
         subscriptions: &mut Vec<Subscription>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Entity<TextareaState> {
-        text_area(
+    ) -> Entity<EditorState> {
+        shell_area(
             placeholder,
             value,
-            rows,
             |_, cx| cx.emit(SettingsEvent::Save),
             subscriptions,
             window,
@@ -2872,7 +2903,6 @@ impl SettingsDialog {
         let command = Self::make_area(
             "Command (task, --continue or planner flags appended)",
             &preset.command,
-            MAX_PRESET_COMMAND_ROWS,
             subscriptions,
             window,
             cx,
@@ -3375,7 +3405,12 @@ impl SettingsDialog {
                     // height is the only place a wrap shows.
                     .debug_selector(|| "preset-command".into())
                     .child(label("Command").pt_0p5())
-                    .child(div().flex_1().min_w_0().child(ui::field(&inputs.command))),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(ui::shell_field(&inputs.command, MAX_PRESET_COMMAND_ROWS)),
+                    ),
             )
             .child(Self::render_cli_rows(index, &inputs.cli))
             .child(inputs.env.clone())
@@ -3560,7 +3595,7 @@ impl SettingsDialog {
             .child(
                 div()
                     .when(folded, |field| field.max_h(preview).overflow_hidden())
-                    .child(ui::field(&inputs.setup)),
+                    .child(ui::shell_field(&inputs.setup, MAX_SETUP_ROWS)),
             )
             .into_any_element()
     }
@@ -3616,7 +3651,6 @@ impl SettingsDialog {
             setup: Self::make_area(
                 "Setup (bash, run before an agent starts)",
                 "",
-                MAX_SETUP_ROWS,
                 &mut subscriptions,
                 window,
                 cx,
@@ -3983,7 +4017,17 @@ impl Render for SettingsDialog {
                     )
                     .child(self.render_preset_pick_row(PresetPick::Planner, cx))
                     .children(self.render_environments(EnvHolder::Planner, cx))
-                    .child(field("Command", &self.planner_command))
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap_2()
+                            .child(setting_label("Command").pt_0p5())
+                            .child(div().flex_1().min_w_0().child(ui::shell_field(
+                                &self.planner_command,
+                                MAX_PRESET_COMMAND_ROWS,
+                            ))),
+                    )
                     .child(field("Model", &self.planner_model))
                     .when(
                         !self.planner_command.read(cx).value().trim().is_empty(),

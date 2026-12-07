@@ -96,6 +96,16 @@ impl Reviews {
 /// Install reviewing, on `mcp`.
 pub fn install(host: &Host, mcp: &Mcp, cx: &mut App) {
     let reviews = new(host, mcp, store::dir(), cx);
+    // The comment editor's: ctrl-enter adds to the review, this sends at
+    // once. Text fields know no such key; elsewhere it is ctrl-enter.
+    cx.bind_keys([gpui::KeyBinding::new(
+        "ctrl-shift-enter",
+        gpui_component::input::Enter {
+            secondary: true,
+            shift: true,
+        },
+        Some("Input"),
+    )]);
     host.register_extension(ReviewExtension { reviews }, cx);
 }
 

@@ -11,7 +11,7 @@ use gpui::{
 };
 use gpui_component::diff::{
     Diff, DiffAnnotation, DiffChangeIndicator, DiffFile, DiffFileStatus, DiffHunkSeparator,
-    DiffLinePosition, DiffLineRange, DiffMode, DiffSide, DiffState,
+    DiffEvent, DiffLinePosition, DiffLineRange, DiffMode, DiffSide, DiffState,
 };
 use gpui_component::input::{
     Editor as CodeEditor, EditorState, InputEvent, InputState, TextareaState,
@@ -226,6 +226,12 @@ impl ReviewTab {
                     this.opened_dirs.insert(id.clone(), true);
                     this.show_tree_files(cx);
                 }
+            }
+        }));
+        // Which threads are drawn depends on which files are collapsed.
+        subscriptions.push(cx.subscribe(&diff, |_, _, event: &DiffEvent, cx| {
+            if matches!(event, DiffEvent::FileCollapsed(_) | DiffEvent::FileExpanded(_)) {
+                cx.notify();
             }
         }));
         let tree_panel = cx.new(|_| ResizableState::default());
@@ -978,7 +984,12 @@ impl ReviewTab {
                 }
                 (Writing::Reply(id), true) => review.ask(Asking::Thread(id), body, suggestion, cx),
                 (Writing::Reply(id), false) => review.reply(id, body, suggestion, cx),
-                (Writing::Edit(id, index), _) => review.edit_draft(id, index, body, suggestion, cx),
+                (Writing::Edit(id, index), true) => {
+                    review.send_draft(id, index, body, suggestion, cx)
+                }
+                (Writing::Edit(id, index), false) => {
+                    review.edit_draft(id, index, body, suggestion, cx)
+                }
             });
         cx.notify();
     }
@@ -1564,7 +1575,9 @@ impl Render for ReviewTab {
         let has_line = |position: &DiffLinePosition| diff_state.has_line(position);
 
         // The open threads still on the code, placed where they are; the
-        // rest are under Conversation.
+        // rest are under Conversation. A collapsed file's are left out with
+        // its lines, and counted in its header.
+        let mut hidden: HashMap<SharedString, usize> = HashMap::new();
         let mut panel: Vec<SharedString> = Vec::new();
         let mut cards: HashMap<SharedString, Card> = HashMap::new();
         let mut annotations = Vec::new();
@@ -1579,6 +1592,15 @@ impl Render for ReviewTab {
                 let drafting = thread.messages.iter().any(|m| m.by == By::Draft);
                 let placed = place(anchor, &thread.target, &files, &has_line);
                 if !shown_here(&placed, &thread.target, !drafting) || filtered_out(&thread.target) {
+                    continue;
+                }
+                let in_file = match &placed {
+                    Place::Line(position) => Some(position.path()),
+                    Place::File(path) => Some(path),
+                    Place::Panel => None,
+                };
+                if let Some(path) = in_file.filter(|path| diff_state.is_file_collapsed(path)) {
+                    *hidden.entry(path.clone()).or_default() += 1;
                     continue;
                 }
                 let card_id = SharedString::from(format!("thread-{}", id.0));
@@ -1958,6 +1980,10 @@ impl Render for ReviewTab {
                         DiffFileStatus::Unchanged | DiffFileStatus::Conflicted
                     );
                     let counts = format!("+{} −{}", file.additions(), file.deletions());
+                    let threads = hidden.get(&path).map(|n| match n {
+                        1 => "1 thread".to_string(),
+                        n => format!("{n} threads"),
+                    });
                     // Part of the header line, not controls set on it.
                     let link = |what: &'static str| {
                         div()
@@ -2001,6 +2027,7 @@ impl Render for ReviewTab {
                                     name,
                                 )),
                         )
+                        .when_some(threads, |row, threads| row.child(quiet(threads.into())))
                         .when(counted, |row| row.child(quiet(counts.into())))
                         .when_some(status, |row, status| row.child(quiet(status.into())))
                         .when(wholeable, |row| {
@@ -2402,8 +2429,8 @@ fn location(target: &Target) -> String {
     }
 }
 
-/// The editor: what is being written, and Comment (sent at once), Add to
-/// review and Cancel. A draft being edited is only saved, still a draft.
+/// The editor: what is being written, and Add to review (Save, for a draft
+/// being edited), Comment now (sent at once) and Cancel.
 fn editor(drawn: &Rc<Drawn>) -> AnyElement {
     let Some(parts) = &drawn.editor else {
         return div().into_any_element();
@@ -2444,26 +2471,23 @@ fn editor(drawn: &Rc<Drawn>) -> AnyElement {
                     }),
             );
     } else {
-        if !editing {
-            // Sent at once: the agent replies, or makes the change it asks
-            // for.
-            buttons = buttons.child(match drawn.cannot_ask {
+        buttons = buttons.child(
+            button("editor-comment")
+                .child(if editing { "Save" } else { "Add to review" })
+                .on_click(move |_, _, cx| {
+                    comment.update(cx, |this, cx| this.save(false, cx)).ok();
+                }),
+        );
+        // Sent at once: the agent replies, or makes the change it asks for.
+        buttons = buttons
+            .child(match drawn.cannot_ask {
                 None => button("editor-ask")
-                    .child("Comment")
+                    .child("Comment now")
                     .on_click(move |_, _, cx| {
                         ask.update(cx, |this, cx| this.save(true, cx)).ok();
                     }),
-                Some(why) => unavailable(ui::control("editor-ask").child("Comment"), why),
-            });
-        }
-        buttons = buttons
-            .child(
-                button("editor-comment")
-                    .child(if editing { "Save" } else { "Add to review" })
-                    .on_click(move |_, _, cx| {
-                        comment.update(cx, |this, cx| this.save(false, cx)).ok();
-                    }),
-            )
+                Some(why) => unavailable(ui::control("editor-ask").child("Comment now"), why),
+            })
             .child(
                 button("editor-cancel")
                     .child("Cancel")

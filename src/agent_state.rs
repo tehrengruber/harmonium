@@ -135,6 +135,17 @@ pub fn install(host: &Host, window: &mut Window, cx: &mut App) {
 const FLAGS_VAR: &str = "HARMONIUM_AGENT_STATE_CLAUDE_FLAGS";
 const SANDBOX_VAR: &str = "HARMONIUM_AGENT_STATE_CLAUDE_ISOL_FLAGS";
 
+/// The two as a command names them.
+const AGENT_FLAGS: &str = "\"${HARMONIUM_AGENT_STATE_CLAUDE_FLAGS[@]}\"";
+const SANDBOX_FLAGS: &str = "\"${HARMONIUM_AGENT_STATE_CLAUDE_ISOL_FLAGS[@]}\"";
+
+/// What the seeded presets extend and name for the hooks.
+pub const SEEDED: state::SeededEnvironment = state::SeededEnvironment {
+    name: ENVIRONMENT,
+    claude_flags: AGENT_FLAGS,
+    sandbox_flags: SANDBOX_FLAGS,
+};
+
 fn environment(dir: &Path) -> ProvidedEnvironment {
     let var = |name: &str, value: String| state::EnvVar::expanded(name, value);
     ProvidedEnvironment {
@@ -259,6 +270,12 @@ fn forget(dir: &Path, shared: &RefCell<Shared>, agent: &AgentId) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_flags_a_command_names_are_the_arrays_provided() {
+        assert_eq!(AGENT_FLAGS, format!("\"${{{FLAGS_VAR}[@]}}\""));
+        assert_eq!(SANDBOX_FLAGS, format!("\"${{{SANDBOX_VAR}[@]}}\""));
+    }
 
     #[test]
     fn every_hook_writes_its_word_to_the_state_file() {

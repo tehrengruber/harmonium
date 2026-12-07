@@ -60,17 +60,30 @@ impl Render for MessagesView {
             .py_1()
             .track_scroll(&self.scroll)
             .overflow_y_scroll();
-        for request in &self.requests {
-            column = column.child(
+        // What waits on the user is held above the threads rather than
+        // scrolled with them: each card may shrink to what the tab has room
+        // for, and the request inside scrolls its own body, so its buttons
+        // are always on screen however long what it shows is.
+        let requests = div()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .gap_1()
+            .px_2()
+            .when(!self.requests.is_empty(), |requests| requests.pt_1())
+            .children(self.requests.iter().map(|request| {
                 div()
+                    .id(("collab-request", request.key as usize))
+                    .flex()
+                    .flex_col()
+                    .min_h_0()
                     .p_2()
                     .rounded(theme::CORNER_RADIUS)
                     .border_1()
                     .border_color(theme::accent())
                     .bg(theme::raised())
-                    .child(request.view.clone()),
-            );
-        }
+                    .child(request.view.clone())
+            }));
         if self.log.is_empty() && self.requests.is_empty() {
             column = column.child(
                 div()
@@ -188,21 +201,36 @@ impl Render for MessagesView {
         }
         // The bar sits in a still box over the scroller: inside it, it would
         // be laid out in content space and slide away with the threads.
-        div().relative().size_full().child(column).child(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .right_0()
-                .bottom_0()
-                .child(
-                    Scrollbar::new(&self.scroll)
-                        .id("collab-messages-scrollbar")
-                        .axis(ScrollbarAxis::Vertical)
-                        // Drawn only while the threads overflow.
-                        .mode(ScrollbarMode::Always),
-                ),
-        )
+        // Left out with no threads to scroll, where it would draw over the
+        // empty space under a request.
+        let threads = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .child(column)
+            .when(!self.log.is_empty(), |threads| {
+                threads.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .child(
+                            Scrollbar::new(&self.scroll)
+                                .id("collab-messages-scrollbar")
+                                .axis(ScrollbarAxis::Vertical)
+                                // Drawn only while the threads overflow.
+                                .mode(ScrollbarMode::Always),
+                        ),
+                )
+            });
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(requests)
+            .child(threads)
     }
 }
 
@@ -339,7 +367,7 @@ impl Render for SettingsSection {
                 div()
                     .text_color(theme::fg_dim())
                     .text_xs()
-                    .child("Agents with the harmonium environment can message each other and ask for new agents. The environment (listed under Environments) adds nothing to a command by itself: the command has to name what it provides — \"${HARMONIUM_MCP_CLAUDE_FLAGS[@]}\" among claude's arguments, and for claude-isol \"${HARMONIUM_CLAUDE_ISOL_FLAGS[@]}\" in front of its --, which mounts the control directory and can be changed there. The first message from one agent to another asks you, and asks again once the allowance is this many hours old (0: every time)."),
+                    .child("Agents with the harmonium environment can message each other and ask for new agents. The environment (listed under Environments) adds nothing to a command by itself: the command names what it provides — \"${HARMONIUM_MCP_CLAUDE_FLAGS[@]}\" among claude's arguments, and for claude-isol \"${HARMONIUM_CLAUDE_ISOL_FLAGS[@]}\" in front of its --, which mounts the control directory and can be changed there. The shipped presets already do, and extend the environment; a command of your own needs both. The first message from one agent to another asks you, and asks again once the allowance is this many hours old (0: every time)."),
             )
             .child(row("Ask again after (hours)", &self.ask_again_hours))
             .child(readonly_row("Claude flags", &self.agent_flags))

@@ -2,6 +2,29 @@
 //! and dragging rows and tabs into a new order.
 
 use super::*;
+use gpui::{actions, KeyBinding};
+
+/// Key context of the filter field. Deeper than the window root, so the keys
+/// bound here outrank its tab/shift-tab focus traversal; the field itself
+/// passes enter, tab and escape on, being single-line.
+const FILTER_CONTEXT: &str = "SidebarFilter";
+
+actions!(sidebar_filter, [NextMatch, PreviousMatch, OpenMatch, LeaveFilter]);
+
+/// Call after the component library's own `init`, whose root bindings these
+/// override.
+pub(crate) fn init(cx: &mut App) {
+    cx.bind_keys([
+        // Into the filter from wherever the keyboard is — the terminal leaves
+        // ctrl-shift chords to the app. Not from another text field, whose
+        // dialog would be left behind without the keyboard.
+        KeyBinding::new("ctrl-shift-p", crate::FocusFilter, Some("!Input")),
+        KeyBinding::new("tab", NextMatch, Some(FILTER_CONTEXT)),
+        KeyBinding::new("shift-tab", PreviousMatch, Some(FILTER_CONTEXT)),
+        KeyBinding::new("enter", OpenMatch, Some(FILTER_CONTEXT)),
+        KeyBinding::new("escape", LeaveFilter, Some(FILTER_CONTEXT)),
+    ]);
+}
 
 impl Workspace {
     /// Move `from` to sit where `to` currently is, the usual list-drag
@@ -393,6 +416,215 @@ impl Workspace {
         cx.notify();
     }
 
+    /// ctrl-shift-p. A collapsed sidebar has no filter to type into, so it
+    /// opens first.
+    pub(super) fn focus_filter(
+        &mut self,
+        _: &crate::FocusFilter,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.settings.sidebar_collapsed {
+            self.state.settings.sidebar_collapsed = false;
+            self.persist(cx);
+        }
+        // What was typed last stays, selected: the next keystroke replaces it.
+        window.focus(&self.filter.focus_handle(cx), cx);
+        window.dispatch_action(Box::new(SelectAll), cx);
+        cx.notify();
+    }
+
+    /// What the filter box holds, as typed: `filter_project` folds the case,
+    /// and the line that says nothing matched should quote the box, not a
+    /// flattened copy of it.
+    fn filter_needle(&self, cx: &App) -> String {
+        self.filter.read(cx).value().trim().to_string()
+    }
+
+    /// The agents the filter shows, with where each sits in
+    /// [`Self::sidebar_rows`]: what tab steps through and enter opens.
+    /// Nothing while the filter is empty — there is nothing to jump to.
+    fn filter_matches(&self, cx: &App) -> Vec<(usize, AgentId)> {
+        if self.filter_needle(cx).is_empty() {
+            return Vec::new();
+        }
+        self.sidebar_rows(cx)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(row, item)| match item {
+                SidebarRow::Agent { project, agent } => {
+                    Some((row, self.state.projects[project].agents[agent].id.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn step_filter_highlight(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let matches = self.filter_matches(cx);
+        if matches.is_empty() {
+            return;
+        }
+        let at = self
+            .filter_highlight
+            .as_ref()
+            .and_then(|id| matches.iter().position(|(_, m)| m == id));
+        let next = match (at, forward) {
+            (None, true) => 0,
+            (None, false) => matches.len() - 1,
+            (Some(at), true) => (at + 1) % matches.len(),
+            (Some(at), false) => (at + matches.len() - 1) % matches.len(),
+        };
+        let (row, id) = matches[next].clone();
+        self.filter_highlight = Some(id);
+        // The list draws one element per row, so the row's place in
+        // `sidebar_rows` is its place among the list's children.
+        self.sidebar_scroll.scroll_to_item(row);
+        cx.notify();
+    }
+
+    fn next_match(&mut self, _: &NextMatch, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_filter_highlight(true, cx);
+    }
+
+    fn previous_match(&mut self, _: &PreviousMatch, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_filter_highlight(false, cx);
+    }
+
+    /// Enter: the highlighted match, or the first. The filter has done its
+    /// job then, so it empties and the keyboard goes to the agent.
+    fn open_match(&mut self, _: &OpenMatch, window: &mut Window, cx: &mut Context<Self>) {
+        let matches = self.filter_matches(cx);
+        let Some(target) = self
+            .filter_highlight
+            .clone()
+            .filter(|id| matches.iter().any(|(_, m)| m == id))
+            .or_else(|| matches.first().map(|(_, id)| id.clone()))
+        else {
+            return;
+        };
+        self.filter
+            .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+        self.filter_highlight = None;
+        self.select_agent(&target, window, cx);
+    }
+
+    /// Escape: empty the filter and give the keyboard back to the terminal.
+    fn leave_filter(&mut self, _: &LeaveFilter, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter
+            .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+        self.filter_highlight = None;
+        self.focus_active_terminal(window, cx);
+    }
+
+    /// The sidebar's list, top to bottom: which rows there are, with the
+    /// filter, folds and any drag in progress applied. Drawing it is
+    /// [`Self::render_sidebar`]'s job, one element per row.
+    pub(super) fn sidebar_rows(&self, cx: &App) -> Vec<SidebarRow> {
+        let needle = self.filter_needle(cx);
+        let filtering = !needle.is_empty();
+        let mut list = Vec::new();
+
+        if self.state.projects.is_empty() {
+            list.push(SidebarRow::NoProjects);
+        }
+
+        let project_order = {
+            let (from, to) = match &self.drag_target {
+                Some(DragTarget::Project { from, to }) => (Some(*from), Some(*to)),
+                _ => (None, None),
+            };
+            Self::preview_order(self.state.projects.len(), from, to)
+        };
+        let mut matched_any = false;
+        for project_index in project_order {
+            let project = &self.state.projects[project_index];
+            let kept = filter_project(project, &needle);
+            if kept == Filtered::Nothing {
+                continue;
+            }
+            matched_any = true;
+            // A match inside a folded project has to be reachable, so a
+            // filter opens what it needs to show. The saved fold is
+            // untouched: clearing the filter puts the list back as it was.
+            let expanded = project.expanded || filtering;
+            list.push(SidebarRow::Project {
+                project: project_index,
+                expanded,
+            });
+            if !expanded {
+                continue;
+            }
+            if project.agents.is_empty() && project.groups.is_empty() {
+                list.push(SidebarRow::NoAgents {
+                    project: project_index,
+                });
+            }
+            let mut rows = project.previewed_agents(self.pending_agent_move(project_index));
+            if let Filtered::Agents(kept) = &kept {
+                rows.retain(|row| kept.contains(&row.index));
+            }
+            let agent = |index| SidebarRow::Agent {
+                project: project_index,
+                agent: index,
+            };
+            // The ungrouped run comes first and carries no header:
+            // ungrouped is the default state, and naming it would make
+            // every project pay for a label it never asked for.
+            list.extend(
+                rows.iter()
+                    .filter(|row| row.group.is_none())
+                    .map(|row| agent(row.index)),
+            );
+            let group_order = {
+                let (from, to) = match &self.drag_target {
+                    Some(DragTarget::Group { project, from, to }) if *project == project_index => {
+                        (Some(*from), Some(*to))
+                    }
+                    _ => (None, None),
+                };
+                Self::preview_order(project.groups.len(), from, to)
+            };
+            for group in group_order {
+                let record = &project.groups[group];
+                let members: Vec<usize> = rows
+                    .iter()
+                    .filter(|row| row.group.as_deref() == Some(record.name.as_str()))
+                    .map(|row| row.index)
+                    .collect();
+                // A project that matched shows all of itself, empty
+                // groups included. One that is only lending its name to
+                // some agents shows no header for a group none of them
+                // are in — it would claim there is something under it.
+                if matches!(kept, Filtered::Agents(_)) && members.is_empty() {
+                    continue;
+                }
+                list.push(SidebarRow::GroupHeader {
+                    project: project_index,
+                    group,
+                });
+                // A folded group keeps its header: it is still a drop
+                // target, and the only way back to what it holds.
+                if record.expanded || filtering {
+                    list.extend(members.into_iter().map(agent));
+                }
+            }
+            // An action, not content: a filtered list is something to
+            // read, and this is a row that offers to change it.
+            if !filtering {
+                list.push(SidebarRow::NewGroup {
+                    project: project_index,
+                });
+            }
+        }
+
+        if filtering && !matched_any {
+            list.push(SidebarRow::NothingMatches);
+        }
+        list.push(SidebarRow::NewProject);
+        list
+    }
+
     pub(super) fn render_sidebar(&self, cx: &Context<Self>) -> gpui::AnyElement {
         // Collapsed: a narrow strip with just an expand button.
         if self.state.settings.sidebar_collapsed {
@@ -426,482 +658,50 @@ impl Workspace {
                 .into_any_element();
         }
 
-        // As typed: `filter_project` folds the case, and the line that says
-        // nothing matched should quote the box, not a flattened copy of it.
-        let needle = self.filter.read(cx).value().trim().to_string();
+        let needle = self.filter_needle(cx);
         let filtering = !needle.is_empty();
-
-        let mut list = div().flex().flex_col().gap_0p5().p_2();
-
-        if self.state.projects.is_empty() {
-            list = list.child(
-                div()
-                    .p_2()
-                    .text_color(theme::fg_dim())
-                    .text_sm()
-                    .child("No projects yet — pick a git repository below."),
-            );
-        }
-
-        let no_matches = |needle: &str| {
+        let note = |text: String| {
             div()
                 .p_2()
                 .text_color(theme::fg_dim())
                 .text_sm()
-                .child(format!("Nothing matches “{needle}”."))
+                .child(text)
+                .into_any_element()
         };
-
-        let project_order = {
-            let (from, to) = match &self.drag_target {
-                Some(DragTarget::Project { from, to }) => (Some(*from), Some(*to)),
-                _ => (None, None),
-            };
-            Self::preview_order(self.state.projects.len(), from, to)
-        };
-        let mut matched_any = false;
-        for project_index in project_order {
-            let project = &self.state.projects[project_index];
-            let kept = filter_project(project, &needle);
-            if kept == Filtered::Nothing {
-                continue;
+        let list = self.sidebar_rows(cx).into_iter().map(|row| match row {
+            SidebarRow::NoProjects => {
+                note("No projects yet — pick a git repository below.".into())
             }
-            matched_any = true;
-            // A match inside a folded project has to be reachable, so a
-            // filter opens what it needs to show. The saved fold is
-            // untouched: clearing the filter puts the list back as it was.
-            let expanded = project.expanded || filtering;
-            let project_path = project.path.clone();
-
-            let hovered_row = HoveredRow::Project(project_index);
-            let is_hovered = self.hovered_row.as_ref() == Some(&hovered_row);
-
-            list = list.child(
-                Self::sidebar_row(("project", project_index))
-                    .py_1()
-                    // Tagged so a test can see which rows the filter left:
-                    // what the sidebar *draws* is the feature, and the rules
-                    // deciding it pass on their own either way.
-                    .debug_selector({
-                        let name = project.name.clone();
-                        move || format!("project:{name}")
-                    })
-                    .on_hover(cx.listener({
-                        let row = hovered_row.clone();
-                        move |this, hovered: &bool, _window, cx| {
-                            this.set_hovered_row(row.clone(), *hovered, cx)
-                        }
-                    }))
-                    .on_drag(
-                        ProjectDrag {
-                            index: project_index,
-                        },
-                        |_, _, _, cx| cx.new(|_| DragGhost),
-                    )
-                    .on_drag_move(cx.listener(
-                        move |this, event: &gpui::DragMoveEvent<ProjectDrag>, _, cx| {
-                            // gpui delivers drag moves to every listener of
-                            // this type, hovered or not, so the row has to
-                            // check for itself — on the drag axis only.
-                            if !Self::spans_row(event.bounds, event.event.position) {
-                                return;
-                            }
-                            let from = event.drag(cx).index;
-                            // Hovering the dragged row means "leave the
-                            // preview as it is"; treating it as a target
-                            // would flip the list back and forth.
-                            if from == project_index {
-                                return;
-                            }
-                            let pending = match &this.drag_target {
-                                Some(DragTarget::Project { from, to }) => Some((*from, *to)),
-                                _ => None,
-                            };
-                            let shown_before = Self::shown_before(
-                                this.state.projects.len(),
-                                pending,
-                                project_index,
-                                from,
-                            );
-                            let middle = event.bounds.origin.y + event.bounds.size.height / 2.;
-                            if !Self::past_middle(shown_before, middle, event.event.position.y) {
-                                return;
-                            }
-                            this.set_drag_target(
-                                DragTarget::Project {
-                                    from,
-                                    to: project_index,
-                                },
-                                cx,
-                            );
-                        },
-                    ))
-                    .on_drop(cx.listener(move |this, drag: &ProjectDrag, _, cx| {
-                        if !this.apply_drag_target(cx) {
-                            this.move_project(drag.index, project_index, cx);
-                        }
-                    }))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(p) = this.state.projects.get_mut(project_index) {
-                            p.expanded = !p.expanded;
-                        }
-                        this.persist(cx);
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .text_color(theme::fg_dim())
-                            .text_sm()
-                            .w_4()
-                            .child(if expanded { "▾" } else { "▸" }),
-                    )
-                    .child(Self::row_label(project.name.clone(), theme::fg()))
-                    .when(is_hovered, |row| {
-                        row.child(Self::row_action(
-                            ("new-agent", project_index),
-                            theme::accent(),
-                            theme::accent(),
-                            "+",
-                            move |this, window, cx| {
-                                this.open_new_agent_dialog(project_path.clone(), None, window, cx);
-                            },
-                            cx,
-                        ))
-                        .child(Self::row_action(
-                            ("remove-project", project_index),
-                            theme::fg_dim(),
-                            theme::error(),
-                            "×",
-                            move |this, _window, cx| this.remove_project(project_index, cx),
-                            cx,
-                        ))
-                    }),
-            );
-
-            if expanded {
-                if project.agents.is_empty() && project.groups.is_empty() {
-                    list = list.child(
-                        div()
-                            .pl_8()
-                            .py_0p5()
-                            .text_color(theme::fg_dim())
-                            .text_xs()
-                            .child("no agents"),
-                    );
-                }
-                let mut rows = project.previewed_agents(self.pending_agent_move(project_index));
-                if let Filtered::Agents(kept) = &kept {
-                    rows.retain(|row| kept.contains(&row.index));
-                }
-                // The ungrouped run comes first and carries no header:
-                // ungrouped is the default state, and naming it would make
-                // every project pay for a label it never asked for.
-                let mut items: Vec<SidebarItem> = rows
-                    .iter()
-                    .filter(|row| row.group.is_none())
-                    .map(|row| SidebarItem::Agent(row.index))
-                    .collect();
-                let group_order = {
-                    let (from, to) = match &self.drag_target {
-                        Some(DragTarget::Group { project, from, to })
-                            if *project == project_index =>
-                        {
-                            (Some(*from), Some(*to))
-                        }
-                        _ => (None, None),
-                    };
-                    Self::preview_order(project.groups.len(), from, to)
-                };
-                for group in group_order {
-                    let record = &project.groups[group];
-                    let members: Vec<usize> = rows
-                        .iter()
-                        .filter(|row| row.group.as_deref() == Some(record.name.as_str()))
-                        .map(|row| row.index)
-                        .collect();
-                    // A project that matched shows all of itself, empty
-                    // groups included. One that is only lending its name to
-                    // some agents shows no header for a group none of them
-                    // are in — it would claim there is something under it.
-                    if matches!(kept, Filtered::Agents(_)) && members.is_empty() {
-                        continue;
-                    }
-                    items.push(SidebarItem::Header(group));
-                    // A folded group keeps its header: it is still a drop
-                    // target, and the only way back to what it holds.
-                    if record.expanded || filtering {
-                        items.extend(members.into_iter().map(SidebarItem::Agent));
-                    }
-                }
-                // An action, not content: a filtered list is something to
-                // read, and this is a row that offers to change it.
-                if !filtering {
-                    items.push(SidebarItem::NewGroup);
-                }
-
-                for item in items {
-                    let agent_index = match item {
-                        SidebarItem::Agent(index) => index,
-                        SidebarItem::Header(group) => {
-                            list = list.child(self.render_group_header(project_index, group, cx));
-                            continue;
-                        }
-                        SidebarItem::NewGroup => {
-                            list = list.child(self.render_new_group_row(project_index, cx));
-                            continue;
-                        }
-                    };
-                    let agent = &project.agents[agent_index];
-                    // Inline description editing initiated from the sidebar
-                    // replaces the whole row with the input.
-                    if let Some(edit) = self
-                        .inline_edit
-                        .as_ref()
-                        .filter(|edit| edit.target == EditTarget::Agent(agent.id.clone()))
-                    {
-                        list = list.child(
-                            div()
-                                .ml_4()
-                                .my_0p5()
-                                // Escape abandons the rename. A dialog gets
-                                // this from its overlay; an inline edit has
-                                // no overlay, so the row owns the key.
-                                .on_key_down(cx.listener(
-                                    |this, event: &gpui::KeyDownEvent, _window, cx| {
-                                        if event.keystroke.key == "escape" {
-                                            this.cancel_inline_edit(cx);
-                                            cx.stop_propagation();
-                                        }
-                                    },
-                                ))
-                                .child(ui::field(&edit.input)),
-                        );
-                        continue;
-                    }
-
-                    let id = agent.id.clone();
-                    let dbl_id = agent.id.clone();
-                    let is_selected = self.selected.as_ref() == Some(&agent.id);
-                    // An agent with no terminal has not been restored yet,
-                    // which is not the same as one whose session died: the
-                    // first is normal and silent, the second is the case worth
-                    // offering a way out of.
-                    let exited = self
-                        .terminals
-                        .get(&agent.id)
-                        .is_some_and(|view| view.read(cx).terminal.read(cx).exited);
-                    let decoration = self.extension_row(&agent.id, cx);
-                    let indicator = Self::session_indicator(
-                        self.terminals.contains_key(&agent.id),
-                        exited,
-                        self.activities.get(&agent.id).copied(),
-                    );
-                    let resume_id = agent.id.clone();
-                    let remove_id = agent.id.clone();
-                    let remove_name = agent.name.clone();
-                    let edit_id = agent.id.clone();
-                    let hovered_row = HoveredRow::Agent(agent.id.clone());
-                    let is_hovered = self.hovered_row.as_ref() == Some(&hovered_row);
-
-                    list = list.child(
-                        Self::sidebar_row(("agent", project_index * 1000 + agent_index))
-                            .debug_selector({
-                                let name = agent.name.clone();
-                                move || format!("agent:{name}")
-                            })
-                            .gap_2()
-                            .ml_4()
-                            .py_1()
-                            .when(is_selected, |s| s.bg(theme::selected_bg()))
-                            .on_drag(
-                                AgentDrag {
-                                    project: project_index,
-                                    id: agent.id.clone(),
-                                },
-                                |_, _, _, cx| cx.new(|_| DragGhost),
-                            )
-                            .on_drag_move(cx.listener({
-                                let target = agent.id.clone();
-                                move |this, event: &gpui::DragMoveEvent<AgentDrag>, _, cx| {
-                                    if !Self::spans_row(event.bounds, event.event.position) {
-                                        return;
-                                    }
-                                    let drag = event.drag(cx);
-                                    if drag.project != project_index {
-                                        return;
-                                    }
-                                    let from = drag.id.clone();
-                                    if from == target {
-                                        return;
-                                    }
-                                    let Some(project) = this.state.projects.get(project_index)
-                                    else {
-                                        return;
-                                    };
-                                    // Positions in the *previewed* list, not
-                                    // the stored one: the preview is what the
-                                    // pointer is travelling over, and with
-                                    // groups a pending move can have changed
-                                    // which run the row is in.
-                                    let rows = project
-                                        .previewed_agents(this.pending_agent_move(project_index));
-                                    let shown = |id: &AgentId| {
-                                        rows.iter()
-                                            .position(|row| &project.agents[row.index].id == id)
-                                    };
-                                    let (Some(hovered), Some(dragged)) =
-                                        (shown(&target), shown(&from))
-                                    else {
-                                        return;
-                                    };
-                                    let middle =
-                                        event.bounds.origin.y + event.bounds.size.height / 2.;
-                                    if !Self::past_middle(
-                                        hovered < dragged,
-                                        middle,
-                                        event.event.position.y,
-                                    ) {
-                                        return;
-                                    }
-                                    // The row adopts the group of whatever it
-                                    // is displacing, so one gesture reorders
-                                    // and regroups.
-                                    let group = rows[hovered].group.clone();
-                                    this.set_drag_target(
-                                        DragTarget::Agent {
-                                            project_index,
-                                            from,
-                                            to: Some(target.clone()),
-                                            group,
-                                        },
-                                        cx,
-                                    );
-                                }
-                            }))
-                            .on_drop(cx.listener({
-                                let target = agent.id.clone();
-                                move |this, drag: &AgentDrag, _, cx| {
-                                    if this.apply_drag_target(cx) {
-                                        return;
-                                    }
-                                    if drag.project != project_index {
-                                        return;
-                                    }
-                                    let group = this.state.projects.get(project_index).and_then(
-                                        |project| {
-                                            let agent = project
-                                                .agents
-                                                .iter()
-                                                .find(|agent| agent.id == target)?;
-                                            project.group_of(agent).map(str::to_string)
-                                        },
-                                    );
-                                    this.move_agent(
-                                        project_index,
-                                        &drag.id,
-                                        Some(&target),
-                                        group,
-                                        cx,
-                                    );
-                                }
-                            }))
-                            .on_click(cx.listener(
-                                move |this, event: &gpui::ClickEvent, window, cx| {
-                                    if event.click_count() >= 2 {
-                                        this.start_inline_edit(dbl_id.clone(), window, cx);
-                                    } else {
-                                        this.select_agent(&id, window, cx);
-                                    }
-                                },
-                            ))
-                            .on_hover(cx.listener({
-                                let row = hovered_row.clone();
-                                move |this, hovered: &bool, _window, cx| {
-                                    this.set_hovered_row(row.clone(), *hovered, cx)
-                                }
-                            }))
-                            .child(indicator)
-                            // Name only: the branch used to be shown on a
-                            // second line, which doubled the row height for
-                            // information the agent name already implies.
-                            .child(Self::agent_label(agent.name.clone(), decoration))
-                            .when(is_hovered, |row| {
-                                row.child(Self::row_action(
-                                    ("edit-agent", project_index * 1000 + agent_index),
-                                    theme::fg_dim(),
-                                    theme::accent(),
-                                    Self::row_icon("icons/pencil.svg", theme::fg_dim()),
-                                    move |this, window, cx| {
-                                        this.open_agent_dialog(edit_id.clone(), window, cx);
-                                    },
-                                    cx,
-                                ))
-                                .child(Self::row_action(
-                                    ("remove-agent", project_index * 1000 + agent_index),
-                                    theme::fg_dim(),
-                                    theme::error(),
-                                    "×",
-                                    move |this, window, cx| {
-                                        let id = remove_id.clone();
-                                        this.confirm(
-                                            format!("Remove agent “{remove_name}”?"),
-                                            Some(
-                                                "Its terminals are closed and its worktree \
-                                                 removed. The branch is kept, and uncommitted \
-                                                 changes block the removal."
-                                                    .into(),
-                                            ),
-                                            "Remove",
-                                            move |this, _, cx| {
-                                                if let Err(error) = this.remove_agent(&id, cx) {
-                                                    this.show_error(error, cx);
-                                                }
-                                            },
-                                            window,
-                                            cx,
-                                        )
-                                    },
-                                    cx,
-                                ))
-                            })
-                            // Last, so it keeps the same slot whether or not
-                            // the row is hovered: the two above it appear to
-                            // its left rather than pushing it along. A session
-                            // that died shows it without a hover — that is the
-                            // one thing about a row worth acting on without
-                            // going looking, and the red dot is easy to miss.
-                            .when(exited || is_hovered, |row| {
-                                row.child(Self::row_action(
-                                    ("restart-agent-row", project_index * 1000 + agent_index),
-                                    theme::accent(),
-                                    theme::accent(),
-                                    Self::row_icon("icons/rotate.svg", theme::accent()),
-                                    move |this, window, cx| {
-                                        this.restart_agent(resume_id.clone(), window, cx);
-                                    },
-                                    cx,
-                                ))
-                            }),
-                    );
-                }
+            SidebarRow::Project { project, expanded } => {
+                self.render_project_row(project, expanded, cx)
             }
-        }
-
-        // Adding a project is part of the list rather than a separate button:
-        // the row lines up with the project headers, with a `+` where their
-        // expand/collapse triangle goes.
-        if filtering && !matched_any {
-            list = list.child(no_matches(&needle));
-        }
-
-        list = list.child(
-            Self::sidebar_row("new-project")
+            SidebarRow::NoAgents { .. } => div()
+                .pl_8()
+                .py_0p5()
+                .text_color(theme::fg_dim())
+                .text_xs()
+                .child("no agents")
+                .into_any_element(),
+            SidebarRow::Agent { project, agent } => {
+                self.render_agent_row(project, agent, filtering, cx)
+            }
+            SidebarRow::GroupHeader { project, group } => {
+                self.render_group_header(project, group, cx)
+            }
+            SidebarRow::NewGroup { project } => self.render_new_group_row(project, cx),
+            SidebarRow::NothingMatches => note(format!("Nothing matches “{needle}”.")),
+            // Adding a project is part of the list rather than a separate
+            // button: the row lines up with the project headers, with a `+`
+            // where their expand/collapse triangle goes.
+            SidebarRow::NewProject => Self::sidebar_row("new-project")
                 .py_1()
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.add_project_via_picker(cx);
                 }))
                 .child(div().text_color(theme::accent()).text_sm().w_4().child("+"))
-                .child(Self::row_label("New project", theme::fg_dim())),
-        );
+                .child(Self::row_label("New project", theme::fg_dim()))
+                .into_any_element(),
+        });
 
         div()
             .flex()
@@ -923,7 +723,17 @@ impl Workspace {
                     .gap_1()
                     .px_2()
                     .pt_2()
-                    .child(div().flex_1().min_w_0().child(ui::field(&self.filter)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .key_context(FILTER_CONTEXT)
+                            .on_action(cx.listener(Self::next_match))
+                            .on_action(cx.listener(Self::previous_match))
+                            .on_action(cx.listener(Self::open_match))
+                            .on_action(cx.listener(Self::leave_filter))
+                            .child(ui::field(&self.filter)),
+                    )
                     .when(filtering, |row| {
                         row.child(Self::row_action(
                             "clear-filter",
@@ -947,7 +757,14 @@ impl Workspace {
                     .overflow_x_hidden()
                     .overflow_y_scroll()
                     .track_scroll(&self.sidebar_scroll)
-                    .child(list),
+                    // The rows go straight in, not in a column of their own:
+                    // the scroll handle can bring only its direct children
+                    // into view.
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .p_2()
+                    .children(list),
             )
             .child(
                 div()
@@ -1017,6 +834,374 @@ impl Workspace {
                     ),
             )
             .into_any_element()
+    }
+
+    fn render_project_row(
+        &self,
+        project_index: usize,
+        expanded: bool,
+        cx: &Context<Self>,
+    ) -> gpui::AnyElement {
+        let project = &self.state.projects[project_index];
+        let project_path = project.path.clone();
+
+        let hovered_row = HoveredRow::Project(project_index);
+        let is_hovered = self.hovered_row.as_ref() == Some(&hovered_row);
+        Self::sidebar_row(("project", project_index))
+            .py_1()
+            // Tagged so a test can see which rows the filter left:
+            // what the sidebar *draws* is the feature, and the rules
+            // deciding it pass on their own either way.
+            .debug_selector({
+                let name = project.name.clone();
+                move || format!("project:{name}")
+            })
+            .on_hover(cx.listener({
+                let row = hovered_row.clone();
+                move |this, hovered: &bool, _window, cx| {
+                    this.set_hovered_row(row.clone(), *hovered, cx)
+                }
+            }))
+            .on_drag(
+                ProjectDrag {
+                    index: project_index,
+                },
+                |_, _, _, cx| cx.new(|_| DragGhost),
+            )
+            .on_drag_move(cx.listener(
+                move |this, event: &gpui::DragMoveEvent<ProjectDrag>, _, cx| {
+                    // gpui delivers drag moves to every listener of
+                    // this type, hovered or not, so the row has to
+                    // check for itself — on the drag axis only.
+                    if !Self::spans_row(event.bounds, event.event.position) {
+                        return;
+                    }
+                    let from = event.drag(cx).index;
+                    // Hovering the dragged row means "leave the
+                    // preview as it is"; treating it as a target
+                    // would flip the list back and forth.
+                    if from == project_index {
+                        return;
+                    }
+                    let pending = match &this.drag_target {
+                        Some(DragTarget::Project { from, to }) => Some((*from, *to)),
+                        _ => None,
+                    };
+                    let shown_before = Self::shown_before(
+                        this.state.projects.len(),
+                        pending,
+                        project_index,
+                        from,
+                    );
+                    let middle = event.bounds.origin.y + event.bounds.size.height / 2.;
+                    if !Self::past_middle(shown_before, middle, event.event.position.y) {
+                        return;
+                    }
+                    this.set_drag_target(
+                        DragTarget::Project {
+                            from,
+                            to: project_index,
+                        },
+                        cx,
+                    );
+                },
+            ))
+            .on_drop(cx.listener(move |this, drag: &ProjectDrag, _, cx| {
+                if !this.apply_drag_target(cx) {
+                    this.move_project(drag.index, project_index, cx);
+                }
+            }))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(p) = this.state.projects.get_mut(project_index) {
+                    p.expanded = !p.expanded;
+                }
+                this.persist(cx);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .text_color(theme::fg_dim())
+                    .text_sm()
+                    .w_4()
+                    .child(if expanded { "▾" } else { "▸" }),
+            )
+            .child(Self::row_label(project.name.clone(), theme::fg()))
+            .when(is_hovered, |row| {
+                row.child(Self::row_action(
+                    ("new-agent", project_index),
+                    theme::accent(),
+                    theme::accent(),
+                    "+",
+                    move |this, window, cx| {
+                        this.open_new_agent_dialog(project_path.clone(), None, window, cx);
+                    },
+                    cx,
+                ))
+                .child(Self::row_action(
+                    ("remove-project", project_index),
+                    theme::fg_dim(),
+                    theme::error(),
+                    "×",
+                    move |this, _window, cx| this.remove_project(project_index, cx),
+                    cx,
+                ))
+            })
+        .into_any_element()
+    }
+
+    /// `filtering`: whether the filter's highlight applies.
+    fn render_agent_row(
+        &self,
+        project_index: usize,
+        agent_index: usize,
+        filtering: bool,
+        cx: &Context<Self>,
+    ) -> gpui::AnyElement {
+        let project = &self.state.projects[project_index];
+        let agent = &project.agents[agent_index];
+        // Inline description editing initiated from the sidebar
+        // replaces the whole row with the input.
+        if let Some(edit) = self
+            .inline_edit
+            .as_ref()
+            .filter(|edit| edit.target == EditTarget::Agent(agent.id.clone()))
+        {
+            return div()
+                .ml_4()
+                .my_0p5()
+                // Escape abandons the rename. A dialog gets
+                // this from its overlay; an inline edit has
+                // no overlay, so the row owns the key.
+                .on_key_down(cx.listener(
+                    |this, event: &gpui::KeyDownEvent, _window, cx| {
+                        if event.keystroke.key == "escape" {
+                            this.cancel_inline_edit(cx);
+                            cx.stop_propagation();
+                        }
+                    },
+                ))
+                .child(ui::field(&edit.input))
+                .into_any_element();
+        }
+
+        let id = agent.id.clone();
+        let dbl_id = agent.id.clone();
+        let is_selected = self.selected.as_ref() == Some(&agent.id);
+        let is_highlighted =
+            filtering && self.filter_highlight.as_ref() == Some(&agent.id);
+        // An agent with no terminal has not been restored yet,
+        // which is not the same as one whose session died: the
+        // first is normal and silent, the second is the case worth
+        // offering a way out of.
+        let exited = self
+            .terminals
+            .get(&agent.id)
+            .is_some_and(|view| view.read(cx).terminal.read(cx).exited);
+        let decoration = self.extension_row(&agent.id, cx);
+        let indicator = Self::session_indicator(
+            self.terminals.contains_key(&agent.id),
+            exited,
+            self.activities.get(&agent.id).copied(),
+        );
+        let resume_id = agent.id.clone();
+        let remove_id = agent.id.clone();
+        let remove_name = agent.name.clone();
+        let edit_id = agent.id.clone();
+        let hovered_row = HoveredRow::Agent(agent.id.clone());
+        let is_hovered = self.hovered_row.as_ref() == Some(&hovered_row);
+        Self::sidebar_row(("agent", project_index * 1000 + agent_index))
+            .debug_selector({
+                let name = agent.name.clone();
+                move || format!("agent:{name}")
+            })
+            .gap_2()
+            .ml_4()
+            .py_1()
+            .when(is_selected, |s| s.bg(theme::selected_bg()))
+            // An outline, not a fill: the selected agent may be another
+            // row, and both have to stay readable. Laid over the row rather
+            // than given to it, so it takes no room and the rows keep their
+            // height whether or not one is highlighted.
+            .when(is_highlighted, |s| {
+                s.relative().child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(theme::CORNER_RADIUS)
+                        .border_1()
+                        .border_color(theme::accent()),
+                )
+            })
+            .on_drag(
+                AgentDrag {
+                    project: project_index,
+                    id: agent.id.clone(),
+                },
+                |_, _, _, cx| cx.new(|_| DragGhost),
+            )
+            .on_drag_move(cx.listener({
+                let target = agent.id.clone();
+                move |this, event: &gpui::DragMoveEvent<AgentDrag>, _, cx| {
+                    if !Self::spans_row(event.bounds, event.event.position) {
+                        return;
+                    }
+                    let drag = event.drag(cx);
+                    if drag.project != project_index {
+                        return;
+                    }
+                    let from = drag.id.clone();
+                    if from == target {
+                        return;
+                    }
+                    let Some(project) = this.state.projects.get(project_index)
+                    else {
+                        return;
+                    };
+                    // Positions in the *previewed* list, not
+                    // the stored one: the preview is what the
+                    // pointer is travelling over, and with
+                    // groups a pending move can have changed
+                    // which run the row is in.
+                    let rows = project
+                        .previewed_agents(this.pending_agent_move(project_index));
+                    let shown = |id: &AgentId| {
+                        rows.iter()
+                            .position(|row| &project.agents[row.index].id == id)
+                    };
+                    let (Some(hovered), Some(dragged)) =
+                        (shown(&target), shown(&from))
+                    else {
+                        return;
+                    };
+                    let middle =
+                        event.bounds.origin.y + event.bounds.size.height / 2.;
+                    if !Self::past_middle(
+                        hovered < dragged,
+                        middle,
+                        event.event.position.y,
+                    ) {
+                        return;
+                    }
+                    // The row adopts the group of whatever it
+                    // is displacing, so one gesture reorders
+                    // and regroups.
+                    let group = rows[hovered].group.clone();
+                    this.set_drag_target(
+                        DragTarget::Agent {
+                            project_index,
+                            from,
+                            to: Some(target.clone()),
+                            group,
+                        },
+                        cx,
+                    );
+                }
+            }))
+            .on_drop(cx.listener({
+                let target = agent.id.clone();
+                move |this, drag: &AgentDrag, _, cx| {
+                    if this.apply_drag_target(cx) {
+                        return;
+                    }
+                    if drag.project != project_index {
+                        return;
+                    }
+                    let group = this.state.projects.get(project_index).and_then(
+                        |project| {
+                            let agent = project
+                                .agents
+                                .iter()
+                                .find(|agent| agent.id == target)?;
+                            project.group_of(agent).map(str::to_string)
+                        },
+                    );
+                    this.move_agent(
+                        project_index,
+                        &drag.id,
+                        Some(&target),
+                        group,
+                        cx,
+                    );
+                }
+            }))
+            .on_click(cx.listener(
+                move |this, event: &gpui::ClickEvent, window, cx| {
+                    if event.click_count() >= 2 {
+                        this.start_inline_edit(dbl_id.clone(), window, cx);
+                    } else {
+                        this.select_agent(&id, window, cx);
+                    }
+                },
+            ))
+            .on_hover(cx.listener({
+                let row = hovered_row.clone();
+                move |this, hovered: &bool, _window, cx| {
+                    this.set_hovered_row(row.clone(), *hovered, cx)
+                }
+            }))
+            .child(indicator)
+            // Name only: the branch used to be shown on a
+            // second line, which doubled the row height for
+            // information the agent name already implies.
+            .child(Self::agent_label(agent.name.clone(), decoration))
+            .when(is_hovered, |row| {
+                row.child(Self::row_action(
+                    ("edit-agent", project_index * 1000 + agent_index),
+                    theme::fg_dim(),
+                    theme::accent(),
+                    Self::row_icon("icons/pencil.svg", theme::fg_dim()),
+                    move |this, window, cx| {
+                        this.open_agent_dialog(edit_id.clone(), window, cx);
+                    },
+                    cx,
+                ))
+                .child(Self::row_action(
+                    ("remove-agent", project_index * 1000 + agent_index),
+                    theme::fg_dim(),
+                    theme::error(),
+                    "×",
+                    move |this, window, cx| {
+                        let id = remove_id.clone();
+                        this.confirm(
+                            format!("Remove agent “{remove_name}”?"),
+                            Some(
+                                "Its terminals are closed and its worktree \
+                                 removed. The branch is kept, and uncommitted \
+                                 changes block the removal."
+                                    .into(),
+                            ),
+                            "Remove",
+                            move |this, _, cx| {
+                                if let Err(error) = this.remove_agent(&id, cx) {
+                                    this.show_error(error, cx);
+                                }
+                            },
+                            window,
+                            cx,
+                        )
+                    },
+                    cx,
+                ))
+            })
+            // Last, so it keeps the same slot whether or not
+            // the row is hovered: the two above it appear to
+            // its left rather than pushing it along. A session
+            // that died shows it without a hover — that is the
+            // one thing about a row worth acting on without
+            // going looking, and the red dot is easy to miss.
+            .when(exited || is_hovered, |row| {
+                row.child(Self::row_action(
+                    ("restart-agent-row", project_index * 1000 + agent_index),
+                    theme::accent(),
+                    theme::accent(),
+                    Self::row_icon("icons/rotate.svg", theme::accent()),
+                    move |this, window, cx| {
+                        this.restart_agent(resume_id.clone(), window, cx);
+                    },
+                    cx,
+                ))
+            })
+        .into_any_element()
     }
 
     /// A group header: fold triangle, label, a rule running out to the end

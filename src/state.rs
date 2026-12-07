@@ -1258,67 +1258,207 @@ fn program_available(program: &str) -> bool {
 /// it. This is a one-time seeding decision — installing `claude-isol` later
 /// doesn't retro-add them, since persisted presets are the user's own list.
 pub fn default_presets() -> Vec<PresetRecord> {
-    seeded_presets(program_available(ISOLATION_WRAPPER))
+    seeded_presets(program_available(ISOLATION_WRAPPER), seeded_environments())
 }
 
-/// The seeded list, with whether the sandbox wrapper is installed passed in
-/// rather than looked up.
+/// An environment the seeded presets extend, and what a command names to
+/// use it. Extensions are compiled in by feature and core never names them,
+/// so `main.rs` hands these over (see [`set_seeded_environments`]) before the
+/// state is loaded.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SeededEnvironment {
+    pub name: &'static str,
+    /// Among claude's arguments.
+    pub claude_flags: &'static str,
+    /// claude-isol's, in front of its `--`; empty for none.
+    pub sandbox_flags: &'static str,
+}
+
+static SEEDED_ENVIRONMENTS: std::sync::OnceLock<Vec<SeededEnvironment>> =
+    std::sync::OnceLock::new();
+
+/// The environments of the extensions compiled in, for seeding presets and
+/// bringing up the ones seeded before. Set once, before the state is loaded.
+pub fn set_seeded_environments(environments: Vec<SeededEnvironment>) {
+    let _ = SEEDED_ENVIRONMENTS.set(environments);
+}
+
+fn seeded_environments() -> &'static [SeededEnvironment] {
+    SEEDED_ENVIRONMENTS.get().map_or(&[], Vec::as_slice)
+}
+
+/// The seeded list, with whether the sandbox wrapper is installed and the
+/// environments to extend passed in rather than looked up.
 ///
 /// Split out so the sandbox presets can be tested on a machine that doesn't
 /// have `claude-isol`: asking `program_available` inside meant every
 /// assertion about them quietly became `0 == 0` on a machine without it, and
 /// a test that cannot fail is not covering anything.
-fn seeded_presets(isolation_available: bool) -> Vec<PresetRecord> {
+fn seeded_presets(
+    isolation_available: bool,
+    environments: &[SeededEnvironment],
+) -> Vec<PresetRecord> {
     // The isolated presets mount the main repository at its own path (see
     // `MOUNT_GIT_ROOT`) and end in `--`: everything harmonium appends (the
     // task, --continue, the planner's flags) is meant for claude, not for
     // claude-isol, which rejects options it doesn't know.
+    //
+    // Each names what the environments it extends provide, in its own
+    // command where it can be seen and edited: nothing is added to a command
+    // behind the user's back. Unticking an environment leaves its arrays
+    // unset, which bash expands to no arguments at all.
     let mut presets = vec![PresetRecord {
         name: "claude-code".into(),
-        command: DEFAULT_AGENT_COMMAND.into(),
+        command: words(DEFAULT_AGENT_COMMAND, &claude_flags(environments)),
         resume_command: None,
         env: Env::default(),
         parent: None,
         template: false,
-        env_presets: Vec::new(),
+        env_presets: environment_names(environments),
     }];
     if isolation_available {
-        // The wrapper and the mount, which both sandboxes want and neither
-        // should have to repeat. It stops short of the `--` so that each
-        // child can put its own flags in front of the separator, where
-        // claude-isol still reads them — which also means the base is not
-        // meant to be spawned by itself.
+        // The wrapper, the mounts and the environments, which both sandboxes
+        // want and neither should have to repeat. It stops short of the `--`
+        // so that each child can put its own flags in front of the separator,
+        // where claude-isol still reads them — which also means the base is
+        // not meant to be spawned by itself.
         presets.push(PresetRecord {
             name: ISOLATION_BASE_PRESET.into(),
-            command: format!("{ISOLATION_WRAPPER} {MOUNT_GIT_ROOT}"),
+            command: words(&isolation_base_command(), &sandbox_flags(environments)),
             resume_command: None,
             env: Env::default(),
             parent: None,
             template: true,
-            env_presets: Vec::new(),
+            env_presets: environment_names(environments),
         });
         // What is left of each sandbox once the shared part is inherited:
-        // one flag and the separator.
-        presets.push(PresetRecord {
-            name: "claude-code isolated bubblewrap".into(),
-            command: format!("${PARENT_COMMAND_VAR} --local --"),
-            resume_command: None,
-            env: Env::default(),
-            parent: Some(ISOLATION_BASE_PRESET.into()),
-            template: false,
-            env_presets: Vec::new(),
-        });
-        presets.push(PresetRecord {
-            name: "claude-code isolated container".into(),
-            command: format!("${PARENT_COMMAND_VAR} --"),
-            resume_command: None,
-            env: Env::default(),
-            parent: Some(ISOLATION_BASE_PRESET.into()),
-            template: false,
-            env_presets: Vec::new(),
-        });
+        // its flag, the separator and claude's flags.
+        for (name, flag) in SEEDED_SANDBOXES {
+            presets.push(PresetRecord {
+                name: (*name).into(),
+                command: words(&sandbox_child_command(flag), &claude_flags(environments)),
+                resume_command: None,
+                env: Env::default(),
+                parent: Some(ISOLATION_BASE_PRESET.into()),
+                template: false,
+                env_presets: Vec::new(),
+            });
+        }
     }
     presets
+}
+
+/// The two sandboxes built on [`ISOLATION_BASE_PRESET`], and the flag that
+/// tells them apart.
+const SEEDED_SANDBOXES: &[(&str, &str)] = &[
+    ("claude-code isolated bubblewrap", "--local"),
+    ("claude-code isolated container", ""),
+];
+
+/// The base sandbox's command as it was seeded before it named any
+/// environment.
+fn isolation_base_command() -> String {
+    format!("{ISOLATION_WRAPPER} {MOUNT_GIT_ROOT}")
+}
+
+/// A sandbox child's command as it was seeded before it named any
+/// environment: the base's, `flag` and the separator.
+fn sandbox_child_command(flag: &str) -> String {
+    words(&format!("${PARENT_COMMAND_VAR}"), flag) + " --"
+}
+
+/// `head` and `tail` as one command line, `tail` left out when empty.
+fn words(head: &str, tail: &str) -> String {
+    if tail.is_empty() {
+        head.to_string()
+    } else {
+        format!("{head} {tail}")
+    }
+}
+
+fn environment_names(environments: &[SeededEnvironment]) -> Vec<String> {
+    environments.iter().map(|environment| environment.name.to_string()).collect()
+}
+
+fn claude_flags(environments: &[SeededEnvironment]) -> String {
+    let flags = environments.iter().map(|environment| environment.claude_flags);
+    flags.filter(|flags| !flags.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+fn sandbox_flags(environments: &[SeededEnvironment]) -> String {
+    let flags = environments.iter().map(|environment| environment.sandbox_flags);
+    flags.filter(|flags| !flags.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+/// Bring the presets seeded before they named the environments up to the
+/// ones seeded now: the flags in their commands and the environments ticked.
+/// Only a preset whose name and command are still exactly as they were
+/// seeded is touched — a command the user has edited is theirs, and is left
+/// as it is.
+///
+/// A sandbox built on the base is brought up only along with it: claude's
+/// flags behind the `--` without the base's mounts in front of it would name
+/// files the sandbox cannot see.
+fn migrate_seeded_environments(presets: &mut [PresetRecord], environments: &[SeededEnvironment]) {
+    if environments.is_empty() {
+        return;
+    }
+    let (claude, sandbox) = (claude_flags(environments), sandbox_flags(environments));
+    let same = |a: &str, b: &str| a.split_whitespace().eq(b.split_whitespace());
+    let upgrade = |preset: &mut PresetRecord, command: String, extend: bool| {
+        crate::log::info(format!(
+            "preset `{}`: now names its environments: `{command}`",
+            preset.name
+        ));
+        preset.command = command;
+        if extend {
+            for name in environment_names(environments) {
+                if !preset.env_presets.contains(&name) {
+                    preset.env_presets.push(name);
+                }
+            }
+        }
+    };
+    for preset in presets.iter_mut() {
+        let alone = preset.parent.is_none();
+        if alone && preset.name == "claude-code" && same(&preset.command, DEFAULT_AGENT_COMMAND) {
+            upgrade(preset, words(DEFAULT_AGENT_COMMAND, &claude), true);
+        } else if alone
+            && preset.name == ISOLATION_BASE_PRESET
+            && same(&preset.command, &isolation_base_command())
+        {
+            upgrade(preset, words(&isolation_base_command(), &sandbox), true);
+        } else if let Some((_, flag)) =
+            SEEDED_SANDBOXES.iter().find(|(name, _)| *name == preset.name)
+        {
+            // Saved before the base existed: the whole sandbox in one line.
+            let wrapper = words(&words(ISOLATION_WRAPPER, flag), MOUNT_GIT_ROOT);
+            if alone && same(&preset.command, &format!("{wrapper} --")) {
+                let command = words(&format!("{} --", words(&wrapper, &sandbox)), &claude);
+                upgrade(preset, command, true);
+            }
+        }
+    }
+    let base_mounts = presets.iter().any(|preset| {
+        preset.name == ISOLATION_BASE_PRESET
+            && environments
+                .iter()
+                .all(|environment| preset.command.contains(environment.sandbox_flags))
+    });
+    if !base_mounts {
+        return;
+    }
+    for preset in presets.iter_mut() {
+        let Some((_, flag)) = SEEDED_SANDBOXES.iter().find(|(name, _)| *name == preset.name)
+        else {
+            continue;
+        };
+        let seeded = sandbox_child_command(flag);
+        if preset.parent.as_deref() == Some(ISOLATION_BASE_PRESET) && same(&preset.command, &seeded)
+        {
+            upgrade(preset, words(&seeded, &claude), false);
+        }
+    }
 }
 
 /// The shipped preset the two sandboxes are built on.
@@ -1818,6 +1958,11 @@ fn claim(path: &Path) -> Result<std::fs::File, LoadError> {
 }
 
 fn parse_state(contents: &str) -> Result<AppState> {
+    parse_state_with(contents, seeded_environments())
+}
+
+/// [`parse_state`], bringing seeded presets up to `environments`.
+fn parse_state_with(contents: &str, environments: &[SeededEnvironment]) -> Result<AppState> {
     let mut state: AppState = serde_json::from_str(contents)?;
     let settings = &mut state.settings;
     if let Some(index) = settings.legacy_last_preset.take() {
@@ -1829,6 +1974,7 @@ fn parse_state(contents: &str) -> Result<AppState> {
         preset.migrate_resume_command();
         preset.migrate_git_root_mount();
     }
+    migrate_seeded_environments(&mut state.settings.presets, environments);
     // An agent with a command line of its own (no preset) holds a copy of it, so
     // presets alone would leave every agent that already exists resuming into
     // a sandbox with no git. The snapshot is there to keep *preference*
@@ -2307,7 +2453,7 @@ mod tests {
     /// presets built on it are not.
     #[test]
     fn the_shipped_isolation_base_is_a_template_and_its_children_are_not() {
-        let presets = seeded_presets(true);
+        let presets = seeded_presets(true, ENVIRONMENTS);
         let base = presets
             .iter()
             .find(|p| p.name == ISOLATION_BASE_PRESET)
@@ -3041,15 +3187,205 @@ mod tests {
                 })
                 .count()
         };
-        assert_eq!(running_the_wrapper(&seeded_presets(true)), 3);
-        assert_eq!(running_the_wrapper(&seeded_presets(false)), 0);
+        assert_eq!(running_the_wrapper(&seeded_presets(true, ENVIRONMENTS)), 3);
+        assert_eq!(running_the_wrapper(&seeded_presets(false, ENVIRONMENTS)), 0);
         // The plain preset is there either way.
-        for presets in [seeded_presets(true), seeded_presets(false)] {
-            assert!(presets.iter().any(|preset| preset.command == "claude"));
+        for presets in [seeded_presets(true, ENVIRONMENTS), seeded_presets(false, ENVIRONMENTS)]
+        {
+            assert!(presets.iter().any(|preset| preset.name == "claude-code"
+                && preset.command.starts_with("claude ")));
         }
         // And the real list is one of the two, whichever this machine is.
         let shipped = default_presets().len();
-        assert!(shipped == seeded_presets(true).len() || shipped == seeded_presets(false).len());
+        let (with, without) =
+            (seeded_presets(true, &[]).len(), seeded_presets(false, &[]).len());
+        assert!(shipped == with || shipped == without);
+    }
+
+    /// Environments as the extensions hand them over, spelled out: core's
+    /// tests may not name an extension either.
+    const ENVIRONMENTS: &[SeededEnvironment] = &[
+        SeededEnvironment {
+            name: "harmonium",
+            claude_flags: "\"${HARMONIUM_MCP_CLAUDE_FLAGS[@]}\"",
+            sandbox_flags: "\"${HARMONIUM_CLAUDE_ISOL_FLAGS[@]}\"",
+        },
+        SeededEnvironment {
+            name: "agent state",
+            claude_flags: "\"${HARMONIUM_AGENT_STATE_CLAUDE_FLAGS[@]}\"",
+            sandbox_flags: "\"${HARMONIUM_AGENT_STATE_CLAUDE_ISOL_FLAGS[@]}\"",
+        },
+    ];
+
+    /// The seeded presets name what the environments provide, each where
+    /// its program reads it: claude's flags among claude's arguments,
+    /// claude-isol's in front of its `--` and claude's behind it.
+    #[test]
+    fn seeded_presets_name_the_environments_they_extend() {
+        let presets = seeded_presets(true, ENVIRONMENTS);
+        for preset in presets.iter().filter(|preset| !preset.template) {
+            let resolved = preset.resolved(&presets);
+            assert_eq!(resolved.env_presets, ["harmonium", "agent state"], "{}", preset.name);
+            let command = &resolved.command;
+            let claude = match command.split_once(" -- ") {
+                Some((wrapper, claude)) => {
+                    assert!(wrapper.starts_with(ISOLATION_WRAPPER), "{command}");
+                    for environment in ENVIRONMENTS {
+                        assert!(wrapper.contains(environment.sandbox_flags), "{command}");
+                        assert!(!wrapper.contains(environment.claude_flags), "{command}");
+                    }
+                    claude
+                }
+                None => command.strip_prefix("claude ").expect(command),
+            };
+            for environment in ENVIRONMENTS {
+                assert!(claude.contains(environment.claude_flags), "{command}");
+                assert!(!claude.contains(environment.sandbox_flags), "{command}");
+            }
+        }
+        assert_eq!(presets.iter().filter(|preset| !preset.template).count(), 3);
+    }
+
+    /// Built without any extension, the presets are what they always were.
+    #[test]
+    fn seeded_presets_without_environments_name_none() {
+        let presets = seeded_presets(true, &[]);
+        let commands: Vec<String> =
+            presets.iter().map(|preset| preset.resolved(&presets).command).collect();
+        assert_eq!(
+            commands,
+            [
+                "claude".to_string(),
+                format!("claude-isol {MOUNT_GIT_ROOT}"),
+                format!("claude-isol {MOUNT_GIT_ROOT} --local --"),
+                format!("claude-isol {MOUNT_GIT_ROOT} --"),
+            ]
+        );
+        assert!(presets.iter().all(|preset| preset.env_presets.is_empty()));
+    }
+
+    /// Restarting resumes with the very command the agent started with, so
+    /// `--continue` lands after the flags rather than in place of them.
+    #[test]
+    fn resuming_a_seeded_preset_keeps_its_flags() {
+        let presets = seeded_presets(true, ENVIRONMENTS);
+        for preset in presets.iter().filter(|preset| !preset.template) {
+            let mut agent = project(&[], &["a"]).agents.remove(0);
+            agent.set_runs(Runs::Preset(preset.name.clone()));
+            let launch = agent.launch(&presets).unwrap();
+            assert_eq!(launch.resume, format!("{} {RESUME_FLAG}", launch.start));
+            for environment in ENVIRONMENTS {
+                assert!(launch.resume.contains(environment.claude_flags), "{}", launch.resume);
+            }
+        }
+    }
+
+    /// With the environments unticked — or for the planner, which gets none
+    /// of harmonium's — the arrays are not set at all. Commands run under
+    /// `bash -u`, and an unset array named as `"${NAME[@]}"` must still be
+    /// no arguments rather than an error.
+    #[test]
+    fn seeded_commands_run_with_the_environments_unticked() {
+        let presets = seeded_presets(true, ENVIRONMENTS);
+        for preset in presets.iter().filter(|preset| !preset.template) {
+            let command = preset.resolved(&presets).command;
+            // The program prints what it is given in its place.
+            let (_, args) = command.split_once(' ').unwrap();
+            let argv = crate::shell::bash_command("", &format!("printf '%s\\n' {args}"));
+            let output = std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .arg(RESUME_FLAG)
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("HARMONIUM_TASK_GIT_ROOT", "/repo")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "`{command}`: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let printed = String::from_utf8(output.stdout).unwrap();
+            let printed: Vec<&str> = printed.lines().collect();
+            let expected: &[&str] = match preset.name.as_str() {
+                "claude-code" => &[RESUME_FLAG],
+                "claude-code isolated bubblewrap" => {
+                    &["-v", "/repo:/repo", "--local", "--", RESUME_FLAG]
+                }
+                _ => &["-v", "/repo:/repo", "--", RESUME_FLAG],
+            };
+            assert_eq!(printed, expected, "`{command}`");
+        }
+    }
+
+    /// Presets saved as they used to be seeded take up the flags and the
+    /// environments; one the user has changed keeps what they wrote.
+    #[test]
+    fn seeded_presets_saved_before_the_flags_are_migrated_unless_customised() {
+        let current = seeded_presets(true, ENVIRONMENTS);
+        let state = parse_state_with(
+            r#"{"projects": [], "settings": {"presets": [
+                {"name": "claude-code", "command": "claude"},
+                {"name": "claude-code isolated base", "command": "claude-isol", "template": true},
+                {"name": "claude-code isolated bubblewrap",
+                 "command": "$HARMONIUM_PARENT_PRESET_CMD --local --",
+                 "parent": "claude-code isolated base"},
+                {"name": "claude-code isolated container",
+                 "command": "$HARMONIUM_PARENT_PRESET_CMD --",
+                 "parent": "claude-code isolated base"},
+                {"name": "mine", "command": "claude"}
+            ]}}"#,
+            ENVIRONMENTS,
+        )
+        .unwrap();
+        let saved = &state.settings.presets;
+        for (saved, seeded) in saved.iter().zip(&current) {
+            assert_eq!(saved.name, seeded.name);
+            assert_eq!(saved.command, seeded.command);
+            assert_eq!(saved.env_presets, seeded.env_presets, "{}", saved.name);
+        }
+        assert_eq!(saved[4].command, "claude", "not one of the seeded presets");
+        assert!(saved[4].env_presets.is_empty());
+
+        // Customised: the plain one by hand, and the base — so the sandboxes
+        // built on it are left alone too, rather than given claude's flags
+        // without the mounts that make them work.
+        let state = parse_state_with(
+            r#"{"projects": [], "settings": {"presets": [
+                {"name": "claude-code", "command": "claude --model haiku"},
+                {"name": "claude-code isolated base", "command": "claude-isol -v /x:/x"},
+                {"name": "claude-code isolated container",
+                 "command": "$HARMONIUM_PARENT_PRESET_CMD --",
+                 "parent": "claude-code isolated base"}
+            ]}}"#,
+            ENVIRONMENTS,
+        )
+        .unwrap();
+        let saved = &state.settings.presets;
+        assert_eq!(saved[0].command, "claude --model haiku");
+        assert!(saved[0].env_presets.is_empty());
+        assert!(!saved[1].command.contains(ENVIRONMENTS[0].sandbox_flags));
+        assert_eq!(saved[2].command, "$HARMONIUM_PARENT_PRESET_CMD --");
+
+        // Saved before the base: one line each, the flags on either side of
+        // the separator.
+        let state = parse_state_with(
+            r#"{"projects": [], "settings": {"presets": [
+                {"name": "claude-code isolated bubblewrap", "command": "claude-isol --local --"}
+            ]}}"#,
+            ENVIRONMENTS,
+        )
+        .unwrap();
+        let preset = &state.settings.presets[0];
+        assert_eq!(
+            preset.command,
+            format!(
+                "claude-isol --local {MOUNT_GIT_ROOT} {} -- {}",
+                sandbox_flags(ENVIRONMENTS),
+                claude_flags(ENVIRONMENTS)
+            )
+        );
+        assert_eq!(preset.env_presets, ["harmonium", "agent state"]);
     }
 
     /// The preset the spawn form opens on used to be saved by position;

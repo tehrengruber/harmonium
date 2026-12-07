@@ -1813,11 +1813,19 @@ impl FirstFocus for ConfirmDialog {
 impl Render for ConfirmDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         dialog_frame(window)
+            // Lets the frame be squeezed below its content where it is laid
+            // out in a pane rather than a dialog shell (the Messages tab), so
+            // the question scrolls instead of pushing the buttons away.
+            .min_h_0()
             .track_focus(&self.focus_handle)
+            // The question may be a whole message an agent wrote, of any
+            // length: it scrolls, so the buttons below stay reachable.
             .child(
-                div()
-                    .text_color(theme::fg())
-                    .child(ui::selectable("confirm-question", self.question.clone())),
+                dialog_body("confirm-body", CONFIRM_WIDTH).child(
+                    div()
+                        .text_color(theme::fg())
+                        .child(ui::selectable("confirm-question", self.question.clone())),
+                ),
             )
             .when_some(self.detail.clone(), |frame, detail| {
                 frame.child(

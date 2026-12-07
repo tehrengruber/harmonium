@@ -136,7 +136,11 @@ It is opt-in, and nothing about it is added to a command behind your back. An
 agent takes part when it has the **harmonium** environment ticked (offered
 next to your own under Extends, and listed with them in Settings →
 Environments, exactly as it is applied). That environment only provides
-variables, so the preset's command has to use them:
+variables, so the preset's command has to use them. The presets a fresh
+install starts with do, in their commands where you can see and edit them, and
+extend it (and **agent state**, whose arrays they name the same way); a preset
+saved before they did is brought up to them the first time harmonium starts,
+unless you had changed its command. A command of your own spells it out:
 
 ```
 claude "${HARMONIUM_MCP_CLAUDE_FLAGS[@]}"
@@ -147,10 +151,15 @@ Both are **arrays** (see [Values](#values-what-you-write-and-what-the-command-ge
 so each flag is one argument even where a path in it has a space — name them
 exactly as above. A bare `$HARMONIUM_MCP_CLAUDE_FLAGS` is only the first flag.
 
-Its first three variables are harmonium's and read-only; below them you can
+Its first four variables are harmonium's and read-only; below them you can
 add your own. Until you change them, the additions are
 `HARMONIUM_CLAUDE_ISOL_FLAGS`, set to
-`(-v "$HARMONIUM_CONTROL_DIR:$HARMONIUM_CONTROL_DIR")`.
+`(-v "$HARMONIUM_CONTROL_DIR:$HARMONIUM_CONTROL_DIR" --socket "$HARMONIUM_MCP_SOCKET")`.
+The socket is named on its own because under `claude-isol --vm` the directory
+is a virtiofs share, which carries the socket's file but not a connection to
+it; `--socket` forwards it into the VM. It needs a `claude-isol` that has
+`--socket`. With an older one, take it out, and agents outside a VM still
+reach the socket through the mounted directory.
 
 `HARMONIUM_MCP_CLAUDE_FLAGS` holds
 `--mcp-config=$HARMONIUM_MCP_CONFIG`,
@@ -160,7 +169,8 @@ out or add your own `--mcp-config=` next to it; keep the `=`, since these
 options take any number of values and spaced out would take the task as one
 more. `$HARMONIUM_MCP_CONFIG` names the agent's config file, written at each
 launch and readable only by you, as it holds the agent's token;
-`$HARMONIUM_CONTROL_DIR` is where it, the socket and the server live. An
+`$HARMONIUM_CONTROL_DIR` is where it and the server live, and
+`$HARMONIUM_MCP_SOCKET`, inside it, is the socket the server connects to. An
 agent's own Env can override any of them.
 
 The environment was called *collaboration*, and its flags variable

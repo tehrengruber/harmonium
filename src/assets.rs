@@ -7,10 +7,16 @@ use anyhow::Result;
 use gpui::{AssetSource, SharedString};
 
 const ICONS: &[(&str, &[u8])] = &[
-    ("icons/pencil.svg", include_bytes!("../assets/icons/pencil.svg")),
+    (
+        "icons/pencil.svg",
+        include_bytes!("../assets/icons/pencil.svg"),
+    ),
     // gpui-component asks the *app* for its icons — the crate ships none —
     // so a checkbox without this draws its box and no tick.
-    ("icons/check.svg", include_bytes!("../assets/icons/check.svg")),
+    (
+        "icons/check.svg",
+        include_bytes!("../assets/icons/check.svg"),
+    ),
     (
         "icons/chevron-down.svg",
         include_bytes!("../assets/icons/chevron-down.svg"),
@@ -32,10 +38,22 @@ const ICONS: &[(&str, &[u8])] = &[
         include_bytes!("../assets/icons/chevrons-up-down.svg"),
     ),
     ("icons/plus.svg", include_bytes!("../assets/icons/plus.svg")),
-    ("icons/rotate.svg", include_bytes!("../assets/icons/rotate.svg")),
-    ("icons/split.svg", include_bytes!("../assets/icons/split.svg")),
-    ("icons/hourglass.svg", include_bytes!("../assets/icons/hourglass.svg")),
-    ("icons/question.svg", include_bytes!("../assets/icons/question.svg")),
+    (
+        "icons/rotate.svg",
+        include_bytes!("../assets/icons/rotate.svg"),
+    ),
+    (
+        "icons/split.svg",
+        include_bytes!("../assets/icons/split.svg"),
+    ),
+    (
+        "icons/hourglass.svg",
+        include_bytes!("../assets/icons/hourglass.svg"),
+    ),
+    (
+        "icons/question.svg",
+        include_bytes!("../assets/icons/question.svg"),
+    ),
 ];
 
 pub struct Assets;

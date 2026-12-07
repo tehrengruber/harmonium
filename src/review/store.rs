@@ -1188,7 +1188,9 @@ mod tests {
         review.reply(id, "second", None, 2).unwrap();
         review.edit_draft(id, 0, "first, edited", None).unwrap();
         assert_eq!(
-            review.ask_in(Asking::Thread(id), "first, edited", None).unwrap(),
+            review
+                .ask_in(Asking::Thread(id), "first, edited", None)
+                .unwrap(),
             id
         );
         review.asked_draft(id, "first, edited", None, 3).unwrap();

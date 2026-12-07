@@ -10,8 +10,8 @@ use gpui::{
     Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window,
 };
 use gpui_component::diff::{
-    Diff, DiffAnnotation, DiffChangeIndicator, DiffFile, DiffFileStatus, DiffHunkSeparator,
-    DiffEvent, DiffLinePosition, DiffLineRange, DiffMode, DiffSide, DiffState,
+    Diff, DiffAnnotation, DiffChangeIndicator, DiffEvent, DiffFile, DiffFileStatus,
+    DiffHunkSeparator, DiffLinePosition, DiffLineRange, DiffMode, DiffSide, DiffState,
 };
 use gpui_component::input::{
     Editor as CodeEditor, EditorState, InputEvent, InputState, TextareaState,
@@ -230,7 +230,10 @@ impl ReviewTab {
         }));
         // Which threads are drawn depends on which files are collapsed.
         subscriptions.push(cx.subscribe(&diff, |_, _, event: &DiffEvent, cx| {
-            if matches!(event, DiffEvent::FileCollapsed(_) | DiffEvent::FileExpanded(_)) {
+            if matches!(
+                event,
+                DiffEvent::FileCollapsed(_) | DiffEvent::FileExpanded(_)
+            ) {
                 cx.notify();
             }
         }));

@@ -44,6 +44,9 @@ pub struct Shown {
     pub anchors: Vec<(ThreadId, Anchor)>,
     /// The lines each thread on lines is about, as its state has them.
     pub quotes: HashMap<ThreadId, Vec<String>>,
+    /// For each thread on new lines picked with lines taken out, the change
+    /// across them: see [`message::picked_change`].
+    pub picked: HashMap<ThreadId, String>,
     /// When the code compared to was captured.
     pub taken: u64,
     /// Every file the code compared to has, by path, sorted: shared, as
@@ -920,6 +923,7 @@ pub fn show(review: &Review, workdir: &Path, agent: &str) -> Result<Option<Shown
 
     let mut anchors = Vec::new();
     let mut quotes = HashMap::new();
+    let mut picked = HashMap::new();
     for thread in &review.threads {
         let written = match thread.target {
             Target::Lines { state, .. } => match load(state)? {
@@ -952,6 +956,9 @@ pub fn show(review: &Review, workdir: &Path, agent: &str) -> Result<Option<Shown
                 quotes.insert(thread.id, code);
             }
         }
+        if let Ok(Some(change)) = message::picked_change(&repo, &states, &thread.target) {
+            picked.insert(thread.id, change);
+        }
     }
     Ok(Some(Shown {
         from,
@@ -959,6 +966,7 @@ pub fn show(review: &Review, workdir: &Path, agent: &str) -> Result<Option<Shown
         diff,
         anchors,
         quotes,
+        picked,
         taken: to_state.taken,
         paths,
         in_full,

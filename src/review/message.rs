@@ -12,12 +12,14 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use anyhow::{Context as _, Result};
-use git2::Repository;
+use git2::{DiffOptions, Patch, Repository};
 
 use super::anchor::{anchor, Anchor, Outdated};
 use super::diff;
 use super::state::{self, State};
-use super::store::{By, Message, Review, SentReview, Side, Target, Thread, ThreadId, Verdict};
+use super::store::{
+    By, Message, Removed, Review, SentReview, Side, Target, Thread, ThreadId, Verdict,
+};
 
 /// Lines of quoted code kept, and of a change since.
 const QUOTE: usize = 20;
@@ -30,6 +32,9 @@ pub struct Said {
     pub target: Target,
     /// The lines it is about, as its state has them.
     pub code: Vec<String>,
+    /// For lines picked with lines taken out, the change across them as a
+    /// hunk: see [`picked_change`].
+    pub picked: Option<String>,
     /// How many of the thread's messages came before these.
     pub earlier: usize,
     /// Each message's text, and the code it suggests.
@@ -73,6 +78,102 @@ pub fn quote_lines(repo: &Repository, states: &Path, target: &Target) -> Result<
         .collect())
 }
 
+/// For a comment on lines picked across the unified diff, new lines and
+/// lines taken out together, the change from the state the ones taken out
+/// are in to the state the new ones are, cut to the lines picked on either
+/// side: a hunk, as the user saw it. None for lines of one side.
+pub fn picked_change(repo: &Repository, states: &Path, target: &Target) -> Result<Option<String>> {
+    let Target::Lines {
+        state,
+        path,
+        start,
+        end,
+        removed: Some(removed),
+        ..
+    } = target
+    else {
+        return Ok(None);
+    };
+    let load = |id| state::load(states, id)?.context("the state is gone");
+    let (before, after) = (load(removed.state)?, load(*state)?);
+    let (Some(old), Some(new)) = (
+        diff::text(repo, states, &before, &removed.path)?,
+        diff::text(repo, states, &after, path)?,
+    ) else {
+        return Ok(None);
+    };
+    excerpt(&old, &new, (removed.start, removed.end), (*start, *end))
+}
+
+/// The change from `old` to `new` cut to the lines of `old` in `old_lines`
+/// and of `new` in `new_lines`, both from 1 and inclusive, as a hunk;
+/// none when it has no lines.
+pub fn excerpt(
+    old: &str,
+    new: &str,
+    old_lines: (u32, u32),
+    new_lines: (u32, u32),
+) -> Result<Option<String>> {
+    let within = |line: Option<u32>, (start, end): (u32, u32)| {
+        line.is_some_and(|line| (start..=end).contains(&line))
+    };
+    let mut kept = Vec::new();
+    let (mut old_at, mut new_at) = (None, None);
+    let (mut old_count, mut new_count) = (0, 0);
+    for (mark, on_old, on_new, text) in changed(old, new)? {
+        if !within(on_old, old_lines) && !within(on_new, new_lines) {
+            continue;
+        }
+        if let Some(line) = on_old {
+            old_at.get_or_insert(line);
+            old_count += 1;
+        }
+        if let Some(line) = on_new {
+            new_at.get_or_insert(line);
+            new_count += 1;
+        }
+        kept.push(format!("{mark}{text}"));
+    }
+    if kept.is_empty() {
+        return Ok(None);
+    }
+    // A side with no lines is named by the line before, as git does.
+    let start = |at: Option<u32>, (first, _): (u32, u32)| at.unwrap_or(first.saturating_sub(1));
+    let mut out = format!(
+        "@@ -{},{old_count} +{},{new_count} @@\n",
+        start(old_at, old_lines),
+        start(new_at, new_lines)
+    );
+    for line in kept {
+        out += &line;
+        out += "\n";
+    }
+    Ok(Some(out))
+}
+
+/// Where a comment on lines is, as a heading says it: its lines, numbered
+/// `start..=end` where it is shown, and those taken out it is on too.
+fn lines_on(start: u32, end: u32, removed: Option<&Removed>) -> String {
+    let mut out = lines(start, end);
+    if let Some(removed) = removed {
+        let _ = write!(
+            out,
+            ", with {} of state {} taken out",
+            lines(removed.start, removed.end).to_lowercase(),
+            removed.state.0
+        );
+    }
+    out
+}
+
+/// The `removed` of a comment on lines, if any.
+fn removed_of(target: &Target) -> Option<&Removed> {
+    match target {
+        Target::Lines { removed, .. } => removed.as_ref(),
+        _ => None,
+    }
+}
+
 /// What `thread` says in the messages `ours` picks, if any.
 fn said(
     repo: &Repository,
@@ -85,6 +186,7 @@ fn said(
         thread: thread.id,
         target: thread.target.clone(),
         code: quote_lines(repo, states, &thread.target).unwrap_or_default(),
+        picked: picked_change(repo, states, &thread.target).unwrap_or_default(),
         earlier,
         bodies: thread
             .messages
@@ -215,12 +317,17 @@ pub fn render(
                 start,
                 end,
             } => {
-                let mut block = format!("### Thread {} · {}", said.thread.0, lines(*start, *end));
+                let removed = removed_of(&said.target);
+                let mut block = format!(
+                    "### Thread {} · {}",
+                    said.thread.0,
+                    lines_on(*start, *end, removed)
+                );
                 if *side == Side::Old {
                     let _ = write!(block, " of state {}", sent.from.0);
                 }
                 block += "\n\n";
-                block += &quote(path, &said.code);
+                block += &quote_said(path, &said.code, said.picked.as_deref());
                 block += &body(said, "");
                 files
                     .entry(path.clone())
@@ -316,9 +423,19 @@ fn said_in(target: &Target, code: &[String], body: &str, suggestion: Option<&str
         if !out.is_empty() {
             out += "\n\n";
         }
+        // Picked with lines taken out, the lines it replaces are the new
+        // ones, in the state they are in.
+        let of_state = match target {
+            Target::Lines {
+                state,
+                removed: Some(_),
+                ..
+            } => format!(" of state {}", state.0),
+            _ => String::new(),
+        };
         let _ = writeln!(
             out,
-            "Suggested in place of {}:",
+            "Suggested in place of {}{of_state}:",
             lines(*start, *end).to_lowercase()
         );
         let hunk = suggestion_hunk(*start, code, suggestion);
@@ -329,37 +446,68 @@ fn said_in(target: &Target, code: &[String], body: &str, suggestion: Option<&str
 }
 
 /// The hunk that puts `suggestion` in place of the lines `code`, the first
-/// of them line `start`: the lines both begin and end with as context, the
-/// rest taken out and put in.
+/// of them line `start`: the lines both have as context, the rest taken
+/// out and put in.
 pub fn suggestion_hunk(start: u32, code: &[String], suggestion: &str) -> String {
-    let new: Vec<&str> = suggestion.lines().collect();
-    let old: Vec<&str> = code.iter().map(String::as_str).collect();
-    let before = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
-    let after = old[before..]
-        .iter()
-        .rev()
-        .zip(new[before..].iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
-    let mut out = format!("@@ -{start},{} +{start},{} @@\n", old.len(), new.len());
-    let line = |out: &mut String, mark: char, text: &str| {
+    let old: String = code.iter().map(|line| format!("{line}\n")).collect();
+    let new: String = suggestion.lines().map(|line| format!("{line}\n")).collect();
+    let lines = changed(&old, &new).unwrap_or_else(|_| {
+        // Not diffed: all of it out, all of it in.
+        let mut lines: Vec<Line> = old.lines().map(|text| ('-', None, None, text.into())).collect();
+        lines.extend(new.lines().map(|text| ('+', None, None, text.into())));
+        lines
+    });
+    let mut out = format!(
+        "@@ -{start},{} +{start},{} @@\n",
+        code.len(),
+        suggestion.lines().count()
+    );
+    for (mark, _, _, text) in lines {
         out.push(mark);
-        out.push_str(text);
+        out += &text;
         out.push('\n');
-    };
-    for text in &old[..before] {
-        line(&mut out, ' ', text);
-    }
-    for text in &old[before..old.len() - after] {
-        line(&mut out, '-', text);
-    }
-    for text in &new[before..new.len() - after] {
-        line(&mut out, '+', text);
-    }
-    for text in &old[old.len() - after..] {
-        line(&mut out, ' ', text);
     }
     out
+}
+
+/// A line of a change: its mark, its numbers in the old and new text, and
+/// its text.
+type Line = (char, Option<u32>, Option<u32>, String);
+
+/// Every line of the change from `old` to `new`, those both have too.
+fn changed(old: &str, new: &str) -> Result<Vec<Line>> {
+    let mut options = DiffOptions::new();
+    let whole = u32::try_from(old.lines().count() + new.lines().count()).unwrap_or(u32::MAX);
+    options.context_lines(whole).indent_heuristic(true);
+    let patch = Patch::from_buffers(old.as_bytes(), None, new.as_bytes(), None, Some(&mut options))?;
+    let mut lines = Vec::new();
+    for index in 0..patch.num_hunks() {
+        for at in 0..patch.num_lines_in_hunk(index)? {
+            let line = patch.line_in_hunk(index, at)?;
+            let mark = line.origin();
+            if matches!(mark, ' ' | '-' | '+') {
+                let text = String::from_utf8_lossy(line.content());
+                lines.push((
+                    mark,
+                    line.old_lineno(),
+                    line.new_lineno(),
+                    text.trim_end_matches(['\n', '\r']).to_string(),
+                ));
+            }
+        }
+    }
+    if lines.is_empty() {
+        // The same: no hunks.
+        lines = old
+            .lines()
+            .enumerate()
+            .map(|(at, text)| {
+                let at = u32::try_from(at + 1).ok();
+                (' ', at, at, text.to_string())
+            })
+            .collect();
+    }
+    Ok(lines)
 }
 
 /// A comment sent at once in thread `id` of `review`, as the agent reads it.
@@ -374,10 +522,12 @@ pub fn compose_ask(
 ) -> Result<String> {
     let thread = review.thread(id).context("no such thread")?;
     let code = quote_lines(repo, states, &thread.target).unwrap_or_default();
+    let picked = picked_change(repo, states, &thread.target).unwrap_or_default();
     Ok(render_ask(
         id,
         &thread.target,
         &code,
+        picked.as_deref(),
         question,
         suggestion,
         from_name,
@@ -388,6 +538,7 @@ pub fn render_ask(
     id: ThreadId,
     target: &Target,
     code: &[String],
+    picked: Option<&str>,
     question: &str,
     suggestion: Option<&str>,
     from_name: &str,
@@ -399,11 +550,17 @@ pub fn render_ask(
             path,
             start,
             end,
+            removed,
             ..
         } => format!(
-            "{path}, {} of state {}",
+            "{path}, {} of state {}{}",
             lines(*start, *end).to_lowercase(),
-            state.0
+            state.0,
+            removed.as_ref().map_or(String::new(), |removed| format!(
+                ", with {} of state {} taken out",
+                lines(removed.start, removed.end).to_lowercase(),
+                removed.state.0
+            ))
         ),
         Target::File { path } => format!("{path} as a whole"),
         Target::Overall => "the change as a whole".into(),
@@ -414,7 +571,7 @@ pub fn render_ask(
     );
     out += "\n";
     if let Some(path) = written_path(target) {
-        out += &quote(path, code);
+        out += &quote_said(path, code, picked);
     }
     out += &said_in(target, code, question, suggestion);
     let _ = write!(
@@ -454,6 +611,14 @@ fn outdated(said: &Said, reason: Outdated, change: &str, path: &str, looked_in: 
             ..
         } => {
             out += &lines(*start, *end).to_lowercase();
+            if let Some(removed) = removed_of(&said.target) {
+                let _ = write!(
+                    out,
+                    ", with {} of state {} taken out",
+                    lines(removed.start, removed.end).to_lowercase(),
+                    removed.state.0
+                );
+            }
             if written != path {
                 let _ = write!(out, " of {written}");
             }
@@ -471,7 +636,7 @@ fn outdated(said: &Said, reason: Outdated, change: &str, path: &str, looked_in: 
     };
     out += "\n\n";
     if let Some(path) = written_path(&said.target) {
-        out += &quote(path, &said.code);
+        out += &quote_said(path, &said.code, said.picked.as_deref());
     }
     out += &body(said, "");
     if !change.is_empty() {
@@ -494,22 +659,37 @@ fn outdated(said: &Said, reason: Outdated, change: &str, path: &str, looked_in: 
     out
 }
 
+/// What a comment is on, as quoted: the change across the lines `picked`
+/// with lines taken out, else the lines `code`.
+fn quote_said(path: &str, code: &[String], picked: Option<&str>) -> String {
+    match picked {
+        Some(picked) => cut("diff", &picked.lines().collect::<Vec<_>>()),
+        None => quote(path, code),
+    }
+}
+
 /// Code as quoted: fenced, in the file's language, long quotes cut in the
 /// middle. Nothing for no code.
 fn quote(path: &str, code: &[String]) -> String {
-    if code.is_empty() {
+    let lines: Vec<&str> = code.iter().map(String::as_str).collect();
+    cut(language(path), &lines)
+}
+
+/// `lines` fenced as `language`, long ones cut in the middle. Nothing for
+/// no lines.
+fn cut(language: &str, lines: &[&str]) -> String {
+    if lines.is_empty() {
         return String::new();
     }
-    let lines: Vec<&str> = code.iter().map(String::as_str).collect();
     let mut text = if lines.len() > QUOTE {
         let keep = (QUOTE - 4) / 2;
         let cut = format!("… {} lines …", lines.len() - 2 * keep);
         let mut kept = lines[..keep].to_vec();
         kept.push(&cut);
         kept.extend_from_slice(&lines[lines.len() - keep..]);
-        fenced(language(path), &kept)
+        fenced(language, &kept)
     } else {
-        fenced(language(path), &lines)
+        fenced(language, lines)
     };
     text += "\n";
     text
@@ -618,6 +798,7 @@ mod tests {
             thread: ThreadId(thread),
             target,
             code: code.iter().map(|line| line.to_string()).collect(),
+            picked: None,
             earlier: 0,
             bodies: vec![(body.into(), None)],
         }
@@ -630,6 +811,7 @@ mod tests {
             path: path.into(),
             start,
             end,
+            removed: None,
         }
     }
 
@@ -857,6 +1039,7 @@ mod tests {
             ThreadId(3),
             &on("src/lib.rs", 4, 10, 13),
             &code,
+            None,
             "Simpler.",
             Some("fn a() {\n    1\n}"),
             "Till",
@@ -870,11 +1053,73 @@ mod tests {
     }
 
     #[test]
+    fn lines_picked_with_lines_taken_out_are_quoted_as_the_change_across_them() {
+        let old = "fn total() {\n    let t = 0;\n    for i in items {\n        t += i;\n    }\n    t\n}\n";
+        let new = "fn total() {\n    let mut t = 0;\n    for i in &items {\n        t += i;\n    }\n    t\n}\n";
+        // Picked from the first line taken out to the last new one: two
+        // runs taken out, with a line both have between them.
+        let picked = excerpt(old, new, (2, 3), (2, 3)).unwrap().unwrap();
+        assert_eq!(
+            picked,
+            "@@ -2,2 +2,2 @@\n-    let t = 0;\n-    for i in items {\n+    let mut t = 0;\n+    for i in &items {\n"
+        );
+        let old = "a\nb\nkeep\nc\nend\n";
+        let new = "a\nB\nkeep\nC\nend\n";
+        let picked = excerpt(old, new, (2, 4), (2, 4)).unwrap().unwrap();
+        assert_eq!(picked, "@@ -2,3 +2,3 @@\n-b\n+B\n keep\n-c\n+C\n");
+        // From a line both have into lines taken out: that line is not new.
+        let picked = excerpt(old, new, (2, 2), (1, 1)).unwrap().unwrap();
+        assert_eq!(picked, "@@ -1,2 +1,1 @@\n a\n-b\n");
+
+        let target = Target::Lines {
+            state: StateId(5),
+            side: Side::New,
+            path: "src/lib.rs".into(),
+            start: 2,
+            end: 4,
+            removed: Some(Removed {
+                state: StateId(4),
+                path: "src/lib.rs".into(),
+                start: 2,
+                end: 4,
+            }),
+        };
+        let code: Vec<String> = ["B", "keep", "C"].map(String::from).to_vec();
+        let picked = excerpt(old, new, (2, 4), (2, 4)).unwrap();
+        let text = render_ask(
+            ThreadId(2),
+            &target,
+            &code,
+            picked.as_deref(),
+            "Lower case, as it was.",
+            Some("b\nkeep\nc"),
+            "Till",
+        );
+        assert!(
+            text.contains(
+                "From Till, on src/lib.rs, lines 2–4 of state 5, with lines 2–4 of state 4 \
+                 taken out."
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "```diff\n@@ -2,3 +2,3 @@\n-b\n+B\n keep\n-c\n+C\n```\n\n\
+                 Lower case, as it was.\n\n\
+                 Suggested in place of lines 2–4 of state 5:\n\
+                 ```diff\n@@ -2,3 +2,3 @@\n-B\n+b\n keep\n-C\n+c\n```"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn a_comment_sent_at_once_says_where_it_is_and_how_to_answer() {
         let text = render_ask(
             ThreadId(7),
             &on("src/lib.rs", 4, 40, 41),
             &["let a = 1;".into()],
+            None,
             "Why not a constant?",
             None,
             "Till",

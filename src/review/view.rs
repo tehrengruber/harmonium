@@ -953,15 +953,14 @@ impl ReviewTab {
         let text = text.to_string();
         let code = self.code_for(&what, cx);
         let placeholder = match what {
-            Writing::Reply(_) => {
-                "Reply: add to the review (ctrl-enter), or comment now (ctrl-shift-enter)…"
-            }
-            _ => "Add to the review (ctrl-enter), or comment now (ctrl-shift-enter)…",
+            Writing::Reply(_) => "Reply: add to the review (secondary-enter), or comment now \
+                                  (secondary-shift-enter)…",
+            _ => "Add to the review (secondary-enter), or comment now (secondary-shift-enter)…",
         };
         let input = cx.new(|cx| {
             // One line until more is written.
             let mut state = TextareaState::new(window, cx)
-                .placeholder(placeholder)
+                .placeholder(crate::platform::keys::label(placeholder))
                 .auto_grow(1, 12)
                 .soft_wrap(true);
             if !text.is_empty() {

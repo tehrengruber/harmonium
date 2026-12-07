@@ -22,8 +22,7 @@ pub enum ThemeMode {
 // signatures.
 static DARK: AtomicBool = AtomicBool::new(false);
 
-pub const DEFAULT_UI_FONT: &str = "DejaVu Sans";
-pub const DEFAULT_TERMINAL_FONT: &str = "DejaVu Sans Mono";
+pub use crate::platform::{DEFAULT_TERMINAL_FONT, DEFAULT_UI_FONT};
 
 /// Font families from the persisted settings. Same reasoning as `DARK`: the
 /// font accessors are called from paint code that has no settings handle.

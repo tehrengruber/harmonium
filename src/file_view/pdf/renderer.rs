@@ -11,7 +11,6 @@
 
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter};
-use std::os::fd::{AsRawFd, FromRawFd};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -20,8 +19,9 @@ use memmap2::Mmap;
 
 use crate::file_view::pdf_protocol::{self as protocol, LoadError, Loaded, Request};
 
-/// The renderer's address space. A page at its largest takes a few hundred
-/// MB; a document that asks for more is one built to.
+/// The renderer's address space, where the system can limit it. A page at
+/// its largest takes a few hundred MB; a document that asks for more is one
+/// built to. `harmonium-pdf` also caps its own heap, on every system.
 pub const MEMORY_LIMIT: u64 = 2 << 30;
 
 /// The renderer's CPU time before the kernel ends it. Not per page: one that
@@ -183,18 +183,19 @@ impl Renderer {
 
     /// A renderer process with the document loaded, and what it found.
     fn spawn(&mut self) -> io::Result<(Process, Loaded)> {
-        let shm = self.shm_file.as_raw_fd();
         let mut command = Command::new(renderer_path()?);
         command
             .env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        // SAFETY: between fork and exec only dup2, fcntl and setrlimit run,
-        // which are async-signal-safe, and nothing is allocated.
-        unsafe {
-            std::os::unix::process::CommandExt::pre_exec(&mut command, move || limit(shm));
-        }
+        crate::platform::confine(
+            &mut command,
+            &self.shm_file,
+            protocol::SHM_FD,
+            MEMORY_LIMIT,
+            CPU_SECONDS,
+        )?;
         let mut child = command.spawn()?;
         let input = child.stdin.take().expect("piped");
         let output = child.stdout.take().expect("piped");
@@ -222,42 +223,12 @@ impl Drop for Renderer {
     }
 }
 
-/// Run in the renderer between fork and exec: the shared memory at
-/// [`protocol::SHM_FD`], and its limits.
-fn limit(shm: i32) -> io::Result<()> {
-    let check = |result: libc::c_int| if result < 0 { Err(io::Error::last_os_error()) } else { Ok(()) };
-    if shm == protocol::SHM_FD {
-        // Already there, but marked to close on exec.
-        check(unsafe { libc::fcntl(shm, libc::F_SETFD, 0) })?;
-    } else {
-        // A duplicate is not marked to close.
-        check(unsafe { libc::dup2(shm, protocol::SHM_FD) })?;
-    }
-    for (resource, value) in [
-        (libc::RLIMIT_AS, MEMORY_LIMIT),
-        (libc::RLIMIT_CPU, CPU_SECONDS),
-        (libc::RLIMIT_CORE, 0),
-    ] {
-        let limit = libc::rlimit { rlim_cur: value, rlim_max: value };
-        check(unsafe { libc::setrlimit(resource, &limit) })?;
-    }
-    Ok(())
-}
-
 /// Anonymous shared memory for the pixels, closed on exec: the renderer
 /// gets it at [`protocol::SHM_FD`] alone, and no other process harmonium
 /// starts sees it.
 fn shared_memory() -> io::Result<File> {
-    // SAFETY: a valid C string; the descriptor returned is ours.
-    let fd = unsafe { libc::memfd_create(c"harmonium-pdf".as_ptr(), libc::MFD_CLOEXEC) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: just created, and owned by nothing else.
-    let file = unsafe { File::from_raw_fd(fd) };
     // Sparse: only the pages a render touches take memory.
-    file.set_len(protocol::SHM_BYTES as u64)?;
-    Ok(file)
+    crate::platform::shared_memory(c"harmonium-pdf", protocol::SHM_BYTES as u64)
 }
 
 /// `harmonium-pdf`, installed beside the app. Tests run from somewhere

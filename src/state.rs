@@ -792,6 +792,11 @@ pub struct AgentCli {
     /// not given one. Empty: no model is passed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_flag: Option<String>,
+    /// The model the planner runs this CLI with, in its own spelling — what
+    /// one CLI calls `haiku` another calls `anthropic/claude-haiku-4-5`.
+    /// Unset: the planner's model from the settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planner_model: Option<String>,
 }
 
 impl AgentCli {
@@ -804,6 +809,7 @@ impl AgentCli {
             resume_flag: pick(&self.resume_flag, &base.resume_flag),
             oneshot_flags: pick(&self.oneshot_flags, &base.oneshot_flags),
             model_flag: pick(&self.model_flag, &base.model_flag),
+            planner_model: pick(&self.planner_model, &base.planner_model),
         }
     }
 
@@ -824,6 +830,15 @@ impl AgentCli {
 
     pub fn model_flag(&self) -> &str {
         self.model_flag.as_deref().unwrap_or(MODEL_FLAG).trim()
+    }
+
+    /// The model the planner runs this CLI with: its own, else `fallback`,
+    /// the planner's model from the settings.
+    pub fn planner_model<'a>(&'a self, fallback: &'a str) -> &'a str {
+        match self.planner_model.as_deref().map(str::trim) {
+            Some(model) if !model.is_empty() => model,
+            _ => fallback,
+        }
     }
 
     /// `command` resuming its session rather than starting a new one.
@@ -902,9 +917,10 @@ pub struct Resolved {
 
 impl Resolved {
     /// The command line that runs this preset's agent as the planner: print
-    /// mode, a model, and (appended by the planner itself) the prompt.
+    /// mode, a model — the preset's own, else `model` from the settings — and
+    /// (appended by the planner itself) the prompt.
     pub fn planner_command(&self, model: &str) -> String {
-        self.cli.oneshot(&self.command, model)
+        self.cli.oneshot(&self.command, self.cli.planner_model(model))
     }
 }
 
@@ -1388,10 +1404,15 @@ pub fn default_presets() -> Vec<PresetRecord> {
 /// The program opencode (opencode.ai) runs as.
 const OPENCODE_COMMAND: &str = "opencode";
 
+/// The planner's model as opencode names it: the settings' `haiku` is
+/// claude's name for it, which opencode refuses ("Invalid model reference").
+pub const OPENCODE_PLANNER_MODEL: &str = "anthropic/claude-haiku-4-5";
+
 /// opencode, which spells two of the four things differently from claude:
 /// its TUI takes the task as `--prompt` (a positional argument is a
 /// directory to open), and it runs one-shot with the `run` subcommand,
-/// whose `--model` wants `provider/model`. All four are set rather than
+/// whose `--model` wants `provider/model` — so it has a planner model of
+/// its own, see [`OPENCODE_PLANNER_MODEL`]. All of them are set rather than
 /// inherited from claude's spelling, so the settings dialog shows what
 /// opencode takes. It extends none of the seeded environments: what they
 /// provide are claude's flags.
@@ -1404,8 +1425,27 @@ fn opencode_preset() -> PresetRecord {
             resume_flag: Some("--continue".into()),
             oneshot_flags: Some("run".into()),
             model_flag: Some("--model".into()),
+            planner_model: Some(OPENCODE_PLANNER_MODEL.into()),
         },
         ..PresetRecord::default()
+    }
+}
+
+/// Give an opencode preset seeded before presets had a planner model of
+/// their own the one it is seeded with now: without it the planner hands
+/// opencode claude's `haiku`, and every spawn planned through it fails.
+/// Only a preset still exactly as it was seeded is touched.
+fn migrate_seeded_opencode(presets: &mut [PresetRecord]) {
+    let seeded = opencode_preset();
+    let before = AgentCli { planner_model: None, ..seeded.cli.clone() };
+    for preset in presets {
+        if preset.command.trim() == seeded.command && preset.parent.is_none() && preset.cli == before {
+            crate::log::info(format!(
+                "preset `{}`: now plans with {OPENCODE_PLANNER_MODEL}",
+                preset.name
+            ));
+            preset.cli.planner_model = seeded.cli.planner_model.clone();
+        }
     }
 }
 
@@ -1649,8 +1689,9 @@ pub struct SettingsRecord {
     /// Full planner command line; when set it replaces both the preset and
     /// the default, and the model is unused.
     pub planner_command: String,
-    /// Model for the planner, appended as `--model <model>` to whichever
-    /// command the preset (or the default) provides.
+    /// Model for the planner, given with the preset's model flag to whichever
+    /// command the preset (or the default) provides — unless the preset has
+    /// a planner model of its own, see [`AgentCli::planner_model`].
     pub planner_model: String,
     pub terminal_font: String,
     pub ui_font: String,
@@ -1858,13 +1899,7 @@ pub fn data_dir() -> PathBuf {
     if cfg!(test) {
         return std::env::temp_dir().join(format!("harmonium-test-data-{}", std::process::id()));
     }
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        return Path::new(&xdg).join("harmonium");
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        return Path::new(&home).join(".local/share/harmonium");
-    }
-    PathBuf::from(".harmonium")
+    crate::platform::default_data_dir()
 }
 
 /// Directory where per-terminal scrollback history files are stored.
@@ -2149,6 +2184,7 @@ fn parse_state_with(contents: &str, environments: &[SeededEnvironment]) -> Resul
         preset.migrate_git_root_mount();
     }
     migrate_seeded_environments(&mut state.settings.presets, environments);
+    migrate_seeded_opencode(&mut state.settings.presets);
     // An agent with a command line of its own (no preset) holds a copy of it, so
     // presets alone would leave every agent that already exists resuming into
     // a sandbox with no git. The snapshot is there to keep *preference*
@@ -2412,8 +2448,11 @@ mod tests {
     /// as its model.
     #[test]
     fn an_empty_model_or_model_flag_passes_no_model() {
-        let opencode = opencode_preset().resolved(&[]);
-        assert_eq!(opencode.planner_command(""), "opencode run");
+        let modelless = PresetRecord {
+            cli: AgentCli { planner_model: None, ..opencode_cli() },
+            ..opencode_preset()
+        };
+        assert_eq!(modelless.resolved(&[]).planner_command(""), "opencode run");
         let flagless = PresetRecord {
             cli: AgentCli {
                 model_flag: Some(String::new()),
@@ -2454,7 +2493,7 @@ mod tests {
         assert_eq!(inherited.cli, opencode_cli());
         assert_eq!(
             inherited.planner_command("m/x"),
-            "opencode --auto run --model m/x"
+            format!("opencode --auto run --model {OPENCODE_PLANNER_MODEL}")
         );
 
         let overridden = presets[2].resolved(&presets).cli;
@@ -2545,6 +2584,52 @@ mod tests {
         let mut linked = agent;
         linked.set_runs(Runs::Preset("p".into()));
         assert_eq!(linked.cli, AgentCli::default());
+    }
+
+    /// The settings' model is claude's name for it, which opencode refuses:
+    /// a preset's own planner model is what the planner runs it with, and
+    /// one that has none still gets the settings'.
+    #[test]
+    fn a_preset_plans_with_its_own_model_over_the_settings() {
+        assert_eq!(
+            opencode_preset().resolved(&[]).planner_command("haiku"),
+            format!("opencode run --model {OPENCODE_PLANNER_MODEL}")
+        );
+        let child = PresetRecord {
+            name: "child".into(),
+            command: format!("${PARENT_COMMAND_VAR}"),
+            parent: Some("opencode".into()),
+            ..PresetRecord::default()
+        };
+        let presets = [opencode_preset(), child];
+        assert!(
+            presets[1].resolved(&presets).planner_command("haiku").ends_with(OPENCODE_PLANNER_MODEL),
+            "inherited along with the flags"
+        );
+        assert_eq!(
+            preset("claude", None).resolved(&[]).planner_command("sonnet"),
+            "claude -p --model sonnet"
+        );
+    }
+
+    /// An opencode preset saved before presets had a planner model is given
+    /// opencode's, so planning through it stops failing; one the user has
+    /// changed is theirs and keeps what it has.
+    #[test]
+    fn a_saved_opencode_preset_gets_its_planner_model() {
+        let json = r#"{
+            "projects": [],
+            "settings": {"presets": [
+                {"name": "opencode", "command": "opencode", "prompt_flag": "--prompt",
+                 "resume_flag": "--continue", "oneshot_flags": "run", "model_flag": "--model"},
+                {"name": "mine", "command": "opencode", "prompt_flag": "--prompt",
+                 "resume_flag": "--continue", "oneshot_flags": "run --print-logs",
+                 "model_flag": "--model"}
+            ]}
+        }"#;
+        let presets = parse_state_with(json, &[]).unwrap().settings.presets;
+        assert_eq!(presets[0].cli, opencode_cli());
+        assert_eq!(presets[1].cli.planner_model, None);
     }
 
     #[test]
@@ -3541,18 +3626,11 @@ mod tests {
     /// file, or delete worktrees agents are working in.
     #[test]
     fn a_test_never_lands_on_the_real_data_dir() {
-        let real = std::env::var("XDG_DATA_HOME")
-            .map(|xdg| PathBuf::from(xdg).join("harmonium"))
-            .or_else(|_| {
-                std::env::var("HOME").map(|home| PathBuf::from(home).join(".local/share/harmonium"))
-            });
-        if let Ok(real) = real {
-            assert_ne!(
-                data_dir(),
-                real,
-                "a test would be working in the running harmonium's data directory"
-            );
-        }
+        assert_ne!(
+            data_dir(),
+            crate::platform::default_data_dir(),
+            "a test would be working in the running harmonium's data directory"
+        );
     }
 
     #[test]

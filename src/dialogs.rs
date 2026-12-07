@@ -165,7 +165,7 @@ fn text_field<V: 'static>(
 /// The same for a box of up to `rows` lines that wraps and grows with what
 /// is typed. Enter adds a line here, so only ctrl-enter submits.
 fn text_area<V: 'static>(
-    placeholder: &'static str,
+    placeholder: impl Into<SharedString>,
     value: &str,
     rows: usize,
     submit: impl Fn(&mut V, &mut Context<V>) + 'static,
@@ -747,7 +747,7 @@ impl NewAgentDialog {
         // ctrl-enter reaches this.
         let mut subscriptions = Vec::new();
         let input = text_area(
-            "Describe the task… (ctrl-enter to spawn)",
+            crate::platform::keys::label("Describe the task… (secondary-enter to spawn)"),
             "",
             MAX_TASK_ROWS,
             |_, cx| cx.emit(NewAgentEvent::Spawn),
@@ -1546,7 +1546,7 @@ impl Render for AgentDialog {
             .child(Select::new(&self.preset).small().cleanable(false));
         let mut body = dialog_body("agent-body", AGENT_WIDTH)
             .child(row("Name", ui::field(&self.name), false));
-        let hint = match &self.linked {
+        let hint: SharedString = match &self.linked {
             Some(name) => {
                 let gone = self.linked_preset().is_none();
                 let mut preset_row = div()
@@ -1581,6 +1581,7 @@ impl Render for AgentDialog {
                  and environment of its own instead, starting from the \
                  preset's. Changes take effect the next time this agent's \
                  session starts."
+                    .into()
             }
             None => {
                 body = body
@@ -1615,11 +1616,14 @@ impl Render for AgentDialog {
                     )
                     .children(self.render_env_presets(cx))
                     .child(self.env.clone());
-                "Long commands wrap; enter adds a line and ctrl-enter saves. \
-                 Using a preset drops this command and environment, and the \
-                 agent follows the preset from then on. An extended \
-                 environment is applied ahead of this one. Changes take \
-                 effect the next time this agent's session starts."
+                crate::platform::keys::label(
+                    "Long commands wrap; enter adds a line and secondary-enter saves. \
+                     Using a preset drops this command and environment, and the \
+                     agent follows the preset from then on. An extended \
+                     environment is applied ahead of this one. Changes take \
+                     effect the next time this agent's session starts.",
+                )
+                .into()
             }
         };
         body = body.child(
@@ -2402,8 +2406,8 @@ struct PresetInputs {
 }
 
 /// What each of a preset's [`state::AgentCli`] fields is for, shown on
-/// hovering its label: prompt, resume, one-shot, model.
-const CLI_HELP: [&str; 4] = [
+/// hovering its label: prompt, resume, one-shot, model flag, planner model.
+const CLI_HELP: [&str; 5] = [
     "Put in front of the task when a new agent starts, e.g. --prompt for opencode. \
      Empty: the task is passed as a plain argument, as claude takes it.",
     "Added to the command to continue the agent's last session instead of starting \
@@ -2412,6 +2416,9 @@ const CLI_HELP: [&str; 4] = [
      planner runs it as. -p for claude, run for opencode.",
     "Comes before the planner's model in a one-shot run, e.g. --model. \
      Empty: no model is passed and the agent uses its own default.",
+    "The model the planner runs this agent with, as the agent names it: haiku for \
+     claude, anthropic/claude-haiku-4-5 for opencode. Empty: the planner's model \
+     from the Planner settings.",
 ];
 
 /// A preset's [`state::AgentCli`], one field each. Empty is unset: claude's
@@ -2422,11 +2429,18 @@ struct CliInputs {
     resume_flag: Entity<InputState>,
     oneshot_flags: Entity<InputState>,
     model_flag: Entity<InputState>,
+    planner_model: Entity<InputState>,
 }
 
 impl CliInputs {
-    fn all(&self) -> [&Entity<InputState>; 4] {
-        [&self.prompt_flag, &self.resume_flag, &self.oneshot_flags, &self.model_flag]
+    fn all(&self) -> [&Entity<InputState>; 5] {
+        [
+            &self.prompt_flag,
+            &self.resume_flag,
+            &self.oneshot_flags,
+            &self.model_flag,
+            &self.planner_model,
+        ]
     }
 
     fn value(&self, cx: &App) -> state::AgentCli {
@@ -2437,6 +2451,7 @@ impl CliInputs {
             resume_flag: set(&self.resume_flag),
             oneshot_flags: set(&self.oneshot_flags),
             model_flag: set(&self.model_flag),
+            planner_model: set(&self.planner_model),
         }
     }
 }
@@ -2962,6 +2977,7 @@ impl SettingsDialog {
             resume_flag: flag(state::RESUME_FLAG, &preset.cli.resume_flag),
             oneshot_flags: flag(state::ONESHOT_FLAGS, &preset.cli.oneshot_flags),
             model_flag: flag(state::MODEL_FLAG, &preset.cli.model_flag),
+            planner_model: flag("the planner's model", &preset.cli.planner_model),
         };
         // Whether any is set decides whether Extends can be picked.
         for input in cli.all() {
@@ -3837,7 +3853,8 @@ impl SettingsDialog {
     /// the command they belong to. Each label says on hover what its flag is
     /// for; left empty, a flag is claude's, which the placeholder shows.
     fn render_cli_row(row: usize, cli: &CliInputs) -> gpui::AnyElement {
-        const LABELS: [&str; 4] = ["Prompt Arg", "Resume Arg", "One-shot Arg", "Model Arg"];
+        const LABELS: [&str; 5] =
+            ["Prompt Arg", "Resume Arg", "One-shot Arg", "Model Arg", "Planner Model"];
         let mut line = div()
             .flex()
             .items_center()
@@ -3846,7 +3863,7 @@ impl SettingsDialog {
         for (at, (input, text)) in cli.all().into_iter().zip(LABELS).enumerate() {
             let help = CLI_HELP[at];
             // The first lines up with the labels above; the rest only take
-            // what their word needs, or four would not fit.
+            // what their word needs, or they would not fit.
             let label = if at == 0 {
                 setting_label(text)
             } else {
@@ -3920,6 +3937,14 @@ impl SettingsDialog {
                     })),
             )
             .into_any_element()
+    }
+
+    /// The planner model the preset selected for the planner sets itself, as
+    /// typed in its row — which the planner runs with over the settings'
+    /// own.
+    fn planner_preset_own_model(&self, cx: &App) -> Option<String> {
+        let inputs = self.preset_inputs.get(self.planner_preset_row?)?;
+        Some(ui::text(&inputs.cli.planner_model, cx)).filter(|model| !model.trim().is_empty())
     }
 
     /// Picks which agent preset the planner runs through, or the spawn
@@ -4071,6 +4096,18 @@ impl Render for SettingsDialog {
                             )
                         },
                     )
+                    .when_some(self.planner_preset_own_model(cx), |panel, model| {
+                        panel.child(
+                            div()
+                                .pl_24()
+                                .text_color(theme::fg_dim())
+                                .text_xs()
+                                .child(format!(
+                                    "The planner's preset names its own model, {model}, \
+                                     which it runs with instead."
+                                )),
+                        )
+                    })
                     .child(
                         div()
                             .text_color(theme::fg())

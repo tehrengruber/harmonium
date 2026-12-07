@@ -15,11 +15,50 @@ pub fn ellipsize(text: &str, max_chars: usize) -> String {
 /// said in a message. `(no output)` when there is nothing to show, so an
 /// error never ends in a bare colon.
 pub fn excerpt(text: &str, max_chars: usize) -> String {
+    let text = without_escapes(text);
     let text = text.trim();
     if text.is_empty() {
         return "(no output)".to_string();
     }
     ellipsize(text, max_chars)
+}
+
+/// `text` without the terminal escape sequences a program colours its
+/// output with when it thinks it writes to a terminal: in a message they are
+/// noise like `[91m`, not colour. Control sequences (`ESC [ … final`),
+/// operating system commands (`ESC ] … BEL` or `ESC ] … ESC \`) and other
+/// two-character escapes are all dropped.
+pub fn without_escapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\x1b' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('[') => {
+                for ch in chars.by_ref() {
+                    if ('@'..='~').contains(&ch) {
+                        break;
+                    }
+                }
+            }
+            Some(']') => {
+                while let Some(ch) = chars.next() {
+                    if ch == '\x07' {
+                        break;
+                    }
+                    if ch == '\x1b' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// The first line of `text` as an [`excerpt`], for a message that has one
@@ -31,6 +70,18 @@ pub fn first_line(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What opencode printed for a model it doesn't know, as a planner
+    /// error quotes it.
+    #[test]
+    fn an_excerpt_drops_terminal_colours() {
+        assert_eq!(
+            excerpt("\x1b[91m\x1b[1mError: \x1b[0mInvalid model reference: haiku\n", 200),
+            "Error: Invalid model reference: haiku"
+        );
+        assert_eq!(without_escapes("a\x1b]0;title\x07b\x1b]8;;x\x1b\\c"), "abc");
+        assert_eq!(without_escapes("plain [91m text"), "plain [91m text");
+    }
 
     #[test]
     fn ellipsizing_keeps_whole_characters() {

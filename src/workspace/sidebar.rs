@@ -18,7 +18,7 @@ pub(crate) fn init(cx: &mut App) {
         // Into the filter from wherever the keyboard is — the terminal leaves
         // ctrl-shift chords to the app. Not from another text field, whose
         // dialog would be left behind without the keyboard.
-        KeyBinding::new("ctrl-shift-p", crate::FocusFilter, Some("!Input")),
+        KeyBinding::new(crate::platform::keys::FOCUS_FILTER, crate::FocusFilter, Some("!Input")),
         KeyBinding::new("tab", NextMatch, Some(FILTER_CONTEXT)),
         KeyBinding::new("shift-tab", PreviousMatch, Some(FILTER_CONTEXT)),
         KeyBinding::new("enter", OpenMatch, Some(FILTER_CONTEXT)),

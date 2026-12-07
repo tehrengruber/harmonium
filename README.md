@@ -56,7 +56,8 @@ finished with. Nothing is deleted either way; the old session is still on
 disk, the new one just doesn't open it.
 
 Worktrees live under `~/.local/share/harmonium/worktrees/<repo>-<hash>/<branch>`
-and state in `~/.local/share/harmonium/state.json`.
+and state in `~/.local/share/harmonium/state.json` — on macOS under
+`~/.harmonium/` instead.
 
 **Fetch origin first** is ticked in the spawn dialog by default, so the base
 branch is measured against a current remote rather than whenever you last
@@ -245,7 +246,7 @@ for that run**, which is handy for one-off experiments.
 | – | Planner ▸ Preset | `Default (claude)` | Runs the planner through one of the agent presets, so planning uses the same binary, wrapper and environment as the work — pick the sandboxed preset and planning happens inside the sandbox. Templates are not offered. The preset's command (with anything it extends folded in) gets `-p --model <model>` and the prompt appended, runs in the project directory, and is run by bash like an agent's: there is no task yet, so `HARMONIUM_TASK_GIT_ROOT` and `HARMONIUM_TASK_WORKDIR` are both the project, `HARMONIUM_PROJECT_NAME` is the project as always, and `HARMONIUM_TASK_BRANCH` and `HARMONIUM_TASK_AGENT_ID` are unset. Settings-only; a planner command overrides it. |
 | `HARMONIUM_TERMINAL_FONT` | Fonts ▸ Terminal | `DejaVu Sans Mono` | Terminal font family. Applies immediately on save. |
 | `HARMONIUM_UI_FONT` | Fonts ▸ UI | `DejaVu Sans` | UI font family. Applies immediately on save. |
-| `HARMONIUM_DATA_DIR` | – | `~/.local/share/harmonium` | State + worktrees. Env-only: it decides where `state.json` itself lives. |
+| `HARMONIUM_DATA_DIR` | – | `~/.local/share/harmonium`; macOS: `~/.harmonium` | State + worktrees. Env-only: it decides where `state.json` itself lives. |
 | `HARMONIUM_AGENT_BIN` | – | – | Replaces the preset command entirely (testing). Env-only. |
 
 ### Agent presets
@@ -621,7 +622,7 @@ The exact Debian/Ubuntu package list lives in
 | Workflow | Trigger | What it does |
 | --- | --- | --- |
 | `.github/workflows/ci.yml` | push to `main`, every PR | debug build of all targets, `cargo test` (also without the `collab` feature), release build (uploaded as an artifact); a second, advisory job runs clippy and prints the rustfmt diff |
-| `.github/workflows/packages.yml` | push to `main`, `v*` tags, packaging-related PRs, manual | builds the Ubuntu `.deb` and the Arch package, install-tests both, and on a tag attaches them to the GitHub release |
+| `.github/workflows/packages.yml` | push to `main`, `v*` tags, packaging-related PRs, manual | builds the Ubuntu `.deb`, the Arch package and the universal macOS app, install-tests the Linux ones, and on a tag attaches all three to the GitHub release |
 | `.github/workflows/smoke.yml` | manual, weekly | starts the real binary under headless sway with a software Vulkan renderer and asserts the window painted; uploads the screenshot |
 
 Clippy is advisory (`continue-on-error`) because the tree still carries a few
@@ -656,8 +657,18 @@ is hand-wrapped at ~80 columns, which rustfmt's defaults disagree with.
   `CARGO_TARGET_DIR` (and `CARGO_HOME`) beforehand to reuse the ones you
   already have.
 
-Both install `/usr/bin/harmonium` plus `packaging/harmonium.desktop`. Tagging
-`vX.Y.Z` builds both and uploads them to the matching GitHub release.
+- **macOS** — `packaging/macos/bundle.sh dist` builds a universal
+  `Harmonium.app` and `harmonium-<version>-macos-universal.zip` (needs
+  `rustup target add aarch64-apple-darwin x86_64-apple-darwin`).
+
+  To install, unzip it into `/Applications`, run
+  `xattr -dr com.apple.quarantine /Applications/Harmonium.app` (it is signed
+  ad hoc only), and `brew install bash`, since harmonium needs bash 4.4 or
+  newer.
+
+The Linux packages install `/usr/bin/harmonium` plus
+`packaging/harmonium.desktop`. Tagging `vX.Y.Z` builds all three and uploads
+them to the matching GitHub release.
 
 ## Architecture
 

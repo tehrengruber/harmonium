@@ -2380,9 +2380,9 @@ const CLI_HELP: [&str; 4] = [
      Empty: no model is passed and the agent uses its own default.",
 ];
 
-/// A preset's [`state::AgentCli`], one field each. Empty is unset: taken
-/// from the preset extended, or claude's spelling, which the placeholders
-/// show.
+/// A preset's [`state::AgentCli`], one field each. Empty is unset: claude's
+/// spelling, which the placeholders show. Only a preset extending nothing
+/// sets them; one that extends takes its parent's.
 struct CliInputs {
     prompt_flag: Entity<InputState>,
     resume_flag: Entity<InputState>,
@@ -2391,6 +2391,10 @@ struct CliInputs {
 }
 
 impl CliInputs {
+    fn all(&self) -> [&Entity<InputState>; 4] {
+        [&self.prompt_flag, &self.resume_flag, &self.oneshot_flags, &self.model_flag]
+    }
+
     fn value(&self, cx: &App) -> state::AgentCli {
         let set =
             |input: &Entity<InputState>| Some(ui::text(input, cx)).filter(|text| !text.is_empty());
@@ -2929,6 +2933,14 @@ impl SettingsDialog {
             oneshot_flags: flag(state::ONESHOT_FLAGS, &preset.cli.oneshot_flags),
             model_flag: flag(state::MODEL_FLAG, &preset.cli.model_flag),
         };
+        // Whether any is set decides whether Extends can be picked.
+        for input in cli.all() {
+            subscriptions.push(cx.subscribe_in(input, window, |_, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }));
+        }
         PresetInputs {
             cli,
             saved_as: (!preset.name.is_empty()).then(|| preset.name.clone()),
@@ -3151,7 +3163,13 @@ impl SettingsDialog {
                 parent: inputs
                     .parent_row
                     .and_then(|parent| saved_name.get(parent).cloned().flatten()),
-                cli: inputs.cli.value(cx),
+                // Hidden while extending, so whatever they still hold is
+                // not saved: the parent's are what runs.
+                cli: if inputs.parent_row.is_some() {
+                    state::AgentCli::default()
+                } else {
+                    inputs.cli.value(cx)
+                },
             });
         }
         let env_presets: Vec<EnvPresetRecord> = self
@@ -3377,7 +3395,9 @@ impl SettingsDialog {
                     .child(label("Command").pt_0p5())
                     .child(div().flex_1().min_w_0().child(ui::field(&inputs.command))),
             )
-            .child(Self::render_cli_rows(index, &inputs.cli))
+            .when(inputs.parent_row.is_none(), |card| {
+                card.child(Self::render_cli_row(index, &inputs.cli))
+            })
             .child(inputs.env.clone())
             .children(self.render_environments(EnvHolder::Preset(index), cx))
             .child(self.render_preset_parent_row(index, cx))
@@ -3778,57 +3798,51 @@ impl SettingsDialog {
         Some(chips.into_any_element())
     }
 
-    /// How the preset's CLI takes what harmonium appends to its command, two
-    /// to a row: each is a word or two, and four rows of them would bury the
-    /// command they belong to. Each label says on hover what its flag is for.
-    fn render_cli_rows(row: usize, cli: &CliInputs) -> gpui::AnyElement {
-        let label = |text: &'static str, help: &'static str| {
-            setting_label(text)
-                .id(SharedString::from(format!("preset-cli-{row}-{text}")))
-                .tooltip(move |window, cx| {
-                    gpui_component::tooltip::Tooltip::new(help).build(window, cx)
-                })
-        };
-        let pair = |left: (&'static str, &'static str),
-                    a: &Entity<InputState>,
-                    right: (&'static str, &'static str),
-                    b: &Entity<InputState>| {
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(label(left.0, left.1))
-                .child(div().flex_1().min_w_0().child(ui::field(a)))
-                .child(label(right.0, right.1))
-                .child(div().flex_1().min_w_0().child(ui::field(b)))
-        };
-        div()
+    /// How the preset's CLI takes what harmonium appends to its command, all
+    /// on one line: each is a word or two, and more rows of them would bury
+    /// the command they belong to. Each label says on hover what its flag is
+    /// for; left empty, a flag is claude's, which the placeholder shows.
+    fn render_cli_row(row: usize, cli: &CliInputs) -> gpui::AnyElement {
+        const LABELS: [&str; 4] = ["Prompt Arg", "Resume Arg", "One-shot Arg", "Model Arg"];
+        let mut line = div()
             .flex()
-            .flex_col()
-            .gap_1()
-            .debug_selector(|| "preset-cli".into())
-            .child(pair(
-                ("Prompt flag", CLI_HELP[0]),
-                &cli.prompt_flag,
-                ("Resume flag", CLI_HELP[1]),
-                &cli.resume_flag,
-            ))
-            .child(pair(
-                ("One-shot flags", CLI_HELP[2]),
-                &cli.oneshot_flags,
-                ("Model flag", CLI_HELP[3]),
-                &cli.model_flag,
-            ))
-            .child(div().text_color(theme::fg_dim()).text_xs().child(
-                "Left empty: as the preset it extends has them, or claude's (shown greyed).",
-            ))
-            .into_any_element()
+            .items_center()
+            .gap_2()
+            .debug_selector(|| "preset-cli".into());
+        for (at, (input, text)) in cli.all().into_iter().zip(LABELS).enumerate() {
+            let help = CLI_HELP[at];
+            // The first lines up with the labels above; the rest only take
+            // what their word needs, or four would not fit.
+            let label = if at == 0 {
+                setting_label(text)
+            } else {
+                div().flex_none().text_color(theme::fg_dim()).text_xs().child(text)
+            };
+            line = line
+                .child(
+                    label
+                        .id(SharedString::from(format!("preset-cli-{row}-{text}")))
+                        .tooltip(move |window, cx| {
+                            gpui_component::tooltip::Tooltip::new(help).build(window, cx)
+                        }),
+                )
+                .child(div().flex_1().min_w_0().child(ui::field(input)));
+        }
+        line.into_any_element()
     }
 
     /// Picks which preset row `row` extends, and whether it is a template.
     /// A chain that loops back on itself is caught when the preset is
     /// resolved, which is the only place the whole chain is known.
+    ///
+    /// A preset that sets its own CLI flags cannot extend: those are only
+    /// shown, and saved, on one extending nothing, so picking a parent would
+    /// hide them and drop them. Emptying them unlocks it, and hovering says
+    /// so.
     fn render_preset_parent_row(&self, row: usize, cx: &Context<Self>) -> gpui::AnyElement {
+        let inputs = &self.preset_inputs[row];
+        let locked =
+            inputs.parent_row.is_none() && inputs.cli.value(cx) != state::AgentCli::default();
         div()
             .flex()
             .items_center()
@@ -3840,7 +3854,23 @@ impl SettingsDialog {
                     .min_w_0()
                     // No clear button: "Nothing" is already in the list, and
                     // a second way to say it would be one too many.
-                    .child(Select::new(&self.preset_inputs[row].parent).small().cleanable(false)),
+                    .id(("preset-parent", row))
+                    .child(
+                        Select::new(&inputs.parent)
+                            .small()
+                            .cleanable(false)
+                            .disabled(locked),
+                    )
+                    .when(locked, |field| {
+                        field.tooltip(|window, cx| {
+                            gpui_component::tooltip::Tooltip::new(
+                                "This preset sets its own prompt, resume, one-shot or model \
+                                 flags. Only a preset extending nothing can: empty them to \
+                                 extend another, which then supplies them.",
+                            )
+                            .build(window, cx)
+                        })
+                    }),
             )
             // Sits on the same line: both say how this preset relates to the
             // others rather than what it runs.
@@ -3848,7 +3878,7 @@ impl SettingsDialog {
                 Checkbox::new(("preset-template", row))
                     .small()
                     .ml_2()
-                    .checked(self.preset_inputs[row].template)
+                    .checked(inputs.template)
                     .label("Template")
                     .on_click(cx.listener(move |this, checked: &bool, _, cx| {
                         this.preset_inputs[row].template = *checked;
@@ -5065,6 +5095,44 @@ mod tests {
             "blank is unset, not an empty flag"
         );
         assert_eq!(edited.oneshot_flags.as_deref(), Some("run"));
+    }
+
+    /// The flags are only shown, and saved, on a preset extending nothing:
+    /// one that extends — say, from a state file written before this — has
+    /// what it still holds dropped, and runs with its parent's.
+    #[gpui::test]
+    fn an_extending_preset_saves_no_cli_flags(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let settings = SettingsRecord {
+            presets: vec![
+                PresetRecord {
+                    name: "oc".into(),
+                    command: "opencode".into(),
+                    cli: opencode_cli(),
+                    ..PresetRecord::default()
+                },
+                PresetRecord {
+                    name: "child".into(),
+                    command: "$HARMONIUM_PARENT_PRESET_CMD".into(),
+                    parent: Some("oc".into()),
+                    cli: opencode_cli(),
+                    ..PresetRecord::default()
+                },
+            ],
+            ..SettingsRecord::default()
+        };
+        let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let keep = holder.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let dialog = cx.new(|cx| SettingsDialog::new(&settings, window, cx));
+            *keep.borrow_mut() = Some(dialog.clone());
+            gpui_component::Root::new(gpui::AnyView::from(dialog), window, cx)
+        });
+        let dialog = holder.borrow().clone().expect("the dialog was built");
+        let values = dialog.read_with(cx, |dialog, cx| dialog.values(cx));
+        assert_eq!(values.presets[0].cli, opencode_cli());
+        assert_eq!(values.presets[1].parent.as_deref(), Some("oc"));
+        assert_eq!(values.presets[1].cli, state::AgentCli::default());
     }
 
     /// A command customized from the picked preset is still that preset's

@@ -140,10 +140,9 @@ impl Workspace {
             })
             .child("×");
         let selector = format!("tab:{}", opened.id);
-        TabLabel { title: opened.title.clone(), ..TabLabel::default() }
-            .tab()
+        TabLabel { title: opened.title.clone(), badge: None, attention: opened.unseen }
+            .closable_tab(close)
             .debug_selector(move || selector.clone())
-            .suffix(close)
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 this.show_tab(select_agent.clone(), select_tab.clone(), window, cx);
             }))

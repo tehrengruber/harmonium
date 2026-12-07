@@ -15,7 +15,7 @@
 use std::path::PathBuf;
 
 use gpui::{
-    div, AnyView, App, InteractiveElement as _, ParentElement as _, SharedString, Styled as _,
+    div, AnyView, App, Div, InteractiveElement as _, IntoElement, ParentElement as _, SharedString, Styled as _,
     Subscription, WeakEntity, Window,
 };
 use gpui_component::tab::Tab;
@@ -177,13 +177,32 @@ impl TabLabel {
     /// dot for attention without one. An extension's own tab rows use it
     /// too, so they look like harmonium's.
     pub fn tab(&self) -> Tab {
+        let tab = Self::bare_tab(&self.title);
+        match self.marker() {
+            Some(marker) => tab.suffix(marker),
+            None => tab,
+        }
+    }
+
+    /// [`tab`](Self::tab) with `close` after the badge or dot: a tab's
+    /// suffix is one element, and setting another replaces it.
+    pub fn closable_tab(&self, close: impl IntoElement) -> Tab {
+        Self::bare_tab(&self.title)
+            .suffix(div().flex().items_center().gap_1().children(self.marker()).child(close))
+    }
+
+    fn bare_tab(title: &SharedString) -> Tab {
         // Padded on the tab itself, not inside it: the underline variant
         // draws the selection under the tab's own box, so this widens it
         // from the label's width to the whole tab.
-        let tab = Tab::new().label(self.title.clone()).px_1p5();
+        Tab::new().label(title.clone()).px_1p5()
+    }
+
+    /// The badge as a count, or a dot for attention without one.
+    fn marker(&self) -> Option<Div> {
         let tint = if self.attention { theme::accent() } else { theme::fg_dim() };
         match self.badge {
-            Some(count) => tab.suffix(
+            Some(count) => Some(
                 div()
                     .debug_selector(|| "tab-badge".into())
                     .px_1()
@@ -194,9 +213,9 @@ impl TabLabel {
                     .child(SharedString::from(count.to_string())),
             ),
             None if self.attention => {
-                tab.suffix(div().text_xs().text_color(theme::accent()).child("●"))
+                Some(div().text_xs().text_color(theme::accent()).child("●"))
             }
-            None => tab,
+            None => None,
         }
     }
 }

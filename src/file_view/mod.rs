@@ -16,11 +16,16 @@
 //! - **The contents are untrusted.** An agent can send any bytes it likes,
 //!   so they are checked by what they are, never by name or claim, and
 //!   anything not known to be inert is refused.
-//! - **Only what is nothing but pixels is shown**: for now the plain image
-//!   formats in [`check`]. Nothing that can run, load other files or reach
-//!   the network — no SVG, HTML, PDF — and no text, which may be a secret
-//!   the user ends up pasting somewhere. A new kind needs the same argument.
-//! - **Bounded**: size and dimensions are capped before anything is decoded.
+//! - **Only what is nothing but pixels is shown**: the plain image formats
+//!   in [`check`], and PDFs, which [`pdf`] has rendered to pixels in a
+//!   process of their own, so that nothing of the document but its look
+//!   reaches the app, and nothing it does to the renderer reaches it either. Nothing that
+//!   can run, load other files or reach the network — no SVG, HTML — and no
+//!   text, which may be a secret the user ends up pasting somewhere. A new
+//!   kind needs the same argument.
+//! - **Bounded**: an image's size and dimensions are capped before it is
+//!   decoded. A PDF's renderer runs under limits on its memory and CPU time,
+//!   and the pixels it sends back are capped a page.
 //!   Known gap: the cap is per frame, and gpui decodes every frame of an
 //!   animated GIF or WebP up front, so one with many large frames can still
 //!   take a lot of memory. Closing it means decoding here with a pixel
@@ -46,13 +51,16 @@ use crate::mcp::protocol::{FileArg, Tool, MAX_FILE_BYTES};
 use crate::mcp::{self, Call, Mcp};
 
 mod image_view;
+mod pdf;
+mod pdf_protocol;
 
 use image_view::ImageView;
+use pdf::PdfView;
 
 const INSTRUCTIONS: &str = "\
 show_file shows the user a file in a new harmonium tab beside your session, \
-for something worth seeing rather than reading about: a screenshot, a rendered plot. \
-Only images are shown (PNG, JPEG, GIF, WebP, BMP); anything else is refused. \
+for something worth seeing rather than reading about: a screenshot, a rendered plot, a PDF. \
+Only images (PNG, JPEG, GIF, WebP, BMP) and PDFs are shown; anything else is refused. \
 It answers with the tab's id: pass that as tab to show a new version in the same tab \
 instead of opening another.";
 
@@ -103,8 +111,14 @@ struct ShowFileResult {
     /// The file shown, as the agent's sandbox names it.
     shown: String,
     format: &'static str,
-    width: u32,
-    height: u32,
+    /// An image's, in pixels.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    height: Option<u32>,
+    /// A PDF's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pages: Option<usize>,
 }
 
 impl mcp::Tools for FileTools {
@@ -138,7 +152,8 @@ impl mcp::Tools for FileTools {
                 return self.mcp.answer::<()>(reply, Err(not_yours(tab)), cx);
             }
         }
-        // Off the UI thread: the content is decoded whole.
+        // Off the UI thread: an image is checked whole, and a PDF's renderer
+        // started on it.
         let checked = cx.background_spawn(async move { load(params.path) });
         window
             .spawn(cx, async move |cx| {
@@ -151,11 +166,20 @@ impl mcp::Tools for FileTools {
                                 .find(|part| !part.is_empty())
                                 .unwrap_or(&shown.path)
                                 .to_string();
-                            let (format, width, height) =
-                                (shown.image.format.extension(), shown.width, shown.height);
                             let path = shown.path.clone();
-                            let size = (width, height);
-                            let view = cx.new(|_| ImageView::new(path, shown.image, size)).into();
+                            let (format, width, height, pages, view) = match shown.content {
+                                Content::Image { image, width, height } => {
+                                    let format = image.format.extension();
+                                    let size = (width, height);
+                                    let view = cx.new(|_| ImageView::new(path, image, size));
+                                    (format, Some(width), Some(height), None, view.into())
+                                }
+                                Content::Pdf(document) => {
+                                    let count = document.pages();
+                                    let view = cx.new(|cx| PdfView::new(path, document, window, cx));
+                                    ("pdf", None, None, Some(count), view.into())
+                                }
+                            };
                             let shown_in = match tab {
                                 Some(tab) => {
                                     if host.replace_tab(&caller.id, &tab, title.into(), view, window, cx) {
@@ -179,6 +203,7 @@ impl mcp::Tools for FileTools {
                                 format,
                                 width,
                                 height,
+                                pages,
                             })
                         })
                         .unwrap_or_else(|_| Err("harmonium is closing".into())),
@@ -196,10 +221,12 @@ fn tools() -> Vec<Tool> {
         name: "show_file".into(),
         description: format!(
             "Show the user a file in a new tab of yours in harmonium, or in place of what \
-             a tab it opened before shows, and switch your session's view to it. Only images are allowed: PNG, JPEG, GIF, WebP or BMP, \
-             told by their content, not their name; at most {} MiB and {MAX_SIDE} pixels \
-             a side. Anything else is refused, and the answer says why.",
-            MAX_FILE_BYTES / 1024 / 1024
+             a tab it opened before shows, and switch your session's view to it. Only images \
+             (PNG, JPEG, GIF, WebP or BMP) and PDFs are allowed, told by their content, not \
+             their name; at most {} MiB, images at most {MAX_SIDE} pixels a side, PDFs at most \
+             {} pages, not password-protected. Anything else is refused, and the answer says why.",
+            MAX_FILE_BYTES / 1024 / 1024,
+            pdf::MAX_PAGES,
         ),
         input_schema: json!({
             "type": "object",
@@ -220,15 +247,19 @@ fn tools() -> Vec<Tool> {
     }]
 }
 
-/// An image that passed [`check`].
+/// A file that passed [`check`], or a PDF its renderer has read.
 struct Loaded {
     path: String,
-    image: Arc<Image>,
-    width: u32,
-    height: u32,
+    content: Content,
 }
 
-/// The image `file` holds, if [`check`] lets it through.
+enum Content {
+    Image { image: Arc<Image>, width: u32, height: u32 },
+    Pdf(pdf::Document),
+}
+
+/// What `file` holds, ready to show, if it is an image [`check`] lets
+/// through or a PDF [`pdf::open`] can read.
 fn load(file: FileArg) -> Result<Loaded, String> {
     let FileArg { path, content } = file;
     // Checked here too: the sender is the agent's, and need not have.
@@ -238,13 +269,18 @@ fn load(file: FileArg) -> Result<Loaded, String> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(content)
         .map_err(|error| format!("{path}: the content is not base64: {error}"))?;
+    if pdf::is_pdf(&bytes) {
+        let document = pdf::open(bytes).map_err(|error| format!("{path}: {error}"))?;
+        return Ok(Loaded { path, content: Content::Pdf(document) });
+    }
     let (format, width, height) = check(&bytes).map_err(|error| format!("{path}: {error}"))?;
-    Ok(Loaded { path, image: Arc::new(Image::from_bytes(format, bytes)), width, height })
+    let image = Arc::new(Image::from_bytes(format, bytes));
+    Ok(Loaded { path, content: Content::Image { image, width, height } })
 }
 
 /// What `bytes` are, if they are an image safe to show: its format and size.
 fn check(bytes: &[u8]) -> Result<(ImageFormat, u32, u32), String> {
-    let guessed = image::guess_format(bytes).map_err(|_| "not an image".to_string())?;
+    let guessed = image::guess_format(bytes).map_err(|_| "not an image or a PDF".to_string())?;
     let format = match guessed {
         image::ImageFormat::Png => ImageFormat::Png,
         image::ImageFormat::Jpeg => ImageFormat::Jpeg,
@@ -313,7 +349,8 @@ mod tests {
     fn an_image_is_told_by_its_content() {
         // Named like text, still an image.
         let loaded = load(file("/work/notes.txt", PNG)).unwrap();
-        assert_eq!((loaded.image.format, loaded.width, loaded.height), (ImageFormat::Png, 1, 1));
+        let Content::Image { image, width, height } = loaded.content else { panic!("not an image") };
+        assert_eq!((image.format, width, height), (ImageFormat::Png, 1, 1));
         // Named like an image, still not one.
         let error = load(file("/work/secret.png", b"password=hunter2\n")).err().unwrap();
         assert!(error.contains("not an image"), "{error}");

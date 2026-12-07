@@ -43,7 +43,7 @@ use gpui::{
     WindowBounds, WindowOptions,
 };
 
-actions!(harmonium, [Quit, NewTerminalTab, SearchTerminal]);
+actions!(harmonium, [Quit, NewTerminalTab, SearchTerminal, FocusFilter]);
 
 /// The saved session, claimed for this process — or a message and a non-zero
 /// exit. Both failures end the same way, because both would end in one session
@@ -151,6 +151,7 @@ fn main() {
         // Undoes the tab/shift-tab bindings the line above installs, but only
         // over a terminal — where the key belongs to the shell.
         terminal::view::init(cx);
+        workspace::init_filter_keys(cx);
         theme::sync_component_theme(cx);
 
         cx.on_window_closed(|cx, _| {

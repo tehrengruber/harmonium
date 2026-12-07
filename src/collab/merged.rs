@@ -69,6 +69,11 @@ pub fn merged_into(agent: &AgentInfo, into: &AgentInfo) -> Result<String, String
 /// `gh` or a GitHub remote there is no pull request to wait for; when `gh`
 /// cannot tell otherwise, nothing is assumed.
 fn open_pull_request(dir: &Path, branch: &str) -> Result<(), String> {
+    // Asked of git first: `gh` wants to be logged in before it looks at the
+    // remotes at all, and a repository GitHub doesn't host needs no login.
+    if !has_github_remote(dir)? {
+        return Ok(());
+    }
     let out = match Command::new("gh")
         .args(["pr", "list", "--state", "open", "--head", branch])
         .args(["--json", "number,url", "--jq", ".[] | \"#\\(.number) \\(.url)\""])
@@ -98,6 +103,33 @@ fn open_pull_request(dir: &Path, branch: &str) -> Result<(), String> {
         "branch {branch} has an open pull request ({}): it is to be merged there, not closed",
         prs.join(", ")
     ))
+}
+
+/// Whether a remote of the repository at `dir` is on github.com, or on the
+/// host `GH_HOST` names for GitHub Enterprise.
+fn has_github_remote(dir: &Path) -> Result<bool, String> {
+    let out = git(dir, &["config", "--get-regexp", r"^remote\..*\.url$"])?;
+    // Exit code 1: no remote at all.
+    if !out.status.success() {
+        return Ok(false);
+    }
+    let hosts: Vec<String> = std::iter::once("github.com".to_string())
+        .chain(std::env::var("GH_HOST").ok().filter(|h| !h.is_empty()))
+        .collect();
+    let urls = String::from_utf8_lossy(&out.stdout);
+    Ok(urls
+        .lines()
+        .filter_map(|line| line.split_once(' ').map(|(_, url)| url))
+        .any(|url| hosts.iter().any(|host| url_host_is(url, host))))
+}
+
+/// Whether `url` — `https://host/…`, `ssh://user@host:port/…` or scp-like
+/// `user@host:…` — is on `host`.
+fn url_host_is(url: &str, host: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split(['/', ':']).next().unwrap_or_default();
+    let name = authority.rsplit('@').next().unwrap_or_default();
+    name.eq_ignore_ascii_case(host)
 }
 
 fn short(commit: &str) -> &str {
@@ -154,5 +186,25 @@ mod tests {
         git(&dir, &["remote", "add", "origin", "/nowhere/at/all"]).unwrap();
         assert_eq!(open_pull_request(&dir, "feature"), Ok(()));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_remote_is_on_github_by_its_host_only() {
+        for url in [
+            "https://github.com/o/r.git",
+            "git@github.com:o/r.git",
+            "ssh://git@github.com:22/o/r.git",
+            "https://user@GitHub.com/o/r",
+        ] {
+            assert!(url_host_is(url, "github.com"), "{url}");
+        }
+        for url in [
+            "/nowhere/at/all",
+            "https://gitlab.com/github.com/r.git",
+            "git@notgithub.com:o/r.git",
+            "https://github.com.evil.example/o/r",
+        ] {
+            assert!(!url_host_is(url, "github.com"), "{url}");
+        }
     }
 }

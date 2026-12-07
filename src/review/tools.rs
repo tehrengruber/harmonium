@@ -427,7 +427,12 @@ fn list(review: &Review, states: &Path) -> Value {
         let commented = review
             .threads
             .iter()
-            .any(|thread| matches!(thread.target, Target::Lines { state, .. } if state == id));
+            .any(|thread| match &thread.target {
+                Target::Lines { state, removed, .. } => {
+                    *state == id || removed.as_ref().is_some_and(|removed| removed.state == id)
+                }
+                _ => false,
+            });
         if commented {
             roles.push("commented on".into());
         }
@@ -586,6 +591,7 @@ mod tests {
                     path: "lib.rs".into(),
                     start: 2,
                     end: 2,
+                    removed: None,
                 },
                 "caps",
                 None,

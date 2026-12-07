@@ -192,12 +192,25 @@ pub enum Target {
         path: String,
         start: u32,
         end: u32,
+        /// Lines taken out among them, picked with them across the unified
+        /// diff: the comment is on those too.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        removed: Option<Removed>,
     },
     File {
         path: String,
     },
     /// The change as a whole.
     Overall,
+}
+
+/// Lines `start..=end` of `path` as `state` has it, taken out since.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Removed {
+    pub state: StateId,
+    pub path: String,
+    pub start: u32,
+    pub end: u32,
 }
 
 /// Which side of the diff a comment on lines was written on: the code
@@ -320,8 +333,12 @@ impl Review {
             kept.insert(review.to);
         }
         for thread in &self.threads {
-            if let Target::Lines { state, .. } = thread.target {
-                kept.insert(state);
+            if let Target::Lines {
+                state, removed, ..
+            } = &thread.target
+            {
+                kept.insert(*state);
+                kept.extend(removed.as_ref().map(|removed| removed.state));
             }
         }
         kept
@@ -983,6 +1000,7 @@ mod tests {
             path: "lib.rs".into(),
             start: 2,
             end: 3,
+            removed: None,
         }
     }
 
@@ -1076,6 +1094,7 @@ mod tests {
             path: "lib.rs".into(),
             start: 3,
             end: 2,
+            removed: None,
         };
         assert!(review.comment(backwards, &body(), None, 0).is_err());
         let zero = Target::Lines {
@@ -1084,6 +1103,7 @@ mod tests {
             path: "lib.rs".into(),
             start: 0,
             end: 0,
+            removed: None,
         };
         assert!(review.comment(zero, &body(), None, 0).is_err());
         assert!(review.comment(Target::Overall, "  ", None, 0).is_err());
@@ -1265,6 +1285,7 @@ mod tests {
             path: "lib.rs".into(),
             start: 2,
             end: 3,
+            removed: None,
         };
         assert!(review.comment(old, "no", code(), 0).is_err());
         assert!(review.comment(Target::Overall, "no", code(), 0).is_err());

@@ -77,6 +77,7 @@ pub fn anchor(
             path,
             start,
             end,
+            ..
         } => (*state, *side, path, *start, *end),
     };
     let lines = |side| Anchor::Lines {
@@ -329,6 +330,7 @@ mod tests {
             path: "lib.rs".into(),
             start,
             end,
+            removed: None,
         }
     }
 

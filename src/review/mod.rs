@@ -394,6 +394,7 @@ mod tests {
             path: "lib.rs".into(),
             start: 2,
             end: 2,
+            removed: None,
         };
         cx.update(|_, cx| {
             review.update(cx, |review, cx| {
@@ -474,6 +475,7 @@ mod tests {
             path: "lib.rs".into(),
             start: 2,
             end: 2,
+            removed: None,
         };
         let a = fixture.server.connect(1, "a", "t-a", cx);
         cx.update(|_, cx| {

@@ -35,7 +35,7 @@ use super::file_tree;
 use super::message::{compared_from, language, suggestion_hunk, utc};
 use super::repo::Base;
 use super::store::{
-    Asking, By, Message, Point, Review, ReviewId, Side, Target, Thread, ThreadId, Verdict, View,
+    Asking, By, Message, Point, Removed, Review, ReviewId, Side, Target, Thread, ThreadId, Verdict, View,
 };
 use crate::extension::TabLabel;
 use crate::mcp::Mcp;
@@ -1925,14 +1925,26 @@ impl Render for ReviewTab {
             Page::Conversation => review.threads.iter().collect(),
             Page::Compare => Vec::new(),
         };
+        let picked = shown
+            .as_ref()
+            .map(|shown| shown.picked.clone())
+            .unwrap_or_default();
         for thread in listed {
-            let Some(text) = quote_of(thread.id, &thread.target) else {
+            // Lines picked with lines taken out show the change across them.
+            let change = match (&thread.target, picked.get(&thread.id)) {
+                (Target::Lines { path, .. }, Some(change)) => Some(format!(
+                    "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n{change}"
+                )),
+                _ => None,
+            };
+            let quoted = change.is_none();
+            let Some(text) = change.or_else(|| quote_of(thread.id, &thread.target)) else {
                 continue;
             };
             let key = (thread.id, "listed".to_string());
             let snippet = match self.snippets.remove(&key) {
                 Some((held, snippet)) if held == text => snippet,
-                _ => snippet(&text, true, cx),
+                _ => snippet(&text, quoted, cx),
             };
             listed_quotes.insert(thread.id, snippet.clone());
             kept.insert(key, (text, snippet));
@@ -3207,33 +3219,43 @@ fn side_of(side: Side) -> DiffSide {
 }
 
 /// What a comment on lines picked in the diff is on: the state shown on
-/// the side its end is on, and the path that side has.
+/// the side its lines are on, and the path that side has. Picked across
+/// sides, as the unified diff lets, it is on the new lines among them, with
+/// the ones taken out as [`Removed`]: code suggested is in place of the new.
 pub fn target_of(
     range: &DiffLineRange,
     files: &[DiffFile],
     shown: &Shown,
 ) -> Option<(Target, Place)> {
-    let side = range.end_side();
-    let (start, end) = if range.side() == side {
-        (
+    let file = files.iter().find(|file| file.path() == range.path())?;
+    let original_path = || file.original_path().unwrap_or(file.path()).to_string();
+    let (side, start, end, removed) = if range.side() == range.end_side() {
+        let (start, end) = (
             range.start().min(range.end()),
             range.start().max(range.end()),
-        )
+        );
+        (range.side(), start, end, None)
     } else {
-        (range.end(), range.end())
+        let (new, old) = picked_across(range, file);
+        let (first, last) = (*new.first()?, *new.last()?);
+        let removed = match (old.first(), old.last()) {
+            (Some(&start), Some(&end)) => Some(Removed {
+                state: shown.from,
+                path: original_path(),
+                start: u32::try_from(start).ok()?,
+                end: u32::try_from(end).ok()?,
+            }),
+            _ => None,
+        };
+        (DiffSide::Modified, first, last, removed)
     };
-    let file = files.iter().find(|file| file.path() == range.path())?;
     let (state, ours, path) = match side {
         DiffSide::Modified => (
             shown.to,
             Side::New,
             file.modified_path().unwrap_or(file.path()).to_string(),
         ),
-        DiffSide::Original => (
-            shown.from,
-            Side::Old,
-            file.original_path().unwrap_or(file.path()).to_string(),
-        ),
+        DiffSide::Original => (shown.from, Side::Old, original_path()),
     };
     let position = DiffLinePosition::new(range.path().clone(), side, end);
     Some((
@@ -3243,9 +3265,35 @@ pub fn target_of(
             path,
             start: u32::try_from(start.max(1)).ok()?,
             end: u32::try_from(end.max(1)).ok()?,
+            removed,
         },
         Place::Line(position),
     ))
+}
+
+/// The new lines and the lines taken out of a pick across the sides of
+/// `file`, in patch order between its ends, either of which may come first.
+fn picked_across(range: &DiffLineRange, file: &DiffFile) -> (Vec<usize>, Vec<usize>) {
+    let ends = [(range.side(), range.start()), (range.end_side(), range.end())];
+    let (mut new, mut old) = (Vec::new(), Vec::new());
+    let mut inside = false;
+    for (position, _) in file.source_lines() {
+        let line = (position.side(), position.line());
+        let at_end = ends.contains(&line);
+        if at_end || inside {
+            match line.0 {
+                DiffSide::Modified => new.push(line.1),
+                DiffSide::Original => old.push(line.1),
+            }
+        }
+        if at_end {
+            if inside || ends[0] == ends[1] {
+                break;
+            }
+            inside = true;
+        }
+    }
+    (new, old)
 }
 
 #[cfg(test)]
@@ -3268,6 +3316,7 @@ mod tests {
             diff: Patch::default(),
             anchors: Vec::new(),
             quotes: HashMap::new(),
+            picked: HashMap::new(),
             taken: 0,
             paths: Vec::new().into(),
             in_full: Vec::new(),
@@ -3281,6 +3330,7 @@ mod tests {
             path: path.into(),
             start: 1,
             end: 1,
+            removed: None,
         }
     }
 
@@ -3374,6 +3424,7 @@ mod tests {
             path: "a.rs".into(),
             start,
             end,
+            removed: None,
         };
         let change = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n\
                       @@ -2,7 +2,7 @@\n line 2\n@@ -20 +20 @@\n-x\n+y\n";
@@ -3392,6 +3443,7 @@ mod tests {
             path: "src/lib.rs".into(),
             start: 40,
             end: 41,
+            removed: None,
         };
         let code = vec!["let a = 1;".to_string(), "let b = 2;".to_string()];
         let patch = quote_patch(&target, &code).unwrap();
@@ -3522,7 +3574,8 @@ mod tests {
                 side: Side::New,
                 path: "new.rs".into(),
                 start: 2,
-                end: 3
+                end: 3,
+                removed: None,
             }
         );
         assert_eq!(
@@ -3539,24 +3592,51 @@ mod tests {
                 side: Side::Old,
                 path: "old.rs".into(),
                 start: 2,
-                end: 2
+                end: 2,
+                removed: None,
             },
             "the file as the state before names it"
         );
+        // From `-two` down to `three`: the new lines among them, with
+        // `two` taken out.
         let across = DiffLineRange::new("new.rs", DiffSide::Original, 2, 3)
             .with_end_side(DiffSide::Modified);
+        let taken_out = Some(Removed {
+            state: StateId(1),
+            path: "old.rs".into(),
+            start: 2,
+            end: 2,
+        });
         let (target, _) = target_of(&across, &files, &shown()).unwrap();
-        assert!(
-            matches!(
-                target,
-                Target::Lines {
-                    side: Side::New,
-                    start: 3,
-                    end: 3,
-                    ..
-                }
-            ),
-            "{target:?}"
+        assert_eq!(
+            target,
+            Target::Lines {
+                state: StateId(2),
+                side: Side::New,
+                path: "new.rs".into(),
+                start: 2,
+                end: 3,
+                removed: taken_out.clone(),
+            }
+        );
+        // From `one` down to `-two`: `one`, with `two` taken out.
+        let down = DiffLineRange::new("new.rs", DiffSide::Modified, 1, 2)
+            .with_end_side(DiffSide::Original);
+        let (target, place) = target_of(&down, &files, &shown()).unwrap();
+        assert_eq!(
+            target,
+            Target::Lines {
+                state: StateId(2),
+                side: Side::New,
+                path: "new.rs".into(),
+                start: 1,
+                end: 1,
+                removed: taken_out,
+            }
+        );
+        assert_eq!(
+            place,
+            Place::Line(DiffLinePosition::new("new.rs", DiffSide::Modified, 1))
         );
         assert!(target_of(
             &DiffLineRange::new("nowhere.rs", DiffSide::Modified, 1, 1),
@@ -3596,6 +3676,7 @@ mod tests {
                         path: "lib.rs".into(),
                         start: line,
                         end: line,
+                        removed: None,
                     };
                     review.comment(target, format!("Comment {line}"), None, cx);
                 }

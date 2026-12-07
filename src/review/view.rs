@@ -6,8 +6,8 @@ use std::rc::Rc;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     div, AnyElement, App, AppContext as _, ClickEvent, Context, Div, Entity, Focusable as _,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window,
+    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window,
 };
 use gpui_component::diff::{
     Diff, DiffAnnotation, DiffChangeIndicator, DiffFile, DiffFileStatus, DiffHunkSeparator,
@@ -1887,8 +1887,27 @@ impl Render for ReviewTab {
                 }
                 let added = review.added_files.clone();
                 let whole = review.whole_files.clone();
-                diff = diff.render_header_suffix(move |file, _, _| {
+                // The library's header, but with a name that can be selected
+                // and copied; its own title is plain text.
+                diff = diff.render_header(move |file, _, _| {
                     let path = file.path().clone();
+                    let name: SharedString = match (file.original_path(), file.modified_path()) {
+                        (Some(old), Some(new)) if old != new => format!("{old} → {new}").into(),
+                        _ => path.clone(),
+                    };
+                    let status = match file.status() {
+                        DiffFileStatus::Added => Some("Added file"),
+                        DiffFileStatus::Deleted => Some("Deleted file"),
+                        DiffFileStatus::Renamed => Some("Renamed"),
+                        DiffFileStatus::Copied => Some("Copied"),
+                        DiffFileStatus::Conflicted => Some("Conflicts"),
+                        _ => None,
+                    };
+                    let counted = !matches!(
+                        file.status(),
+                        DiffFileStatus::Unchanged | DiffFileStatus::Conflicted
+                    );
+                    let counts = format!("+{} −{}", file.additions(), file.deletions());
                     // Part of the header line, not controls set on it.
                     let link = |what: &'static str| {
                         div()
@@ -1913,8 +1932,27 @@ impl Render for ReviewTab {
                     let (comment, remove) = (on_file.clone(), on_file.clone());
                     let commented = path.clone();
                     let removed = path.to_string();
+                    let quiet = |text: SharedString| {
+                        div().text_xs().text_color(theme::fg_dim()).child(text)
+                    };
                     div()
                         .flex()
+                        .items_center()
+                        .w_full()
+                        .min_w_0()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(ui::selectable(
+                                    SharedString::from(format!("name-{path}")),
+                                    name,
+                                )),
+                        )
+                        .when(counted, |row| row.child(quiet(counts.into())))
+                        .when_some(status, |row, status| row.child(quiet(status.into())))
                         .when(wholeable, |row| {
                             let what = if is_whole { "Changes only" } else { "Expand" };
                             row.child(link(what).on_click(move |_, _, cx| {

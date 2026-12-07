@@ -1690,7 +1690,9 @@ impl Workspace {
                 match outcome {
                     Ok(workspace) => {
                         if done.is_none() {
-                            window.close_dialog(cx);
+                            // Back to the terminal it came from, which is
+                            // where a side task leaves it.
+                            this.close_dialog(window, cx);
                         }
                         let spawned = this.finish_spawn(form, workspace, window, cx);
                         if let (Some(done), Some(spawned)) = (done, spawned) {
@@ -1813,7 +1815,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<SpawnOutcome> {
-        let dialogs::SpawnForm { project_path, task, group, runs, env_presets, .. } = form;
+        let dialogs::SpawnForm { project_path, task, group, runs, env_presets, side_task, .. } =
+            form;
         let id = uuid::Uuid::new_v4().to_string();
         let record = new_agent_record(id.clone(), &task, &workspace, runs, env_presets);
         // Resolved the way every later start resolves it, so the first one
@@ -1858,7 +1861,9 @@ impl Workspace {
         // A brand-new agent has nothing saved to restore.
         self.restored.insert(id.clone());
         self.active_tabs.insert(id.clone(), id.clone());
-        self.select_agent(&id, window, cx);
+        if !side_task {
+            self.select_agent(&id, window, cx);
+        }
         Some(SpawnOutcome::Spawned { agent: id, name: workspace.agent_name })
     }
 

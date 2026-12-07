@@ -636,6 +636,9 @@ pub struct SpawnForm {
     pub workspace_mode: WorkspaceMode,
     pub base_branch: Option<String>,
     pub fetch: bool,
+    /// Leave the keyboard and the view where they are instead of switching
+    /// to the new agent.
+    pub side_task: bool,
     pub runs: Runs,
     pub env_presets: Vec<String>,
 }
@@ -666,6 +669,9 @@ pub struct NewAgentDialog {
     /// On every time the dialog opens, like the workspace mode: it is about
     /// the task being spawned, not a preference.
     pub fetch: bool,
+    /// Spawn without switching to the new agent. Off every time the dialog
+    /// opens: whether to look at the new agent is about this one task.
+    pub side_task: bool,
     pub error: Option<String>,
     /// The presets that can actually be spawned, each with its index in the
     /// settings list and already flattened. Snapshotted at open: presets
@@ -778,6 +784,7 @@ impl NewAgentDialog {
             input,
             planning: false,
             fetch: true,
+            side_task: false,
             selectable_presets,
             // With nothing to pick there is nothing to follow, and the
             // command field is the only way to say what runs.
@@ -957,6 +964,7 @@ impl NewAgentDialog {
             workspace_mode: self.workspace_mode,
             base_branch: self.base_branch(cx),
             fetch: self.fetch,
+            side_task: self.side_task,
             runs,
             env_presets,
         }
@@ -1069,6 +1077,27 @@ impl Render for NewAgentDialog {
                 .label("Fetch origin first")
                 .on_click(cx.listener(|this, checked: &bool, _, cx| {
                     this.fetch = *checked;
+                    cx.notify();
+                })),
+        );
+        panel = panel.child(
+            Checkbox::new("new-agent-side-task")
+                .small()
+                .checked(self.side_task)
+                .accessibility_label("Side task")
+                .child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .child("Side task")
+                        .child(
+                            div()
+                                .text_color(theme::fg_dim())
+                                .child("— stay here, don't switch to the new agent"),
+                        ),
+                )
+                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                    this.side_task = *checked;
                     cx.notify();
                 })),
         );

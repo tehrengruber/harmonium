@@ -97,8 +97,6 @@ pub struct ReviewTab {
     show_tree: bool,
     tree_panel: Entity<ResizableState>,
     editor: Option<Editor>,
-    /// Outdated threads opened to show what they were on.
-    opened: HashSet<ThreadId>,
     /// The diffs drawn inside cards, by thread and kind, with the text each
     /// was made from.
     snippets: HashMap<(ThreadId, String), (String, Snippet)>,
@@ -118,6 +116,8 @@ pub struct ReviewTab {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
     Compare,
+    /// Every thread, open or resolved.
+    Conversation,
     Past,
     /// The review about to be sent: its message, its verdict, its comments.
     Submit,
@@ -292,7 +292,6 @@ impl ReviewTab {
             folds: HashMap::new(),
             reference,
             editor: None,
-            opened: HashSet::new(),
             snippets: HashMap::new(),
             deleting: None,
             thread_folds: HashMap::new(),
@@ -479,8 +478,6 @@ impl ReviewTab {
             folded: self.folded_thread(card, thread),
             unseen: 0,
             outdated: None,
-            opened: false,
-            quotable: false,
             quoted: None,
             change: None,
             target: thread.target.clone(),
@@ -600,7 +597,7 @@ impl ReviewTab {
             page = page.child(div().text_sm().text_color(theme::error()).child(error));
         }
         // What the submit sends: the open threads with drafts not sent yet.
-        // What was sent now is in the current review under Past reviews; a
+        // What was sent now is under Conversation; a
         // resolved thread's drafts are held back.
         let drafted: Vec<&Thread> = review.submitting().collect();
         page = page.child(label(if drafted.is_empty() {
@@ -642,8 +639,8 @@ impl ReviewTab {
         cx.notify();
     }
 
-    /// Every review, newest first: the one being written, then those sent,
-    /// each the same way, with its threads.
+    /// Every review sent, newest first, with its threads. The one being
+    /// written is under Conversation.
     fn past_reviews(
         &self,
         review: &Review,
@@ -660,9 +657,7 @@ impl ReviewTab {
             .flex()
             .flex_col()
             .gap_2();
-        let current = ReviewId(review.reviews.len() as u32 + 1);
-        let writing = review.writing().next().is_some();
-        if !writing && review.reviews.is_empty() {
+        if review.reviews.is_empty() {
             return list
                 .child(
                     div()
@@ -670,17 +665,6 @@ impl ReviewTab {
                         .child("No review has been sent yet."),
                 )
                 .into_any_element();
-        }
-        if writing {
-            let header = Header {
-                id: current,
-                title: "Current review".into(),
-                tag: Some(("not submitted", theme::accent())),
-                meta: String::new(),
-                lines: Vec::new(),
-                summary: String::new(),
-            };
-            list = self.review_section(list, review, header, quotes, drawn, cx);
         }
         for (position, sent) in review.reviews.iter().enumerate().rev() {
             let id = sent.id;
@@ -767,15 +751,12 @@ impl ReviewTab {
         list
     }
 
-    /// The reviews the Past page shows open: the one being written, if
-    /// anything is, and those sent, unless folded.
+    /// The reviews the Past page shows open: those not folded.
     fn open_sections(&self, review: &Review) -> Vec<ReviewId> {
-        let writing = review.writing().next().is_some();
-        let current = ReviewId(review.reviews.len() as u32 + 1);
-        writing
-            .then_some(current)
-            .into_iter()
-            .chain(review.reviews.iter().map(|sent| sent.id))
+        review
+            .reviews
+            .iter()
+            .map(|sent| sent.id)
             .filter(|id| !self.folded(*id, review))
             .collect()
     }
@@ -837,7 +818,7 @@ impl ReviewTab {
         let code = self.code_for(&what, cx);
         let input = cx.new(|cx| {
             let mut state = TextareaState::new(window, cx)
-                .placeholder("Comment now, or add to the review… (ctrl-enter adds)")
+                .placeholder("Add to the review (ctrl-enter), or comment now (ctrl-shift-enter)…")
                 .auto_grow(2, 12)
                 .soft_wrap(true);
             if !text.is_empty() {
@@ -847,10 +828,16 @@ impl ReviewTab {
         });
         let submit = cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
             if let InputEvent::PressEnter {
-                secondary: true, ..
+                secondary: true,
+                shift,
             } = event
             {
-                this.save(false, cx);
+                // Sent at once only where it could be asked by the button.
+                let now = *shift && this.review.read(cx).cannot_ask(cx).is_none();
+                if *shift && !now {
+                    return;
+                }
+                this.save(now, cx);
             }
         });
         window.focus(&input.focus_handle(cx), cx);
@@ -1023,6 +1010,7 @@ impl ReviewTab {
     /// clicked is scrolled to, shown in full first if the diff does not
     /// have it; the one last read in is marked.
     fn files_tree(&self, review: &Review, cx: &mut Context<Self>) -> impl IntoElement {
+        let detached = detached(self.review.read(cx).shown.as_ref());
         let rows: Rc<HashMap<SharedString, FileRow>> = Rc::new(
             self.diff
                 .read(cx)
@@ -1032,7 +1020,7 @@ impl ReviewTab {
                     let threads = review
                         .threads
                         .iter()
-                        .filter(|thread| !thread.resolved)
+                        .filter(|thread| !thread.resolved && !detached.contains(&thread.id))
                         .filter(|thread| match &thread.target {
                             Target::Lines { path, .. } | Target::File { path } => names(file, path),
                             Target::Overall => false,
@@ -1486,11 +1474,8 @@ struct Card {
     folded: bool,
     unseen: usize,
     outdated: Option<(Outdated, String)>,
-    opened: bool,
-    /// Its lines can be quoted: it is on lines whose state has them.
-    quotable: bool,
-    /// For an outdated thread opened: the lines it was on, and what became
-    /// of them, each drawn as a diff.
+    /// For an outdated thread: the lines it was on, and what became of
+    /// them, each drawn as a diff.
     quoted: Option<Snippet>,
     change: Option<Snippet>,
     target: Target,
@@ -1578,8 +1563,8 @@ impl Render for ReviewTab {
         let diff_state = self.diff.read(cx);
         let has_line = |position: &DiffLinePosition| diff_state.has_line(position);
 
-        // Every thread, placed where it is: a resolved one folded, never
-        // gone.
+        // The open threads still on the code, placed where they are; the
+        // rest are under Conversation.
         let mut panel: Vec<SharedString> = Vec::new();
         let mut cards: HashMap<SharedString, Card> = HashMap::new();
         let mut annotations = Vec::new();
@@ -1588,6 +1573,9 @@ impl Render for ReviewTab {
                 let Some(thread) = review.thread(*id) else {
                     continue;
                 };
+                if thread.resolved || matches!(anchor, Anchor::Outdated { .. }) {
+                    continue;
+                }
                 let drafting = thread.messages.iter().any(|m| m.by == By::Draft);
                 let placed = place(anchor, &thread.target, &files, &has_line);
                 if !shown_here(&placed, &thread.target, !drafting) || filtered_out(&thread.target) {
@@ -1609,8 +1597,6 @@ impl Render for ReviewTab {
                         Anchor::Outdated { reason, change, .. } => Some((*reason, change.clone())),
                         _ => None,
                     },
-                    opened: self.opened.contains(id),
-                    quotable: shown.quotes.contains_key(id),
                     ..self.card(&card_id, thread, messages, None)
                 };
                 push(
@@ -1642,8 +1628,43 @@ impl Render for ReviewTab {
             );
         }
 
-        // The opened outdated threads' quotes and changes, as diffs: made
-        // once per text and kept while the thread stays open.
+        // Every thread, on the Conversation page: the open ones, then those
+        // resolved.
+        let mut conversation: Vec<(SharedString, bool)> = Vec::new();
+        if self.page == Page::Conversation {
+            let anchors: HashMap<ThreadId, &Anchor> = shown
+                .iter()
+                .flat_map(|shown| shown.anchors.iter().map(|(id, anchor)| (*id, anchor)))
+                .collect();
+            let mut threads: Vec<&Thread> = review.threads.iter().collect();
+            threads.sort_by_key(|thread| thread.resolved);
+            for thread in threads {
+                let card_id = SharedString::from(format!("conversation-{}", thread.id.0));
+                let messages = thread
+                    .messages
+                    .iter()
+                    .cloned()
+                    .enumerate()
+                    .map(|(index, message)| (index, message, false))
+                    .collect();
+                let card = Card {
+                    live: true,
+                    unseen: thread.unseen(),
+                    outdated: match anchors.get(&thread.id) {
+                        Some(Anchor::Outdated { reason, change, .. }) => {
+                            Some((*reason, change.clone()))
+                        }
+                        _ => None,
+                    },
+                    ..self.card(&card_id, thread, messages, None)
+                };
+                cards.insert(card_id.clone(), card);
+                conversation.push((card_id, thread.resolved));
+            }
+        }
+
+        // The outdated threads' quotes and changes, as diffs: made once per
+        // text and kept while the thread is shown.
         let quotes = shown
             .as_ref()
             .map(|shown| shown.quotes.clone())
@@ -1655,11 +1676,15 @@ impl Render for ReviewTab {
         };
         let mut kept = HashMap::new();
         for card in cards.values_mut() {
-            let Some((_, change)) = card.outdated.clone().filter(|_| card.opened) else {
+            let Some((_, change)) = card.outdated.clone() else {
                 continue;
             };
+            // The lines commented on are left to the change when it has
+            // them all, as they were, on its old side.
+            let quoted =
+                quote_of(card.thread, &card.target).filter(|_| !has_lines(&change, &card.target));
             let texts = [
-                ("quoted", quote_of(card.thread, &card.target)),
+                ("quoted", quoted),
                 ("change", Some(change).filter(|change| !change.is_empty())),
             ];
             for (kind, text) in texts {
@@ -1689,6 +1714,7 @@ impl Render for ReviewTab {
                 .flat_map(|id| section(&review, id).0)
                 .map(|(thread, _)| thread)
                 .collect(),
+            Page::Conversation => review.threads.iter().collect(),
             Page::Compare => Vec::new(),
         };
         for thread in listed {
@@ -1730,6 +1756,13 @@ impl Render for ReviewTab {
             }
         }
         self.snippets = kept;
+        // A thread in the conversation shows the lines it is on: no code is
+        // around it there. An outdated one shows them as it was commented on.
+        for (id, _) in &conversation {
+            if let Some(card) = cards.get_mut(id).filter(|card| card.outdated.is_none()) {
+                card.quote = listed_quotes.get(&card.thread).cloned();
+            }
+        }
         let row_height = window.line_height();
 
         let cannot_ask = self.review.read(cx).cannot_ask(cx);
@@ -1755,6 +1788,8 @@ impl Render for ReviewTab {
             commenting,
         });
 
+        let open_threads = review.threads.iter().filter(|t| !t.resolved).count();
+        let unseen = review.threads.iter().any(|t| t.unseen() > 0);
         // The pages' tabs run edge to edge under the agent's, as a row of
         // the same kind; what is under them sits close, with little room
         // around it.
@@ -1765,12 +1800,21 @@ impl Render for ReviewTab {
                 .pl_2()
                 .selected_index(match self.page {
                     Page::Compare | Page::Submit => 0,
-                    Page::Past => 1,
+                    Page::Conversation => 1,
+                    Page::Past => 2,
                 })
                 .child(
                     TabLabel {
                         title: "Compare".into(),
                         ..TabLabel::default()
+                    }
+                    .tab(),
+                )
+                .child(
+                    TabLabel {
+                        title: "Conversation".into(),
+                        badge: u32::try_from(open_threads).ok().filter(|n| *n > 0),
+                        attention: unseen,
                     }
                     .tab(),
                 )
@@ -1783,10 +1827,10 @@ impl Render for ReviewTab {
                     .tab(),
                 )
                 .on_click(cx.listener(|this, index: &usize, _, cx| {
-                    this.page = if *index == 1 {
-                        Page::Past
-                    } else {
-                        Page::Compare
+                    this.page = match *index {
+                        1 => Page::Conversation,
+                        2 => Page::Past,
+                        _ => Page::Compare,
                     };
                     cx.notify();
                 }));
@@ -1805,6 +1849,10 @@ impl Render for ReviewTab {
         // edges.
         let mut column = div().flex_1().min_h_0().flex().flex_col().gap_1().pt_1();
 
+        if self.page == Page::Conversation {
+            let content = column.child(conversation_page(&drawn, &conversation));
+            return page(tabs, content);
+        }
         if self.page == Page::Past {
             let content = column.child(self.past_reviews(&review, &listed_quotes, &drawn, cx));
             return page(tabs, content);
@@ -2077,19 +2125,52 @@ impl Render for ReviewTab {
     }
 }
 
+/// Every thread, as `conversation` lists them by card: the open ones,
+/// then under a label those resolved.
+fn conversation_page(drawn: &Rc<Drawn>, conversation: &[(SharedString, bool)]) -> Stateful<Div> {
+    let mut list = div()
+        .id("conversation")
+        .px_2()
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap_2();
+    if conversation.is_empty() {
+        return list.child(
+            div()
+                .text_color(theme::fg_dim())
+                .child("No comment has been written yet."),
+        );
+    }
+    let mut resolved_label = false;
+    for (id, resolved) in conversation {
+        if *resolved && !resolved_label {
+            list = list.child(label("Resolved"));
+            resolved_label = true;
+        }
+        list = list.child(draw(drawn, id, false));
+    }
+    list
+}
+
+/// The threads no longer on the code compared: shown under Conversation
+/// only.
+fn detached(shown: Option<&Shown>) -> HashSet<ThreadId> {
+    shown
+        .into_iter()
+        .flat_map(|shown| &shown.anchors)
+        .filter(|(_, anchor)| matches!(anchor, Anchor::Outdated { .. }))
+        .map(|(id, _)| *id)
+        .collect()
+}
+
 /// What review `id` shows of each thread it has messages in, and how many
 /// of those are its own: from its first message on, with the agent's
-/// answers, up to the next review's. The review being written, numbered
-/// as it will be, has what it would send and what was sent at once.
+/// answers, up to the next review's.
 fn section(review: &Review, id: ReviewId) -> (Vec<(&Thread, Vec<(usize, Message, bool)>)>, usize) {
-    let writing = id.0 as usize > review.reviews.len();
-    let ours = |thread: &Thread, message: &Message| {
-        if writing {
-            thread.writing(message)
-        } else {
-            message.by == By::Review(id)
-        }
-    };
+    let ours = |_: &Thread, message: &Message| message.by == By::Review(id);
     let mut count = 0;
     let threads = review
         .threads
@@ -2489,63 +2570,56 @@ fn thread_card(drawn: &Rc<Drawn>, id: &str, card: &Card, in_diff: bool) -> AnyEl
         );
     }
     heading = heading.child(div().flex_1());
-    let to_show = card
-        .outdated
-        .as_ref()
-        .is_some_and(|(_, change)| card.quotable || !change.is_empty());
-    if to_show && !card.resolved && card.live {
-        let open = tab(drawn);
-        heading = heading.child(
-            button(SharedString::from(format!("{id}-open")))
-                .child(if card.opened { "Hide" } else { "Show" })
-                .on_click(move |_, _, cx| {
-                    open.update(cx, |this, cx| {
-                        if !this.opened.remove(&thread) {
-                            this.opened.insert(thread);
-                        }
-                        cx.notify();
-                    })
-                    .ok();
-                }),
-        );
-    }
-    if drawn.commenting && !card.resolved && card.live {
-        let reply = tab(drawn);
-        heading = heading.child(
-            button(SharedString::from(format!("{id}-reply")))
-                .child("Reply")
-                .on_click(move |_, window, cx| {
-                    reply
-                        .update(cx, |this, cx| {
-                            this.review
-                                .update(cx, |review, cx| review.mark_seen(thread, cx));
-                            this.start(Writing::Reply(thread), "", None, window, cx);
-                        })
-                        .ok();
-                }),
-        );
-    }
-    let toggle = tab(drawn);
-    let resolved = card.resolved;
-    heading = heading.when(card.live, |heading| {
-        heading.child(
-            button(SharedString::from(format!("{id}-resolve")))
-                .child(if resolved { "Reopen" } else { "Resolve" })
-                .on_click(move |_, _, cx| {
-                    toggle
-                        .update(cx, |this, cx| {
-                            this.review.update(cx, |review, cx| {
-                                review.mark_seen(thread, cx);
-                                if resolved {
-                                    review.reopen(thread, cx);
-                                } else {
-                                    review.resolve(thread, cx);
-                                }
-                            });
-                        })
-                        .ok();
-                }),
-        )
+    // Under the last message, where it was read; in the heading only
+    // while the thread is folded to it.
+    let answering = {
+        let replying = drawn.commenting && !card.resolved;
+        let (reply, toggle) = (tab(drawn), tab(drawn));
+        let resolved = card.resolved;
+        let id = id.to_string();
+        move |at: &str| {
+            let reply = reply.clone();
+            let toggle = toggle.clone();
+            div()
+                .flex()
+                .gap_1()
+                .when(replying, |row| {
+                    row.child(
+                        button(SharedString::from(format!("{id}-reply{at}")))
+                            .child("Reply")
+                            .on_click(move |_, window, cx| {
+                                reply
+                                    .update(cx, |this, cx| {
+                                        this.review
+                                            .update(cx, |review, cx| review.mark_seen(thread, cx));
+                                        this.start(Writing::Reply(thread), "", None, window, cx);
+                                    })
+                                    .ok();
+                            }),
+                    )
+                })
+                .child(
+                    button(SharedString::from(format!("{id}-resolve{at}")))
+                        .child(if resolved { "Reopen" } else { "Resolve" })
+                        .on_click(move |_, _, cx| {
+                            toggle
+                                .update(cx, |this, cx| {
+                                    this.review.update(cx, |review, cx| {
+                                        review.mark_seen(thread, cx);
+                                        if resolved {
+                                            review.reopen(thread, cx);
+                                        } else {
+                                            review.resolve(thread, cx);
+                                        }
+                                    });
+                                })
+                                .ok();
+                        }),
+                )
+        }
+    };
+    heading = heading.when(card.live && card.folded, |heading| {
+        heading.child(answering(""))
     });
     let mark = if card.messages.iter().any(|(_, message, _)| message.unsent()) {
         theme::accent()
@@ -2674,10 +2748,7 @@ fn thread_card(drawn: &Rc<Drawn>, id: &str, card: &Card, in_diff: bool) -> AnyEl
                 card.child(small_diff(snippet, drawn.row_height))
             });
     }
-    if editing == Some(Writing::Reply(thread)) {
-        card_box = card_box.child(editor(drawn));
-    }
-    if card.opened {
+    if card.outdated.is_some() {
         for (title, snippet) in [
             ("Commented on", &card.quoted),
             ("Changed since", &card.change),
@@ -2688,6 +2759,12 @@ fn thread_card(drawn: &Rc<Drawn>, id: &str, card: &Card, in_diff: bool) -> AnyEl
                     .child(small_diff(snippet, drawn.row_height));
             }
         }
+    }
+    // Answered last, after all there is to read.
+    if editing == Some(Writing::Reply(thread)) {
+        card_box = card_box.child(editor(drawn));
+    } else if card.live {
+        card_box = card_box.child(answering(""));
     }
     card_box.into_any_element()
 }
@@ -2770,6 +2847,26 @@ fn quote_patch(target: &Target, code: &[String]) -> Option<String> {
         patch.push('\n');
     }
     Some(patch)
+}
+
+/// Whether the hunks of `change` have every line `target` is on on their
+/// old side: those of the code it was written on.
+fn has_lines(change: &str, target: &Target) -> bool {
+    let Target::Lines { start, end, .. } = target else {
+        return false;
+    };
+    let shown: Vec<(u32, u32)> = change
+        .lines()
+        .filter_map(|line| {
+            let old = line.strip_prefix("@@ -")?.split(' ').next()?;
+            let (first, count) = match old.split_once(',') {
+                Some((first, count)) => (first.parse().ok()?, count.parse().ok()?),
+                None => (old.parse().ok()?, 1),
+            };
+            Some((first, first + count))
+        })
+        .collect();
+    (*start..=*end).all(|line| shown.iter().any(|(from, to)| (*from..*to).contains(&line)))
 }
 
 /// Whether `file` is the file at `path`, by any of the names it has in the
@@ -3015,6 +3112,24 @@ mod tests {
             Place::File("lib.rs".into())
         );
         assert_eq!(place(&gone, &on("other.rs"), &files, &all), Place::Panel);
+    }
+
+    #[test]
+    fn the_lines_commented_on_are_left_to_a_change_that_has_them_all() {
+        let lines = |start, end| Target::Lines {
+            state: StateId(2),
+            side: Side::New,
+            path: "a.rs".into(),
+            start,
+            end,
+        };
+        let change = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n\
+                      @@ -2,7 +2,7 @@\n line 2\n@@ -20 +20 @@\n-x\n+y\n";
+        assert!(has_lines(change, &lines(2, 8)));
+        assert!(has_lines(change, &lines(20, 20)));
+        assert!(!has_lines(change, &lines(8, 9)), "9 is not in it");
+        assert!(!has_lines(change, &lines(1, 1)));
+        assert!(!has_lines("", &lines(2, 2)));
     }
 
     #[test]

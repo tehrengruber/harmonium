@@ -8,7 +8,12 @@ repositories as projects, describe a task, and harmonium starts an agent
 (Claude Code, opencode, or any CLI) in a worktree of its own, in an embedded
 terminal. Runs on Linux and macOS.
 
-![layout](docs/layout.png)
+<!-- demo-video -->
+https://github.com/user-attachments/assets/8665b3b6-a321-4add-9b84-bd041c2e77e3
+<!-- /demo-video -->
+
+*A task from start to approval, with a scripted stand-in agent;
+[storyboard and how to re-record](docs/demo/README.md).*
 
 ## Spawning agents
 

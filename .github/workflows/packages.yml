@@ -47,8 +47,19 @@ jobs:
         with:
           tool: cargo-about
 
+      - name: Restore collected licenses
+        # packaging/third-party-licenses.sh scans every crate's files for
+        # minutes; with the same inputs it reuses its last result from here.
+        uses: actions/cache@v4
+        with:
+          path: .licenses-cache
+          key: licenses-ubuntu-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'packaging/about.*', 'packaging/third-party-licenses.sh', 'assets/icons/LICENSE-*') }}
+          restore-keys: licenses-ubuntu-
+
       - name: Collect third-party licenses
         run: packaging/third-party-licenses.sh
+        env:
+          HARMONIUM_LICENSES_CACHE: ${{ github.workspace }}/.licenses-cache
 
       - name: Build .deb
         # cargo-deb runs the release build itself and derives library
@@ -110,6 +121,15 @@ jobs:
           echo "PKGVER=$version" >>"$GITHUB_ENV"
           sed -i "s/^pkgver=.*/pkgver=$version/" packaging/arch/PKGBUILD
 
+      - name: Restore collected licenses
+        # As for the .deb. Before the build step, whose chown makes it the
+        # builder's.
+        uses: actions/cache@v4
+        with:
+          path: .licenses-cache
+          key: licenses-arch-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'packaging/about.*', 'packaging/third-party-licenses.sh', 'assets/icons/LICENSE-*') }}
+          restore-keys: licenses-arch-
+
       - name: Build the package
         # makepkg refuses to run as root, so build as an unprivileged user
         # with passwordless sudo for its dependency check.
@@ -118,7 +138,10 @@ jobs:
           useradd -m builder
           echo 'builder ALL=(ALL) NOPASSWD: ALL' >/etc/sudoers.d/builder
           chown -R builder:builder .
-          sudo -u builder bash -c 'cd packaging/arch && makepkg -sf --noconfirm'
+          # $GITHUB_WORKSPACE, not github.workspace: in a container job that
+          # names the path on the runner, not in here.
+          sudo -u builder env HARMONIUM_LICENSES_CACHE="$GITHUB_WORKSPACE/.licenses-cache" \
+            bash -c 'cd packaging/arch && makepkg -sf --noconfirm'
 
       - name: Inspect and install-test the packages
         # makepkg builds a -debug split package beside the real one (`debug`
@@ -164,8 +187,19 @@ jobs:
         with:
           tool: cargo-about
 
+      - name: Restore collected licenses
+        # packaging/third-party-licenses.sh scans every crate's files for
+        # minutes; with the same inputs it reuses its last result from here.
+        uses: actions/cache@v4
+        with:
+          path: .licenses-cache
+          key: licenses-macos-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'packaging/about.*', 'packaging/third-party-licenses.sh', 'assets/icons/LICENSE-*') }}
+          restore-keys: licenses-macos-
+
       - name: Build Harmonium.app
         run: packaging/macos/bundle.sh dist
+        env:
+          HARMONIUM_LICENSES_CACHE: ${{ github.workspace }}/.licenses-cache
 
       - name: Inspect the app
         run: |

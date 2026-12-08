@@ -5,9 +5,34 @@
 # Defaults to packaging/THIRD-PARTY-LICENSES, where the .deb picks it up.
 # Needs cargo-about (`cargo install cargo-about --locked`); the crates come
 # from Cargo.lock, their licenses from the crates' own files.
+#
+# Scanning every crate's files takes minutes, so the result is kept, by a
+# hash of everything it is made from, in $HARMONIUM_LICENSES_CACHE
+# (default: third-party-licenses/ in the cargo target directory), and a
+# run with the same inputs copies it from there.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 out="${1:-$root/packaging/THIRD-PARTY-LICENSES}"
+cache="${HARMONIUM_LICENSES_CACHE:-${CARGO_TARGET_DIR:-$root/target}/third-party-licenses}"
+
+sha256() {
+  if command -v sha256sum >/dev/null; then sha256sum; else shasum -a 256; fi
+}
+# Cargo.toml for the features, which decide the crates compiled in;
+# Cargo.lock for their versions, and with them every file read below.
+key="$({
+  cargo about --version
+  cat "$root/Cargo.toml" "$root/Cargo.lock" \
+    "$root/packaging/about.toml" "$root/packaging/about.hbs" \
+    "${BASH_SOURCE[0]}" "$root/assets/icons/LICENSE-lucide"
+} | sha256 | cut -d' ' -f1)"
+mkdir -p "$(dirname "$out")"
+if [[ -f $cache/$key ]]; then
+  cp "$cache/$key" "$out"
+  echo "$out"
+  exit 0
+fi
+
 crates="$(mktemp)"
 trap 'rm -f "$crates"' EXIT
 
@@ -17,7 +42,6 @@ cargo about generate --locked --fail \
   -o "$crates" \
   "$root/packaging/about.hbs"
 
-mkdir -p "$(dirname "$out")"
 {
   # cargo-about names a license without its exception, and GPL-2.0 alone
   # would misstate libgit2's: deny.toml admits GPL code only with the
@@ -49,4 +73,9 @@ mkdir -p "$(dirname "$out")"
     ''
   cat "$root/assets/icons/LICENSE-lucide"
 } >"$out"
+
+mkdir -p "$cache"
+cp "$out" "$cache/$key.tmp" && mv "$cache/$key.tmp" "$cache/$key"
+# The last few are enough: one per Cargo.lock a build may go back to.
+ls -t "$cache" | tail -n +6 | while read -r old; do rm -f "$cache/$old"; done
 echo "$out"

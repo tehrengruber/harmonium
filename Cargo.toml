@@ -33,6 +33,7 @@ assets = [
     # (see `install_binary` in src/mcp/mod.rs).
     ["target/release/harmonium-mcp", "usr/bin/", "755"],
     ["target/release/harmonium-pdf", "usr/bin/", "755"],
+    ["target/release/harmonium-math", "usr/bin/", "755"],
     ["packaging/harmonium.desktop", "usr/share/applications/harmonium.desktop", "644"],
     ["packaging/linux/harmonium.svg", "usr/share/icons/hicolor/scalable/apps/harmonium.svg", "644"],
     ["packaging/linux/icons/16x16/harmonium.png", "usr/share/icons/hicolor/16x16/apps/harmonium.png", "644"],
@@ -82,6 +83,15 @@ hayro = { version = "0.9", optional = true }
 # How `src/platform` asks the system; already built for gpui.
 libc = "0.2"
 memmap2 = { version = "0.9", optional = true }
+# Typesetting the LaTeX math in threads, in `harmonium-math`: never in the
+# app, since a formula is a program that can spin or exhaust memory. mitex
+# turns the LaTeX into Typst; Typst reads nothing but what its `World` hands
+# it — no files, no network, no packages — so the formula reaches nothing.
+mitex = { version = "0.2.4", optional = true }
+typst = { version = "0.15.1", optional = true }
+typst-layout = { version = "0.15.1", optional = true }
+typst-render = { version = "0.15.1", optional = true }
+typst-assets = { version = "0.15.1", features = ["fonts"], optional = true }
 # Only `harmonium-mcp` uses these: the MCP server an agent's claude spawns to
 # reach the app. Kept to the stdio server; no client, no macros, no HTTP.
 rmcp = { version = "3.11.0", default-features = false, features = ["server", "transport-io"], optional = true }
@@ -97,7 +107,7 @@ tokio = { version = "1", features = ["rt", "macros", "net", "io-util", "io-std",
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15", features = ["runtime_shaders"] }
 
 [features]
-default = ["collab", "agent-state", "review", "file-view"]
+default = ["collab", "agent-state", "review", "file-view", "math"]
 # harmonium-mcp, the channel through which harmonium reaches into an agent's
 # claude session: tools for it to call, messages put in front of it.
 # Everything it needs from the rest of harmonium goes through
@@ -133,6 +143,15 @@ review = [
 # A tool for an agent to show the user a file in a tab of its own: images,
 # and PDFs rendered to pixels; nothing else.
 file-view = ["mcp", "dep:image", "dep:hayro", "dep:memmap2"]
+# LaTeX math in threads' Markdown, `$…$` and `$$…$$`, typeset to pixels.
+math = [
+    "dep:mitex",
+    "dep:typst",
+    "dep:typst-layout",
+    "dep:typst-render",
+    "dep:typst-assets",
+    "dep:image",
+]
 # Each agent's row shows whether its claude is working, waiting for the user
 # or done, as its hooks report it.
 agent-state = []
@@ -147,6 +166,12 @@ required-features = ["mcp"]
 name = "harmonium-pdf"
 path = "src/bin/harmonium-pdf/main.rs"
 required-features = ["file-view"]
+
+# Typesets the math in threads, apart from the app; see `src/math`.
+[[bin]]
+name = "harmonium-math"
+path = "src/bin/harmonium-math/main.rs"
+required-features = ["math"]
 
 [[test]]
 name = "harmonium_mcp"

@@ -23,6 +23,8 @@ mod fsutil;
 mod git;
 mod launch;
 mod log;
+#[cfg(feature = "math")]
+mod math;
 #[cfg(feature = "mcp")]
 mod mcp;
 mod planner;

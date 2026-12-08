@@ -101,6 +101,9 @@ package() {
   install -Dm755 "$CARGO_TARGET_DIR/release/$pkgname-mcp" "$pkgdir/usr/bin/$pkgname-mcp"
   # Renders each PDF tab in a process of its own; looked for beside the app.
   install -Dm755 "$CARGO_TARGET_DIR/release/$pkgname-pdf" "$pkgdir/usr/bin/$pkgname-pdf"
+  # Typesets the LaTeX math in threads, in a process of its own; looked for
+  # beside the app.
+  install -Dm755 "$CARGO_TARGET_DIR/release/$pkgname-math" "$pkgdir/usr/bin/$pkgname-math"
   install -Dm644 "$_repo/packaging/harmonium.desktop" \
     "$pkgdir/usr/share/applications/$pkgname.desktop"
   install -Dm644 "$_repo/packaging/linux/harmonium.svg" \

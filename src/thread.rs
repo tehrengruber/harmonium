@@ -123,9 +123,12 @@ fn in_line_with_field(text: impl IntoElement) -> Div {
 /// source. Its text is an agent's, so it is kept inert: no image is loaded,
 /// from the network or from disk, and only web and mail links stay links,
 /// the rest drawn as their text, so no click hands the system a path or a
-/// scheme to open.
+/// scheme to open. LaTeX math is typeset; see `crate::math`.
 pub fn markdown(id: impl Into<ElementId>, text: impl Into<SharedString>) -> TextView {
-    TextView::markdown(id, text)
+    let view = TextView::markdown(id, text);
+    #[cfg(feature = "math")]
+    let view = view.plugin(crate::math::InlineMath).plugin(crate::math::DisplayMath);
+    view
         .selectable(true)
         .selection_format(SelectionFormat::Source)
         .image_source(|_| {

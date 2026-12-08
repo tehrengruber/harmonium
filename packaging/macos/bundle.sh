@@ -3,7 +3,8 @@
 #   packaging/macos/bundle.sh [out-dir]
 # Needs both targets: rustup target add aarch64-apple-darwin x86_64-apple-darwin
 #
-# The app finds harmonium-mcp and harmonium-pdf beside its own executable.
+# The app finds harmonium-mcp, harmonium-pdf and harmonium-math beside its
+# own executable.
 # Signed ad hoc, which Apple silicon requires before it runs anything; a
 # downloaded copy still needs Gatekeeper's quarantine lifted.
 set -euo pipefail
@@ -23,7 +24,7 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 sed "s/@VERSION@/$version/g" "$root/packaging/macos/Info.plist" > "$app/Contents/Info.plist"
 cp "$root/packaging/macos/Harmonium.icns" "$app/Contents/Resources/"
-for bin in harmonium harmonium-mcp harmonium-pdf; do
+for bin in harmonium harmonium-mcp harmonium-pdf harmonium-math; do
   builds=()
   for arch in "${arches[@]}"; do builds+=("$targets/$arch/release/$bin"); done
   lipo -create "${builds[@]}" -output "$app/Contents/MacOS/$bin"

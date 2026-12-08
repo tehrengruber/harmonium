@@ -32,6 +32,15 @@ assets = [
     ["target/release/harmonium-mcp", "usr/bin/", "755"],
     ["target/release/harmonium-pdf", "usr/bin/", "755"],
     ["packaging/harmonium.desktop", "usr/share/applications/harmonium.desktop", "644"],
+    ["packaging/linux/harmonium.svg", "usr/share/icons/hicolor/scalable/apps/harmonium.svg", "644"],
+    ["packaging/linux/icons/16x16/harmonium.png", "usr/share/icons/hicolor/16x16/apps/harmonium.png", "644"],
+    ["packaging/linux/icons/24x24/harmonium.png", "usr/share/icons/hicolor/24x24/apps/harmonium.png", "644"],
+    ["packaging/linux/icons/32x32/harmonium.png", "usr/share/icons/hicolor/32x32/apps/harmonium.png", "644"],
+    ["packaging/linux/icons/48x48/harmonium.png", "usr/share/icons/hicolor/48x48/apps/harmonium.png", "644"],
+    ["packaging/linux/icons/64x64/harmonium.png", "usr/share/icons/hicolor/64x64/apps/harmonium.png", "644"],
+    ["packaging/linux/icons/128x128/harmonium.png", "usr/share/icons/hicolor/128x128/apps/harmonium.png", "644"],
+    ["packaging/linux/icons/256x256/harmonium.png", "usr/share/icons/hicolor/256x256/apps/harmonium.png", "644"],
+    ["packaging/linux/icons/512x512/harmonium.png", "usr/share/icons/hicolor/512x512/apps/harmonium.png", "644"],
     ["README.md", "usr/share/doc/harmonium/README.md", "644"],
 ]
 

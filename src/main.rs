@@ -199,6 +199,9 @@ fn main() {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                // The name of packaging/harmonium.desktop: how GNOME and KDE
+                // match the window to its entry, and so to its icon.
+                app_id: Some("harmonium".into()),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Harmonium".into()),
                     ..Default::default()

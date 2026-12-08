@@ -39,6 +39,10 @@ use crate::ui;
 /// long description pushes the Spawn button off the bottom of the window.
 const MAX_TASK_ROWS: usize = 12;
 
+/// Rows the task field has from the start: a task is usually more than one
+/// line, and a box growing under the cursor makes the form below it jump.
+const TASK_ROWS: usize = 5;
+
 /// The fewest rows a growing field is ever given, for a window too short for
 /// [`max_growth_rows`] to leave anything.
 const MIN_GROWTH_ROWS: usize = 2;
@@ -94,6 +98,20 @@ fn setting_label(text: impl Into<SharedString>) -> Div {
         .text_color(theme::fg_dim())
         .text_xs()
         .child(text.into())
+}
+
+/// [`setting_label`] that explains itself on hover. A label names a control
+/// in a word or two; what choosing it does is what the tooltip is for.
+fn help_label(id: impl Into<ElementId>, text: &'static str, help: &'static str) -> Stateful<Div> {
+    setting_label(text).id(id).tooltip(move |window, cx| {
+        gpui_component::tooltip::Tooltip::new(help).build(window, cx)
+    })
+}
+
+/// A tooltip builder for a control that already has an id.
+fn help(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
+    let text = text.into();
+    move |window, cx| gpui_component::tooltip::Tooltip::new(text.clone()).build(window, cx)
 }
 
 /// A small square control at the end of a row: the ones that add and remove
@@ -162,12 +180,12 @@ fn text_field<V: 'static>(
     input
 }
 
-/// The same for a box of up to `rows` lines that wraps and grows with what
-/// is typed. Enter adds a line here, so only ctrl-enter submits.
+/// The same for a box of `rows` lines that wraps and grows with what is
+/// typed. Enter adds a line here, so only ctrl-enter submits.
 fn text_area<V: 'static>(
     placeholder: &'static str,
     value: &str,
-    rows: usize,
+    rows: std::ops::RangeInclusive<usize>,
     submit: impl Fn(&mut V, &mut Context<V>) + 'static,
     subscriptions: &mut Vec<Subscription>,
     window: &mut Window,
@@ -179,7 +197,7 @@ fn text_area<V: 'static>(
         // staying on is a decision and not an accident.
         let mut state = TextareaState::new(window, cx)
             .placeholder(placeholder)
-            .auto_grow(1, rows)
+            .auto_grow(*rows.start(), *rows.end())
             .soft_wrap(true);
         if !value.is_empty() {
             state.set_value(value, window, cx);
@@ -475,6 +493,7 @@ impl RenderOnce for DialogBody {
 /// dialog's own events — what submitting *means* is the subscriber's business.
 fn dialog_buttons<V: 'static>(
     submit_label: &'static str,
+    cancel_label: &'static str,
     cx: &Context<V>,
     cancel: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
     submit: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
@@ -499,7 +518,7 @@ fn dialog_buttons<V: 'static>(
                 .text_color(theme::fg_dim())
                 .hover(|s| s.bg(theme::hover_bg()))
                 .on_click(cx.listener(move |this, _, window, cx| cancel(this, window, cx)))
-                .child("Cancel"),
+                .child(cancel_label),
         )
         .child(
             ui::control("dialog-submit")
@@ -678,7 +697,7 @@ pub enum NewAgentEvent {
 }
 
 /// Task entry for spawning an agent into a project (and optionally a group).
-pub struct NewAgentDialog {
+pub struct NewAgentForm {
     pub project_path: PathBuf,
     /// Group the new agent lands in, when the spawn was started from a
     /// group header rather than the project row.
@@ -726,12 +745,15 @@ pub struct NewAgentDialog {
     presets: Vec<PresetRecord>,
     /// Replaces the title, for a form opened on someone else's behalf.
     heading: Option<String>,
+    /// Drawn as a page of the main pane — a draft in the sidebar — rather
+    /// than as a dialog's content.
+    pub in_pane: bool,
     _subscriptions: Vec<Subscription>,
 }
 
-impl EventEmitter<NewAgentEvent> for NewAgentDialog {}
+impl EventEmitter<NewAgentEvent> for NewAgentForm {}
 
-impl NewAgentDialog {
+impl NewAgentForm {
     /// `environments` are those offered to tick, which may be more than the
     /// settings' own.
     pub fn new(
@@ -749,7 +771,7 @@ impl NewAgentDialog {
         let input = text_area(
             "Describe the task… (ctrl-enter to spawn)",
             "",
-            MAX_TASK_ROWS,
+            TASK_ROWS..=MAX_TASK_ROWS,
             |_, cx| cx.emit(NewAgentEvent::Spawn),
             &mut subscriptions,
             window,
@@ -801,6 +823,7 @@ impl NewAgentDialog {
                 window,
                 cx,
             )
+            .with_help("Variables given to this agent, its resumes and its shell tabs.")
         });
         subscriptions.push(cx.subscribe(&env, |_, _, _: &EnvSubmit, cx| {
             cx.emit(NewAgentEvent::Spawn);
@@ -824,6 +847,7 @@ impl NewAgentDialog {
             attached,
             presets: settings.presets.clone(),
             heading: None,
+            in_pane: false,
             preset,
             // Always Auto, never the last choice: forcing a workspace is a
             // decision about *one* task, and inheriting it silently would put
@@ -914,7 +938,12 @@ impl NewAgentDialog {
             .flex_wrap()
             .items_center()
             .gap_2()
-            .child(setting_label("Extends"));
+            .child(help_label(
+                "new-agent-extends-label",
+                "Extends",
+                "Named environments (Settings, Agents) this agent is given, ahead of \
+                 its own variables. Click one to add or remove it.",
+            ));
         for (index, preset) in offered {
             let name = preset.name.clone();
             let on = self.attached.contains(&name);
@@ -1022,32 +1051,33 @@ impl NewAgentDialog {
     }
 }
 
-impl FirstFocus for NewAgentDialog {
+impl FirstFocus for NewAgentForm {
     /// The field the keyboard belongs in when the dialog opens.
     fn first_focus(&self, cx: &App) -> FocusHandle {
         self.input.focus_handle(cx)
     }
 }
 
-impl Render for NewAgentDialog {
+impl Render for NewAgentForm {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut panel = dialog_body("new-agent-body", NEW_AGENT_WIDTH).child(ui::field(&self.input));
 
         // Preset selector.
         // Same gap the settings dialog sets between a label and its chips,
         // so a chip row reads the same wherever it appears.
-        let mut chips = div().flex().flex_wrap().items_center().gap_2().child(
-            div()
-                .text_color(theme::fg_dim())
-                .text_sm()
-                .child("Preset:"),
-        );
+        let mut chips = div().flex().flex_wrap().items_center().gap_2().child(help_label(
+            "new-agent-preset-label",
+            "Preset",
+            "What the agent runs. It follows the preset: a change to it in Settings \
+             reaches the agent on its next start.",
+        ));
         for (index, preset) in self.selectable_presets.iter().map(|(i, p)| (*i, p)) {
             chips = chips.child(
                 chip(("preset-chip", index), Some(index) == self.preset)
                     // Long preset names must not widen the dialog.
                     .max_w_full()
                     .truncate()
+                    .tooltip(help(preset.command.clone()))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.pick_preset(index, window, cx);
                     }))
@@ -1055,9 +1085,14 @@ impl Render for NewAgentDialog {
             );
         }
         if !self.customized {
-            chips = chips.child(customize_button("new-agent-customize").on_click(
-                cx.listener(|this, _, _, cx| this.customize(cx)),
-            ));
+            chips = chips.child(
+                customize_button("new-agent-customize")
+                    .tooltip(help(
+                        "Give this task a command and environment of its own, starting \
+                         from the preset's. It no longer follows the preset.",
+                    ))
+                    .on_click(cx.listener(|this, _, _, cx| this.customize(cx))),
+            );
         }
         panel = panel.child(chips);
         if self.customized {
@@ -1067,7 +1102,15 @@ impl Render for NewAgentDialog {
                         .flex()
                         .items_start()
                         .gap_2()
-                        .child(setting_label("Command").pt_0p5())
+                        .child(
+                            help_label(
+                                "new-agent-command-label",
+                                "Command",
+                                "What this task runs, as bash. The task description is \
+                                 appended to it. Empty runs the picked preset's command.",
+                            )
+                            .pt_0p5(),
+                        )
                         .child(div().flex_1().min_w_0().child(ui::shell_field(&self.command, MAX_TASK_ROWS))),
                 )
                 .children(self.render_env_presets(cx))
@@ -1078,15 +1121,27 @@ impl Render for NewAgentDialog {
 
         // Workspace selector. The task description still names the agent in
         // every mode; this only picks where it works.
-        let mut modes = div().flex().flex_wrap().items_center().gap_2().child(
-            div()
-                .text_color(theme::fg_dim())
-                .text_sm()
-                .child("Workspace:"),
-        );
+        let mut modes = div().flex().flex_wrap().items_center().gap_2().child(help_label(
+            "new-agent-workspace-label",
+            "Workspace",
+            "Where the agent works. Its name comes from the task in every mode.",
+        ));
         for (index, mode) in WorkspaceMode::ALL.into_iter().enumerate() {
+            let about = match mode {
+                WorkspaceMode::Auto => {
+                    "The planner decides from the task: a new worktree, or the \
+                     repository's own checkout."
+                }
+                WorkspaceMode::NewWorktree => {
+                    "A git worktree on a branch of its own, apart from every other agent."
+                }
+                WorkspaceMode::RepoRoot => {
+                    "The project's own checkout, on whatever branch it has checked out."
+                }
+            };
             modes = modes.child(
                 chip(("workspace-mode-chip", index), mode == self.workspace_mode)
+                    .tooltip(help(about))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.workspace_mode = mode;
                         cx.notify();
@@ -1100,7 +1155,12 @@ impl Render for NewAgentDialog {
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(setting_label("Base branch"))
+                .child(help_label(
+                    "new-agent-base-branch-label",
+                    "Base branch",
+                    "The branch a new worktree forks from. Empty leaves it to the planner. \
+                     Not used in the repository root, which has no branch of its own to fork.",
+                ))
                 .child(div().flex_1().min_w_0().child(
                     if self.workspace_mode == WorkspaceMode::RepoRoot {
                         ui::disabled_field(&self.base_branch)
@@ -1114,6 +1174,10 @@ impl Render for NewAgentDialog {
                 .small()
                 .checked(self.fetch)
                 .label("Fetch origin first")
+                .tooltip(
+                    "Run git fetch origin before planning, so the base branch is \
+                     measured against the remote as it is now.",
+                )
                 .on_click(cx.listener(|this, checked: &bool, _, cx| {
                     this.fetch = *checked;
                     cx.notify();
@@ -1124,6 +1188,10 @@ impl Render for NewAgentDialog {
                 .small()
                 .checked(self.side_task)
                 .accessibility_label("Side task")
+                .tooltip(
+                    "Spawn it in the background: stay on what you were looking at \
+                     instead of switching to the new agent.",
+                )
                 .child(
                     div()
                         .flex()
@@ -1132,7 +1200,11 @@ impl Render for NewAgentDialog {
                         .child(
                             div()
                                 .text_color(theme::fg_dim())
-                                .child("— stay here, don't switch to the new agent"),
+                                .child(if self.in_pane {
+                                    "— return to the previous view instead of the new agent"
+                                } else {
+                                    "— stay here, don't switch to the new agent"
+                                }),
                         ),
                 )
                 .on_click(cx.listener(|this, checked: &bool, _, cx| {
@@ -1153,16 +1225,25 @@ impl Render for NewAgentDialog {
         // Title above, buttons below, the fields between them scrolling: the
         // task field alone grows to twelve rows, and at a large font size
         // that is more than a short window has.
-        let frame = dialog_frame(window)
-            .child(
-                div().text_color(theme::fg()).child(ui::selectable(
-                    "new-agent-heading",
-                    self.heading
-                        .clone()
-                        .unwrap_or_else(|| "New agent — describe the task".into()),
-                )),
-            )
-            .child(panel);
+        let frame = if self.in_pane {
+            // A page of its own, laid out like a page of the settings: the
+            // same padding, the title at the same size. Where it spawns is
+            // the sidebar entry's place, so the title does not repeat it.
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .size_full()
+                .p_4()
+                .debug_selector(|| "new-agent-page".into())
+                .child(div().text_lg().text_color(theme::fg()).child("New task"))
+        } else {
+            dialog_frame(window).child(div().text_color(theme::fg()).child(ui::selectable(
+                "new-agent-heading",
+                self.heading.clone().unwrap_or_else(|| "New agent — describe the task".into()),
+            )))
+        };
+        let frame = frame.child(panel);
 
         if self.planning {
             frame.child(
@@ -1174,6 +1255,7 @@ impl Render for NewAgentDialog {
         } else {
             frame.child(dialog_buttons(
                 "Spawn",
+                if self.in_pane { "Discard" } else { "Cancel" },
                 cx,
                 |_, _, cx| cx.emit(NewAgentEvent::Cancel),
                 |_, _, cx| cx.emit(NewAgentEvent::Spawn),
@@ -1643,6 +1725,7 @@ impl Render for AgentDialog {
             .child(body)
             .child(dialog_buttons(
                 "Save",
+                "Cancel",
                 cx,
                 |_, _, cx| cx.emit(AgentEvent::Cancel),
                 |_, _, cx| cx.emit(AgentEvent::Save),
@@ -1811,6 +1894,7 @@ impl Render for ResolvedDialog {
             .child(body)
             .child(dialog_buttons(
                 "Close",
+                "Cancel",
                 cx,
                 |_, _, cx| cx.emit(ConfirmEvent::Cancel),
                 |_, _, cx| cx.emit(ConfirmEvent::Cancel),
@@ -1930,6 +2014,7 @@ impl Render for ConfirmDialog {
             })
             .child(dialog_buttons(
                 self.confirm_label,
+                "Cancel",
                 cx,
                 |_, _, cx| cx.emit(ConfirmEvent::Cancel),
                 |_, _, cx| cx.emit(ConfirmEvent::Confirm),
@@ -2082,7 +2167,7 @@ impl Render for SearchDialog {
 // ---- Settings ----
 
 pub enum SettingsEvent {
-    /// Apply and persist what the fields hold (see [`SettingsDialog::values`]).
+    /// Apply and persist what the fields hold (see [`SettingsView::values`]).
     Save,
     Cancel,
     /// The +/- steppers. Font size applies immediately, not on save, so the
@@ -2173,6 +2258,8 @@ pub struct EnvEditor {
     /// Drawn in the label column beside the first row. The settings rows are
     /// a list of fields that each need naming; an agent dialog says it once.
     label: &'static str,
+    /// What the label says on hover, where the editor is not self-evident.
+    label_help: Option<&'static str>,
     /// Shown, selectable, but not changed: an environment harmonium
     /// provides rather than one the user wrote.
     read_only: bool,
@@ -2182,6 +2269,22 @@ pub struct EnvEditor {
 impl EventEmitter<EnvSubmit> for EnvEditor {}
 
 impl EnvEditor {
+    pub fn with_help(mut self, help: &'static str) -> Self {
+        self.label_help = Some(help);
+        self
+    }
+
+    /// The label column: the label where `shown`, empty otherwise.
+    fn label_cell(&self, shown: bool) -> gpui::AnyElement {
+        match (shown, self.label_help) {
+            (true, Some(text)) => {
+                help_label(("env-label", self.instance), self.label, text).into_any_element()
+            }
+            (true, None) => setting_label(self.label).into_any_element(),
+            (false, _) => setting_label("").into_any_element(),
+        }
+    }
+
     pub fn new(
         label: &'static str,
         vars: &[state::EnvVar],
@@ -2193,6 +2296,7 @@ impl EnvEditor {
             vars: Vec::new(),
             instance: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             label,
+            label_help: None,
             read_only: false,
             subscriptions: Vec::new(),
         };
@@ -2322,7 +2426,7 @@ impl Render for EnvEditor {
                     .gap_2()
                     // Only the first line is labelled. A column of the same
                     // word would read as several fields rather than one list.
-                    .child(setting_label(if slot == 0 { self.label } else { "" }).pt_0p5())
+                    .child(div().pt_0p5().child(self.label_cell(slot == 0)))
                     .child(
                         div()
                             .w(relative(ENV_NAME_SHARE))
@@ -2370,7 +2474,7 @@ impl Render for EnvEditor {
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(setting_label(if self.vars.is_empty() { self.label } else { "" }))
+                .child(self.label_cell(self.vars.is_empty()))
                 .child(
                     row_button(id("env-add", 0), "+", false).on_click(
                         cx.listener(move |this, _, window, cx| this.add_row(window, cx)),
@@ -2548,7 +2652,7 @@ pub struct SettingsValues {
     pub raise_project_on_turn_finish: bool,
 }
 
-pub struct SettingsDialog {
+pub struct SettingsView {
     /// Focus target for the panel itself, so the modal always owns the
     /// keyboard even when it has no input to focus (no presets yet).
     focus_handle: FocusHandle,
@@ -2571,8 +2675,11 @@ pub struct SettingsDialog {
     /// One row per named environment: its name, its variables, and which
     /// other rows it is built on.
     env_preset_inputs: Vec<EnvPresetInputs>,
-    /// Sections extensions contribute, drawn after harmonium's own.
-    pub extra_sections: Vec<gpui::AnyView>,
+    /// Sections extensions contribute, each a page after harmonium's own,
+    /// with its title.
+    pub extra_sections: Vec<(SharedString, gpui::AnyView)>,
+    /// The page on the right of the view's sidebar.
+    page: SettingsPage,
     /// Environments harmonium provides.
     provided_environments: Vec<ProvidedInputs>,
     /// Every environment card, the user's and the provided, in the order
@@ -2585,9 +2692,9 @@ pub struct SettingsDialog {
     subscriptions: Vec<Subscription>,
 }
 
-impl EventEmitter<SettingsEvent> for SettingsDialog {}
+impl EventEmitter<SettingsEvent> for SettingsView {}
 
-impl SettingsDialog {
+impl SettingsView {
     pub fn new(settings: &SettingsRecord, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut subscriptions = Vec::new();
         let mut preset_inputs: Vec<PresetInputs> = settings
@@ -2725,6 +2832,7 @@ impl SettingsDialog {
             ),
             env_preset_inputs,
             extra_sections: Vec::new(),
+            page: SettingsPage::General,
             provided_environments: Vec::new(),
             saved_env_order: settings.environment_order.clone(),
             raise_project_on_turn_finish: settings.raise_project_on_turn_finish,
@@ -3986,24 +4094,100 @@ enum PresetPick {
     Spawn,
 }
 
-impl FirstFocus for SettingsDialog {
-    /// The field the keyboard belongs in when the dialog opens: the first
-    /// preset's name, or the panel itself when there are no presets.
-    fn first_focus(&self, cx: &App) -> FocusHandle {
-        match self.preset_inputs.first() {
-            Some(first) => first.name.focus_handle(cx),
-            None => self.focus_handle.clone(),
+impl FirstFocus for SettingsView {
+    /// The view itself: it opens on a page of choices, not on a field.
+    fn first_focus(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+/// What the settings view shows to the right of its sidebar.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum SettingsPage {
+    General,
+    /// Presets, environments and the planner: everything about what an
+    /// agent runs.
+    Agents,
+    /// An extension's section, by its index in `extra_sections`.
+    Extension(usize),
+}
+
+impl SettingsPage {
+    fn title(self, view: &SettingsView) -> SharedString {
+        match self {
+            Self::General => "General".into(),
+            Self::Agents => "Agents".into(),
+            Self::Extension(index) => view
+                .extra_sections
+                .get(index)
+                .map(|(title, _)| title.clone())
+                .unwrap_or_default(),
         }
     }
 }
 
-impl Render for SettingsDialog {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // A drag let go off a list puts the order back.
-        self.env_list.settle(cx);
-        self.preset_list.settle(cx);
-        let section = |text: &'static str| {
-            div().text_color(theme::fg()).text_sm().mt_2().child(text)
+impl SettingsView {
+    pub fn show_page(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
+        self.page = page;
+        cx.notify();
+    }
+
+    /// The pages, grouped as the sidebar lists them: harmonium's own without
+    /// a label, then the extensions'.
+    fn page_groups(&self) -> Vec<(Option<&'static str>, Vec<SettingsPage>)> {
+        let mut groups = vec![(None, vec![SettingsPage::General, SettingsPage::Agents])];
+        if !self.extra_sections.is_empty() {
+            groups.push((
+                Some("Extensions"),
+                (0..self.extra_sections.len()).map(SettingsPage::Extension).collect(),
+            ));
+        }
+        groups
+    }
+
+    fn render_sidebar(&self, cx: &Context<Self>) -> impl IntoElement {
+        use gpui_component::sidebar::{Sidebar, SidebarMenu, SidebarMenuItem};
+        let groups = self.page_groups().into_iter().map(|(label, pages)| {
+            PageGroup::new(label, SidebarMenu::new().children(pages.into_iter().map(
+                |page| {
+                    SidebarMenuItem::new(page.title(self))
+                        .active(page == self.page)
+                        .on_click(cx.listener(move |this, _, _, cx| this.show_page(page, cx)))
+                },
+            )))
+        });
+        Sidebar::new("settings-sidebar")
+            .collapsible(false)
+            .w(theme::rem_size(cx) * 14.)
+            .header(
+                div()
+                    .flex_1()
+                    .text_lg()
+                    .text_color(theme::fg())
+                    .child("Settings"),
+            )
+            .children(groups)
+    }
+
+    fn render_page(&self, cx: &Context<Self>) -> Vec<gpui::AnyElement> {
+        // A heading within a page, with what it is about under it if that
+        // needs saying. The first one sits right under the page's title.
+        let section = |text: &'static str, about: Option<&'static str>, first: bool| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .when(!first, |s| s.mt_4())
+                .child(
+                    div()
+                        .text_color(theme::fg())
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(text),
+                )
+                .children(about.map(|about| {
+                    div().text_color(theme::fg_dim()).text_xs().child(about)
+                }))
+                .into_any_element()
         };
         let field = |text: &'static str, input: &Entity<InputState>| {
             div()
@@ -4012,126 +4196,204 @@ impl Render for SettingsDialog {
                 .gap_2()
                 .child(setting_label(text))
                 .child(div().flex_1().min_w_0().child(ui::field(input)))
+                .into_any_element()
         };
-        // Title and buttons stay fixed; everything in between scrolls, so
-        // the dialog never outgrows the window.
-        dialog_frame(window)
-            // Focus target of last resort: with no preset rows there is no
-            // input to hold the keyboard, and it would fall back to the
-            // terminal behind the dialog.
+        match self.page {
+            SettingsPage::General => vec![
+                section("Appearance", None, true),
+                self.render_font_size_row(cx).into_any_element(),
+                self.render_theme_row(cx).into_any_element(),
+                section("Fonts", None, false),
+                field("Terminal", &self.terminal_font),
+                field("UI", &self.ui_font),
+                section("Sidebar", None, false),
+                Checkbox::new("raise-project-on-turn-finish")
+                    .small()
+                    .checked(self.raise_project_on_turn_finish)
+                    .label("Move a project to the top when an agent finishes a turn")
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.raise_project_on_turn_finish = *checked;
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            ],
+            SettingsPage::Agents => {
+                let mut rows = vec![
+                    section(
+                        "Presets",
+                        Some("The task description is appended to the command, after the prompt flag if there is one. Env holds variables given to the agent, its resumes and its shell tabs. Use claude-isol for sandboxed runs (github.com/tehrengruber/claude-container-isolation)."),
+                        true,
+                    ),
+                    self.render_preset_pick_row(PresetPick::Spawn, cx),
+                    self.preset_list
+                        .render(cx, |this| &mut this.preset_list, |position, lifted| {
+                            self.render_preset_card(position, lifted, cx)
+                        })
+                        .into_any_element(),
+                    ui::control("preset-add")
+                        .px_2()
+                        .text_color(theme::accent())
+                        .hover(|s| s.bg(theme::hover_bg()))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.add_preset_row(window, cx);
+                        }))
+                        .child("+ Add preset")
+                        .into_any_element(),
+                    section(
+                        "Environments",
+                        Some("Named sets of variables an agent can be given several of, each able to build on others. Applied ahead of the agent's own environment, in the order listed here, and re-read on every session start — so a fix here reaches every agent extending it."),
+                        false,
+                    ),
+                    self.env_list
+                        .render(cx, |this| &mut this.env_list, |position, lifted| {
+                            self.render_env_card(position, lifted, cx)
+                        })
+                        .into_any_element(),
+                    ui::control("env-preset-add")
+                        .px_2()
+                        .text_color(theme::accent())
+                        .hover(|s| s.bg(theme::hover_bg()))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.add_env_preset_row(window, cx);
+                        }))
+                        .child("+ Add environment")
+                        .into_any_element(),
+                    section(
+                        "Planner",
+                        Some("Derives the branch and agent name from the task description."),
+                        false,
+                    ),
+                    self.render_preset_pick_row(PresetPick::Planner, cx),
+                ];
+                rows.extend(self.render_environments(EnvHolder::Planner, cx));
+                rows.push(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap_2()
+                        .child(setting_label("Command").pt_0p5())
+                        .child(div().flex_1().min_w_0().child(ui::shell_field(
+                            &self.planner_command,
+                            MAX_PRESET_COMMAND_ROWS,
+                        )))
+                        .into_any_element(),
+                );
+                rows.push(field("Model", &self.planner_model));
+                if !self.planner_command.read(cx).value().trim().is_empty() {
+                    rows.push(
+                        div()
+                            .pl_24()
+                            .text_color(theme::fg_dim())
+                            .text_xs()
+                            .child("The model is unused while a command is set.")
+                            .into_any_element(),
+                    );
+                }
+                rows
+            }
+            SettingsPage::Extension(index) => self
+                .extra_sections
+                .get(index)
+                .map(|(_, view)| view.clone().into_any_element())
+                .into_iter()
+                .collect(),
+        }
+    }
+}
+
+/// A group of pages in the settings' sidebar. The library's own group
+/// draws its label a size below the entries under it, which read as a
+/// mismatch; this one labels it at their size, dimmed.
+#[derive(Clone)]
+struct PageGroup {
+    label: Option<SharedString>,
+    menu: gpui_component::sidebar::SidebarMenu,
+}
+
+impl PageGroup {
+    fn new(label: Option<&'static str>, menu: gpui_component::sidebar::SidebarMenu) -> Self {
+        Self { label: label.map(SharedString::from), menu }
+    }
+}
+
+impl gpui_base::component_traits::Collapsible for PageGroup {
+    // The settings' sidebar never collapses.
+    fn collapsed(self, _: bool) -> Self {
+        self
+    }
+
+    fn is_collapsed(&self) -> bool {
+        false
+    }
+}
+
+impl gpui_component::sidebar::SidebarItem for PageGroup {
+    fn render(self, id: impl Into<ElementId>, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let id = id.into();
+        div()
+            .flex()
+            .flex_col()
+            .children(self.label.map(|label| {
+                div()
+                    .px_2()
+                    // The space between groups is above each label, so
+                    // that a label sits with what it names.
+                    .pt_4()
+                    .pb_1()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme::fg_dim())
+                    .child(label)
+            }))
+            .child(self.menu.render(id, window, cx))
+    }
+}
+
+impl Render for SettingsView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A drag let go off a list puts the order back.
+        self.env_list.settle(cx);
+        self.preset_list.settle(cx);
+        let page = self.page;
+        // The whole window: the pages on the left, gpui-component's own
+        // sidebar, and the one picked on the right — its title, what it
+        // holds scrolling, and the buttons that end the visit under it.
+        div()
+            .id("settings-view")
+            .key_context("Settings")
+            // Focus target of last resort: with no field to hold the
+            // keyboard, it would fall back to a terminal that isn't shown.
             .track_focus(&self.focus_handle)
-            .child(div().text_color(theme::fg()).child("Settings"))
+            .flex()
+            .size_full()
+            .bg(theme::surface())
+            .debug_selector(|| "settings-view".into())
+            .child(self.render_sidebar(cx))
             .child(
-                dialog_body("settings-body", SETTINGS_WIDTH)
-                    .child(self.render_font_size_row(cx))
-                    .child(self.render_theme_row(cx))
-                    .child(
-                        Checkbox::new("raise-project-on-turn-finish")
-                            .small()
-                            .checked(self.raise_project_on_turn_finish)
-                            .label("Move a project to the top when an agent finishes a turn")
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.raise_project_on_turn_finish = *checked;
-                                cx.notify();
-                            })),
-                    )
-                    .child(section("Fonts"))
-                    .child(field("Terminal", &self.terminal_font))
-                    .child(field("UI", &self.ui_font))
-                    .child(section("Planner"))
-                    .child(
-                        div()
-                            .text_color(theme::fg_dim())
-                            .text_xs()
-                            .child("Derives the branch and agent name from the task description."),
-                    )
-                    .child(self.render_preset_pick_row(PresetPick::Planner, cx))
-                    .children(self.render_environments(EnvHolder::Planner, cx))
-                    .child(
-                        div()
-                            .flex()
-                            .items_start()
-                            .gap_2()
-                            .child(setting_label("Command").pt_0p5())
-                            .child(div().flex_1().min_w_0().child(ui::shell_field(
-                                &self.planner_command,
-                                MAX_PRESET_COMMAND_ROWS,
-                            ))),
-                    )
-                    .child(field("Model", &self.planner_model))
-                    .when(
-                        !self.planner_command.read(cx).value().trim().is_empty(),
-                        |panel| {
-                            panel.child(
-                                div()
-                                    .pl_24()
-                                    .text_color(theme::fg_dim())
-                                    .text_xs()
-                                    .child("The model is unused while a command is set."),
-                            )
-                        },
-                    )
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .gap_2()
+                    .p_4()
                     .child(
                         div()
                             .text_color(theme::fg())
-                            .text_sm()
-                            .mt_2()
-                            .child("Agent presets"),
+                            .text_lg()
+                            .debug_selector(|| "settings-page-title".into())
+                            .child(page.title(self)),
                     )
-                    .child(
-                        div()
-                            .text_color(theme::fg_dim())
-                            .text_xs()
-                            .child("The task description is appended to the command, after the prompt flag if there is one. Env holds variables given to the agent, its resumes and its shell tabs. Use claude-isol for sandboxed runs (github.com/tehrengruber/claude-container-isolation)."),
-                    )
-                    .child(self.render_preset_pick_row(PresetPick::Spawn, cx))
-                    .child(self.preset_list.render(cx, |this| &mut this.preset_list, |position, lifted| {
-                        self.render_preset_card(position, lifted, cx)
-                    }))
-                    .child(
-                        ui::control("preset-add")
-                            .px_2()
-                            .text_color(theme::accent())
-                            .hover(|s| s.bg(theme::hover_bg()))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.add_preset_row(window, cx);
-                            }))
-                            .child("+ Add preset"),
-                    )
-                    .child(
-                        div()
-                            .text_color(theme::fg())
-                            .text_sm()
-                            .mt_2()
-                            .child("Environments"),
-                    )
-                    .child(
-                        div()
-                            .text_color(theme::fg_dim())
-                            .text_xs()
-                            .child("Named sets of variables an agent can be given several of, each able to build on others. Applied ahead of the agent's own environment, in the order listed here, and re-read on every session start — so a fix here reaches every agent extending it."),
-                    )
-                    .child(self.env_list.render(cx, |this| &mut this.env_list, |position, lifted| {
-                        self.render_env_card(position, lifted, cx)
-                    }))
-                    .child(
-                        ui::control("env-preset-add")
-                            .px_2()
-                            .text_color(theme::accent())
-                            .hover(|s| s.bg(theme::hover_bg()))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.add_env_preset_row(window, cx);
-                            }))
-                            .child("+ Add environment"),
-                    )
-                    .children(self.extra_sections.iter().cloned()),
+                    .child(dialog_body("settings-body", SETTINGS_WIDTH).children(self.render_page(cx)))
+                    .child(dialog_buttons(
+                        "Save",
+                        "Cancel",
+                        cx,
+                        |_, _, cx| cx.emit(SettingsEvent::Cancel),
+                        |_, _, cx| cx.emit(SettingsEvent::Save),
+                    )),
             )
-            .child(dialog_buttons(
-                "Save",
-                cx,
-                |_, _, cx| cx.emit(SettingsEvent::Cancel),
-                |_, _, cx| cx.emit(SettingsEvent::Save),
-            ))
     }
 }
 
@@ -4177,7 +4439,7 @@ mod tests {
     fn settings_over(
         cx: &mut gpui::TestAppContext,
         env: state::Env,
-    ) -> (Entity<SettingsDialog>, &mut gpui::VisualTestContext) {
+    ) -> (Entity<SettingsView>, &mut gpui::VisualTestContext) {
         cx.update(gpui_component::init);
         let settings = SettingsRecord {
             presets: vec![PresetRecord {
@@ -4195,7 +4457,7 @@ mod tests {
         let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
         let keep = holder.clone();
         let (_root, cx) = cx.add_window_view(move |window, cx| {
-            let dialog = cx.new(|cx| SettingsDialog::new(&settings, window, cx));
+            let dialog = cx.new(|cx| SettingsView::new(&settings, window, cx));
             *keep.borrow_mut() = Some(dialog.clone());
             gpui_component::Root::new(gpui::AnyView::from(dialog), window, cx)
         });
@@ -4515,7 +4777,7 @@ mod tests {
         let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
         let keep = holder.clone();
         let (_root, cx) = cx.add_window_view(move |window, cx| {
-            let dialog = cx.new(|cx| SettingsDialog::new(&settings, window, cx));
+            let dialog = cx.new(|cx| SettingsView::new(&settings, window, cx));
             *keep.borrow_mut() = Some(dialog.clone());
             gpui_component::Root::new(gpui::AnyView::from(dialog), window, cx)
         });
@@ -4535,7 +4797,7 @@ mod tests {
                     .update(cx, |state, cx| state.set_value("new".to_string(), window, cx));
             })
         });
-        let order = |dialog: &Entity<SettingsDialog>, cx: &mut gpui::VisualTestContext| {
+        let order = |dialog: &Entity<SettingsView>, cx: &mut gpui::VisualTestContext| {
             dialog.read_with(cx, |dialog, cx| dialog.values(cx).environment_order)
         };
         assert_eq!(order(&dialog, cx), ["provided", "own", "new"]);
@@ -4576,12 +4838,12 @@ mod tests {
         let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
         let keep = holder.clone();
         let (_root, cx) = cx.add_window_view(move |window, cx| {
-            let dialog = cx.new(|cx| SettingsDialog::new(&settings, window, cx));
+            let dialog = cx.new(|cx| SettingsView::new(&settings, window, cx));
             *keep.borrow_mut() = Some(dialog.clone());
             gpui_component::Root::new(gpui::AnyView::from(dialog), window, cx)
         });
         let dialog = holder.borrow().clone().expect("the dialog was built");
-        let names = |dialog: &Entity<SettingsDialog>, cx: &mut gpui::VisualTestContext| {
+        let names = |dialog: &Entity<SettingsView>, cx: &mut gpui::VisualTestContext| {
             dialog.read_with(cx, |dialog, cx| {
                 dialog.values(cx).presets.into_iter().map(|preset| preset.name).collect::<Vec<_>>()
             })
@@ -4630,7 +4892,7 @@ mod tests {
         let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
         let keep = holder.clone();
         let (_root, cx) = cx.add_window_view(move |window, cx| {
-            let dialog = cx.new(|cx| SettingsDialog::new(&settings, window, cx));
+            let dialog = cx.new(|cx| SettingsView::new(&settings, window, cx));
             *keep.borrow_mut() = Some(dialog.clone());
             gpui_component::Root::new(gpui::AnyView::from(dialog), window, cx)
         });
@@ -4698,7 +4960,7 @@ mod tests {
         let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
         let keep = holder.clone();
         let (_root, cx) = cx.add_window_view(move |window, cx| {
-            let dialog = cx.new(|cx| SettingsDialog::new(&settings, window, cx));
+            let dialog = cx.new(|cx| SettingsView::new(&settings, window, cx));
             *keep.borrow_mut() = Some(dialog.clone());
             gpui_component::Root::new(gpui::AnyView::from(dialog), window, cx)
         });
@@ -4808,7 +5070,7 @@ mod tests {
         let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
         let keep = holder.clone();
         let (_root, cx) = cx.add_window_view(move |window, cx| {
-            let dialog = cx.new(|cx| SettingsDialog::new(&settings, window, cx));
+            let dialog = cx.new(|cx| SettingsView::new(&settings, window, cx));
             *keep.borrow_mut() = Some(dialog.clone());
             gpui_component::Root::new(gpui::AnyView::from(dialog), window, cx)
         });
@@ -4886,7 +5148,7 @@ mod tests {
             let keep = holder.clone();
             let (_root, cx) = cx.add_window_view(move |window, cx| {
                 let dialog = cx.new(|cx| {
-                    NewAgentDialog::new(PathBuf::from("/repo"), None, &settings, Vec::new(), window, cx)
+                    NewAgentForm::new(PathBuf::from("/repo"), None, &settings, Vec::new(), window, cx)
                 });
                 *keep.borrow_mut() = Some(dialog.clone());
                 gpui_component::Root::new(gpui::AnyView::from(dialog), window, cx)
@@ -4943,14 +5205,14 @@ mod tests {
         let (_root, cx) = cx.add_window_view(move |window, cx| {
             let dialog = cx.new(|cx| {
                 let environments = settings.env_presets.clone();
-                NewAgentDialog::new(PathBuf::from("/repo"), None, &settings, environments, window, cx)
+                NewAgentForm::new(PathBuf::from("/repo"), None, &settings, environments, window, cx)
             });
             *keep.borrow_mut() = Some(dialog.clone());
             gpui_component::Root::new(gpui::AnyView::from(dialog), window, cx)
         });
         let dialog = holder.borrow().clone().expect("the dialog was built");
 
-        let runs = |dialog: &Entity<NewAgentDialog>, cx: &mut gpui::VisualTestContext| {
+        let runs = |dialog: &Entity<NewAgentForm>, cx: &mut gpui::VisualTestContext| {
             dialog.read_with(cx, |dialog, cx| dialog.overrides(cx))
         };
 
@@ -5027,7 +5289,7 @@ mod tests {
         let keep = holder.clone();
         let (_root, cx) = cx.add_window_view(move |window, cx| {
             let dialog = cx.new(|cx| {
-                NewAgentDialog::new(PathBuf::from("/repo"), None, &settings, Vec::new(), window, cx)
+                NewAgentForm::new(PathBuf::from("/repo"), None, &settings, Vec::new(), window, cx)
             });
             *keep.borrow_mut() = Some(dialog.clone());
             gpui_component::Root::new(gpui::AnyView::from(dialog), window, cx)
@@ -5095,7 +5357,7 @@ mod tests {
         let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
         let keep = holder.clone();
         let (_root, cx) = cx.add_window_view(move |window, cx| {
-            let dialog = cx.new(|cx| SettingsDialog::new(&settings, window, cx));
+            let dialog = cx.new(|cx| SettingsView::new(&settings, window, cx));
             *keep.borrow_mut() = Some(dialog.clone());
             gpui_component::Root::new(gpui::AnyView::from(dialog), window, cx)
         });
@@ -5168,7 +5430,7 @@ mod tests {
         let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
         let keep = holder.clone();
         let (_root, cx) = cx.add_window_view(move |window, cx| {
-            let dialog = cx.new(|cx| SettingsDialog::new(&settings, window, cx));
+            let dialog = cx.new(|cx| SettingsView::new(&settings, window, cx));
             *keep.borrow_mut() = Some(dialog.clone());
             gpui_component::Root::new(gpui::AnyView::from(dialog), window, cx)
         });
@@ -5199,7 +5461,7 @@ mod tests {
         let keep = holder.clone();
         let (_root, cx) = cx.add_window_view(move |window, cx| {
             let dialog = cx.new(|cx| {
-                NewAgentDialog::new(
+                NewAgentForm::new(
                     PathBuf::from("/repo"),
                     None,
                     &settings,

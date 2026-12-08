@@ -19,7 +19,7 @@ use gpui_component::WindowExt as _;
 
 use crate::dialogs::{
     AgentDialog, AgentEvent,
-    NewAgentDialog, NewAgentEvent, SearchDialog, SearchEvent, SettingsDialog, SettingsEvent,
+    NewAgentForm, NewAgentEvent, SearchDialog, SearchEvent, SettingsView, SettingsEvent,
     SettingsValues,
 };
 use crate::dialogs::{self, FirstFocus as _};
@@ -42,6 +42,7 @@ use crate::terminal::{Terminal, TerminalEvent};
 use crate::theme;
 use crate::ui;
 
+mod drafts;
 mod log_panel;
 mod main_pane;
 mod sidebar;
@@ -164,6 +165,8 @@ enum SidebarRow {
     /// `group` indexes the project's `groups`.
     GroupHeader { project: usize, group: usize },
     NewGroup { project: usize },
+    /// An agent being described, by draft id.
+    Draft { draft: u64 },
     /// The line saying the filter left nothing.
     NothingMatches,
     NewProject,
@@ -219,6 +222,7 @@ struct InlineEdit {
 enum HoveredRow {
     Project(usize),
     Agent(AgentId),
+    Draft(u64),
     Group { project: usize, group: usize },
 }
 
@@ -256,6 +260,16 @@ pub struct Workspace {
     /// Restoration is lazy: nothing is spawned until an agent is selected.
     restored: HashSet<AgentId>,
     selected: Option<AgentId>,
+    /// Agents being described, each an entry in the sidebar until spawned
+    /// or discarded. See [`drafts`].
+    drafts: Vec<drafts::Draft>,
+    next_draft: u64,
+    /// The draft the main pane shows. `selected` is `None` meanwhile.
+    shown_draft: Option<u64>,
+    /// The agent shown before the draft that is shown now.
+    before_draft: Option<AgentId>,
+    /// The settings, which replace the whole window while open.
+    settings_view: Option<Entity<SettingsView>>,
     /// The open search dialog, if any — held weakly for the reopen path:
     /// ctrl-shift-f while it is already up must reuse it, not stack a second
     /// panel. Not a record of openness — gpui-component's dialog layer holds
@@ -386,6 +400,11 @@ impl Workspace {
             agent_envs: HashMap::new(),
             restored: HashSet::new(),
             selected: None,
+            drafts: Vec::new(),
+            next_draft: 0,
+            shown_draft: None,
+            before_draft: None,
+            settings_view: None,
             search_dialog: None,
             inline_edit: None,
             resizing_sidebar: false,
@@ -794,7 +813,7 @@ impl Workspace {
     ) -> gpui::AnyView {
         let environments = self.offered_environments(cx);
         let dialog = cx.new(|cx| {
-            let mut dialog = NewAgentDialog::new(
+            let mut dialog = NewAgentForm::new(
                 request.project_path.clone(),
                 None,
                 &self.state.settings,
@@ -1396,6 +1415,18 @@ impl Workspace {
         // project have just shifted out from under it.
         self.inline_edit = None;
         let project = self.state.projects.remove(index);
+        let orphaned: Vec<u64> = self
+            .drafts
+            .iter()
+            .filter(|draft| draft.project_path(cx) == project.path)
+            .map(|draft| draft.id)
+            .collect();
+        for id in orphaned {
+            self.drafts.retain(|draft| draft.id != id);
+            if self.shown_draft == Some(id) {
+                self.shown_draft = None;
+            }
+        }
         for agent in &project.agents {
             self.teardown_agent(agent, cx);
         }
@@ -1405,34 +1436,16 @@ impl Workspace {
 
     // ---- Agents ----
 
-    fn open_new_agent_dialog(
-        &mut self,
-        project_path: PathBuf,
-        group: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let environments = self.offered_environments(cx);
-        let dialog = cx.new(|cx| {
-            NewAgentDialog::new(project_path, group, &self.state.settings, environments, window, cx)
-        });
-        // Detached rather than stored: the subscription lives no longer than
-        // the dialog entity, which the dialog layer drops on close.
-        cx.subscribe_in(&dialog, window, |this, dialog, event, window, cx| match event {
-            NewAgentEvent::Spawn => this.spawn_agent(dialog, None, window, cx),
-            NewAgentEvent::Cancel => this.close_dialog(window, cx),
-        })
-        .detach();
-        dialogs::present_focused(&dialog, dialogs::NEW_AGENT_WIDTH, window, cx);
-    }
-
     // ---- Settings ----
 
-    fn open_settings_dialog(
+    fn open_settings(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Entity<SettingsDialog> {
+    ) -> Entity<SettingsView> {
+        if let Some(open) = self.settings_view.clone() {
+            return open;
+        }
         let sections: Vec<SettingsSection> = self
             .extensions
             .iter()
@@ -1440,12 +1453,12 @@ impl Workspace {
             .collect();
         let (views, saves): (Vec<_>, Vec<_>) = sections
             .into_iter()
-            .map(|section| (section.view, section.save))
+            .map(|section| ((section.title, section.view), section.save))
             .unzip();
         let saves = std::cell::RefCell::new(saves);
         let provided = self.extension_environments(cx);
         let dialog = cx.new(|cx| {
-            let mut dialog = SettingsDialog::new(&self.state.settings, window, cx);
+            let mut dialog = SettingsView::new(&self.state.settings, window, cx);
             dialog.extra_sections = views;
             dialog.show_provided_environments(
                 &provided,
@@ -1463,7 +1476,7 @@ impl Workspace {
                 let values = dialog.read(cx).values(cx);
                 this.save_settings(values, window, cx);
             }
-            SettingsEvent::Cancel => this.close_dialog(window, cx),
+            SettingsEvent::Cancel => this.close_settings(window, cx),
             // Font size and theme apply immediately, not on save: the state
             // they change is the workspace's (and the theme globals'), which
             // is why the dialog only asks for the change.
@@ -1471,12 +1484,20 @@ impl Workspace {
             SettingsEvent::SetTheme(mode) => this.set_theme(*mode, cx),
         })
         .detach();
-        // The dialog is modal, so it has to take the keyboard: without this
-        // the terminal keeps focus and typing goes into the PTY behind the
-        // dialog.
-        dialogs::present_focused(&dialog, dialogs::SETTINGS_WIDTH, window, cx);
+        // The view replaces the terminal on screen, so it has to take the
+        // keyboard too: otherwise typing goes into a PTY nobody can see.
+        let focus = dialog.read(cx).first_focus(cx);
+        self.settings_view = Some(dialog.clone());
+        window.focus(&focus, cx);
+        cx.notify();
         // Handed back for the focus test; every in-app caller drops it.
         dialog
+    }
+
+    /// Leave the settings for what was on screen before them.
+    fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_view = None;
+        self.focus_active_terminal(window, cx);
     }
 
     /// Dismiss the open dialog and hand the keyboard back to the selected
@@ -1496,6 +1517,17 @@ impl Workspace {
     /// With no terminal to go to, the workspace itself takes the keyboard,
     /// so that its shortcuts still reach it.
     fn focus_active_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The settings and a draft are what the window shows instead of a
+        // terminal, so the keyboard goes back to them.
+        if let Some(settings) = &self.settings_view {
+            let focus = settings.read(cx).first_focus(cx);
+            window.focus(&focus, cx);
+            return;
+        }
+        if let Some(focus) = self.shown_draft().map(|draft| draft.form.read(cx).first_focus(cx)) {
+            window.focus(&focus, cx);
+            return;
+        }
         let terminal = self
             .selected
             .clone()
@@ -1580,7 +1612,7 @@ impl Workspace {
         self.state.settings.ui_font = ui_font;
         self.state.settings.raise_project_on_turn_finish = raise_project_on_turn_finish;
         self.apply_fonts(cx);
-        self.close_dialog(window, cx);
+        self.close_settings(window, cx);
         self.persist(cx);
         cx.notify();
     }
@@ -1600,7 +1632,7 @@ impl Workspace {
     /// being closed.
     fn spawn_agent(
         &mut self,
-        dialog: &Entity<NewAgentDialog>,
+        dialog: &Entity<NewAgentForm>,
         done: Option<SpawnDone>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1700,9 +1732,7 @@ impl Workspace {
                 match outcome {
                     Ok(workspace) => {
                         if done.is_none() {
-                            // Back to the terminal it came from, which is
-                            // where a side task leaves it.
-                            this.close_dialog(window, cx);
+                            this.draft_spawned(&dialog, form.side_task, window, cx);
                         }
                         let spawned = this.finish_spawn(form, workspace, window, cx);
                         if let (Some(done), Some(spawned)) = (done, spawned) {
@@ -2475,6 +2505,8 @@ impl Workspace {
         }
         let id = agent.clone();
         self.selected = Some(id.clone());
+        self.shown_draft = None;
+        self.before_draft = None;
         self.inline_edit = None;
         if let Some(tab) = self.active_tabs.get(&id).cloned() {
             self.mark_tab_seen(&id, &tab);
@@ -2868,6 +2900,7 @@ impl Render for Workspace {
             .text_size(theme::ui_font_size(cx))
             .font_family(theme::ui_font().family.clone())
             .on_action(cx.listener(Self::new_terminal_tab))
+            .on_action(cx.listener(Self::new_task))
             .on_action(cx.listener(Self::search_terminal))
             .on_action(cx.listener(Self::focus_filter))
             .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
@@ -2940,7 +2973,18 @@ impl WindowRoot {
 }
 
 impl Render for WindowRoot {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The settings take the whole window while they are open. Drawn from
+        // here rather than inside the workspace, so that typing in them does
+        // not rebuild a workspace that isn't even on screen.
+        if let Some(settings) = self.workspace.read(cx).settings_view.clone() {
+            return div()
+                .relative()
+                .size_full()
+                .text_size(theme::ui_font_size(cx))
+                .font_family(theme::ui_font().family.clone())
+                .child(settings);
+        }
         // Cached: dialogs are drawn over it, on every frame one scrolls or a
         // cursor blinks in it, and rebuilding the whole sidebar and terminal
         // under them each time is what made dialogs crawl. The workspace
@@ -4855,7 +4899,9 @@ mod tests {
     fn a_dialog_redrawing_does_not_redraw_the_workspace(cx: &mut gpui::TestAppContext) {
         let (workspace, cx) = test_window(cx);
         let dialog = cx.update(|window, cx| {
-            workspace.update(cx, |this, cx| this.open_settings_dialog(window, cx))
+            workspace.update(cx, |_, cx| {
+                dialogs::confirm("Sure?", None, "Yes", None, |_, _, _, _| {}, window, cx)
+            })
         });
         cx.run_until_parked();
         let before = workspace.read_with(cx, |this, _| this.renders);
@@ -5528,6 +5574,46 @@ mod tests {
         });
     }
 
+    /// The same for the settings, which are no dialog but replace the whole
+    /// window: typing in them must not rebuild the workspace behind them.
+    #[gpui::test]
+    fn the_settings_redrawing_does_not_redraw_the_workspace(cx: &mut gpui::TestAppContext) {
+        let (workspace, cx) = test_window(cx);
+        let settings = cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| this.open_settings(window, cx))
+        });
+        cx.run_until_parked();
+        let before = workspace.read_with(cx, |this, _| this.renders);
+        for _ in 0..10 {
+            settings.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+        }
+        assert_eq!(workspace.read_with(cx, |this, _| this.renders), before);
+    }
+
+    /// The settings are a view over the whole window, not a dialog: the
+    /// layer stays empty, and the sidebar and terminal are not drawn under
+    /// them until they are left.
+    #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "debug selectors are only recorded in debug builds")]
+    fn the_settings_replace_the_window_until_they_are_left(cx: &mut gpui::TestAppContext) {
+        let (workspace, cx) = test_window(cx);
+        let settings = cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| this.open_settings(window, cx))
+        });
+        cx.run_until_parked();
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+        let window = cx.update(|window, _| window.viewport_size());
+        let view = cx.debug_bounds("settings-view").expect("the settings were never drawn");
+        assert_eq!(view.size, window, "the settings do not fill the window");
+        assert!(cx.debug_bounds("dialog-buttons").is_some(), "no way out of them");
+
+        settings.update(cx, |_, cx| cx.emit(SettingsEvent::Cancel));
+        cx.run_until_parked();
+        assert!(workspace.read_with(cx, |this, _| this.settings_view.is_none()));
+        assert!(cx.debug_bounds("settings-view").is_none(), "still drawn after cancel");
+    }
+
     /// Opening a dialog has to reach the dialog layer — the layer is the
     /// only owner of "open", and a dialog it never shows does not exist.
     #[gpui::test]
@@ -5536,8 +5622,8 @@ mod tests {
         let (workspace, cx) = test_window(cx);
 
         cx.update(|window, cx| {
-            workspace.update(cx, |this, cx| {
-                this.open_settings_dialog(window, cx);
+            workspace.update(cx, |_, cx| {
+                dialogs::confirm("Sure?", None, "Yes", None, |_, _, _, _| {}, window, cx);
             })
         });
         assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
@@ -5563,7 +5649,7 @@ mod tests {
         let (workspace, cx) = test_window(cx);
 
         let dialog = cx.update(|window, cx| {
-            workspace.update(cx, |this, cx| this.open_settings_dialog(window, cx))
+            workspace.update(cx, |this, cx| this.open_settings(window, cx))
         });
 
         let wanted = dialog.read_with(cx, |dialog, cx| dialog.first_focus(cx));
@@ -5600,11 +5686,10 @@ mod tests {
                 .collect();
             cx.notify();
         });
-        cx.update(|window, cx| {
-            workspace.update(cx, |this, cx| {
-                this.open_settings_dialog(window, cx);
-            })
+        let settings = cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| this.open_settings(window, cx))
         });
+        settings.update(cx, |view, cx| view.show_page(dialogs::SettingsPage::Agents, cx));
         cx.run_until_parked();
 
         let window_height = cx.update(|window, _| window.viewport_size().height);
@@ -5631,8 +5716,13 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) {
         let (workspace, cx) = test_window(cx);
+        workspace.update(cx, |this, _| {
+            let mut project = ProjectRecord::new(PathBuf::from("/repo"));
+            project.agents.push(agent("a1", None));
+            this.state.projects.push(project);
+        });
         cx.update(|window, cx| {
-            workspace.update(cx, |this, cx| this.open_settings_dialog(window, cx))
+            workspace.update(cx, |this, cx| this.open_agent_dialog("a1".into(), window, cx))
         });
         cx.run_until_parked();
 
@@ -5719,11 +5809,10 @@ mod tests {
                 }];
                 cx.notify();
             });
-            cx.update(|window, cx| {
-                workspace.update(cx, |this, cx| {
-                    this.open_settings_dialog(window, cx);
-                })
+            let settings = cx.update(|window, cx| {
+                workspace.update(cx, |this, cx| this.open_settings(window, cx))
             });
+            settings.update(cx, |view, cx| view.show_page(dialogs::SettingsPage::Agents, cx));
             cx.run_until_parked();
             // A second frame: a field only learns the width it wraps at once
             // it has been laid out, and the value is in place before any of
@@ -6040,6 +6129,68 @@ mod tests {
         assert_eq!(runs(), 1, "a new tab takes the session's environment");
         workspace.read_with(cx, |this, _| assert_eq!(this.unspawned_terminals.as_ref().unwrap().len(), 4));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A new agent is a draft in the sidebar, not a dialog: the user can go
+    /// to another agent and come back to the description as they left it,
+    /// and throwing it away goes back to where they were.
+    #[gpui::test]
+    #[cfg_attr(not(debug_assertions), ignore = "debug selectors are only recorded in debug builds")]
+    fn a_new_agent_is_a_draft_the_user_can_leave_and_come_back_to(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (workspace, cx) = test_window(cx);
+        workspace.update(cx, |this, _| {
+            this.unspawned_terminals = Some(Vec::new());
+            let mut project = ProjectRecord::new(PathBuf::from("/repo"));
+            project.agents.push(agent("a1", None));
+            this.state.projects.push(project);
+        });
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.select_agent(&"a1".into(), window, cx);
+                this.open_draft(PathBuf::from("/repo"), None, window, cx);
+            })
+        });
+        cx.run_until_parked();
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)), "a draft is no dialog");
+        assert!(cx.debug_bounds("draft:0").is_some(), "no sidebar entry for the draft");
+        assert!(cx.debug_bounds("new-agent-page").is_some(), "the form is not in the pane");
+        let form = workspace.read_with(cx, |this, _| this.drafts[0].form.clone());
+        assert!(cx.update(|window, cx| form.read(cx).first_focus(cx).is_focused(window)));
+        cx.update(|window, cx| {
+            let input = form.read(cx).input.clone();
+            input.update(cx, |input, cx| input.set_value("look into the flaky test", window, cx));
+        });
+
+        // Off to another agent: the draft stays in the sidebar.
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| this.select_agent(&"a1".into(), window, cx))
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("new-agent-page").is_none());
+        assert!(cx.debug_bounds("draft:0").is_some(), "the draft went with the selection");
+
+        // And back, as it was left. The project's + goes to the same draft.
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| this.open_draft(PathBuf::from("/repo"), None, window, cx))
+        });
+        workspace.read_with(cx, |this, cx| {
+            assert_eq!(this.drafts.len(), 1, "a second draft for the same place");
+            assert_eq!(this.shown_draft, Some(0));
+            assert_eq!(this.selected, None);
+            assert_eq!(this.drafts[0].form.read(cx).task(cx), "look into the flaky test");
+        });
+
+        // Discarding it goes back to the agent shown before.
+        form.update(cx, |_, cx| cx.emit(NewAgentEvent::Cancel));
+        cx.run_until_parked();
+        workspace.read_with(cx, |this, _| {
+            assert!(this.drafts.is_empty());
+            assert_eq!(this.shown_draft, None);
+            assert_eq!(this.selected.as_deref(), Some("a1"));
+        });
+        assert!(cx.debug_bounds("draft:0").is_none());
     }
 
     fn agent(name: &str, group: Option<&str>) -> AgentRecord {

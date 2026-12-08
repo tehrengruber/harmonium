@@ -150,6 +150,13 @@ pub fn sync_component_theme(cx: &mut App) {
         theme.colors.tab_foreground = text;
         theme.colors.tab_active_foreground = ring;
         theme.shadow = false;
+        // The settings' sidebar is gpui-component's: drawn as ours is, on the
+        // panel colour, the current page marked the way a selected row is.
+        theme.colors.sidebar = panel();
+        theme.colors.sidebar_foreground = text;
+        theme.colors.sidebar_border = border();
+        theme.colors.sidebar_accent = selected_bg();
+        theme.colors.sidebar_accent_foreground = text;
         // The library's widgets on our dark palette rather than its own
         // near-blacks, so a field, a dropdown or the diff is drawn in the
         // same steps as the chrome around it. Light mode keeps the library's

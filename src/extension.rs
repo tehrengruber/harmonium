@@ -253,6 +253,8 @@ pub enum Activity {
 }
 
 pub struct SettingsSection {
+    /// What the settings' sidebar lists the page as.
+    pub title: SharedString,
     pub view: AnyView,
     /// Called when the dialog is saved, never when it is cancelled.
     pub save: Box<dyn FnOnce(&mut App)>,

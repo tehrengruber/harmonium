@@ -44,7 +44,7 @@ use gpui::{
     WindowBounds, WindowOptions,
 };
 
-actions!(harmonium, [Quit, NewTerminalTab, SearchTerminal, FocusFilter]);
+actions!(harmonium, [Quit, NewTerminalTab, NewTask, SearchTerminal, FocusFilter]);
 
 /// The saved session, claimed for this process — or a message and a non-zero
 /// exit. Both failures end the same way, because both would end in one session
@@ -177,6 +177,10 @@ fn main() {
             NewTerminalTab,
             Some("!Input"),
         )]);
+
+        // A new task in the project on screen. Bound in text fields too: the
+        // task form itself is one, and so is the sidebar's filter.
+        cx.bind_keys([KeyBinding::new("ctrl-shift-n", NewTask, None)]);
 
         // Search the visible terminal's scrollback. Bound everywhere *except*
         // a focused text field, so it can't fire while the search box itself

@@ -147,6 +147,7 @@ impl Extension for CollabExtension {
         let section = cx.new(|cx| view::SettingsSection::new(&current, window, cx));
         let collab = self.collab.clone();
         Some(extension::SettingsSection {
+            title: "Collaboration".into(),
             view: section.clone().into(),
             save: Box::new(move |cx| {
                 let settings = section.read(cx).values(&current, cx);
@@ -667,7 +668,7 @@ fn find_agent<'a>(agents: &'a [AgentInfo], wanted: &str) -> Result<&'a AgentInfo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dialogs::{NewAgentDialog, NewAgentEvent};
+    use crate::dialogs::{NewAgentForm, NewAgentEvent};
     use crate::extension::Activity;
     use crate::mcp::protocol::AppMessage;
     use crate::mcp::tests::{record, response, Fixture as Server};
@@ -846,7 +847,7 @@ mod tests {
         fixture.server.call(1, 3, "spawn_agent", spawn, cx);
         let form = waiting(&fixture, "a", cx)
             .expect("the form in a's tab")
-            .downcast::<NewAgentDialog>()
+            .downcast::<NewAgentForm>()
             .expect("the spawn form");
         form.read_with(cx, |form, cx| {
             assert!(form.task(cx).starts_with("write the tests"));
@@ -893,7 +894,7 @@ mod tests {
         fixture.server.call(1, 3, "spawn_agent", json!({"project": "p", "task": "t"}), cx);
         let form = waiting(&fixture, "a", cx)
             .expect("the form in a's tab")
-            .downcast::<NewAgentDialog>()
+            .downcast::<NewAgentForm>()
             .expect("the spawn form");
         form.read_with(cx, |form, cx| {
             assert_eq!(form.overrides(cx).0, crate::state::Runs::Preset("claude-code".into()));

@@ -43,6 +43,11 @@ pub struct AgentRecord {
     /// `preset`: carried over from the one it was customized away from.
     #[serde(flatten)]
     pub cli: AgentCli,
+    /// The setup it runs at start, when it has no `preset`: the one it was
+    /// customized away from, flattened (see [`Resolved::setup`]). Not
+    /// edited on its own; empty runs its environments' setups.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub setup: String,
     /// Extra terminal tabs opened next to the agent tab. Persisted so the
     /// same tabs reappear after a restart; each restarts as a fresh shell
     /// in the agent's workdir.
@@ -611,6 +616,7 @@ impl PresetRecord {
                 env: vec![self.env.clone()],
                 env_presets: self.env_presets.clone(),
                 cli: self.cli.clone(),
+                setup: fold_setups([self]),
             };
         };
         let mut command = root.command.clone();
@@ -628,6 +634,7 @@ impl PresetRecord {
         Resolved {
             name: self.name.clone(),
             command,
+            setup: fold_setups(self.ancestry(presets)),
             // The chain as composed, not one entry per name: two
             // environments may well set one name, and what a process ends
             // up with is decided where values are resolved, which is the
@@ -913,6 +920,10 @@ pub struct Resolved {
     pub env_presets: Vec<String>,
     /// The nearest setting of each along the chain; unset ones are claude's.
     pub cli: AgentCli,
+    /// The setup script a start runs, the chain folded into it; see
+    /// [`PresetRecord::setup`]. Empty when no preset in the chain has one,
+    /// which is [`DEFAULT_PRESET_SETUP`].
+    pub setup: String,
 }
 
 impl Resolved {
@@ -934,6 +945,9 @@ pub struct Launch {
     pub env: EnvChain,
     /// How the CLI is told the rest; see [`Self::with_task`].
     pub cli: AgentCli,
+    /// The preset's setup, as [`Resolved::setup`]: empty runs the
+    /// environments' setups one by one.
+    pub setup: String,
 }
 
 impl Launch {
@@ -959,6 +973,7 @@ impl AgentRecord {
                 resume: self.resume_command(),
                 env: vec![self.env.clone()],
                 cli: self.cli.clone(),
+                setup: self.setup.clone(),
             });
         };
         let Some(preset) = presets.iter().find(|preset| preset.name == name) else {
@@ -974,6 +989,7 @@ impl AgentRecord {
             resume: resolved.cli.resuming(&start),
             start,
             cli: resolved.cli,
+            setup: resolved.setup,
             // The chain, uncollapsed: a value of the preset's that overrides
             // one of its parent's reads it from the entry above, the way it
             // would in a shell.
@@ -1017,6 +1033,7 @@ impl AgentRecord {
                 command: self.command.clone().unwrap_or_default(),
                 env: self.env.clone(),
                 cli: self.cli.clone(),
+                setup: self.setup.clone(),
             },
         }
     }
@@ -1033,12 +1050,14 @@ impl AgentRecord {
                 self.command = None;
                 self.env = Env::default();
                 self.cli = AgentCli::default();
+                self.setup = String::new();
             }
-            Runs::Own { command, env, cli } => {
+            Runs::Own { command, env, cli, setup } => {
                 self.preset = None;
                 self.command = (!command.trim().is_empty()).then_some(command);
                 self.env = env;
                 self.cli = cli;
+                self.setup = setup;
             }
         }
     }
@@ -1052,12 +1071,14 @@ pub enum Runs {
     /// preset reaches the agent.
     Preset(String),
     /// A command and environment of the agent's own, which no preset edit
-    /// reaches. An empty command is [`DEFAULT_AGENT_COMMAND`]. `cli` is the
-    /// preset's it was customized away from, as that command still needs it.
+    /// reaches. An empty command is [`DEFAULT_AGENT_COMMAND`]. `cli` and
+    /// `setup` are the preset's it was customized away from, as that
+    /// command still needs them.
     Own {
         command: String,
         env: Env,
         cli: AgentCli,
+        setup: String,
     },
 }
 
@@ -1346,6 +1367,23 @@ pub struct PresetRecord {
     /// How the CLI this runs takes what harmonium appends; see [`AgentCli`].
     #[serde(flatten)]
     pub cli: AgentCli,
+    /// Bash run on the host before the agent starts, in place of its
+    /// environments' setups: it is handed them, and runs them — or not, or
+    /// in between its own steps — itself. Empty is the parent's setup, and
+    /// at the root of the chain [`DEFAULT_PRESET_SETUP`], which runs them
+    /// all in order; so a preset saved before this existed starts exactly
+    /// as it did, and is written back without it.
+    ///
+    /// It runs as an environment's setup does (see
+    /// [`EnvPresetRecord::setup`]): on every start, with `-e`, the start
+    /// stopping if it fails. In it, [`ENV_SETUPS_VAR`] maps each of the
+    /// agent's environments that has a setup to its script, and
+    /// [`ENV_SETUP_NAMES_VAR`] lists those names in the order they apply —
+    /// bash's associative arrays keep none. [`PARENT_SETUP_VAR`] is the
+    /// setup of the preset this one extends, or the default at the root, so
+    /// a child can add to its parent's with `eval "$HARMONIUM_PARENT_SETUP"`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub setup: String,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -1359,6 +1397,85 @@ fn is_false(value: &bool) -> bool {
 /// which is the point: the parent describes *how* to run something, the child
 /// says what it runs it on.
 pub const PARENT_COMMAND_VAR: &str = "HARMONIUM_PARENT_PRESET_CMD";
+
+/// In a preset's setup: an associative array from each of the agent's
+/// environments that has a setup to that setup's script.
+pub const ENV_SETUPS_VAR: &str = "HARMONIUM_ENV_SETUPS";
+
+/// In a preset's setup: the keys of [`ENV_SETUPS_VAR`], in the order the
+/// environments apply.
+pub const ENV_SETUP_NAMES_VAR: &str = "HARMONIUM_ENV_SETUP_NAMES";
+
+/// In a preset's setup: the setup of the preset it extends, as text to
+/// `eval`, or [`DEFAULT_PRESET_SETUP`] at the root. Evaluating it sets the
+/// variable to the grandparent's in turn, which is what lets each level
+/// reach the one above.
+pub const PARENT_SETUP_VAR: &str = "HARMONIUM_PARENT_SETUP";
+
+/// What a preset with no setup anywhere in its chain runs: every
+/// environment's setup, in order, each seeing what those before it set.
+pub const DEFAULT_PRESET_SETUP: &str = r#"for env in "${HARMONIUM_ENV_SETUP_NAMES[@]}"; do
+  eval "${HARMONIUM_ENV_SETUPS[$env]}"
+done"#;
+
+/// A preset's setup as a start runs it: in place of the environments'
+/// setups, which [`Self::script`] hands it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PresetSetup {
+    /// Whose it is, for saying whose failed: `preset \`name\``, or the
+    /// agent's for one customized away from its preset.
+    pub from: String,
+    /// The folded setup; see [`Resolved::setup`].
+    pub script: String,
+}
+
+impl PresetSetup {
+    /// `setup` from `from`, or `None` when it is empty: then the
+    /// environments' setups run one by one, as they did before presets had
+    /// setups — which [`DEFAULT_PRESET_SETUP`] only imitates.
+    pub fn new(from: String, setup: &str) -> Option<Self> {
+        (!setup.trim().is_empty()).then(|| Self { from, script: setup.to_string() })
+    }
+
+    /// What bash runs: [`ENV_SETUPS_VAR`] and [`ENV_SETUP_NAMES_VAR`]
+    /// declared from `environments`, then the setup. Declared, not
+    /// exported: bash cannot export an array, and the setup is what reads
+    /// them.
+    pub fn script(&self, environments: &[Setup]) -> String {
+        use crate::shell::quote;
+        let names: Vec<String> =
+            environments.iter().map(|setup| quote(&setup.environment)).collect();
+        let scripts: Vec<String> = environments
+            .iter()
+            .map(|setup| format!("[{}]={}", quote(&setup.environment), quote(&setup.script)))
+            .collect();
+        format!(
+            "declare -a {ENV_SETUP_NAMES_VAR}=({})\n\
+             declare -A {ENV_SETUPS_VAR}=({})\n{}",
+            names.join(" "),
+            scripts.join(" "),
+            self.script,
+        )
+    }
+}
+
+/// The chain's setups folded into one script, ancestors first: empty while
+/// no preset has one; after that, each one that does is preceded by an
+/// assignment of [`PARENT_SETUP_VAR`] to the script folded so far, quoted —
+/// [`DEFAULT_PRESET_SETUP`] for the first. Every level sets it, the root
+/// too, so evaluating a parent's never finds the variable still naming
+/// the script being run.
+/// Customizing an agent away from its preset stores this, and a start only
+/// needs this one string.
+fn fold_setups<'a>(chain: impl IntoIterator<Item = &'a PresetRecord>) -> String {
+    chain.into_iter().fold(String::new(), |parent, preset| {
+        if preset.setup.trim().is_empty() {
+            return parent;
+        }
+        let parent = if parent.is_empty() { DEFAULT_PRESET_SETUP } else { &parent };
+        format!("{PARENT_SETUP_VAR}={}\n{}", crate::shell::quote(parent), preset.setup)
+    })
+}
 
 /// Whether `program` could actually be exec'd. Agent commands are exec'd
 /// directly, without a shell, so this mirrors what the spawn will do: a name
@@ -1505,6 +1622,7 @@ fn seeded_presets(
         template: false,
         env_presets: environment_names(environments),
         cli: AgentCli::default(),
+        setup: Default::default(),
     }];
     if isolation_available {
         // The wrapper, the mounts and the environments, which both sandboxes
@@ -1521,6 +1639,7 @@ fn seeded_presets(
             template: true,
             env_presets: environment_names(environments),
             cli: AgentCli::default(),
+            setup: Default::default(),
         });
         // What is left of each sandbox once the shared part is inherited:
         // its flag, the separator and claude's flags.
@@ -1534,6 +1653,7 @@ fn seeded_presets(
                 template: false,
                 env_presets: Vec::new(),
                 cli: AgentCli::default(),
+                setup: Default::default(),
             });
         }
     }
@@ -2242,6 +2362,7 @@ mod tests {
                     tab_order: Vec::new(),
                     group,
                     cli: Default::default(),
+                    setup: Default::default(),
                 }
             })
             .collect();
@@ -2385,6 +2506,7 @@ mod tests {
             template: false,
             env_presets: Vec::new(),
             cli: Default::default(),
+            setup: Default::default(),
         }
     }
 
@@ -2572,6 +2694,7 @@ mod tests {
             command: "opencode".into(),
             env: Env::default(),
             cli: opencode_cli(),
+            setup: Default::default(),
         });
         let agent: AgentRecord =
             serde_json::from_str(&serde_json::to_string(&agent).unwrap()).unwrap();
@@ -2729,6 +2852,7 @@ mod tests {
             template: false,
             env_presets: Vec::new(),
             cli: Default::default(),
+            setup: Default::default(),
         }
     }
 
@@ -3079,6 +3203,99 @@ mod tests {
         assert_eq!(serde_json::from_str::<EnvPresetRecord>(&json).unwrap(), scripted);
     }
 
+    /// A preset saved before presets had setups loads with none and is
+    /// written back without the key.
+    #[test]
+    fn a_preset_setup_is_stored_only_when_written() {
+        let json = r#"{"name":"p","command":"claude","env":[]}"#;
+        let loaded: PresetRecord = serde_json::from_str(json).unwrap();
+        assert!(loaded.setup.is_empty());
+        let saved = serde_json::to_string(&loaded).unwrap();
+        assert!(!saved.contains("setup"), "{saved}");
+
+        let scripted = PresetRecord { setup: "mkdir -p x".into(), ..loaded };
+        let saved = serde_json::to_string(&scripted).unwrap();
+        assert_eq!(serde_json::from_str::<PresetRecord>(&saved).unwrap(), scripted);
+    }
+
+    /// Empty inherits; a child's own setup gets its parent's to eval, and a
+    /// chain without any setup folds to nothing, which runs the
+    /// environments' setups as before.
+    #[test]
+    fn preset_setups_fold_along_the_chain() {
+        let preset = |name: &str, parent: Option<&str>, setup: &str| PresetRecord {
+            name: name.into(),
+            command: "claude".into(),
+            parent: parent.map(str::to_string),
+            setup: setup.into(),
+            ..PresetRecord::default()
+        };
+        let presets = vec![
+            preset("plain", None, ""),
+            preset("plain child", Some("plain"), ""),
+            preset("base", None, "echo base"),
+            preset("inherits", Some("base"), ""),
+            preset("adds", Some("base"), "echo child"),
+        ];
+        let setup = |name: &str| {
+            presets.iter().find(|p| p.name == name).unwrap().resolved(&presets).setup
+        };
+        assert_eq!(setup("plain"), "");
+        assert_eq!(setup("plain child"), "");
+        let base = format!("{PARENT_SETUP_VAR}={}\necho base", crate::shell::quote(DEFAULT_PRESET_SETUP));
+        assert_eq!(setup("base"), base);
+        assert_eq!(setup("inherits"), base);
+        assert_eq!(
+            setup("adds"),
+            format!("{PARENT_SETUP_VAR}={}\necho child", crate::shell::quote(&base))
+        );
+        assert!(PresetSetup::new("preset `plain`".into(), &setup("plain")).is_none());
+    }
+
+    /// Run for real: the default loop runs the environments in order, each
+    /// seeing what the one before set, and every level of a chain reaches
+    /// the one above through `eval "$HARMONIUM_PARENT_SETUP"`, down to the
+    /// default at the root.
+    #[test]
+    fn a_preset_setup_runs_what_it_is_handed() {
+        let env = |name: &str, script: &str| Setup {
+            environment: name.into(),
+            script: script.into(),
+        };
+        let environments = [
+            env("first", "A=1; echo \"first $A\""),
+            env("it's second", "echo \"second $A\""),
+        ];
+        let preset = |name: &str, parent: Option<&str>, setup: &str| PresetRecord {
+            name: name.into(),
+            parent: parent.map(str::to_string),
+            setup: setup.into(),
+            ..PresetRecord::default()
+        };
+        let presets = vec![
+            preset("root", None, "echo root; eval \"$HARMONIUM_PARENT_SETUP\""),
+            preset("middle", Some("root"), "eval \"$HARMONIUM_PARENT_SETUP\"; echo middle"),
+            preset("leaf", Some("middle"), "echo leaf; eval \"$HARMONIUM_PARENT_SETUP\""),
+            preset("picky", None, "env=\"it's second\"; eval \"${HARMONIUM_ENV_SETUPS[$env]}\""),
+        ];
+        let run = |name: &str| {
+            let setup = presets.iter().find(|p| p.name == name).unwrap().resolved(&presets).setup;
+            let setup = PresetSetup::new(name.into(), &setup).unwrap();
+            let script = setup.script(&environments);
+            crate::shell::run_bash("-e", &script, &[], None).unwrap_or_else(|e| panic!("{e}\n{script}"))
+        };
+        assert_eq!(run("leaf"), "leaf\nroot\nfirst 1\nsecond 1\nmiddle\n");
+        assert_eq!(run("picky"), "second \n");
+
+        let default = PresetSetup::new("d".into(), DEFAULT_PRESET_SETUP).unwrap();
+        let out = crate::shell::run_bash("-e", &default.script(&environments), &[], None);
+        assert_eq!(out.unwrap(), "first 1\nsecond 1\n");
+
+        let failing = PresetSetup::new("f".into(), DEFAULT_PRESET_SETUP).unwrap();
+        let broken = [env("broken", "false; echo unreachable")];
+        assert!(crate::shell::run_bash("-e", &failing.script(&broken), &[], None).is_err());
+    }
+
     /// The flag is written only once set, so a state file that never used it
     /// saves exactly as it did before the flag existed, and loads as off.
     #[test]
@@ -3248,6 +3465,7 @@ mod tests {
             env_presets: Vec::new(),
             group: None,
             cli: Default::default(),
+            setup: Default::default(),
         }
     }
 
@@ -3291,12 +3509,14 @@ mod tests {
             resume: format!("wrapper -- {RESUME_FLAG}"),
             env: vec![test_env("HOST=one"), test_env("MODE=sandbox")],
             cli: Default::default(),
+            setup: Default::default(),
         };
         let own_expected = Launch {
             start: "wrapper --".into(),
             resume: format!("wrapper -- {RESUME_FLAG}"),
             env: vec![test_env("HOST=one MODE=sandbox")],
             cli: Default::default(),
+            setup: Default::default(),
         };
         assert_eq!(following.launch(&presets).unwrap(), expected);
         assert_eq!(following_with_leftovers.launch(&presets).unwrap(), expected);
@@ -3313,6 +3533,7 @@ mod tests {
                 resume: format!("wrapper --mount /x -- {RESUME_FLAG}"),
                 env: vec![test_env("HOST=two"), test_env("MODE=sandbox")],
                 cli: Default::default(),
+                setup: Default::default(),
             },
             "the edit reaches the agent that follows the preset"
         );
@@ -3386,6 +3607,7 @@ mod tests {
             env_presets: Vec::new(),
             group: None,
             cli: Default::default(),
+            setup: Default::default(),
         };
 
         let spawned = agent(Some("  claude-isol -v /r:/r --  "), None);
@@ -3899,6 +4121,7 @@ mod tests {
             env_presets: vec!["gpu".into(), "old".into()],
             group: None,
             cli: Default::default(),
+            setup: Default::default(),
         });
         state.projects.push(project);
         state.settings.presets[0].command = "claude ${OLD_FLAGS}".into();

@@ -1007,14 +1007,15 @@ impl NewAgentForm {
                 };
                 // Customized from the picked preset, so most likely still
                 // the CLI it runs, which takes its task the way it does.
-                let cli = self
+                let (cli, setup) = self
                     .picked()
-                    .map(|preset| preset.cli.clone())
+                    .map(|preset| (preset.cli.clone(), preset.setup.clone()))
                     .unwrap_or_default();
                 Runs::Own {
                     command,
                     env: self.env.read(cx).value(cx),
                     cli,
+                    setup,
                 }
             }
         };
@@ -1377,6 +1378,8 @@ pub struct AgentDialog {
     /// preset's it was customized away from. Not shown — it goes with the
     /// command, which is edited, not with anything to edit here.
     cli: state::AgentCli,
+    /// Its setup, carried along like `cli`; see [`state::AgentRecord::setup`].
+    setup: String,
     /// The named environments on offer, snapshotted when the dialog opened.
     env_presets: Vec<EnvPresetRecord>,
     /// The whole saved preset list, templates included, to tell which of
@@ -1457,6 +1460,7 @@ impl AgentDialog {
             linked: None,
             env,
             cli: state::AgentCli::default(),
+            setup: String::new(),
             env_presets: env_presets.to_vec(),
             all_presets: presets.to_vec(),
             attached: Vec::new(),
@@ -1539,6 +1543,7 @@ impl AgentDialog {
         };
         self.linked = None;
         self.cli = preset.cli;
+        self.setup = preset.setup;
         self.command
             .update(cx, |state, cx| state.set_value(preset.command, window, cx));
         self.env
@@ -1574,9 +1579,10 @@ impl AgentDialog {
                     select.set_selected_value(&picked.unwrap_or(usize::MAX), window, cx)
                 });
             }
-            Runs::Own { command, env, cli } => {
+            Runs::Own { command, env, cli, setup } => {
                 self.linked = None;
                 self.cli = cli.clone();
+                self.setup = setup.clone();
                 self.command
                     .update(cx, |state, cx| state.set_value(command.clone(), window, cx));
                 self.env
@@ -1596,6 +1602,7 @@ impl AgentDialog {
                     command: self.command.read(cx).value().trim().to_string(),
                     env: self.env.read(cx).value(cx),
                     cli: self.cli.clone(),
+                    setup: self.setup.clone(),
                 },
             },
             env_presets: self.attached.clone(),
@@ -1876,14 +1883,20 @@ impl Render for ResolvedDialog {
                 }
             }
         }
-        for state::Setup { environment: name, script } in &self.launch.setups {
+        // A preset's setup runs in place of the environments', which are
+        // listed after it as what it is handed.
+        let setups = self.launch.preset_setup.iter().map(|preset| {
+            (format!("from {}, which runs in place of the ones below", preset.from), &preset.script)
+        });
+        let handed = self.launch.preset_setup.is_some();
+        let setups = setups.chain(self.launch.setups.iter().map(|setup| {
+            let name = &setup.environment;
+            let note = if handed { format!("{name}, handed to it") } else { format!("from `{name}`") };
+            (note, &setup.script)
+        }));
+        for (note, script) in setups {
             body = body.child(heading("Setup"));
-            body = body.child(
-                div()
-                    .text_color(theme::fg_dim())
-                    .text_xs()
-                    .child(format!("from `{name}`")),
-            );
+            body = body.child(div().text_color(theme::fg_dim()).text_xs().child(note));
             for script_line in script.lines() {
                 body = body.child(line(next(), script_line.to_string()));
             }
@@ -2507,6 +2520,16 @@ struct PresetInputs {
     /// Environments this preset extends; see [`PresetRecord::env_presets`].
     environments: Vec<EnvChoice>,
     cli: CliInputs,
+    /// See [`PresetRecord::setup`]; folded like an environment's.
+    setup: Entity<EditorState>,
+    setup_open: bool,
+}
+
+/// Whose setup script a settings row shows.
+#[derive(Clone, Copy)]
+enum SetupHolder {
+    Env(usize),
+    Preset(usize),
 }
 
 /// What each of a preset's [`state::AgentCli`] fields is for, shown on
@@ -2524,6 +2547,21 @@ const CLI_HELP: [&str; 5] = [
      claude, anthropic/claude-haiku-4-5 for opencode. Empty: the planner's model \
      from the Planner settings.",
 ];
+
+/// What a preset's setup is handed, shown on hovering its label.
+fn preset_setup_help() -> String {
+    format!(
+        "Runs instead of the agent's environments' setups, which it is handed: \
+         {map} maps each environment's name to its script, {names} lists the names \
+         in order. An empty setup runs them all:\n\n{default}\n\n\
+         eval \"${parent}\" runs the setup of the preset this one extends, or that \
+         loop when it extends none.",
+        map = state::ENV_SETUPS_VAR,
+        names = state::ENV_SETUP_NAMES_VAR,
+        default = state::DEFAULT_PRESET_SETUP,
+        parent = state::PARENT_SETUP_VAR,
+    )
+}
 
 /// A preset's [`state::AgentCli`], one field each. Empty is unset: claude's
 /// spelling, which the placeholders show. Only a preset extending nothing
@@ -3106,6 +3144,15 @@ impl SettingsView {
             template: preset.template,
             // Resolved against the rows once those exist; see `new`.
             environments: Vec::new(),
+            setup: Self::make_area(
+                "Setup (bash, before the agent starts): empty is the parent's, or \
+                 running its environments' setups in order",
+                &preset.setup,
+                subscriptions,
+                window,
+                cx,
+            ),
+            setup_open: false,
         }
     }
 
@@ -3324,6 +3371,7 @@ impl SettingsView {
                 } else {
                     inputs.cli.value(cx)
                 },
+                setup: ui::text(&inputs.setup, cx),
             });
         }
         let env_presets: Vec<EnvPresetRecord> = self
@@ -3559,6 +3607,7 @@ impl SettingsView {
             })
             .child(inputs.env.clone())
             .children(self.render_environments(EnvHolder::Preset(index), cx))
+            .child(self.render_setup(SetupHolder::Preset(index), cx))
             .child(self.render_preset_parent_row(index, cx))
             .into_any_element()
     }
@@ -3687,7 +3736,7 @@ impl SettingsView {
                     ),
             )
             .child(inputs.env.clone())
-            .child(self.render_env_setup(row, cx))
+            .child(self.render_setup(SetupHolder::Env(row), cx))
             .into_any_element()
     }
 
@@ -3696,11 +3745,23 @@ impl SettingsView {
     /// it out. Folding clips the field rather than swapping it for a label,
     /// so the first lines stay editable either way and nothing moves under
     /// the cursor when a third line becomes a fourth.
-    fn render_env_setup(&self, row: usize, cx: &Context<Self>) -> gpui::AnyElement {
-        let inputs = &self.env_preset_inputs[row];
-        let lines = ui::text(&inputs.setup, cx).lines().count();
+    ///
+    /// A preset's says what it is handed in a tooltip on its label: unlike
+    /// an environment's, it is hardly writable without knowing.
+    fn render_setup(&self, holder: SetupHolder, cx: &Context<Self>) -> gpui::AnyElement {
+        let (setup, open, fold_id) = match holder {
+            SetupHolder::Env(row) => {
+                let inputs = &self.env_preset_inputs[row];
+                (&inputs.setup, inputs.setup_open, ("env-setup-fold", row))
+            }
+            SetupHolder::Preset(row) => {
+                let inputs = &self.preset_inputs[row];
+                (&inputs.setup, inputs.setup_open, ("preset-setup-fold", row))
+            }
+        };
+        let lines = ui::text(setup, cx).lines().count();
         let long = lines > SETUP_PREVIEW_LINES;
-        let folded = long && !inputs.setup_open;
+        let folded = long && !open;
         let rem = theme::rem_size(cx);
         let preview =
             theme::CONTROL_LINE_HEIGHT.to_pixels(rem) * SETUP_PREVIEW_LINES as f32;
@@ -3713,7 +3774,18 @@ impl SettingsView {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(setting_label("Setup"))
+                    .child(match holder {
+                        SetupHolder::Env(_) => setting_label("Setup").into_any_element(),
+                        SetupHolder::Preset(row) => setting_label("Setup")
+                            .id(("preset-setup-help", row))
+                            .tooltip(|window, cx| {
+                                // Wider than a line fits: wrapped, not run off the window.
+                                gpui_component::tooltip::Tooltip::new(preset_setup_help())
+                                    .max_w(px(560.))
+                                    .build(window, cx)
+                            })
+                            .into_any_element(),
+                    })
                     .child(div().flex_1().min_w_0())
                     .when(long, |header| {
                         header
@@ -3727,10 +3799,17 @@ impl SettingsView {
                                     }),
                             )
                             .child(
-                                row_button(("env-setup-fold", row), if folded { "▸" } else { "▾" }, false)
+                                row_button(fold_id, if folded { "▸" } else { "▾" }, false)
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.env_preset_inputs[row].setup_open =
-                                            !this.env_preset_inputs[row].setup_open;
+                                        let open = match holder {
+                                            SetupHolder::Env(row) => {
+                                                &mut this.env_preset_inputs[row].setup_open
+                                            }
+                                            SetupHolder::Preset(row) => {
+                                                &mut this.preset_inputs[row].setup_open
+                                            }
+                                        };
+                                        *open = !*open;
                                         cx.notify();
                                     })),
                             )
@@ -3739,7 +3818,7 @@ impl SettingsView {
             .child(
                 div()
                     .when(folded, |field| field.max_h(preview).overflow_hidden())
-                    .child(ui::shell_field(&inputs.setup, MAX_SETUP_ROWS)),
+                    .child(ui::shell_field(setup, MAX_SETUP_ROWS)),
             )
             .into_any_element()
     }
@@ -4489,6 +4568,7 @@ mod tests {
                 template: false,
                 env_presets: Vec::new(),
                 cli: Default::default(),
+                setup: Default::default(),
             }],
             ..SettingsRecord::default()
         };
@@ -4509,6 +4589,7 @@ mod tests {
             command: command.into(),
             env: state::test_env(env),
             cli: Default::default(),
+            setup: Default::default(),
         }
     }
 
@@ -4548,6 +4629,7 @@ mod tests {
             template: parent.is_none(),
             env_presets: if parent.is_some() { vec!["cluster".into()] } else { Vec::new() },
             cli: Default::default(),
+            setup: Default::default(),
         };
         vec![
             preset("site base", "slurm-run $SITE_HOST", "SALLOC_ACCOUNT=proj01", None),
@@ -5217,6 +5299,7 @@ mod tests {
             template: false,
             env_presets: Vec::new(),
             cli: Default::default(),
+            setup: Default::default(),
         };
         let settings = SettingsRecord {
             presets: vec![

@@ -857,7 +857,8 @@ mod tests {
                 crate::state::Runs::Own {
                     command: "claude".into(),
                     env: state::Env::default(),
-                    cli: Default::default()
+                    cli: Default::default(),
+                    setup: Default::default(),
                 }
             );
             assert_eq!(form.workspace_mode, state::WorkspaceMode::NewWorktree);

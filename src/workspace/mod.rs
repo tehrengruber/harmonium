@@ -989,10 +989,18 @@ impl Workspace {
         let command = command.map(|command| {
             std::env::var("HARMONIUM_AGENT_BIN").unwrap_or_else(|_| command.to_string())
         });
+        let preset_setup = record.launch(&self.state.settings.presets).ok().and_then(|launch| {
+            let from = match &record.preset {
+                Some(preset) => format!("preset `{preset}`"),
+                None => format!("agent `{}`", record.name),
+            };
+            state::PresetSetup::new(from, &launch.setup)
+        });
         Some(launch::LaunchPlan {
             task,
             chain: self.agent_env(record, cx),
             setups: state::resolve_env_setups(&record.env_presets, &self.offered_environments(cx)),
+            preset_setup,
             workdir: record.workdir.clone(),
             command,
             extra_args,
@@ -2843,6 +2851,7 @@ fn new_agent_record(
         resume_command: None,
         env: state::Env::default(),
         cli: state::AgentCli::default(),
+        setup: Default::default(),
         env_presets,
         terminals: Vec::new(),
         tab_order: Vec::new(),
@@ -3438,6 +3447,7 @@ mod tests {
             template: false,
             env_presets: Vec::new(),
             cli: Default::default(),
+            setup: Default::default(),
         };
         let mut root = preset("root", "ROOT=grandparent MODE=sandbox", None);
         root.command = "wrapper".to_string();
@@ -3596,6 +3606,7 @@ mod tests {
             env_presets: Vec::new(),
             group: None,
             cli: Default::default(),
+            setup: Default::default(),
         };
         workspace.update(cx, |this, _| {
             let mut project = ProjectRecord::new(PathBuf::from("/repo"));
@@ -3691,6 +3702,7 @@ mod tests {
                 env_presets: Vec::new(),
                 group: None,
                 cli: Default::default(),
+                setup: Default::default(),
             });
             this.state.projects.push(project);
         });
@@ -3711,6 +3723,7 @@ mod tests {
                         command: "claude --x".into(),
                         env: state::test_env("MODE=sandbox"),
                         cli: Default::default(),
+                        setup: Default::default(),
                     },
                     &[],
                     window,
@@ -5441,6 +5454,7 @@ mod tests {
             command: "claude --x".into(),
             env: state::test_env("MODE=own"),
             cli: Default::default(),
+            setup: Default::default(),
         });
         assert_eq!(customized.preset, None);
         assert_eq!(customized.command.as_deref(), Some("claude --x"));
@@ -5493,6 +5507,7 @@ mod tests {
                 command: "claude --probe".into(),
                 env: state::test_env("MODE=x"),
                 cli: Default::default(),
+                setup: Default::default(),
             },
             cx,
         );
@@ -5682,6 +5697,7 @@ mod tests {
                     template: false,
                     env_presets: Vec::new(),
                     cli: Default::default(),
+                    setup: Default::default(),
                 })
                 .collect();
             cx.notify();
@@ -5806,6 +5822,7 @@ mod tests {
                     template: false,
                     env_presets: Vec::new(),
                     cli: Default::default(),
+                    setup: Default::default(),
                 }];
                 cx.notify();
             });
@@ -6209,6 +6226,7 @@ mod tests {
             env_presets: Vec::new(),
             group: group.map(str::to_string),
             cli: Default::default(),
+            setup: Default::default(),
         }
     }
 

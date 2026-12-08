@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::git::{
-    base_start_point, branch_exists_locally, commits_behind_origin, default_branch,
+    base_start_point, branch_exists_locally, commits_behind_remote, default_branch,
     existing_worktree_for_branch, git, local_branches, remote_branches, remote_ref_for_branch,
     sanitize_for_path, worktrees_dir,
 };
@@ -425,7 +425,14 @@ pub fn fallback_plan(repo: &Path, task: &str) -> TaskPlan {
 }
 
 /// Resolve a plan into an actual directory, creating a worktree if necessary.
-pub fn resolve_workspace(repo: &Path, plan: &TaskPlan, task: &str) -> Result<Workspace> {
+/// A new branch is refused if its base is behind the same branch on
+/// `remote`; `None`, for a repository without remotes, checks nothing.
+pub fn resolve_workspace(
+    repo: &Path,
+    plan: &TaskPlan,
+    task: &str,
+    remote: Option<&str>,
+) -> Result<Workspace> {
     let agent_name = plan
         .agent_name
         .clone()
@@ -490,10 +497,12 @@ pub fn resolve_workspace(repo: &Path, plan: &TaskPlan, task: &str) -> Result<Wor
                     // was replaced, and it finds out at review time. Updating
                     // the base is not done here — it may be checked out, and
                     // it may carry commits of its own.
-                    if let Some(behind) = commits_behind_origin(repo, &base) {
+                    let behind = remote
+                        .and_then(|remote| Some((remote, commits_behind_remote(repo, remote, &base)?)));
+                    if let Some((remote, behind)) = behind {
                         if behind > 0 {
                             bail!(
-                                "`{base}` is {behind} commit{} behind `origin/{base}`. \
+                                "`{base}` is {behind} commit{} behind `{remote}/{base}`. \
                                  Update it first — a worktree cut from it now would \
                                  start without those commits.",
                                 if behind == 1 { "" } else { "s" }
@@ -515,7 +524,7 @@ pub fn resolve_workspace(repo: &Path, plan: &TaskPlan, task: &str) -> Result<Wor
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::{fetch_origin, is_dirty, remove_worktree};
+    use crate::git::{fetch_remote, is_dirty, remove_worktree};
 
     #[test]
     fn parses_plain_json() {
@@ -687,7 +696,7 @@ mod tests {
             base_branch: Some("master".into()),
             agent_name: Some("off master".into()),
         };
-        resolve_workspace(&repo, &plan, "off master")
+        resolve_workspace(&repo, &plan, "off master", Some("origin"))
             .expect("a base that only the remote has is still a base");
         assert!(branch_exists_locally(&repo, "harmonium/off-master"));
         let at = |rev: &str| {
@@ -716,7 +725,7 @@ mod tests {
             base_branch: Some("no-such-branch".into()),
             agent_name: Some("nowhere".into()),
         };
-        let error = resolve_workspace(&repo, &nowhere, "nowhere")
+        let error = resolve_workspace(&repo, &nowhere, "nowhere", Some("origin"))
             .expect_err("a base that does not exist cannot be forked from")
             .to_string();
         assert!(
@@ -779,9 +788,9 @@ mod tests {
         }
 
         // No remote branch to compare with is unknowable, not fine.
-        assert_eq!(commits_behind_origin(&seed, "main"), None);
+        assert_eq!(commits_behind_remote(&seed, "origin", "main"), None);
         // A fresh clone is level with its origin.
-        assert_eq!(commits_behind_origin(&repo, "main"), Some(0));
+        assert_eq!(commits_behind_remote(&repo, "origin", "main"), Some(0));
 
         // Somebody else pushes.
         let other = base.join("other");
@@ -793,9 +802,9 @@ mod tests {
         git_in(&other, &["push", "--quiet", "origin", "main"]);
 
         // Unknown until the fetch — which is why it runs before the planner.
-        assert_eq!(commits_behind_origin(&repo, "main"), Some(0));
-        fetch_origin(&repo).expect("fetching the clone's own origin");
-        assert_eq!(commits_behind_origin(&repo, "main"), Some(1));
+        assert_eq!(commits_behind_remote(&repo, "origin", "main"), Some(0));
+        fetch_remote(&repo, "origin").expect("fetching the clone's own origin");
+        assert_eq!(commits_behind_remote(&repo, "origin", "main"), Some(1));
 
         let plan = TaskPlan {
             mode: Some(PlanMode::NewBranch),
@@ -807,7 +816,7 @@ mod tests {
         // sets it, these tests share a process, and two of them writing one
         // global would be a race. Under `cfg(test)` `data_dir()` already
         // refuses to resolve to a real session, which is all this needs.
-        let error = resolve_workspace(&repo, &plan, "stale base")
+        let error = resolve_workspace(&repo, &plan, "stale base", Some("origin"))
             .expect_err("a base behind origin must not be branched from")
             .to_string();
         assert!(
@@ -819,8 +828,25 @@ mod tests {
 
         // Up to date, and the same plan goes through.
         git_in(&repo, &["merge", "--ff-only", "--quiet", "origin/main"]);
-        assert_eq!(commits_behind_origin(&repo, "main"), Some(0));
-        resolve_workspace(&repo, &plan, "stale base").expect("a level base is fine");
+        assert_eq!(commits_behind_remote(&repo, "origin", "main"), Some(0));
+        resolve_workspace(&repo, &plan, "stale base", Some("origin")).expect("a level base is fine");
+
+        // Measured against the remote picked, not always `origin`: a fork
+        // level with its own origin can still be behind `upstream`.
+        std::fs::write(other.join("c"), "c").unwrap();
+        git_in(&other, &["add", "."]);
+        git_in(&other, &["commit", "-m", "third"]);
+        git_in(&repo, &["remote", "add", "upstream", &other.to_string_lossy()]);
+        fetch_remote(&repo, "upstream").expect("fetching the second remote");
+        assert_eq!(commits_behind_remote(&repo, "upstream", "main"), Some(1));
+        let plan = TaskPlan {
+            branch: Some("harmonium/behind-upstream".into()),
+            ..plan
+        };
+        let error = resolve_workspace(&repo, &plan, "behind upstream", Some("upstream"))
+            .expect_err("a base behind the picked remote must not be branched from")
+            .to_string();
+        assert!(error.contains("1 commit behind `upstream/main`"), "{error}");
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -858,12 +884,12 @@ mod tests {
             base_branch: Some("main".into()),
             agent_name: Some("test task".into()),
         };
-        let ws = resolve_workspace(&repo, &plan, "test task").unwrap();
+        let ws = resolve_workspace(&repo, &plan, "test task", Some("origin")).unwrap();
         assert!(ws.workdir.join("a.txt").exists());
         assert_eq!(ws.branch.as_deref(), Some("harmonium/test-task"));
 
         // Same branch again: must reuse the same worktree (one per branch).
-        let ws2 = resolve_workspace(&repo, &plan, "test task").unwrap();
+        let ws2 = resolve_workspace(&repo, &plan, "test task", Some("origin")).unwrap();
         assert_eq!(ws.workdir, ws2.workdir);
 
         // Existing branch.
@@ -873,7 +899,7 @@ mod tests {
             base_branch: None,
             agent_name: None,
         };
-        let ws3 = resolve_workspace(&repo, &plan, "continue feature").unwrap();
+        let ws3 = resolve_workspace(&repo, &plan, "continue feature", Some("origin")).unwrap();
         assert!(ws3.workdir.join("a.txt").exists());
         assert_ne!(ws3.workdir, ws.workdir);
 
@@ -884,7 +910,7 @@ mod tests {
         git_out(&ws3.workdir, &["commit", "-m", "feature work"]);
         let reply = r#"{"mode":"existing_branch","branch":"on-feature","base_branch":"main","agent_name":"on feature"}"#;
         let plan = parse_reply(reply, Some("feature/existing"), "build on the feature").unwrap();
-        let ws5 = resolve_workspace(&repo, &plan, "build on the feature").unwrap();
+        let ws5 = resolve_workspace(&repo, &plan, "build on the feature", Some("origin")).unwrap();
         assert_eq!(ws5.branch.as_deref(), Some("on-feature"));
         assert_eq!(
             git_out(&ws5.workdir, &["rev-parse", "HEAD"]),
@@ -896,7 +922,7 @@ mod tests {
         assert!(error.contains("`no-such-base`"), "{error}");
         let plan = parse_reply(reply.replace("on-feature", "orphan").as_str(), Some("no-such-base"), "x")
             .unwrap();
-        assert!(resolve_workspace(&repo, &plan, "x").is_err());
+        assert!(resolve_workspace(&repo, &plan, "x", Some("origin")).is_err());
         assert!(!branch_exists_locally(&repo, "orphan"));
 
         // Base mode: work directly in the repo.
@@ -906,7 +932,7 @@ mod tests {
             base_branch: None,
             agent_name: Some("quick".into()),
         };
-        let ws4 = resolve_workspace(&repo, &plan, "quick").unwrap();
+        let ws4 = resolve_workspace(&repo, &plan, "quick", Some("origin")).unwrap();
         assert_eq!(ws4.workdir, repo);
         assert!(ws4.branch.is_none());
 

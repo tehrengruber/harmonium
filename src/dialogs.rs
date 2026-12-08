@@ -683,6 +683,9 @@ pub struct SpawnForm {
     pub workspace_mode: WorkspaceMode,
     pub base_branch: Option<String>,
     pub fetch: bool,
+    /// The remote fetched, and the one the base branch is measured against;
+    /// `None` when the repository has none.
+    pub remote: Option<String>,
     /// Leave the keyboard and the view where they are instead of switching
     /// to the new agent.
     pub side_task: bool,
@@ -711,11 +714,18 @@ pub struct NewAgentForm {
     pub workspace_mode: WorkspaceMode,
     /// Branch the new worktree forks from; empty leaves it to the planner.
     base_branch: Entity<InputState>,
-    /// Fetch `origin` before planning, so the base branch is measured
-    /// against a current remote rather than whenever it was last fetched.
-    /// On every time the dialog opens, like the workspace mode: it is about
-    /// the task being spawned, not a preference.
+    /// Fetch [`Self::remote`] before planning, so the base branch is
+    /// measured against a current remote rather than whenever it was last
+    /// fetched. On every time the dialog opens, like the workspace mode: it
+    /// is about the task being spawned, not a preference.
     pub fetch: bool,
+    /// The project's remotes, read when the form opens.
+    remotes: Vec<String>,
+    /// Which of them is fetched and measured against: `origin` by default,
+    /// for the same reason the box is on by default.
+    remote: Option<String>,
+    /// Picks [`Self::remote`] when there is more than one to pick from.
+    remote_select: Entity<RemoteSelect>,
     /// Spawn without switching to the new agent. Off every time the dialog
     /// opens: whether to look at the new agent is about this one task.
     pub side_task: bool,
@@ -830,7 +840,29 @@ impl NewAgentForm {
         }));
         let attached = picked.map(|preset| preset.env_presets.clone()).unwrap_or_default();
         let customized = picked.is_none();
+        let remotes = crate::git::remotes(&project_path);
+        let remote = crate::git::default_remote(&remotes).map(str::to_string);
+        let remote_select = cx.new(|cx| {
+            let mut select = RemoteSelect::new(SearchableVec::new(remotes.clone()), None, window, cx);
+            if let Some(remote) = &remote {
+                select.set_selected_value(remote, window, cx);
+            }
+            select
+        });
+        subscriptions.push(cx.subscribe(
+            &remote_select,
+            |this: &mut Self, _, event: &SelectEvent<SearchableVec<String>>, cx| {
+                let SelectEvent::Confirm(remote) = event;
+                if remote.is_some() {
+                    this.remote = remote.clone();
+                    cx.notify();
+                }
+            },
+        ));
         Self {
+            remote_select,
+            remotes,
+            remote,
             project_path,
             group,
             input,
@@ -965,6 +997,40 @@ impl NewAgentForm {
         Some(row.into_any_element())
     }
 
+    /// Whether to fetch first, and from which remote, so a fork's
+    /// `upstream` is as easy to pick as `origin`.
+    fn render_fetch(&self, cx: &Context<Self>) -> gpui::AnyElement {
+        let mut row = div().flex().flex_wrap().items_center().gap_2().child(
+            Checkbox::new("new-agent-fetch")
+                .small()
+                .checked(self.fetch && self.remote.is_some())
+                .disabled(self.remote.is_none())
+                // With one remote there is nothing to pick, so it is named
+                // here instead of shown as a lone chip.
+                .label(match (&self.remote, self.remotes.len()) {
+                    (None, _) => SharedString::from("Fetch first — the repository has no remotes"),
+                    (Some(remote), 1) => format!("Fetch {remote} first").into(),
+                    (Some(_), _) => "Fetch first from".into(),
+                })
+                .tooltip(
+                    "Run git fetch on the remote picked here before planning, so the \
+                     base branch is measured against it as it is now.",
+                )
+                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                    this.fetch = *checked;
+                    cx.notify();
+                })),
+        );
+        if self.remotes.len() > 1 {
+            row = row.child(
+                div()
+                    .w(px(REMOTE_SELECT_WIDTH))
+                    .child(Select::new(&self.remote_select).small().cleanable(false)),
+            );
+        }
+        row.into_any_element()
+    }
+
     /// Give this task a command and environment of its own, starting from
     /// what the picked preset resolves to — which the fields already hold.
     pub(crate) fn customize(&mut self, cx: &mut Context<Self>) {
@@ -1032,6 +1098,7 @@ impl NewAgentForm {
             workspace_mode: self.workspace_mode,
             base_branch: self.base_branch(cx),
             fetch: self.fetch,
+            remote: self.remote.clone(),
             side_task: self.side_task,
             runs,
             env_presets,
@@ -1169,20 +1236,7 @@ impl Render for NewAgentForm {
                     },
                 )),
         );
-        panel = panel.child(
-            Checkbox::new("new-agent-fetch")
-                .small()
-                .checked(self.fetch)
-                .label("Fetch origin first")
-                .tooltip(
-                    "Run git fetch origin before planning, so the base branch is \
-                     measured against the remote as it is now.",
-                )
-                .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                    this.fetch = *checked;
-                    cx.notify();
-                })),
-        );
+        panel = panel.child(self.render_fetch(cx));
         panel = panel.child(
             Checkbox::new("new-agent-side-task")
                 .small()
@@ -1341,6 +1395,12 @@ impl SelectItem for PresetOption {
 }
 
 type PresetSelect = SelectState<SearchableVec<PresetOption>>;
+
+type RemoteSelect = SelectState<SearchableVec<String>>;
+
+/// Wide enough for the usual remote names; a longer one is cut short in
+/// the box but shown whole in the list.
+const REMOTE_SELECT_WIDTH: f32 = 180.;
 
 /// Editing one agent: what it is called, and what it runs.
 ///

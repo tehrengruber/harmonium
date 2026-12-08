@@ -1660,7 +1660,7 @@ impl Workspace {
             let repo_for_bg = form.project_path.clone();
             let task_for_bg = form.task.clone();
             let base = form.base_branch.clone();
-            let (fetch, workspace_mode) = (form.fetch, form.workspace_mode);
+            let (fetch, remote, workspace_mode) = (form.fetch, form.remote.clone(), form.workspace_mode);
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -1671,8 +1671,8 @@ impl Workspace {
                     // failure here stops the spawn rather than quietly
                     // measuring against a stale ref — the box exists for
                     // working offline.
-                    if fetch {
-                        git::fetch_origin(&repo_for_bg)?;
+                    if let Some(remote) = remote.as_deref().filter(|_| fetch) {
+                        git::fetch_remote(&repo_for_bg, remote)?;
                     }
                     // Checked before the planner is paid for: a typo here
                     // is the user's to fix, not the LLM's to guess around.
@@ -1690,7 +1690,7 @@ impl Workspace {
                         &planner_settings,
                     )?;
                     planner::apply_workspace_mode(&mut plan, workspace_mode, &task_for_bg);
-                    planner::resolve_workspace(&repo_for_bg, &plan, &task_for_bg)
+                    planner::resolve_workspace(&repo_for_bg, &plan, &task_for_bg, remote.as_deref())
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {

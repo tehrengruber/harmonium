@@ -1123,7 +1123,8 @@ pub struct EnvPresetRecord {
     /// Bash run on the host before an agent that holds this environment
     /// starts: in the agent's workdir, with the environment already
     /// resolved and expanded, so it can prepare what the variables point
-    /// at — a directory to mount, a file to write.
+    /// at — a directory to mount, a file to write. What it `export`s is added
+    /// to the agent's environment (see [`crate::launch::run_setup`]).
     ///
     /// It runs on *every* start, resume and restore included, so it has to
     /// be idempotent; `mkdir -p` is, `mkdir` is not. A non-zero exit stops
@@ -1382,6 +1383,11 @@ pub struct PresetRecord {
     /// bash's associative arrays keep none. [`PARENT_SETUP_VAR`] is the
     /// setup of the preset this one extends, or the default at the root, so
     /// a child can add to its parent's with `eval "$HARMONIUM_PARENT_SETUP"`.
+    ///
+    /// What it exports reaches the agent, as an environment's setup's does —
+    /// including what the setups it runs export, since they run in the same
+    /// bash. An `exit` in one of those ends this script there, and an `EXIT`
+    /// trap set in any of them stops the exports from being read at all.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub setup: String,
 }
@@ -1513,12 +1519,21 @@ fn program_available(program: &str) -> bool {
 pub fn default_presets() -> Vec<PresetRecord> {
     seeded_presets(
         program_available(ISOLATION_WRAPPER),
-        program_available(OPENCODE_COMMAND),
+        opencode_setup_available(),
         seeded_environments(),
     )
 }
 
-/// The program opencode (opencode.ai) runs as.
+/// Whether opencode is installed, and if so whether jq, which its setup
+/// runs, is too.
+fn opencode_setup_available() -> Option<bool> {
+    program_available(OPENCODE_COMMAND).then(|| program_available(JQ))
+}
+
+/// What the opencode preset's setup builds its config with.
+const JQ: &str = "jq";
+
+/// The program opencode (opencode.ai) runs as, and the name of its preset.
 const OPENCODE_COMMAND: &str = "opencode";
 
 /// The planner's model as opencode names it: the settings' `haiku` is
@@ -1531,12 +1546,27 @@ pub const OPENCODE_PLANNER_MODEL: &str = "anthropic/claude-haiku-4-5";
 /// whose `--model` wants `provider/model` — so it has a planner model of
 /// its own, see [`OPENCODE_PLANNER_MODEL`]. All of them are set rather than
 /// inherited from claude's spelling, so the settings dialog shows what
-/// opencode takes. It extends none of the seeded environments: what they
-/// provide are claude's flags.
-fn opencode_preset() -> PresetRecord {
+/// opencode takes.
+///
+/// With `jq`, it extends the environments, and its setup — see
+/// [`opencode_setup`] — gives opencode what they provide. opencode reads
+/// its config once per server, and by default every opencode shares one
+/// server in the background, started with whichever agent came first:
+/// `--standalone` gives each agent its own.
+fn opencode_preset(environments: &[SeededEnvironment], jq: bool) -> PresetRecord {
+    let (command, env_presets, setup) = match opencode_setup(environments).filter(|_| jq) {
+        Some(setup) => (
+            format!("{OPENCODE_COMMAND} --standalone"),
+            environment_names(environments),
+            setup,
+        ),
+        None => (OPENCODE_COMMAND.to_string(), Vec::new(), String::new()),
+    };
     PresetRecord {
         name: OPENCODE_COMMAND.into(),
-        command: OPENCODE_COMMAND.into(),
+        command,
+        env_presets,
+        setup,
         cli: AgentCli {
             prompt_flag: Some("--prompt".into()),
             resume_flag: Some("--continue".into()),
@@ -1553,7 +1583,7 @@ fn opencode_preset() -> PresetRecord {
 /// opencode claude's `haiku`, and every spawn planned through it fails.
 /// Only a preset still exactly as it was seeded is touched.
 fn migrate_seeded_opencode(presets: &mut [PresetRecord]) {
-    let seeded = opencode_preset();
+    let seeded = opencode_preset(&[], false);
     let before = AgentCli { planner_model: None, ..seeded.cli.clone() };
     for preset in presets {
         if preset.command.trim() == seeded.command && preset.parent.is_none() && preset.cli == before {
@@ -1564,6 +1594,62 @@ fn migrate_seeded_opencode(presets: &mut [PresetRecord]) {
             preset.cli.planner_model = seeded.cli.planner_model.clone();
         }
     }
+}
+
+/// The opencode preset's setup, handing opencode what the environments
+/// provide: opencode takes no flags for them, but reads a config from
+/// `OPENCODE_CONFIG_CONTENT` on top of its config files. After the
+/// environments' own setups, it adds each one's part to what the user
+/// exported there and exports the result. `None` when no environment has
+/// anything for opencode.
+fn opencode_setup(environments: &[SeededEnvironment]) -> Option<String> {
+    let parts: Vec<&str> = environments
+        .iter()
+        .map(|environment| environment.opencode_setup)
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "# The environments' own setups.\n\
+         eval \"${PARENT_SETUP_VAR}\"\n\
+         \n\
+         # opencode reads OPENCODE_CONFIG_CONTENT on top of its config files: what\n\
+         # the environments provide goes in with what you exported there.\n\
+         config=${{OPENCODE_CONFIG_CONTENT:-}}\n\
+         [ -n \"$config\" ] || config='{{}}'\n\
+         {}\n\
+         export OPENCODE_CONFIG_CONTENT=\"$config\"\n",
+        parts.join("\n")
+    ))
+}
+
+/// An opencode preset still as it was first seeded, naming nothing, brought
+/// up to the one seeded now: the environments ticked and the setup that
+/// hands them to opencode. Only where jq is installed, as when seeding.
+fn migrate_opencode(presets: &mut [PresetRecord], environments: &[SeededEnvironment]) {
+    let Some(preset) = presets.iter_mut().find(|preset| {
+        preset.name == OPENCODE_COMMAND
+            && preset.parent.is_none()
+            && preset.command.trim() == OPENCODE_COMMAND
+            && preset.env_presets.is_empty()
+            && preset.env.vars().is_empty()
+            && preset.setup.trim().is_empty()
+    }) else {
+        return;
+    };
+    let seeded = opencode_preset(environments, program_available(JQ));
+    if seeded.setup.is_empty() {
+        return;
+    }
+    crate::log::info(format!(
+        "preset `{}`: now hands opencode its environments: `{}`",
+        preset.name, seeded.command
+    ));
+    preset.command = seeded.command;
+    preset.env_presets = seeded.env_presets;
+    preset.setup = seeded.setup;
 }
 
 /// An environment the seeded presets extend, and what a command names to
@@ -1577,6 +1663,10 @@ pub struct SeededEnvironment {
     pub claude_flags: &'static str,
     /// claude-isol's, in front of its `--`; empty for none.
     pub sandbox_flags: &'static str,
+    /// Bash for the opencode environment's setup, adding what this
+    /// environment provides to the JSON in `$config` — with jq, and only
+    /// where its variables are set.
+    pub opencode_setup: &'static str,
 }
 
 static SEEDED_ENVIRONMENTS: std::sync::OnceLock<Vec<SeededEnvironment>> =
@@ -1592,8 +1682,8 @@ fn seeded_environments() -> &'static [SeededEnvironment] {
     SEEDED_ENVIRONMENTS.get().map_or(&[], Vec::as_slice)
 }
 
-/// The seeded list, with whether the sandbox wrapper and opencode are
-/// installed and the environments to extend passed in rather than looked up.
+/// The seeded list, with whether the sandbox wrapper is installed, whether
+/// opencode is and if so whether jq is, and the environments to extend passed in rather than looked up.
 ///
 /// Split out so the sandbox presets can be tested on a machine that doesn't
 /// have `claude-isol`: asking `program_available` inside meant every
@@ -1601,7 +1691,7 @@ fn seeded_environments() -> &'static [SeededEnvironment] {
 /// a test that cannot fail is not covering anything.
 fn seeded_presets(
     isolation_available: bool,
-    opencode_available: bool,
+    opencode: Option<bool>,
     environments: &[SeededEnvironment],
 ) -> Vec<PresetRecord> {
     // The isolated presets mount the main repository at its own path (see
@@ -1657,8 +1747,8 @@ fn seeded_presets(
             });
         }
     }
-    if opencode_available {
-        presets.push(opencode_preset());
+    if let Some(jq) = opencode {
+        presets.push(opencode_preset(environments, jq));
     }
     presets
 }
@@ -2305,6 +2395,7 @@ fn parse_state_with(contents: &str, environments: &[SeededEnvironment]) -> Resul
     }
     migrate_seeded_environments(&mut state.settings.presets, environments);
     migrate_seeded_opencode(&mut state.settings.presets);
+    migrate_opencode(&mut state.settings.presets, environments);
     // An agent with a command line of its own (no preset) holds a copy of it, so
     // presets alone would leave every agent that already exists resuming into
     // a sandbox with no git. The snapshot is there to keep *preference*
@@ -2525,7 +2616,7 @@ mod tests {
     }
 
     fn opencode_cli() -> AgentCli {
-        opencode_preset().cli
+        opencode_preset(&[], true).cli
     }
 
     /// What claude's spelling has always been, for a preset that sets none
@@ -2550,7 +2641,7 @@ mod tests {
 
     #[test]
     fn opencode_takes_its_task_resume_and_plan_its_own_way() {
-        let opencode = opencode_preset();
+        let opencode = opencode_preset(&[], true);
         let presets = std::slice::from_ref(&opencode);
         let launch = record(Some("opencode"), None, "").launch(presets).unwrap();
         // A positional argument would be a directory to open.
@@ -2572,7 +2663,7 @@ mod tests {
     fn an_empty_model_or_model_flag_passes_no_model() {
         let modelless = PresetRecord {
             cli: AgentCli { planner_model: None, ..opencode_cli() },
-            ..opencode_preset()
+            ..opencode_preset(&[], true)
         };
         assert_eq!(modelless.resolved(&[]).planner_command(""), "opencode run");
         let flagless = PresetRecord {
@@ -2580,7 +2671,7 @@ mod tests {
                 model_flag: Some(String::new()),
                 ..opencode_cli()
             },
-            ..opencode_preset()
+            ..opencode_preset(&[], true)
         };
         assert_eq!(
             flagless.resolved(&[]).planner_command("x/y"),
@@ -2601,7 +2692,7 @@ mod tests {
             ..PresetRecord::default()
         };
         let presets = [
-            opencode_preset(),
+            opencode_preset(&[], true),
             child("plain child", AgentCli::default()),
             child(
                 "own resume",
@@ -2681,7 +2772,7 @@ mod tests {
     /// customized away from one — whose own command still needs it.
     #[test]
     fn set_flags_survive_a_save() {
-        let opencode = opencode_preset();
+        let opencode = opencode_preset(&[], true);
         let stored = serde_json::to_string(&opencode).unwrap();
         assert!(stored.contains(r#""prompt_flag":"--prompt""#), "{stored}");
         assert_eq!(
@@ -2715,7 +2806,7 @@ mod tests {
     #[test]
     fn a_preset_plans_with_its_own_model_over_the_settings() {
         assert_eq!(
-            opencode_preset().resolved(&[]).planner_command("haiku"),
+            opencode_preset(&[], true).resolved(&[]).planner_command("haiku"),
             format!("opencode run --model {OPENCODE_PLANNER_MODEL}")
         );
         let child = PresetRecord {
@@ -2724,7 +2815,7 @@ mod tests {
             parent: Some("opencode".into()),
             ..PresetRecord::default()
         };
-        let presets = [opencode_preset(), child];
+        let presets = [opencode_preset(&[], true), child];
         assert!(
             presets[1].resolved(&presets).planner_command("haiku").ends_with(OPENCODE_PLANNER_MODEL),
             "inherited along with the flags"
@@ -2759,12 +2850,89 @@ mod tests {
     fn opencode_is_seeded_only_where_it_is_installed() {
         let named =
             |presets: Vec<PresetRecord>| presets.iter().any(|preset| preset.name == "opencode");
-        assert!(named(seeded_presets(false, true, ENVIRONMENTS)));
-        assert!(!named(seeded_presets(true, false, ENVIRONMENTS)));
-        // The environments seeded are claude's flags; opencode takes none.
-        let opencode = seeded_presets(false, true, ENVIRONMENTS).pop().unwrap();
+        assert!(named(seeded_presets(false, Some(true), ENVIRONMENTS)));
+        assert!(!named(seeded_presets(true, None, ENVIRONMENTS)));
+        let opencode = seeded_presets(false, Some(true), &[]).pop().unwrap();
         assert!(opencode.env_presets.is_empty());
         assert_eq!(opencode.command, "opencode");
+    }
+
+    /// opencode is given the environments through its preset's setup, which
+    /// exports them as config: added to what the user exported, and only
+    /// what is ticked — after the environments' own setups have run.
+    #[test]
+    fn opencode_is_given_the_environments_as_its_config() {
+        let opencode = seeded_presets(false, Some(true), ENVIRONMENTS).pop().unwrap();
+        assert_eq!(opencode.env_presets, ["harmonium", "agent state"]);
+        assert_eq!(opencode.command, "opencode --standalone");
+        assert!(!opencode.setup.is_empty());
+
+        // The setup, run as a start runs it: folded, handed an environment's
+        // setup, with `vars` as the agent's.
+        let folded = opencode.resolved(std::slice::from_ref(&opencode)).setup;
+        let preset = PresetSetup::new("preset `opencode`".into(), &folded).unwrap();
+        let environment = Setup {
+            environment: "mine".into(),
+            script: "export FROM_ENVIRONMENT=ran".into(),
+        };
+        let script = preset.script(std::slice::from_ref(&environment));
+        let exported = |vars: &[(&str, &str)]| {
+            let vars: Vec<(String, String)> =
+                vars.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect();
+            let exports: std::collections::HashMap<String, String> =
+                crate::launch::run_setup(&preset.from, &script, &vars, &std::env::temp_dir())
+                    .unwrap()
+                    .into_iter()
+                    .collect();
+            assert_eq!(exports.len(), 2, "{exports:?}");
+            assert_eq!(exports["FROM_ENVIRONMENT"], "ran", "the environments' setups ran");
+            serde_json::from_str::<serde_json::Value>(&exports["OPENCODE_CONFIG_CONTENT"]).unwrap()
+        };
+        let ticked = [
+            ("HARMONIUM_MCP_SERVER", "/control/harmonium-mcp"),
+            ("HARMONIUM_AGENT_STATE_OPENCODE_PLUGIN", "/state/opencode"),
+        ];
+        let user = r#"{"plugin":["mine"],"mcp":{"theirs":{"type":"remote"}},"model":"a/b"}"#;
+        let mut with_user = ticked.to_vec();
+        with_user.push(("OPENCODE_CONFIG_CONTENT", user));
+        assert_eq!(
+            exported(&with_user),
+            serde_json::json!({
+                "plugin": ["mine", "/state/opencode"],
+                "mcp": {
+                    "theirs": {"type": "remote"},
+                    "harmonium": {"type": "local", "command": ["/control/harmonium-mcp"]},
+                },
+                "model": "a/b",
+            }),
+            "the user's config is kept, ours added"
+        );
+        let mut alone = ticked.to_vec();
+        alone.push(("OPENCODE_CONFIG_CONTENT", ""));
+        assert_eq!(
+            exported(&alone),
+            serde_json::json!({
+                "mcp": {"harmonium": {"type": "local", "command": ["/control/harmonium-mcp"]}},
+                "plugin": ["/state/opencode"],
+            })
+        );
+        assert_eq!(
+            exported(&[("OPENCODE_CONFIG_CONTENT", "")]),
+            serde_json::json!({}),
+            "unticked, nothing is added"
+        );
+
+        // Without jq, opencode as it is, extending nothing.
+        let plain = seeded_presets(false, Some(false), ENVIRONMENTS).pop().unwrap();
+        assert_eq!(plain.command, "opencode");
+        assert!(plain.env_presets.is_empty());
+        assert!(plain.setup.is_empty());
+
+        let launch = record(Some("opencode"), None, "")
+            .launch(std::slice::from_ref(&opencode))
+            .unwrap();
+        assert_eq!(launch.with_task(), "opencode --standalone --prompt");
+        assert_eq!(launch.resume, "opencode --standalone --continue");
     }
 
     #[test]
@@ -3032,7 +3200,7 @@ mod tests {
     /// presets built on it are not.
     #[test]
     fn the_shipped_isolation_base_is_a_template_and_its_children_are_not() {
-        let presets = seeded_presets(true, false, ENVIRONMENTS);
+        let presets = seeded_presets(true, None, ENVIRONMENTS);
         let base = presets
             .iter()
             .find(|p| p.name == ISOLATION_BASE_PRESET)
@@ -3871,17 +4039,17 @@ mod tests {
                 .count()
         };
         assert_eq!(
-            running_the_wrapper(&seeded_presets(true, false, ENVIRONMENTS)),
+            running_the_wrapper(&seeded_presets(true, None, ENVIRONMENTS)),
             3
         );
         assert_eq!(
-            running_the_wrapper(&seeded_presets(false, false, ENVIRONMENTS)),
+            running_the_wrapper(&seeded_presets(false, None, ENVIRONMENTS)),
             0
         );
         // The plain preset is there either way.
         for presets in [
-            seeded_presets(true, false, ENVIRONMENTS),
-            seeded_presets(false, false, ENVIRONMENTS),
+            seeded_presets(true, None, ENVIRONMENTS),
+            seeded_presets(false, None, ENVIRONMENTS),
         ] {
             assert!(presets.iter().any(
                 |preset| preset.name == "claude-code" && preset.command.starts_with("claude ")
@@ -3891,7 +4059,7 @@ mod tests {
         let shipped = default_presets().len();
         let counts: Vec<usize> = [(true, true), (true, false), (false, true), (false, false)]
             .iter()
-            .map(|(isolation, opencode)| seeded_presets(*isolation, *opencode, &[]).len())
+            .map(|(isolation, opencode)| seeded_presets(*isolation, opencode.then_some(true), &[]).len())
             .collect();
         assert!(counts.contains(&shipped), "{shipped} not in {counts:?}");
     }
@@ -3903,11 +4071,17 @@ mod tests {
             name: "harmonium",
             claude_flags: "\"${HARMONIUM_MCP_CLAUDE_FLAGS[@]}\"",
             sandbox_flags: "\"${HARMONIUM_CLAUDE_ISOL_FLAGS[@]}\"",
+            opencode_setup: r#"[ -z "${HARMONIUM_MCP_SERVER:-}" ] ||
+  config=$(jq -c --arg server "$HARMONIUM_MCP_SERVER" \
+    '.mcp.harmonium = {type: "local", command: [$server]}' <<<"$config")"#,
         },
         SeededEnvironment {
             name: "agent state",
             claude_flags: "\"${HARMONIUM_AGENT_STATE_CLAUDE_FLAGS[@]}\"",
             sandbox_flags: "\"${HARMONIUM_AGENT_STATE_CLAUDE_ISOL_FLAGS[@]}\"",
+            opencode_setup: r#"[ -z "${HARMONIUM_AGENT_STATE_OPENCODE_PLUGIN:-}" ] ||
+  config=$(jq -c --arg plugin "$HARMONIUM_AGENT_STATE_OPENCODE_PLUGIN" \
+    '.plugin += [$plugin]' <<<"$config")"#,
         },
     ];
 
@@ -3916,7 +4090,7 @@ mod tests {
     /// claude-isol's in front of its `--` and claude's behind it.
     #[test]
     fn seeded_presets_name_the_environments_they_extend() {
-        let presets = seeded_presets(true, false, ENVIRONMENTS);
+        let presets = seeded_presets(true, None, ENVIRONMENTS);
         for preset in presets.iter().filter(|preset| !preset.template) {
             let resolved = preset.resolved(&presets);
             assert_eq!(resolved.env_presets, ["harmonium", "agent state"], "{}", preset.name);
@@ -3943,7 +4117,7 @@ mod tests {
     /// Built without any extension, the presets are what they always were.
     #[test]
     fn seeded_presets_without_environments_name_none() {
-        let presets = seeded_presets(true, false, &[]);
+        let presets = seeded_presets(true, None, &[]);
         let commands: Vec<String> =
             presets.iter().map(|preset| preset.resolved(&presets).command).collect();
         assert_eq!(
@@ -3962,7 +4136,7 @@ mod tests {
     /// `--continue` lands after the flags rather than in place of them.
     #[test]
     fn resuming_a_seeded_preset_keeps_its_flags() {
-        let presets = seeded_presets(true, false, ENVIRONMENTS);
+        let presets = seeded_presets(true, None, ENVIRONMENTS);
         for preset in presets.iter().filter(|preset| !preset.template) {
             let mut agent = project(&[], &["a"]).agents.remove(0);
             agent.set_runs(Runs::Preset(preset.name.clone()));
@@ -3980,7 +4154,7 @@ mod tests {
     /// no arguments rather than an error.
     #[test]
     fn seeded_commands_run_with_the_environments_unticked() {
-        let presets = seeded_presets(true, false, ENVIRONMENTS);
+        let presets = seeded_presets(true, None, ENVIRONMENTS);
         for preset in presets.iter().filter(|preset| !preset.template) {
             let command = preset.resolved(&presets).command;
             // The program prints what it is given in its place.
@@ -4016,7 +4190,7 @@ mod tests {
     /// environments; one the user has changed keeps what they wrote.
     #[test]
     fn seeded_presets_saved_before_the_flags_are_migrated_unless_customised() {
-        let current = seeded_presets(true, false, ENVIRONMENTS);
+        let current = seeded_presets(true, None, ENVIRONMENTS);
         let state = parse_state_with(
             r#"{"projects": [], "settings": {"presets": [
                 {"name": "claude-code", "command": "claude"},
@@ -4040,6 +4214,24 @@ mod tests {
         }
         assert_eq!(saved[4].command, "claude", "not one of the seeded presets");
         assert!(saved[4].env_presets.is_empty());
+
+        // opencode as it was first seeded, naming nothing.
+        let state = parse_state_with(
+            r#"{"projects": [], "settings": {"presets": [
+                {"name": "opencode", "command": "opencode", "prompt_flag": "--prompt"},
+                {"name": "opencode", "command": "opencode --auto"}
+            ]}}"#,
+            ENVIRONMENTS,
+        )
+        .unwrap();
+        let saved = &state.settings.presets;
+        let jq = program_available(JQ);
+        let seeded = opencode_preset(ENVIRONMENTS, jq);
+        assert_eq!(saved[0].command, seeded.command);
+        assert_eq!(saved[0].env_presets, seeded.env_presets);
+        assert_eq!(saved[0].setup, seeded.setup);
+        assert_eq!(saved[1].command, "opencode --auto", "customised");
+        assert!(saved[1].env_presets.is_empty());
 
         // Customised: the plain one by hand, and the base — so the sandboxes
         // built on it are left alone too, rather than given claude's flags

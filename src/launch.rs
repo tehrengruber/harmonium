@@ -98,17 +98,25 @@ impl LaunchPlan {
         }
     }
 
-    /// Run the setup scripts, in order, with `env`. The first that fails
-    /// stops the rest, and says why: the scripts exist to make what the
-    /// variables point at real, so launching into a half-made setup only
+    /// Run the setup scripts with `env`, and add what they export to it:
+    /// the preset's, handed the environments', or else the environments'
+    /// one by one, each seeing what those before it exported. The first that
+    /// fails stops the rest, and says why: the scripts exist to make what
+    /// the variables point at real, so launching into a half-made setup only
     /// moves the error somewhere less obvious.
-    pub fn run_setups(&self, env: &[(String, String)]) -> Result<(), String> {
+    pub fn run_setups(&self, env: &mut Vec<(String, String)>) -> Result<(), String> {
+        let run = |from: &str, script: &str, env: &mut Vec<(String, String)>| {
+            for (name, value) in run_setup(from, script, env, &self.workdir)? {
+                env.retain(|(other, _)| *other != name);
+                env.push((name, value));
+            }
+            Ok::<(), String>(())
+        };
         if let Some(preset) = &self.preset_setup {
-            return run_setup(&preset.from, &preset.script(&self.setups), env, &self.workdir);
+            return run(&preset.from, &preset.script(&self.setups), env);
         }
         for setup in &self.setups {
-            let from = format!("environment `{}`", setup.environment);
-            run_setup(&from, &setup.script, env, &self.workdir)?;
+            run(&format!("environment `{}`", setup.environment), &setup.script, env)?;
         }
         Ok(())
     }
@@ -562,28 +570,140 @@ pub fn planner_argv(prelude: &str, preset: &state::Resolved, model: &str) -> Vec
 }
 
 /// Run the setup script of `from` (``environment `x` ``, ``preset `y` ``)
-/// with bash, in `workdir`, with the agent's resolved environment. `Err` carries what to put in the status
+/// with bash, in `workdir`, with the agent's resolved environment, and
+/// return what it exported: each variable it set or changed, with `export`,
+/// as the agent is to be given it. One it unset is not taken away; bash's
+/// own bookkeeping (`PWD`, `SHLVL`, …) and exported functions are left out.
+/// `Err` carries what to put in the status
 /// line; the script's own stderr is in it, since that is what says why.
 ///
 /// `-e` and nothing stricter: a setup is a script someone wrote, so it
 /// stops at its first failing command — a later success must not hide an
 /// earlier `mkdir` that failed — but it may name variables that are unset
 /// and glob as any script does.
+///
+/// The exports are read on bash's way out, so a script that `exit`s early
+/// still has them taken — unless it sets an `EXIT` trap of its own, which
+/// replaces the one reading them.
 pub fn run_setup(
     from: &str,
     script: &str,
     vars: &[(String, String)],
     workdir: &Path,
-) -> Result<(), String> {
+) -> Result<Vec<(String, String)>, String> {
     log::info(format!("{from}: running its setup"));
-    shell::run_bash("-e", script, vars, Some(workdir))
-        .map(|_| ())
-        .map_err(|error| format!("{from}: its setup {error}"))
+    let script = format!(
+        "trap 'printf \"\\0%s\\0\" {EXPORTS_MARKER}; env -0' EXIT\n{script}"
+    );
+    let out = shell::run_bash("-e", &script, vars, Some(workdir))
+        .map_err(|error| format!("{from}: its setup {error}"))?;
+    let marker = format!("\0{EXPORTS_MARKER}\0");
+    let Some((_, after)) = out.rsplit_once(&marker) else {
+        return Ok(Vec::new());
+    };
+    // What bash started with: harmonium's own environment, then `vars`.
+    let inherited = std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)));
+    let before: std::collections::HashMap<String, String> =
+        inherited.chain(vars.iter().cloned()).collect();
+    Ok(nul_separated(after)
+        .into_iter()
+        .filter_map(|line| {
+            let (name, value) = line.split_once('=')?;
+            let ours = BASH_OWN.contains(&name) || name.contains('%');
+            let changed = before.get(name).map(String::as_str) != Some(value);
+            (!ours && changed).then(|| (name.to_string(), value.to_string()))
+        })
+        .collect())
 }
+
+/// What separates a setup's own output from the environment it leaves.
+const EXPORTS_MARKER: &str = "harmonium-setup-exports";
+
+/// Variables bash keeps up to date itself, which a setup changes without
+/// meaning to export anything.
+const BASH_OWN: &[&str] = &["_", "PWD", "OLDPWD", "SHLVL"];
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What setups `export` reaches the agent: each new or changed variable,
+    /// the next script seeing the last one's, whatever the value holds and
+    /// however the script ends — but nothing it merely set, nothing bash
+    /// changes on its own, and nothing from a script that failed.
+    #[test]
+    fn what_setups_export_reaches_the_agent() {
+        let setup = |environment: &str, script: &str| state::Setup {
+            environment: environment.into(),
+            script: script.into(),
+        };
+        let plan = |setups| LaunchPlan {
+            task: Vec::new(),
+            chain: Vec::new(),
+            setups,
+            preset_setup: None,
+            workdir: std::env::temp_dir(),
+            command: None,
+            extra_args: Vec::new(),
+        };
+        let mut env = vec![
+            ("KEPT".to_string(), "same".to_string()),
+            ("CHANGED".to_string(), "before".to_string()),
+        ];
+        plan(vec![
+            setup(
+                "first",
+                "echo output is not an export\n\
+                 export KEPT=same CHANGED=after\n\
+                 export LINES_=$'one\\ntwo' \"SPACED=a b\"\n\
+                 LOCAL=not-exported\n\
+                 cd /",
+            ),
+            setup("second", "export SEEN=\"$CHANGED\"; exit 0; export LATE=never"),
+        ])
+        .run_setups(&mut env)
+        .unwrap();
+        let mut got: Vec<(&str, &str)> =
+            env.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
+        got.sort();
+        assert_eq!(
+            got,
+            [
+                ("CHANGED", "after"),
+                ("KEPT", "same"),
+                ("LINES_", "one\ntwo"),
+                ("SEEN", "after"),
+                ("SPACED", "a b"),
+            ]
+        );
+
+        let mut env = Vec::new();
+        let error = plan(vec![setup("broken", "export NEVER=1; false")])
+            .run_setups(&mut env)
+            .unwrap_err();
+        assert!(error.contains("broken"), "{error}");
+        assert!(env.is_empty(), "a failed setup exports nothing");
+
+        // A preset's setup, run in place of the environments', exports what
+        // it and the environments' setups it runs export.
+        let mut env = Vec::new();
+        let mut preset = plan(vec![setup("first", "export FROM_ENV=1")]);
+        let script = format!(
+            "{}\nexport FROM_PRESET=\"$FROM_ENV$FROM_ENV\"",
+            state::DEFAULT_PRESET_SETUP
+        );
+        preset.preset_setup = state::PresetSetup::new("preset `p`".into(), &script);
+        preset.run_setups(&mut env).unwrap();
+        env.sort();
+        assert_eq!(
+            env,
+            [
+                ("FROM_ENV".to_string(), "1".to_string()),
+                ("FROM_PRESET".to_string(), "11".to_string()),
+            ]
+        );
+    }
 
     /// `foo touch x` would set FOO for a `touch` it runs: refused, and
     /// nothing is run. Quoted, it is the value it reads as.

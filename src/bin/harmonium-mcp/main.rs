@@ -7,6 +7,11 @@
 //!        --dangerously-load-development-channels server:harmonium
 //! ```
 //!
+//! Run without flags, it takes the same three from the environment harmonium
+//! gives the agent — `$HARMONIUM_TASK_AGENT_ID`, the token in the file at
+//! `$HARMONIUM_MCP_TOKEN_FILE` and `$HARMONIUM_MCP_SOCKET` — so any agent's
+//! MCP config can name it as nothing but a program to run.
+//!
 //! It speaks MCP over stdio to claude and the line protocol in [`protocol`]
 //! over the Unix socket to the app. Messages the app pushes become claude
 //! channel notifications, which put them in front of the model as
@@ -26,7 +31,9 @@ use rmcp::ServiceExt;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: harmonium-mcp --agent <id> --token <token> --socket <path>";
+const USAGE: &str = "usage: harmonium-mcp [--agent <id>] [--token <token>] [--socket <path>]
+Each left out is taken from $HARMONIUM_TASK_AGENT_ID, the file at
+$HARMONIUM_MCP_TOKEN_FILE and $HARMONIUM_MCP_SOCKET.";
 
 #[derive(Debug, PartialEq)]
 struct Args {
@@ -35,7 +42,11 @@ struct Args {
     socket: PathBuf,
 }
 
-fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
+/// The flags, and for each one left out what `var` holds.
+fn parse_args(
+    mut args: impl Iterator<Item = String>,
+    var: impl Fn(&str) -> Option<String>,
+) -> Result<Args, String> {
     let (mut agent, mut token, mut socket) = (None, None, None);
     while let Some(flag) = args.next() {
         let slot = match flag.as_str() {
@@ -50,16 +61,32 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                 .ok_or_else(|| format!("{flag} needs a value\n{USAGE}"))?,
         );
     }
+    let var = |name: &str| var(name).filter(|value| !value.is_empty());
     let missing = |name: &str| format!("missing --{name}\n{USAGE}");
+    let token = match token {
+        Some(token) => token,
+        None => {
+            let file = var("HARMONIUM_MCP_TOKEN_FILE").ok_or_else(|| missing("token"))?;
+            std::fs::read_to_string(&file)
+                .map_err(|e| format!("cannot read the token in {file}: {e}"))?
+                .trim()
+                .to_string()
+        }
+    };
     Ok(Args {
-        agent: agent.ok_or_else(|| missing("agent"))?,
-        token: token.ok_or_else(|| missing("token"))?,
-        socket: socket.ok_or_else(|| missing("socket"))?.into(),
+        agent: agent
+            .or_else(|| var("HARMONIUM_TASK_AGENT_ID"))
+            .ok_or_else(|| missing("agent"))?,
+        token,
+        socket: socket
+            .or_else(|| var("HARMONIUM_MCP_SOCKET"))
+            .ok_or_else(|| missing("socket"))?
+            .into(),
     })
 }
 
 fn main() -> ExitCode {
-    let args = match parse_args(std::env::args().skip(1)) {
+    let args = match parse_args(std::env::args().skip(1), |name| std::env::var(name).ok()) {
         Ok(args) => args,
         Err(message) => {
             eprintln!("{message}");
@@ -120,7 +147,7 @@ mod tests {
     use super::*;
 
     fn parse(args: &[&str]) -> Result<Args, String> {
-        parse_args(args.iter().map(|s| s.to_string()))
+        parse_args(args.iter().map(|s| s.to_string()), |_| None)
     }
 
     #[test]
@@ -145,5 +172,35 @@ mod tests {
         assert!(parse(&["--agnet", "a1"])
             .unwrap_err()
             .contains("unexpected"));
+    }
+
+    #[test]
+    fn takes_what_the_flags_leave_out_from_the_environment() {
+        let dir = std::env::temp_dir().join(format!("harmonium-mcp-args-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a1.token");
+        std::fs::write(&file, "t\n").unwrap();
+        let file = file.to_string_lossy().into_owned();
+        let env = |name: &str| match name {
+            "HARMONIUM_TASK_AGENT_ID" => Some("a1".to_string()),
+            "HARMONIUM_MCP_TOKEN_FILE" => Some(file.clone()),
+            "HARMONIUM_MCP_SOCKET" => Some("/s".to_string()),
+            _ => None,
+        };
+        let from_env = parse_args(std::iter::empty(), env).unwrap();
+        assert_eq!(
+            from_env,
+            Args {
+                agent: "a1".into(),
+                token: "t".into(),
+                socket: "/s".into()
+            }
+        );
+        let flagged = ["--agent", "a2"].map(String::from).into_iter();
+        assert_eq!(parse_args(flagged, env).unwrap().agent, "a2", "a flag wins");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(parse_args(std::iter::empty(), |_| Some(String::new()))
+            .unwrap_err()
+            .contains("--token"), "an empty variable is not a value");
     }
 }

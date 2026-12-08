@@ -60,11 +60,21 @@ const SANDBOX_VAR: &str = "HARMONIUM_CLAUDE_ISOL_FLAGS";
 pub const AGENT_FLAGS: &str = "\"${HARMONIUM_MCP_CLAUDE_FLAGS[@]}\"";
 pub const SANDBOX_FLAGS: &str = "\"${HARMONIUM_CLAUDE_ISOL_FLAGS[@]}\"";
 
+/// The server as a program to run, for any agent's MCP config: run without
+/// flags, it takes the agent, the token and the socket from the environment.
+const SERVER_VAR: &str = "HARMONIUM_MCP_SERVER";
+
+/// The file holding the agent's token, which the server reads from there.
+const TOKEN_FILE_VAR: &str = "HARMONIUM_MCP_TOKEN_FILE";
+
 /// What the seeded presets extend and name for the server.
 pub const SEEDED: state::SeededEnvironment = state::SeededEnvironment {
     name: ENVIRONMENT,
     claude_flags: AGENT_FLAGS,
     sandbox_flags: SANDBOX_FLAGS,
+    opencode_setup: r#"[ -z "${HARMONIUM_MCP_SERVER:-}" ] ||
+  config=$(jq -c --arg server "$HARMONIUM_MCP_SERVER" \
+    '.mcp.harmonium = {type: "local", command: [$server]}' <<<"$config")"#,
 };
 
 /// What the server tells every model, ahead of what each set of tools adds.
@@ -247,6 +257,10 @@ impl Paths {
     fn config(&self, agent: &str) -> PathBuf {
         self.configs.join(format!("{agent}.json"))
     }
+
+    fn token(&self, agent: &str) -> PathBuf {
+        self.configs.join(format!("{agent}.token"))
+    }
 }
 
 /// Copy `harmonium-mcp` from beside this executable to where agents can
@@ -275,6 +289,10 @@ fn environment(paths: &Paths) -> ProvidedEnvironment {
             var(
                 "HARMONIUM_MCP_CONFIG",
                 "$HARMONIUM_CONTROL_DIR/agents/$HARMONIUM_TASK_AGENT_ID.json".into()),
+            var(
+                TOKEN_FILE_VAR,
+                "$HARMONIUM_CONTROL_DIR/agents/$HARMONIUM_TASK_AGENT_ID.token".into()),
+            state::EnvVar::literal(SERVER_VAR, paths.binary.to_string_lossy().into_owned()),
             state::EnvVar::literal(
                 "HARMONIUM_MCP_SOCKET",
                 paths.socket.to_string_lossy().into_owned()),
@@ -300,14 +318,21 @@ fn environment(paths: &Paths) -> ProvidedEnvironment {
             "(-v \"$HARMONIUM_CONTROL_DIR:$HARMONIUM_CONTROL_DIR\" \
               --socket \"$HARMONIUM_MCP_SOCKET\")"
                 .into())]),
-        // The config and the flags naming it are one agent's.
-        agent_only: vec!["HARMONIUM_MCP_CONFIG".into(), FLAGS_VAR.into()],
+        // The config, the token and what names them are one agent's; the
+        // server, without them, would be refused.
+        agent_only: vec![
+            "HARMONIUM_MCP_CONFIG".into(),
+            FLAGS_VAR.into(),
+            TOKEN_FILE_VAR.into(),
+            SERVER_VAR.into(),
+        ],
     }
 }
 
 /// Write the agent's MCP config, token and all, where `$HARMONIUM_MCP_CONFIG`
-/// points: in the control directory, which a sandbox mounts anyway, and
-/// readable by the user alone — the token is the agent's identity.
+/// points, and the token alone where `$HARMONIUM_MCP_TOKEN_FILE` does: in the
+/// control directory, which a sandbox mounts anyway, and readable by the user
+/// alone — the token is the agent's identity.
 fn write_config(agent: &AgentInfo, token: &str, paths: &Paths) -> anyhow::Result<()> {
     let path = |path: &Path| path.to_string_lossy().into_owned();
     let config = serde_json::json!({
@@ -318,7 +343,9 @@ fn write_config(agent: &AgentInfo, token: &str, paths: &Paths) -> anyhow::Result
             }
         }
     });
-    crate::fsutil::write_atomic(&paths.config(&agent.id), config.to_string().as_bytes(), Some(0o600))
+    let write = |to: PathBuf, contents: &[u8]| crate::fsutil::write_atomic(&to, contents, Some(0o600));
+    write(paths.config(&agent.id), config.to_string().as_bytes())?;
+    write(paths.token(&agent.id), token.as_bytes())
 }
 
 struct McpExtension {
@@ -578,6 +605,7 @@ impl Hub {
         }
         self.tokens.borrow_mut().remove(agent);
         let _ = std::fs::remove_file(self.paths.config(agent));
+        let _ = std::fs::remove_file(self.paths.token(agent));
     }
 }
 
@@ -978,6 +1006,10 @@ pub(crate) mod tests {
             written["mcpServers"]["harmonium"]["args"],
             serde_json::json!(["--agent", "1", "--token", "t", "--socket", socket])
         );
+        let token = paths.token("1");
+        let mode = std::fs::metadata(&token).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "others can read the token file");
+        assert_eq!(std::fs::read_to_string(&token).unwrap(), "t");
         let provided = environment(&paths);
         let env = provided.with_additions(None).env;
         let names: Vec<&str> = env.vars().iter().map(|var| var.name.as_str()).collect();
@@ -986,6 +1018,8 @@ pub(crate) mod tests {
             [
                 "HARMONIUM_CONTROL_DIR",
                 "HARMONIUM_MCP_CONFIG",
+                TOKEN_FILE_VAR,
+                SERVER_VAR,
                 "HARMONIUM_MCP_SOCKET",
                 FLAGS_VAR,
                 SANDBOX_VAR
@@ -1003,6 +1037,11 @@ pub(crate) mod tests {
             .replace("$HARMONIUM_CONTROL_DIR", &control)
             .replace("$HARMONIUM_TASK_AGENT_ID", "1");
         assert_eq!(Path::new(&config_path), config, "the environment names another file");
+        let token_path = env.vars()[2]
+            .value
+            .replace("$HARMONIUM_CONTROL_DIR", &control)
+            .replace("$HARMONIUM_TASK_AGENT_ID", "1");
+        assert_eq!(Path::new(&token_path), token, "the server is pointed at another token");
         // Resolved as a launch resolves them: each value evaluated with the
         // ones before it, so the flags carry the config path rather than a
         // reference to it.

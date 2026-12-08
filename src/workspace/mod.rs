@@ -1066,9 +1066,9 @@ impl Workspace {
     /// resolved and its setups have run, off the UI thread. With no
     /// `command`, only the environment is resolved, for the tabs.
     ///
-    /// The process environment it resolves to is kept for the agent's shell
-    /// tabs, which get the session's environment without resolving it — and
-    /// running its `$(…)` — once more.
+    /// The process environment it resolves to, with what the setups exported,
+    /// is kept for the agent's shell tabs, which get the session's environment
+    /// without resolving it — and running its `$(…)` and setups — once more.
     fn start_agent(
         &mut self,
         id: &str,
@@ -1091,8 +1091,8 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             let (prepared, setup) = cx
                 .background_spawn(async move {
-                    let prepared = plan.resolve();
-                    let setup = if starting { plan.run_setups(&prepared.env) } else { Ok(()) };
+                    let mut prepared = plan.resolve();
+                    let setup = if starting { plan.run_setups(&mut prepared.env) } else { Ok(()) };
                     (prepared, setup)
                 })
                 .await;

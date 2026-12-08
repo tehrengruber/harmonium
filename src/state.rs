@@ -159,6 +159,13 @@ pub struct ProjectRecord {
     /// exactly as it did before groups existed.
     #[serde(default)]
     pub groups: Vec<AgentGroup>,
+    /// Name of the preset this project's last task was spawned with, which
+    /// the spawn form opens on for its next — unless it is one never to be
+    /// preselected, which is not remembered. By name, like every other
+    /// reference to a preset, so reordering or removing presets cannot
+    /// repoint it at another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_spawned_preset: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -421,6 +428,7 @@ impl ProjectRecord {
             agents: Vec::new(),
             expanded: true,
             groups: Vec::new(),
+            last_spawned_preset: None,
         }
     }
 
@@ -1337,6 +1345,11 @@ pub struct PresetRecord {
     /// that would do the wrong thing on its own.
     #[serde(default, skip_serializing_if = "is_false")]
     pub template: bool,
+    /// Never what a new task's form opens on, neither as the default nor as
+    /// the last one used: a preset that may be unsafe — one that skips
+    /// permission prompts, say — only runs when picked on purpose.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub never_default: bool,
     /// Environments this preset extends, by name. Picking the preset ticks
     /// them in the spawn dialog — where this one agent may still change
     /// them — so they reach the agent the way any it is given do. A child
@@ -1503,6 +1516,7 @@ fn seeded_presets(
         env: Env::default(),
         parent: None,
         template: false,
+        never_default: false,
         env_presets: environment_names(environments),
         cli: AgentCli::default(),
     }];
@@ -1519,6 +1533,7 @@ fn seeded_presets(
             env: Env::default(),
             parent: None,
             template: true,
+            never_default: false,
             env_presets: environment_names(environments),
             cli: AgentCli::default(),
         });
@@ -1532,6 +1547,7 @@ fn seeded_presets(
                 env: Env::default(),
                 parent: Some(ISOLATION_BASE_PRESET.into()),
                 template: false,
+                never_default: false,
                 env_presets: Vec::new(),
                 cli: AgentCli::default(),
             });
@@ -1666,18 +1682,18 @@ pub struct SettingsRecord {
     pub sidebar_width: f32,
     pub sidebar_collapsed: bool,
     pub presets: Vec<PresetRecord>,
-    /// Name of the preset last used to spawn an agent, preselected in the
-    /// spawn dialog. By name, like every other reference to a preset, so
-    /// reordering or removing presets cannot repoint it at another one.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_spawned_preset: Option<String>,
+    /// Legacy: the preset last used to spawn an agent in any project, from
+    /// before each project remembered its own
+    /// ([`ProjectRecord::last_spawned_preset`]). Read, handed on load to
+    /// every project without one, and never written back.
+    #[serde(rename = "last_spawned_preset", skip_serializing)]
+    pub legacy_last_spawned_preset: Option<String>,
     /// Legacy: the same as an index into `presets`, as files before
-    /// `last_spawned_preset` hold it. Read, turned into a name on load, and
-    /// never written back.
+    /// `last_spawned_preset` hold it. Read like it, and never written back.
     #[serde(rename = "last_preset", skip_serializing)]
     pub legacy_last_preset: Option<usize>,
-    /// Name of the preset the spawn dialog always opens on, ahead of
-    /// `last_spawned_preset`. `None` — or a name no spawnable preset has —
+    /// Name of the preset the spawn dialog always opens on, ahead of the
+    /// project's last one used. `None` — or a name no spawnable preset has —
     /// opens on the last one used.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_preset: Option<String>,
@@ -1729,7 +1745,7 @@ impl Default for SettingsRecord {
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             sidebar_collapsed: false,
             presets: default_presets(),
-            last_spawned_preset: None,
+            legacy_last_spawned_preset: None,
             legacy_last_preset: None,
             default_preset: None,
             theme: crate::theme::ThemeMode::default(),
@@ -1795,6 +1811,13 @@ impl AppState {
         for agent in self.agents_mut() {
             if let Some(preset) = &mut agent.preset {
                 *preset = renamed(preset, renames);
+            }
+        }
+        // One that is gone is kept: the spawn form passes over a name no
+        // preset has.
+        for project in &mut self.projects {
+            if let Some(last) = &mut project.last_spawned_preset {
+                *last = renamed(last, renames);
             }
         }
     }
@@ -2174,9 +2197,13 @@ fn parse_state(contents: &str) -> Result<AppState> {
 fn parse_state_with(contents: &str, environments: &[SeededEnvironment]) -> Result<AppState> {
     let mut state: AppState = serde_json::from_str(contents)?;
     let settings = &mut state.settings;
-    if let Some(index) = settings.legacy_last_preset.take() {
-        if settings.last_spawned_preset.is_none() {
-            settings.last_spawned_preset = settings.presets.get(index).map(|p| p.name.clone());
+    let legacy_index = settings.legacy_last_preset.take();
+    let legacy_last = settings.legacy_last_spawned_preset.take().or_else(|| {
+        legacy_index.and_then(|index| settings.presets.get(index).map(|p| p.name.clone()))
+    });
+    if let Some(last) = legacy_last {
+        for project in &mut state.projects {
+            project.last_spawned_preset.get_or_insert_with(|| last.clone());
         }
     }
     for preset in &mut state.settings.presets {
@@ -2383,6 +2410,7 @@ mod tests {
             env: Env::default(),
             parent: None,
             template: false,
+            never_default: false,
             env_presets: Vec::new(),
             cli: Default::default(),
         }
@@ -2727,6 +2755,7 @@ mod tests {
             env: test_env(env),
             parent: parent.map(str::to_string),
             template: false,
+            never_default: false,
             env_presets: Vec::new(),
             cli: Default::default(),
         }
@@ -3860,23 +3889,35 @@ mod tests {
         assert_eq!(preset.env_presets, ["harmonium", "agent state"]);
     }
 
-    /// The preset the spawn form opens on used to be saved by position;
-    /// read now, it becomes the name at that position, and is written back
-    /// as the name.
+    /// The preset the spawn form opens on used to be one for every project,
+    /// saved by name or, before that, by position. Read now, it becomes the
+    /// last one used of every project that has none of its own, and is not
+    /// written back.
     #[test]
-    fn a_last_preset_saved_by_index_is_read_as_its_name() {
-        let state = parse_state(
-            r#"{"projects":[],"settings":{"last_preset":1,
-                "presets":[{"name":"a","command":"x"},{"name":"b","command":"y"}]}}"#,
-        )
-        .unwrap();
-        assert_eq!(state.settings.last_spawned_preset.as_deref(), Some("b"));
-        let written = serde_json::to_value(&state).unwrap();
-        assert_eq!(written["settings"]["last_spawned_preset"], "b");
-        assert!(written["settings"].get("last_preset").is_none());
+    fn a_last_preset_saved_for_every_project_goes_to_each() {
+        let presets = r#""presets":[{"name":"a","command":"x"},{"name":"b","command":"y"}]"#;
+        let projects = r#"[{"path":"/p","name":"p","agents":[]},
+            {"path":"/q","name":"q","agents":[],"last_spawned_preset":"a"}]"#;
+        let lasts = |state: &AppState| -> Vec<Option<String>> {
+            state.projects.iter().map(|p| p.last_spawned_preset.clone()).collect()
+        };
+        for settings in [r#""last_preset":1"#, r#""last_spawned_preset":"b""#] {
+            let state = parse_state(&format!(
+                r#"{{"projects":{projects},"settings":{{{settings},{presets}}}}}"#
+            ))
+            .unwrap();
+            assert_eq!(lasts(&state), [Some("b".into()), Some("a".into())]);
+            let written = serde_json::to_value(&state).unwrap();
+            assert_eq!(written["projects"][0]["last_spawned_preset"], "b");
+            assert!(written["settings"].get("last_preset").is_none());
+            assert!(written["settings"].get("last_spawned_preset").is_none());
+        }
         // An index past the end names nothing, rather than failing the load.
-        let state = parse_state(r#"{"projects":[],"settings":{"last_preset":9}}"#).unwrap();
-        assert_eq!(state.settings.last_spawned_preset, None);
+        let state = parse_state(&format!(
+            r#"{{"projects":{projects},"settings":{{"last_preset":9}}}}"#
+        ))
+        .unwrap();
+        assert_eq!(lasts(&state), [None, Some("a".into())]);
     }
 
     #[test]

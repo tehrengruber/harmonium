@@ -94,7 +94,9 @@ variants, and `opencode` (each when installed).
 - Agents **follow** their preset: edits reach them on next start.
   **Customize** detaches an agent.
 - Settings → **Spawn with** picks the preset the dialog opens on (default:
-  last used).
+  the one last used in that project). One marked **Never preselect** —
+  say, one that may be unsafe — is never opened on; it runs only when
+  picked.
 
 ### Values
 

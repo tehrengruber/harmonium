@@ -755,10 +755,11 @@ impl EventEmitter<NewAgentEvent> for NewAgentForm {}
 
 impl NewAgentForm {
     /// `environments` are those offered to tick, which may be more than the
-    /// settings' own.
+    /// settings' own; `last_used` is the preset the project's last task ran.
     pub fn new(
         project_path: PathBuf,
         group: Option<String>,
+        last_used: Option<&str>,
         settings: &SettingsRecord,
         environments: Vec<EnvPresetRecord>,
         window: &mut Window,
@@ -784,15 +785,22 @@ impl NewAgentForm {
             .filter(|(_, preset)| !preset.template)
             .map(|(index, preset)| (index, preset.resolved(&settings.presets)))
             .collect();
-        // The default preset, else the last one used — each unless it has
-        // since become a template or gone away — else the first one that can
-        // still be spawned.
+        // The default preset, else the one this project last used — each
+        // unless it has since become a template, gone away or been marked
+        // never to be preselected — else the first one that may be. With
+        // none, the form opens on a command of its own rather than on a
+        // preset nobody chose.
+        let preselectable = |index: &usize| !settings.presets[*index].never_default;
         let spawnable = |name: Option<&str>| {
-            name.and_then(|name| selectable_presets.iter().find(|(_, preset)| preset.name == name))
+            name.and_then(|name| {
+                selectable_presets
+                    .iter()
+                    .find(|(index, preset)| preset.name == name && preselectable(index))
+            })
         };
         let preset = spawnable(settings.default_preset.as_deref())
-            .or_else(|| spawnable(settings.last_spawned_preset.as_deref()))
-            .or(selectable_presets.first())
+            .or_else(|| spawnable(last_used))
+            .or_else(|| selectable_presets.iter().find(|(index, _)| preselectable(index)))
             .map(|(index, _)| *index);
         let picked = preset.and_then(|index| {
             selectable_presets
@@ -2504,6 +2512,8 @@ struct PresetInputs {
     parent: Entity<ParentSelect>,
     /// Extended but never run; see [`PresetRecord::template`].
     template: bool,
+    /// See [`PresetRecord::never_default`].
+    never_default: bool,
     /// Environments this preset extends; see [`PresetRecord::env_presets`].
     environments: Vec<EnvChoice>,
     cli: CliInputs,
@@ -3104,6 +3114,7 @@ impl SettingsView {
             parent_row: None,
             parent,
             template: preset.template,
+            never_default: preset.never_default,
             // Resolved against the rows once those exist; see `new`.
             environments: Vec::new(),
         }
@@ -3301,7 +3312,8 @@ impl SettingsView {
             if self.planner_preset_row == Some(row) && !inputs.template {
                 planner_preset = Some(name.clone());
             }
-            if self.default_preset_row == Some(row) && !inputs.template {
+            if self.default_preset_row == Some(row) && !inputs.template && !inputs.never_default
+            {
                 default_preset = Some(name.clone());
             }
             let env = inputs.env.read(cx).value(cx);
@@ -3311,6 +3323,7 @@ impl SettingsView {
                 resume_command: None,
                 env,
                 template: inputs.template,
+                never_default: inputs.never_default,
                 env_presets: inputs.environments.iter().filter_map(env_name).collect(),
                 // A parent whose row was left empty is dropped rather than
                 // kept dangling: there is no preset by that name to extend.
@@ -3560,6 +3573,7 @@ impl SettingsView {
             .child(inputs.env.clone())
             .children(self.render_environments(EnvHolder::Preset(index), cx))
             .child(self.render_preset_parent_row(index, cx))
+            .child(self.render_preset_options_row(index, cx))
             .into_any_element()
     }
 
@@ -3990,7 +4004,7 @@ impl SettingsView {
         line.into_any_element()
     }
 
-    /// Picks which preset row `row` extends, and whether it is a template.
+    /// Picks which preset row `row` extends.
     /// A chain that loops back on itself is caught when the preset is
     /// resolved, which is the only place the whole chain is known.
     ///
@@ -4031,18 +4045,51 @@ impl SettingsView {
                         })
                     }),
             )
-            // Sits on the same line: both say how this preset relates to the
-            // others rather than what it runs.
+            .into_any_element()
+    }
+
+    /// Whether preset row `row` is a template, and whether it may be
+    /// preselected for a new task.
+    fn render_preset_options_row(&self, row: usize, cx: &Context<Self>) -> gpui::AnyElement {
+        let inputs = &self.preset_inputs[row];
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(setting_label("Options"))
             .child(
                 Checkbox::new(("preset-template", row))
                     .small()
-                    .ml_2()
                     .checked(inputs.template)
                     .label("Template")
                     .on_click(cx.listener(move |this, checked: &bool, _, cx| {
                         this.preset_inputs[row].template = *checked;
                         cx.notify();
                     })),
+            )
+            .child(
+                div()
+                    .id(("preset-never-default-help", row))
+                    .ml_4()
+                    .tooltip(|window, cx| {
+                        gpui_component::tooltip::Tooltip::new(
+                            "Never what a new task opens on, as the default or as the \
+                             last one used: for a preset that may be unsafe, which only \
+                             runs when picked on purpose.",
+                        )
+                        .build(window, cx)
+                    })
+                    .child(
+                        Checkbox::new(("preset-never-default", row))
+                            .small()
+                            .checked(inputs.never_default)
+                            .label("Never preselect")
+                            .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                                this.preset_inputs[row].never_default = *checked;
+                                cx.notify();
+                            })),
+                    ),
             )
             .into_any_element()
     }
@@ -4092,8 +4139,9 @@ impl SettingsView {
             .child(preset_chip(none_label.into(), None, cx));
         for &index in &self.preset_list.order {
             let inputs = &self.preset_inputs[index];
-            // A template is a fragment to extend, not a command to run.
-            if inputs.template {
+            // A template is a fragment to extend, not a command to run, and
+            // one never to be preselected cannot be the spawn default.
+            if inputs.template || (pick == PresetPick::Spawn && inputs.never_default) {
                 continue;
             }
             let name = inputs.name.read(cx).value().trim().to_string();
@@ -4113,7 +4161,7 @@ impl SettingsView {
 }
 
 /// Which preset choice a row of chips in the settings dialog makes.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum PresetPick {
     Planner,
     Spawn,
@@ -4487,6 +4535,7 @@ mod tests {
                 env,
                 parent: None,
                 template: false,
+                never_default: false,
                 env_presets: Vec::new(),
                 cli: Default::default(),
             }],
@@ -4546,6 +4595,7 @@ mod tests {
             env: state::test_env(env),
             parent: parent.map(str::to_string),
             template: parent.is_none(),
+            never_default: false,
             env_presets: if parent.is_some() { vec!["cluster".into()] } else { Vec::new() },
             cli: Default::default(),
         };
@@ -5159,34 +5209,36 @@ mod tests {
         });
     }
 
-    /// The spawn dialog opens on the default preset ahead of the last one
-    /// used, and on the last one used while the default cannot be spawned.
+    /// The spawn dialog opens on the default preset ahead of the one the
+    /// project last used, and on that one while the default cannot be
+    /// spawned. A preset marked never to be preselected is opened on in
+    /// neither role, nor as the first one.
     #[gpui::test]
     fn the_spawn_dialog_opens_on_the_default_preset(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_component::init);
-        let preset = |name: &str, template: bool| PresetRecord {
+        let preset = |name: &str| PresetRecord {
             name: name.into(),
             command: "claude".into(),
-            template,
+            template: name == "fragment",
+            never_default: name.starts_with("unsafe"),
             ..PresetRecord::default()
         };
-        let opens_on = |default: Option<&str>, cx: &mut gpui::TestAppContext| {
+        let opens_on = |names: &[&str],
+                        default: Option<&str>,
+                        last: Option<&str>,
+                        cx: &mut gpui::TestAppContext| {
             let settings = SettingsRecord {
-                presets: vec![
-                    preset("first", false),
-                    preset("last", false),
-                    preset("default", false),
-                    preset("fragment", true),
-                ],
-                last_spawned_preset: Some("last".into()),
+                presets: names.iter().map(|name| preset(name)).collect(),
                 default_preset: default.map(Into::into),
                 ..SettingsRecord::default()
             };
+            let last = last.map(str::to_string);
             let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
             let keep = holder.clone();
             let (_root, cx) = cx.add_window_view(move |window, cx| {
                 let dialog = cx.new(|cx| {
-                    NewAgentForm::new(PathBuf::from("/repo"), None, &settings, Vec::new(), window, cx)
+                    let path = PathBuf::from("/repo");
+                    NewAgentForm::new(path, None, last.as_deref(), &settings, Vec::new(), window, cx)
                 });
                 *keep.borrow_mut() = Some(dialog.clone());
                 gpui_component::Root::new(gpui::AnyView::from(dialog), window, cx)
@@ -5194,10 +5246,21 @@ mod tests {
             let dialog = holder.borrow().clone().expect("the dialog was built");
             dialog.read_with(cx, |dialog, cx| dialog.overrides(cx)).0
         };
-        assert_eq!(opens_on(Some("default"), cx), Runs::Preset("default".into()));
-        assert_eq!(opens_on(None, cx), Runs::Preset("last".into()));
-        assert_eq!(opens_on(Some("fragment"), cx), Runs::Preset("last".into()));
-        assert_eq!(opens_on(Some("gone"), cx), Runs::Preset("last".into()));
+        let names = ["unsafe first", "first", "last", "default", "fragment", "unsafe"];
+        let last = Some("last");
+        let mut opens = |default, last| opens_on(&names, default, last, cx);
+        assert_eq!(opens(Some("default"), last), Runs::Preset("default".into()));
+        assert_eq!(opens(None, last), Runs::Preset("last".into()));
+        assert_eq!(opens(Some("fragment"), last), Runs::Preset("last".into()));
+        assert_eq!(opens(Some("gone"), last), Runs::Preset("last".into()));
+        assert_eq!(opens(Some("unsafe"), last), Runs::Preset("last".into()));
+        assert_eq!(opens(None, None), Runs::Preset("first".into()));
+        assert_eq!(opens(Some("unsafe"), Some("unsafe")), Runs::Preset("first".into()));
+        // With only presets never to be preselected, none is.
+        assert!(matches!(
+            opens_on(&["unsafe"], None, Some("unsafe"), cx),
+            Runs::Own { command, .. } if command == state::DEFAULT_AGENT_COMMAND
+        ));
     }
 
     /// The spawn dialog fills its command and environment from the picked
@@ -5215,6 +5278,7 @@ mod tests {
             env: state::test_env(env),
             parent: None,
             template: false,
+            never_default: false,
             env_presets: Vec::new(),
             cli: Default::default(),
         };
@@ -5234,7 +5298,7 @@ mod tests {
                 valid_for: Default::default(),
                 setup: String::new(),
             }],
-            last_spawned_preset: None,
+            legacy_last_spawned_preset: None,
             legacy_last_preset: None,
             ..SettingsRecord::default()
         };
@@ -5243,7 +5307,7 @@ mod tests {
         let (_root, cx) = cx.add_window_view(move |window, cx| {
             let dialog = cx.new(|cx| {
                 let environments = settings.env_presets.clone();
-                NewAgentForm::new(PathBuf::from("/repo"), None, &settings, environments, window, cx)
+                NewAgentForm::new(PathBuf::from("/repo"), None, None, &settings, environments, window, cx)
             });
             *keep.borrow_mut() = Some(dialog.clone());
             gpui_component::Root::new(gpui::AnyView::from(dialog), window, cx)
@@ -5319,7 +5383,7 @@ mod tests {
                     ..PresetRecord::default()
                 },
             ],
-            last_spawned_preset: None,
+            legacy_last_spawned_preset: None,
             legacy_last_preset: None,
             ..SettingsRecord::default()
         };
@@ -5327,7 +5391,7 @@ mod tests {
         let keep = holder.clone();
         let (_root, cx) = cx.add_window_view(move |window, cx| {
             let dialog = cx.new(|cx| {
-                NewAgentForm::new(PathBuf::from("/repo"), None, &settings, Vec::new(), window, cx)
+                NewAgentForm::new(PathBuf::from("/repo"), None, None, &settings, Vec::new(), window, cx)
             });
             *keep.borrow_mut() = Some(dialog.clone());
             gpui_component::Root::new(gpui::AnyView::from(dialog), window, cx)
@@ -5501,6 +5565,7 @@ mod tests {
             let dialog = cx.new(|cx| {
                 NewAgentForm::new(
                     PathBuf::from("/repo"),
+                    None,
                     None,
                     &settings,
                     Vec::new(),

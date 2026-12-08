@@ -50,9 +50,19 @@ impl Workspace {
             self.persist(cx);
         }
         let environments = self.offered_environments(cx);
+        let last_used = self.last_spawned_preset(&project_path);
         let form = cx.new(|cx| {
-            let mut form =
-                NewAgentForm::new(project_path, group, &self.state.settings, environments, window, cx);
+            let settings = &self.state.settings;
+            let last_used = last_used.as_deref();
+            let mut form = NewAgentForm::new(
+                project_path,
+                group,
+                last_used,
+                settings,
+                environments,
+                window,
+                cx,
+            );
             form.in_pane = true;
             form
         });

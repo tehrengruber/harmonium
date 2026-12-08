@@ -812,10 +812,12 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> gpui::AnyView {
         let environments = self.offered_environments(cx);
+        let last_used = self.last_spawned_preset(&request.project_path);
         let dialog = cx.new(|cx| {
             let mut dialog = NewAgentForm::new(
                 request.project_path.clone(),
                 None,
+                last_used.as_deref(),
                 &self.state.settings,
                 environments,
                 window,
@@ -1597,15 +1599,6 @@ impl Workspace {
         self.state.settings.environment_order = environment_order;
         self.state.settings.planner_preset = planner_preset;
         self.state.settings.default_preset = default_preset;
-        // The preset the next spawn form opens on follows a rename too; one
-        // that is gone falls back to the form's own default.
-        let settings = &mut self.state.settings;
-        if let Some(last) = &mut settings.last_spawned_preset {
-            *last = preset_renames
-                .iter()
-                .find(|(old, _)| old == last)
-                .map_or_else(|| last.clone(), |(_, new)| new.clone());
-        }
         self.state.settings.planner_command = planner_command;
         self.state.settings.planner_model = planner_model;
         self.state.settings.terminal_font = terminal_font;
@@ -1615,6 +1608,12 @@ impl Workspace {
         self.close_settings(window, cx);
         self.persist(cx);
         cx.notify();
+    }
+
+    /// The preset `project_path`'s last task was spawned with.
+    fn last_spawned_preset(&self, project_path: &Path) -> Option<String> {
+        let project = self.state.projects.iter().find(|p| p.path == project_path)?;
+        project.last_spawned_preset.clone()
     }
 
     /// Push the configured font families into the theme and wake every
@@ -1645,8 +1644,16 @@ impl Workspace {
             return;
         }
         dialog.update(cx, |dialog, cx| dialog.set_planning(cx));
-        if form.picked.is_some() {
-            self.state.settings.last_spawned_preset = form.picked.clone();
+        // A preset never to be preselected is not remembered either: the
+        // next task opens on the one used before it.
+        let remembered = form.picked.clone().filter(|name| {
+            self.state.settings.presets.iter().any(|p| &p.name == name && !p.never_default)
+        });
+        if let Some(name) = remembered {
+            let project = self.state.projects.iter_mut().find(|p| p.path == form.project_path);
+            if let Some(project) = project {
+                project.last_spawned_preset = Some(name);
+            }
         }
         self.persist(cx);
         cx.notify();
@@ -3436,6 +3443,7 @@ mod tests {
             env: state::test_env(env),
             parent: parent.map(str::to_string),
             template: false,
+            never_default: false,
             env_presets: Vec::new(),
             cli: Default::default(),
         };
@@ -5517,11 +5525,11 @@ mod tests {
                 ..PresetRecord::default()
             };
             this.state.settings.presets = vec![preset("old"), preset("doomed")];
-            this.state.settings.last_spawned_preset = Some("old".into());
             this.state.settings.env_presets = ["cluster", "scratch", "gone"]
                 .map(|name| state::EnvPresetRecord { name: name.into(), ..Default::default() })
                 .into();
             let mut project = ProjectRecord::new(PathBuf::from("/repo"));
+            project.last_spawned_preset = Some("old".into());
             for (id, preset) in [("renamed", "old"), ("orphaned", "doomed")] {
                 let mut record = agent(id, None);
                 record.preset = Some(preset.into());
@@ -5568,7 +5576,7 @@ mod tests {
             let preset = |id: &str| this.state.agent(id).unwrap().preset.clone();
             assert_eq!(preset("renamed").as_deref(), Some("new"));
             assert_eq!(preset("orphaned").as_deref(), Some("doomed"));
-            assert_eq!(this.state.settings.last_spawned_preset.as_deref(), Some("new"));
+            assert_eq!(this.state.projects[0].last_spawned_preset.as_deref(), Some("new"));
             assert_eq!(this.state.settings.default_preset.as_deref(), Some("new"));
             assert_eq!(this.state.agent("renamed").unwrap().env_presets, ["scratch", "cluster"]);
         });
@@ -5680,6 +5688,7 @@ mod tests {
                     env: state::Env::default(),
                     parent: None,
                     template: false,
+                    never_default: false,
                     env_presets: Vec::new(),
                     cli: Default::default(),
                 })
@@ -5804,6 +5813,7 @@ mod tests {
                     env: state::Env::default(),
                     parent: None,
                     template: false,
+                    never_default: false,
                     env_presets: Vec::new(),
                     cli: Default::default(),
                 }];

@@ -97,7 +97,15 @@ package() {
   install -Dm755 "$CARGO_TARGET_DIR/release/$pkgname" "$pkgdir/usr/bin/$pkgname"
   # The MCP server each agent's claude spawns to reach the app.
   install -Dm755 "$CARGO_TARGET_DIR/release/$pkgname-mcp" "$pkgdir/usr/bin/$pkgname-mcp"
+  # Renders each PDF tab in a process of its own; looked for beside the app.
+  install -Dm755 "$CARGO_TARGET_DIR/release/$pkgname-pdf" "$pkgdir/usr/bin/$pkgname-pdf"
   install -Dm644 "$_repo/packaging/harmonium.desktop" \
     "$pkgdir/usr/share/applications/$pkgname.desktop"
+  install -Dm644 "$_repo/packaging/linux/harmonium.svg" \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/$pkgname.svg"
+  for _icon in "$_repo"/packaging/linux/icons/*/harmonium.png; do
+    _size=$(basename "$(dirname "$_icon")")
+    install -Dm644 "$_icon" "$pkgdir/usr/share/icons/hicolor/$_size/apps/$pkgname.png"
+  done
   install -Dm644 "$_repo/README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
 }

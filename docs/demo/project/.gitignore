@@ -1,0 +1,5 @@
+build/
+figures/*.png
+__pycache__/
+.mplconfig/
+.demo-agent-mcp.log

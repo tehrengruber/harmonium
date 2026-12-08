@@ -75,6 +75,31 @@ file**, and keep to them:
 - **Size and dimensions are capped** before decoding — per frame only, so
   animated images remain a memory risk (see the module docs).
 
+## The repository is public: keep personal data out of it
+
+Everything committed (files, commit messages, author lines, screenshots)
+is published with the history. Taking something out afterwards means
+rewriting history and force-pushing, which every agent's branch then has
+to follow; this was done once already. Catch it before the commit instead:
+
+- **No real machines, clusters, accounts, organisations or people** in code,
+  tests, docs or commit messages. Fixtures use made-up names, like the ones
+  the tests already use: `ACCOUNT=proj01`, `HOST=gpu01`, presets
+  `site base`/`site gpu`, paths like `/repo` and `/work`.
+- **No paths from this machine.** Write `$HOME`, `<git root>` or "the main
+  checkout", not the home directory, checkout location or worktree directory
+  they stand for, and not pasted command output that contains them. The
+  sandbox's `/tmp/claude-<uid>` paths in the testing skill and demo scripts
+  are fine: they show only a uid.
+- **Look at every screenshot or recording before committing it.** It shows
+  whatever was on screen: login banners, account and organisation names,
+  email addresses, paths with the username. Record a demo project with
+  `HARMONIUM_DATA_DIR` under `/tmp`.
+- **No secrets, local state or logs**: tokens, `.claude/settings.local.json`,
+  `state.json`, log files.
+- Before asking for a merge, check what the branch adds with
+  `git log -p main..HEAD`, its messages included.
+
 ## Sandbox: what is actually mounted
 
 Sessions run inside claude-container-isolation

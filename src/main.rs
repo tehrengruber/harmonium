@@ -9,8 +9,8 @@
     allow(dead_code)
 )]
 
-#[cfg(feature = "agent-state")]
 mod about;
+#[cfg(feature = "agent-state")]
 mod agent_state;
 mod assets;
 #[cfg(feature = "collab")]

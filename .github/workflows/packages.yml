@@ -188,3 +188,51 @@ jobs:
             gh release create "$GITHUB_REF_NAME" --generate-notes --verify-tag
           fi
           gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+
+  nightly:
+    name: Publish the nightly release
+    # Every push to main replaces the one `nightly` release, once all three
+    # packages have built and passed their checks.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [ubuntu, arch, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      STAGING: nightly-staging-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Upload to a staging release
+        # Slow and the likeliest to fail, so done where nobody downloads from:
+        # `nightly` is only touched once every file is up.
+        run: |
+          set -euo pipefail
+          ls -l dist
+          gh release create "$STAGING" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --prerelease \
+            --title "Nightly (staging)" \
+            --notes "Built from $GITHUB_SHA on $(date -u +%Y-%m-%d)."
+
+      - name: Replace nightly with it
+        uses: tehrengruber/arch-pre-built-packages/.github/actions/rename-release@v0.4
+        with:
+          from_tag: ${{ env.STAGING }}
+          to_tag: nightly
+          repo: ${{ github.repository }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+          title: Nightly
+
+      - name: Keep nightly out of "Latest release"
+        # The rename creates the release afresh, without the prerelease mark.
+        run: gh release edit nightly --repo "$GITHUB_REPOSITORY" --prerelease
+
+      - name: Remove the staging release
+        if: failure()
+        run: |
+          gh release delete "$STAGING" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag || true

@@ -165,8 +165,9 @@ through `src/extension.rs`. Headless UI testing:
 <task…>` prints a plan without the UI.
 
 CI (`ci.yml`) builds, tests with and without extensions, and runs clippy
-(advisory). `packages.yml` builds the packages below and attaches them to
-`v*` releases; `smoke.yml` starts the app under headless sway weekly.
+(advisory). `packages.yml` builds the packages below, attaches them to `v*`
+releases and, on every push to `main`, replaces the `nightly` release.
+`smoke.yml` starts the app under headless sway weekly.
 
 ## Packaging
 

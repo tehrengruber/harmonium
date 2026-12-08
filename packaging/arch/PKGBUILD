@@ -95,7 +95,9 @@ check() {
 package() {
   _cargo_env
   install -Dm755 "$CARGO_TARGET_DIR/release/$pkgname" "$pkgdir/usr/bin/$pkgname"
-  # The MCP server each agent's claude spawns to reach the app.
+  # The MCP server each agent's claude spawns to reach the app. Must always
+  # stay root-owned and not writable: sandboxed agents run it (see
+  # `install_binary` in src/mcp/mod.rs).
   install -Dm755 "$CARGO_TARGET_DIR/release/$pkgname-mcp" "$pkgdir/usr/bin/$pkgname-mcp"
   # Renders each PDF tab in a process of its own; looked for beside the app.
   install -Dm755 "$CARGO_TARGET_DIR/release/$pkgname-pdf" "$pkgdir/usr/bin/$pkgname-pdf"

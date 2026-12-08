@@ -29,6 +29,8 @@ plain-language task description, and drive each agent through an embedded \
 PTY terminal."""
 assets = [
     ["target/release/harmonium", "usr/bin/", "755"],
+    # Must always stay root-owned and not writable: sandboxed agents run it
+    # (see `install_binary` in src/mcp/mod.rs).
     ["target/release/harmonium-mcp", "usr/bin/", "755"],
     ["target/release/harmonium-pdf", "usr/bin/", "755"],
     ["packaging/harmonium.desktop", "usr/share/applications/harmonium.desktop", "644"],

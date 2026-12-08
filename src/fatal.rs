@@ -140,6 +140,8 @@ pub fn show(headline: impl Into<SharedString>, paragraphs: Vec<SharedString>) {
             let window = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    // The main window's, so it is matched to the same entry.
+                    app_id: Some(crate::APP_ID.into()),
                     titlebar: Some(TitlebarOptions {
                         title: Some("Harmonium".into()),
                         ..Default::default()

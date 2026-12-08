@@ -212,6 +212,13 @@ pub fn resolve_env(chain: &[state::Env], base: &[(String, String)]) -> ResolvedE
     let mut resolved = ResolvedEnv::default();
     for env in chain {
         for var in env.vars() {
+            if var.literal_array() {
+                log::error(format!(
+                    "environment: `{}` is literal but written as an array; it is one \
+                     argument of text until Expand is ticked",
+                    var.name
+                ));
+            }
             let result = if var.expand {
                 resolve_value(&var.name, &var.value, base, &resolved)
             } else {

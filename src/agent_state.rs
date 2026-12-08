@@ -5,7 +5,11 @@
 //! per Claude Code event that changes what the session is doing. Each writes
 //! a word to the agent's state file; harmonium reads the files and shows the
 //! word on the agent's row. Files rather than a socket so a hook needs nothing
-//! but `sh` and a mount of the directory.
+//! but `sh` and a mount of the agent's own directory.
+//!
+//! Only the state file is in that directory. The settings file stays outside
+//! it, where no sandbox mounts it: its hooks are shell commands, which a
+//! session able to rewrite them could have run in the agent's next one.
 //!
 //! Any agent may write the words to `$HARMONIUM_AGENT_STATE_FILE`. opencode
 //! has no hooks to do it with, so a plugin for it (`agent_state/opencode.js`)
@@ -141,7 +145,7 @@ pub fn install(host: &Host, window: &mut Window, cx: &mut App) {
 }
 
 /// The array a command names to get the hooks, and claude-isol's to mount
-/// where they write — each as `"${NAME[@]}"`, so a path with a space in it
+/// the agent's directory they write in — each as `"${NAME[@]}"`, so a path with a space in it
 /// stays one argument.
 const FLAGS_VAR: &str = "HARMONIUM_AGENT_STATE_CLAUDE_FLAGS";
 const SANDBOX_VAR: &str = "HARMONIUM_AGENT_STATE_CLAUDE_ISOL_FLAGS";
@@ -195,15 +199,19 @@ fn environment(dir: &Path, plugin: &Path) -> ProvidedEnvironment {
             var(
                 FLAGS_VAR,
                 "(--settings=\"$HARMONIUM_AGENT_STATE_DIR/$HARMONIUM_TASK_AGENT_ID.json\")".into()),
-            var(FILE_VAR, "$HARMONIUM_AGENT_STATE_DIR/$HARMONIUM_TASK_AGENT_ID.state".into()),
+            var(FILE_VAR, "$HARMONIUM_AGENT_STATE_DIR/$HARMONIUM_TASK_AGENT_ID/state".into()),
             state::EnvVar::literal(OPENCODE_PLUGIN_VAR, plugin.to_string_lossy().into_owned()),
         ]),
         // claude-isol's, so up to the user, as collaboration's mount is.
+        // The agent's own directory alone: the whole one would let a session
+        // rewrite every other agent's hooks.
         default_additions: state::Env::from_vars([var(
             SANDBOX_VAR,
-            "(-v \"$HARMONIUM_AGENT_STATE_DIR:$HARMONIUM_AGENT_STATE_DIR\")".into())]),
-        // The settings file is written per agent; the planner has none.
-        agent_only: vec![FLAGS_VAR.into(), FILE_VAR.into()],
+            "(-v \"$HARMONIUM_AGENT_STATE_DIR/$HARMONIUM_TASK_AGENT_ID:\
+             $HARMONIUM_AGENT_STATE_DIR/$HARMONIUM_TASK_AGENT_ID\")"
+                .into())]),
+        // Both name files written per agent; the planner has none.
+        agent_only: vec![FLAGS_VAR.into(), FILE_VAR.into(), SANDBOX_VAR.into()],
     }
 }
 
@@ -211,8 +219,13 @@ fn settings_path(dir: &Path, agent: &str) -> PathBuf {
     dir.join(format!("{agent}.json"))
 }
 
+/// The directory a sandbox mounts for `agent`, holding its state file.
+fn agent_dir(dir: &Path, agent: &str) -> PathBuf {
+    dir.join(agent)
+}
+
 fn state_path(dir: &Path, agent: &str) -> PathBuf {
-    dir.join(format!("{agent}.state"))
+    agent_dir(dir, agent).join("state")
 }
 
 /// Claude Code settings holding nothing but the hooks that write `state`.
@@ -283,7 +296,12 @@ impl Extension for AgentStateExtension {
             return LaunchAdditions::default();
         }
         let path = settings_path(&self.dir, &agent.id);
-        match crate::fsutil::write_atomic(&path, settings(&state).to_string().as_bytes(), None) {
+        let written = std::fs::create_dir_all(agent_dir(&self.dir, &agent.id))
+            .map_err(anyhow::Error::from)
+            .and_then(|()| {
+                crate::fsutil::write_atomic(&path, settings(&state).to_string().as_bytes(), None)
+            });
+        match written {
             Ok(()) => {
                 shared.words.insert(agent.id.clone(), None);
             }
@@ -301,8 +319,10 @@ impl Extension for AgentStateExtension {
 /// The agent is gone for good: forget what it said and its files.
 fn forget(dir: &Path, shared: &RefCell<Shared>, agent: &AgentId) {
     shared.borrow_mut().words.remove(agent);
-    let _ = std::fs::remove_file(state_path(dir, agent));
+    let _ = std::fs::remove_dir_all(agent_dir(dir, agent));
     let _ = std::fs::remove_file(settings_path(dir, agent));
+    // Where the state file was before each agent had a directory.
+    let _ = std::fs::remove_file(dir.join(format!("{agent}.state")));
 }
 
 #[cfg(test)]
@@ -337,6 +357,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
+    fn a_sandbox_mounts_the_agents_own_directory_which_holds_its_state() {
+        let dir = Path::new("/data dir/agent-state");
+        let env = environment(dir, &dir.join("opencode")).with_additions(None).env;
+        let vars = crate::launch::resolve_env(
+            std::slice::from_ref(&env),
+            &[("HARMONIUM_TASK_AGENT_ID".to_string(), "a1".to_string())],
+        );
+        let flags = vars
+            .vars
+            .iter()
+            .rev()
+            .find(|resolved| resolved.var.name == SANDBOX_VAR)
+            .unwrap();
+        let own = agent_dir(dir, "a1").to_string_lossy().into_owned();
+        let Ok(crate::launch::Resolution::Array { elements, .. }) = &flags.result else {
+            panic!("{:?}", flags.result);
+        };
+        assert_eq!(elements, &["-v".to_string(), format!("{own}:{own}")]);
+        assert!(state_path(dir, "a1").starts_with(&own));
+        assert!(!settings_path(dir, "a1").starts_with(&own), "the hooks would be writable");
+    }
+
+    #[test]
     fn every_hook_writes_its_word_to_the_state_file() {
         let settings = settings(Path::new("/data dir/agent-state/a1.state"));
         let stop = &settings["hooks"]["Stop"][0];
@@ -354,7 +397,8 @@ mod tests {
     fn polling_picks_up_what_a_hook_wrote() {
         let dir =
             std::env::temp_dir().join(format!("harmonium-agent-state-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(agent_dir(&dir, "a1")).unwrap();
+        std::fs::create_dir_all(agent_dir(&dir, "a3")).unwrap();
         let mut shared = Shared::default();
         shared.words.insert("a1".into(), None);
         shared.words.insert("a2".into(), None);

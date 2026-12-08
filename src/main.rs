@@ -45,6 +45,14 @@ use gpui::{
     WindowBounds, WindowOptions,
 };
 
+/// The windows' identity: the Wayland app_id, and on X11 both halves of
+/// WM_CLASS (gpui writes it as instance and class). It is the name of
+/// packaging/harmonium.desktop, which is how GNOME and KDE match the window
+/// to its entry and icon, and what a notifier told to keep quiet while
+/// harmonium has focus (claude-isol's `--quiet-when`) matches. Changing it
+/// breaks both.
+pub const APP_ID: &str = "harmonium";
+
 actions!(harmonium, [Quit, NewTerminalTab, NewTask, SearchTerminal, FocusFilter]);
 
 /// The saved session, claimed for this process — or a message and a non-zero
@@ -203,9 +211,7 @@ fn main() {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                // The name of packaging/harmonium.desktop: how GNOME and KDE
-                // match the window to its entry, and so to its icon.
-                app_id: Some("harmonium".into()),
+                app_id: Some(APP_ID.into()),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Harmonium".into()),
                     ..Default::default()

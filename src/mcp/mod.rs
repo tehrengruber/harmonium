@@ -50,9 +50,12 @@ pub const ENVIRONMENT: &str = "harmonium";
 /// stands for all of them.
 const FLAGS_VAR: &str = "HARMONIUM_MCP_CLAUDE_FLAGS";
 
-/// claude-isol's flags that mount the control directory and bring the
-/// socket in, an array too.
+/// claude-isol's flags that mount the agent's share of the control
+/// directory and bring the socket in, an array too.
 const SANDBOX_VAR: &str = "HARMONIUM_CLAUDE_ISOL_FLAGS";
+
+/// The agent's share of the control directory; see [`Paths::share`].
+const SHARE_VAR: &str = "HARMONIUM_MCP_SHARE";
 
 /// What a command needs to say to have the server: claude's flags, and for
 /// claude-isol, its own in front of its `--` — each array named as
@@ -234,13 +237,16 @@ fn new(host: &Host, paths: Paths, cx: &mut App) -> (Mcp, McpExtension) {
 
 #[derive(Clone)]
 struct Paths {
-    /// Mounted into sandboxed agents, so it holds everything they need: the
-    /// socket and the binary.
+    /// Where the socket, the binary and every agent's config are. Never
+    /// mounted into a sandbox as it is: the configs hold every agent's
+    /// token. A sandbox gets the agent's [share](Paths::share) in its place.
     control: PathBuf,
     socket: PathBuf,
     binary: PathBuf,
     /// Each agent's MCP config.
     configs: PathBuf,
+    /// Each agent's share.
+    shares: PathBuf,
 }
 
 impl Paths {
@@ -250,6 +256,7 @@ impl Paths {
             socket: control.join("sock"),
             binary: control.join("harmonium-mcp"),
             configs: control.join("agents"),
+            shares: control.join("shares"),
             control,
         }
     }
@@ -261,15 +268,31 @@ impl Paths {
     fn token(&self, agent: &str) -> PathBuf {
         self.configs.join(format!("{agent}.token"))
     }
+
+    /// What a sandbox mounts at [`Paths::control`] for `agent`: the control
+    /// directory with only what that agent needs in it, at the same paths —
+    /// the binary, its own config and token, and an empty file standing in for the
+    /// socket. claude-isol's `--socket` puts the socket on that file, and
+    /// refuses to make one inside a share where there is none.
+    fn share(&self, agent: &str) -> PathBuf {
+        self.shares.join(agent)
+    }
 }
 
 /// Copy `harmonium-mcp` from beside this executable to where agents can
 /// reach it. Through a rename, because an agent may be running the old one.
+///
+/// Read-only, as the packages install it, and this must always be the case:
+/// every agent's share links to this one file, so a share mounted writable
+/// must not make it writable too.
 fn install_binary(to: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
     let from = std::env::current_exe()?.with_file_name("harmonium-mcp");
     let partial = to.with_extension("partial");
+    let _ = std::fs::remove_file(&partial);
     std::fs::copy(&from, &partial)
         .with_context(|| format!("cannot copy {}", from.display()))?;
+    std::fs::set_permissions(&partial, std::fs::Permissions::from_mode(0o555))?;
     std::fs::rename(&partial, to)?;
     Ok(())
 }
@@ -296,6 +319,10 @@ fn environment(paths: &Paths) -> ProvidedEnvironment {
             state::EnvVar::literal(
                 "HARMONIUM_MCP_SOCKET",
                 paths.socket.to_string_lossy().into_owned()),
+            // Where `launch` stages it.
+            var(
+                SHARE_VAR,
+                "$HARMONIUM_CONTROL_DIR/shares/$HARMONIUM_TASK_AGENT_ID".into()),
             // Each flag in `--flag=value` form: claude's options take any
             // number of values, and spaced out, the task after them would be
             // read as one more. An array, so a path with a space in it
@@ -309,30 +336,34 @@ fn environment(paths: &Paths) -> ProvidedEnvironment {
                 )),
         ]),
         // An addition rather than fixed: it is claude-isol's, and someone
-        // sandboxing another way says something else. The socket is named
-        // apart from the directory holding it: under `--vm` the directory is
-        // a virtiofs share, which carries the socket's file but not a
+        // sandboxing another way says something else. The agent's share, not
+        // the control directory, read-only: nothing in it is the agent's to
+        // change. The socket is named apart from it: under `--vm` the share
+        // is a virtiofs one, which carries the socket's file but not a
         // connection to it.
         default_additions: state::Env::from_vars([var(
             SANDBOX_VAR,
-            "(-v \"$HARMONIUM_CONTROL_DIR:$HARMONIUM_CONTROL_DIR\" \
+            "(-v \"$HARMONIUM_MCP_SHARE:$HARMONIUM_CONTROL_DIR:ro\" \
               --socket \"$HARMONIUM_MCP_SOCKET\")"
                 .into())]),
-        // The config, the token and what names them are one agent's; the
-        // server, without them, would be refused.
+        // The config, the token, the share and what names them are one
+        // agent's; the server, without them, would be refused.
         agent_only: vec![
             "HARMONIUM_MCP_CONFIG".into(),
             FLAGS_VAR.into(),
             TOKEN_FILE_VAR.into(),
             SERVER_VAR.into(),
+            SHARE_VAR.into(),
+            SANDBOX_VAR.into(),
         ],
     }
 }
 
 /// Write the agent's MCP config, token and all, where `$HARMONIUM_MCP_CONFIG`
-/// points, and the token alone where `$HARMONIUM_MCP_TOKEN_FILE` does: in the
-/// control directory, which a sandbox mounts anyway, and readable by the user
-/// alone — the token is the agent's identity.
+/// points, and the token alone where `$HARMONIUM_MCP_TOKEN_FILE` does,
+/// readable by the user alone — the token is the agent's identity — and
+/// stage the agent's [share](Paths::share), so a sandbox finds the same
+/// files at the same paths.
 fn write_config(agent: &AgentInfo, token: &str, paths: &Paths) -> anyhow::Result<()> {
     let path = |path: &Path| path.to_string_lossy().into_owned();
     let config = serde_json::json!({
@@ -343,9 +374,44 @@ fn write_config(agent: &AgentInfo, token: &str, paths: &Paths) -> anyhow::Result
             }
         }
     });
+    let config = config.to_string();
     let write = |to: PathBuf, contents: &[u8]| crate::fsutil::write_atomic(&to, contents, Some(0o600));
-    write(paths.config(&agent.id), config.to_string().as_bytes())?;
-    write(paths.token(&agent.id), token.as_bytes())
+    write(paths.config(&agent.id), config.as_bytes())?;
+    write(paths.token(&agent.id), token.as_bytes())?;
+    // Only a sandbox needs it, and one without it says so when it starts.
+    if let Err(error) = stage_share(&agent.id, config.as_bytes(), token, paths) {
+        log::error(format!(
+            "mcp: cannot stage {} for {}: {error:#}",
+            paths.share(&agent.id).display(),
+            agent.name
+        ));
+    }
+    Ok(())
+}
+
+fn stage_share(agent: &str, config: &[u8], token: &str, paths: &Paths) -> anyhow::Result<()> {
+    let share = paths.share(agent);
+    let configs = share.join("agents");
+    std::fs::create_dir_all(&configs)?;
+    let write = |name: String, contents: &[u8]| {
+        crate::fsutil::write_atomic(&configs.join(name), contents, Some(0o600))
+    };
+    write(format!("{agent}.json"), config)?;
+    write(format!("{agent}.token"), token.as_bytes())?;
+    // Linked anew each launch, to the binary this harmonium installed. That
+    // must always be read-only (see `install_binary`): through a writable
+    // mount, a link is the one binary every agent runs.
+    let binary = share.join("harmonium-mcp");
+    let _ = std::fs::remove_file(&binary);
+    if std::fs::hard_link(&paths.binary, &binary).is_err() {
+        std::fs::copy(&paths.binary, &binary)
+            .with_context(|| format!("cannot copy {}", paths.binary.display()))?;
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(share.join("sock"))?;
+    Ok(())
 }
 
 struct McpExtension {
@@ -605,6 +671,7 @@ impl Hub {
         }
         self.tokens.borrow_mut().remove(agent);
         let _ = std::fs::remove_file(self.paths.config(agent));
+        let _ = std::fs::remove_dir_all(self.paths.share(agent));
         let _ = std::fs::remove_file(self.paths.token(agent));
     }
 }
@@ -995,6 +1062,8 @@ pub(crate) mod tests {
             activity: None,
         };
         assert!(!takes_part(&agent));
+        std::fs::create_dir_all(&paths.control).unwrap();
+        std::fs::write(&paths.binary, "binary").unwrap();
         write_config(&agent, "t", &paths).unwrap();
         let config = paths.config("1");
         let mode = std::fs::metadata(&config).unwrap().permissions().mode();
@@ -1021,6 +1090,7 @@ pub(crate) mod tests {
                 TOKEN_FILE_VAR,
                 SERVER_VAR,
                 "HARMONIUM_MCP_SOCKET",
+                SHARE_VAR,
                 FLAGS_VAR,
                 SANDBOX_VAR
             ]
@@ -1070,18 +1140,46 @@ pub(crate) mod tests {
                 "--continue".to_string(),
             ]
         );
-        // claude-isol's: the directory mounted, and the socket the config
-        // names brought in on its own.
+        // The share holds what the sandbox reads at the control
+        // directory's paths, and nothing of any other agent's.
+        let share = paths.share("1");
+        let mut staged: Vec<String> = walkdir(&share);
+        staged.sort();
+        assert_eq!(staged, ["agents/1.json", "agents/1.token", "harmonium-mcp", "sock"]);
+        assert_eq!(
+            std::fs::read(share.join("agents/1.json")).unwrap(),
+            std::fs::read(&config).unwrap()
+        );
+        assert_eq!(std::fs::read(share.join("sock")).unwrap(), b"");
+        // claude-isol's: the share mounted read-only where the control
+        // directory is, and the socket the config names brought in on its
+        // own.
+        let share = share.to_string_lossy().into_owned();
         assert_eq!(
             printed(SANDBOX_FLAGS),
             [
                 "-v".to_string(),
-                format!("{control}:{control}"),
+                format!("{share}:{control}:ro"),
                 "--socket".into(),
                 socket,
                 "--continue".into(),
             ]
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The files under `dir`, by their path from it.
+    fn walkdir(dir: &Path) -> Vec<String> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.strip_prefix(dir).unwrap().to_string_lossy().into_owned();
+            if path.is_dir() {
+                found.extend(walkdir(&path).into_iter().map(|inner| format!("{name}/{inner}")));
+            } else {
+                found.push(name);
+            }
+        }
+        found
     }
 }

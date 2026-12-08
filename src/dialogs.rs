@@ -1927,6 +1927,11 @@ impl Render for ResolvedDialog {
                 let var = &resolved.var;
                 let written = if var.expand {
                     format!("{}={}", var.name, var.value)
+                } else if var.literal_array() {
+                    format!(
+                        "{}={}    (literal: one argument of text, not an array — tick Expand)",
+                        var.name, var.value
+                    )
                 } else {
                     format!("{}={}    (literal)", var.name, var.value)
                 };
@@ -2432,18 +2437,15 @@ impl EnvEditor {
     ) -> EnvInputs {
         let submit = |_: &mut Self, cx: &mut Context<Self>| cx.emit(EnvSubmit);
         let subs = &mut self.subscriptions;
-        EnvInputs {
-            name: text_field("NAME", name, submit, subs, window, cx),
-            value: shell_area(
-                "value",
-                value,
-                submit,
-                subs,
-                window,
-                cx,
-            ),
-            expand,
-        }
+        let name = text_field("NAME", name, submit, subs, window, cx);
+        let value = shell_area("value", value, submit, subs, window, cx);
+        // Redrawn as it is typed, for the warning under a literal array.
+        subs.push(cx.subscribe(&value, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        }));
+        EnvInputs { name, value, expand }
     }
 
     /// Add an empty variable at the end, and put the cursor in it — the
@@ -2547,6 +2549,20 @@ impl Render for EnvEditor {
                         ))
                     }),
             );
+            let typed = state::EnvVar::literal("", ui::text(&var.value, cx));
+            if !var.expand && typed.literal_array() {
+                list = list.child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(self.label_cell(false))
+                        .child(div().text_xs().text_color(theme::warn()).child(
+                            "Not ticked Expand, so this is one piece of text, not an array: \
+                             a command naming it as \"${NAME[@]}\" gets the parentheses and \
+                             quotes as a single argument.",
+                        )),
+                );
+            }
         }
         if read_only {
             return list;

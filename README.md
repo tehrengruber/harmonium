@@ -73,6 +73,19 @@ claude "${HARMONIUM_MCP_CLAUDE_FLAGS[@]}"
 claude-isol … "${HARMONIUM_CLAUDE_ISOL_FLAGS[@]}" -- "${HARMONIUM_MCP_CLAUDE_FLAGS[@]}"
 ```
 
+Under claude-isol each agent gets only its own files: a read-only share of
+the control directory holding its config, `harmonium-mcp` and the socket
+(brought in with `--socket`, so it works under `--vm` too), and a writable
+directory for its state file. To add claude-isol flags of your own, extend
+the array in the environment's additions with **Expand** ticked:
+`("${HARMONIUM_CLAUDE_ISOL_FLAGS[@]}" --tmpfs-on-disk)`. Unticked, that is
+one argument of text, not two.
+
+claude-isol's notification daemon can stay quiet while harmonium, which
+already shows every session, has focus: harmonium's window is
+`harmonium` (Wayland app_id, and both X11 WM_CLASS strings), so pass
+`--quiet-when '^harmonium$'`.
+
 ## Review
 
 The **Review** tab of an agent shows its diff against its base (split or

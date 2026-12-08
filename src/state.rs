@@ -201,6 +201,14 @@ impl EnvVar {
         Self { name: name.into(), value: value.into(), expand: true }
     }
 
+    /// Literal, yet written the way bash assigns an array: almost certainly
+    /// meant to be evaluated, and given to a command as one argument of text
+    /// with its parentheses and quotes in it.
+    pub fn literal_array(&self) -> bool {
+        let value = self.value.trim();
+        !self.expand && value.starts_with('(') && value.ends_with(')')
+    }
+
     /// A value saved while every value was read as the inside of a
     /// double-quoted string: rewritten as the assignment that means the same
     /// (see [`crate::shell_syntax::legacy_value_as_assignment`]).
@@ -3278,6 +3286,10 @@ mod tests {
         );
         assert_eq!(serde_json::from_str::<Env>(&stored).unwrap(), env);
 
+        // Written as an array but not evaluated: one argument of text.
+        assert!(EnvVar::literal("F", " (\"${F[@]}\" --x) ").literal_array());
+        assert!(!EnvVar::expanded("F", "(\"${F[@]}\" --x)").literal_array());
+        assert!(!EnvVar::literal("F", "/a/(b").literal_array());
         // A literal value keeps saying so; an entry from before there were
         // literal values was evaluated, and still is.
         let literal = Env::from_vars([EnvVar::literal("PRICE", "$1")]);

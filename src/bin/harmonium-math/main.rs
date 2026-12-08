@@ -4,7 +4,8 @@
 //! mitex turns the LaTeX into Typst, which Typst evaluates with mitex's own
 //! definitions of the LaTeX commands — mitex 0.2.6's spec, bundled here as
 //! the `/mitex` files, the release that runs on this Typst —
-//! and lays out. The formula is an agent's, and evaluating it runs a
+//! and lays out. Some symbols mitex writes by names Typst has since
+//! changed; [`rename_symbols`] puts the new ones in. The formula is an agent's, and evaluating it runs a
 //! program, but one that reaches nothing: everything Typst reads comes
 //! through [`Math`], which hands it only the bundled files and fonts. No
 //! file on disk, no package, no network.
@@ -26,7 +27,7 @@ use std::process::ExitCode;
 use typst::diag::{FileError, FileResult};
 use typst::foundations::{Bytes, Datetime, Duration};
 use typst::layout::{Abs, Frame, FrameItem, Point};
-use typst::syntax::{FileId, RootedPath, Source, VirtualPath, VirtualRoot};
+use typst::syntax::{FileId, LinkedNode, RootedPath, Source, SyntaxKind, VirtualPath, VirtualRoot};
 use typst::text::{Font, FontBook};
 use typst::utils::{LazyHash, Scalar};
 use typst::{Library, LibraryExt, World};
@@ -122,7 +123,7 @@ impl Math {
     /// The formula, or `None` for one mitex cannot read, Typst cannot
     /// typeset, or that comes out too large to draw.
     fn typeset(&mut self, request: &Request) -> Option<Typeset> {
-        let typst = mitex::convert_math(&request.tex, None).ok()?;
+        let typst = rename_symbols(&mitex::convert_math(&request.tex, None).ok()?);
         self.main.replace(&document(request, &typst));
         let document: PagedDocument = typst::compile(&*self).output.ok()?;
         let [page] = document.pages() else {
@@ -225,6 +226,90 @@ fn document(request: &Request, typst: &str) -> String {
          #set text(size: {size}pt, fill: rgb({r}, {g}, {b}, {a}), top-edge: \"bounds\", bottom-edge: \"bounds\")\n\
          #box(math.equation(block: false, {math}))\n"
     )
+}
+
+/// Typst symbols mitex 0.2.4's converter writes by the names they had
+/// before Typst 0.15, with the names they have now. The names come from
+/// the converter's own table, compiled into it, not from the `/mitex`
+/// files, so they are renamed in what it writes.
+const RENAMED: &[(&str, &str)] = &[
+    ("diff", "partial"),
+    ("planck.reduce", "planck"),
+    ("sect", "inter"),
+    ("sect.big", "inter.big"),
+    ("sect.double", "inter.double"),
+    ("sect.sq", "inter.sq"),
+    ("dot.circle", "dot.o"),
+    ("dot.circle.big", "dot.o.big"),
+    ("plus.circle", "plus.o"),
+    ("plus.circle.big", "plus.o.big"),
+    ("minus.circle", "minus.o"),
+    ("times.circle", "times.o"),
+    ("times.circle.big", "times.o.big"),
+    ("ast.circle", "ast.op.o"),
+    ("circle.nested", "compose.o"),
+    ("dash.circle", "dash.o"),
+    ("arrow.l.dash", "arrow.l.dashed"),
+    ("arrow.r.dash", "arrow.r.dashed"),
+    ("angle.l", "chevron.l"),
+    ("angle.r", "chevron.r"),
+    ("bracket.l.double", "bracket.l.stroked"),
+    ("bracket.r.double", "bracket.r.stroked"),
+    ("ohm.inv", "Omega.inv"),
+];
+
+/// `typst`, math as mitex writes it, with the symbols in [`RENAMED`] under
+/// their new names. Only a whole name is renamed, `dot.circle.big` as one,
+/// and only where it is code: text, as `\text{diff}` becomes, and strings
+/// keep theirs.
+fn rename_symbols(typst: &str) -> String {
+    fn walk(node: &LinkedNode, typst: &str, out: &mut String, copied: &mut usize) {
+        match node.kind() {
+            SyntaxKind::MathIdent
+            | SyntaxKind::Ident
+            | SyntaxKind::MathFieldAccess
+            | SyntaxKind::FieldAccess => {
+                let name = &typst[node.range()];
+                if let Some((_, new)) = RENAMED.iter().find(|(old, _)| *old == name) {
+                    out.push_str(&typst[*copied..node.offset()]);
+                    out.push_str(new);
+                    *copied = node.range().end;
+                    return;
+                }
+                // A field is not a name of its own: in `angle.l.x`, the `l`
+                // is not `l`, nor `angle.l` `angle.l`. What a field is
+                // taken of, as in `f(diff).x`, may hold names.
+                let access = matches!(
+                    node.kind(),
+                    SyntaxKind::MathFieldAccess | SyntaxKind::FieldAccess
+                );
+                if access && !is_path(name) {
+                    if let Some(target) = node.children().next() {
+                        walk(&target, typst, out, copied);
+                    }
+                }
+            }
+            _ => {
+                for child in node.children() {
+                    walk(&child, typst, out, copied);
+                }
+            }
+        }
+    }
+    fn is_path(name: &str) -> bool {
+        name.split('.').all(|part| {
+            !part.is_empty()
+                && part
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+        })
+    }
+    let root = typst::syntax::parse_math(typst);
+    let mut out = String::with_capacity(typst.len());
+    let mut copied = 0;
+    walk(&LinkedNode::new(&root), typst, &mut out, &mut copied);
+    out.push_str(&typst[copied..]);
+    out
 }
 
 /// `text` as the inside of a Typst string literal.
@@ -334,5 +419,78 @@ mod tests {
                 ..request(&wide)
             })
             .is_none());
+    }
+
+    /// The commands `standard.typ` defines as symbols, `\alpha` and kin.
+    fn symbol_commands() -> Vec<String> {
+        include_str!("mitex/latex/standard.typ")
+            .lines()
+            .filter_map(|line| {
+                let (name, _) = line.trim().split_once(": define-sym(")?;
+                Some(format!("\\{}", name.trim_matches('"')))
+            })
+            .collect()
+    }
+
+    /// Every symbol mitex knows is drawn, but for a few: a Typst or mitex
+    /// that renames symbols fails here, not in a thread.
+    #[test]
+    fn every_symbol_is_typeset() {
+        // What may not be: ⪌ is gone from Typst, and mitex's converter
+        // does not know \gtrapprox.
+        let expected = [r"\gtreqqless", r"\gtrapprox"];
+        let mut world = Math::new();
+        let commands = symbol_commands();
+        assert!(commands.len() > 500, "{}", commands.len());
+        // A space, `\qquad` or `\newline`, draws nothing to typeset on its
+        // own, but between two letters it does.
+        let failed: Vec<&str> = commands
+            .iter()
+            .filter(|tex| {
+                world.typeset(&request(tex)).is_none()
+                    && world.typeset(&request(&format!("a {tex} b"))).is_none()
+            })
+            .map(String::as_str)
+            .collect();
+        assert_eq!(failed, expected);
+    }
+
+    #[test]
+    fn symbols_are_renamed_only_where_they_are_code() {
+        let mut world = Math::new();
+        assert!(world
+            .typeset(&request(
+                r"\nabla \cdot \mathbf{E} = \frac{\rho}{\varepsilon_0}, \qquad \nabla \times \mathbf{B} - \mu_0 \varepsilon_0 \frac{\partial \mathbf{E}}{\partial t} = \mu_0 \mathbf{J}"
+            ))
+            .is_some());
+        // Defined in the bundled `standard.typ`, by the new names too.
+        for tex in [r"\bra{\psi}", r"\Ket{\phi}", r"\braket{a}"] {
+            assert!(world.typeset(&request(tex)).is_some(), "{tex}");
+        }
+        for (typst, renamed) in [
+            ("frac(diff  E, diff  t )", "frac(partial  E, partial  t )"),
+            (
+                "dot.circle.big _(i ) angle.l x angle.r",
+                "dot.o.big _(i ) chevron.l x chevron.r",
+            ),
+            // Whole names only.
+            ("dot.circle.x diffs angle", "dot.circle.x diffs angle"),
+            // Text and strings keep theirs.
+            (
+                "#textmath[diff angle.l]; \"diff\"",
+                "#textmath[diff angle.l]; \"diff\"",
+            ),
+            // Math inside text does not.
+            (
+                "#textmath[a #math.equation(block: false, $diff $);]",
+                "#textmath[a #math.equation(block: false, $partial $);]",
+            ),
+        ] {
+            assert_eq!(rename_symbols(typst), renamed, "{typst}");
+        }
+        assert_eq!(
+            rename_symbols(&mitex::convert_math(r"\text{diff} \partial", None).unwrap()),
+            "#textmath[diff]; partial "
+        );
     }
 }

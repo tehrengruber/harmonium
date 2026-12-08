@@ -1,3 +1,7 @@
+// Modified for harmonium from mitex 0.2.6's spec: \bra, \ket and their kin
+// use chevron.l and chevron.r, as angle.l and angle.r are called since
+// Typst 0.15.
+
 #import "../prelude.typ": *
 
 // 0. Some useful internal variables or functions
@@ -973,12 +977,12 @@
   pod: define-cmd(1, handle: it => $quad (it)$),
   "set": define-cmd(1, handle: it => $\{it\}$),
   Set: define-cmd(1, handle: it => $lr(\{it\})$),
-  bra: define-cmd(1, handle: it => $angle.l it|$),
-  Bra: define-cmd(1, handle: it => $lr(angle.l it|)$),
-  ket: define-cmd(1, handle: it => $|it angle.r$),
-  Ket: define-cmd(1, handle: it => $lr(|it angle.r)$),
-  braket: define-cmd(1, handle: it => $angle.l it angle.r$),
-  Braket: define-cmd(1, handle: it => $lr(angle.l it angle.r)$),
+  bra: define-cmd(1, handle: it => $chevron.l it|$),
+  Bra: define-cmd(1, handle: it => $lr(chevron.l it|)$),
+  ket: define-cmd(1, handle: it => $|it chevron.r$),
+  Ket: define-cmd(1, handle: it => $lr(|it chevron.r)$),
+  braket: define-cmd(1, handle: it => $chevron.l it chevron.r$),
+  Braket: define-cmd(1, handle: it => $lr(chevron.l it chevron.r)$),
   fbox: define-cmd(1, handle: it => box(stroke: 0.5pt, $it$)),
   hbox: define-cmd(1, handle: it => it),
   // Matrices

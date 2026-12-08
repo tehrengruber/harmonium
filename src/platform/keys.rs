@@ -38,6 +38,8 @@ pub const QUIT: &str = secondary!("q");
 /// it to the review.
 pub const SEND_NOW: &str = secondary!("shift-enter");
 
+/// A new task in the project on screen.
+pub const NEW_TASK: &str = app!("n");
 /// A new shell tab for the selected agent.
 pub const NEW_TERMINAL_TAB: &str = app!("t");
 /// Search the visible terminal's scrollback.

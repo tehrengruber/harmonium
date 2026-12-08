@@ -294,7 +294,13 @@ impl Workspace {
             .h_full()
             .bg(theme::surface());
 
+        let draft = self.shown_draft().map(|draft| draft.form.clone());
         match selected {
+            None if draft.is_some() => {
+                pane = pane.child(
+                    div().flex().flex_1().min_h_0().children(draft),
+                );
+            }
             None => {
                 pane = pane.child(
                     div()

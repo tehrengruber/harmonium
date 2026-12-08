@@ -16,6 +16,8 @@ An LLM (the *planner*, haiku by default) turns the task into a workspace and
 a name: an existing branch or PR in a worktree, a new branch off the default
 branch, or the project's own checkout. The spawn dialog can force the choice
 (**Workspace**: Auto / New worktree / Repository root) and a **Base branch**.
+`+` on a project, or `ctrl-shift-n`, opens the task form as a draft in the
+sidebar.
 
 - **Fetch origin first** (on by default) refuses to branch from a base that
   is behind `origin`. Harmonium never updates the base branch itself.
@@ -37,7 +39,7 @@ Worktrees and `state.json` live in `~/.local/share/harmonium` (macOS:
   there; `tab`/`shift-tab` move through matches, `enter` opens, `escape` clears.
 - **Groups** split a project's agents; drag agents and group headers.
 - A dot marks an agent with something waiting: a message, a new image.
-- Optionally (Settings → Theme), a project moves to the top when one of its
+- Optionally (Settings → General), a project moves to the top when one of its
   agents finishes a turn.
 
 ## Agents working together
@@ -124,6 +126,7 @@ On macOS, `cmd` replaces `ctrl-shift` and `ctrl`.
 | Key | |
 | --- | --- |
 | `ctrl-shift-c` / `ctrl-shift-v` | copy / paste in a terminal |
+| `ctrl-shift-n` | new task in the current project |
 | `ctrl-shift-t` | new shell tab |
 | `ctrl-shift-f` | search the terminal's scrollback |
 | `ctrl-shift-p` | sidebar filter |

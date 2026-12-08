@@ -362,7 +362,6 @@ impl Render for SettingsSection {
             .flex()
             .flex_col()
             .gap_2()
-            .child(div().text_color(theme::fg()).text_sm().mt_2().child("Collaboration"))
             .child(
                 div()
                     .text_color(theme::fg_dim())

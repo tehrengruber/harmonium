@@ -555,7 +555,15 @@ impl Workspace {
             if !expanded {
                 continue;
             }
-            if project.agents.is_empty() && project.groups.is_empty() {
+            let drafts = |group: Option<&str>| {
+                self.drafts_in(&project.path, group, cx)
+                    .into_iter()
+                    .map(|draft| SidebarRow::Draft { draft })
+            };
+            if project.agents.is_empty()
+                && project.groups.is_empty()
+                && self.drafts_in(&project.path, None, cx).is_empty()
+            {
                 list.push(SidebarRow::NoAgents {
                     project: project_index,
                 });
@@ -576,6 +584,7 @@ impl Workspace {
                     .filter(|row| row.group.is_none())
                     .map(|row| agent(row.index)),
             );
+            list.extend(drafts(None));
             let group_order = {
                 let (from, to) = match &self.drag_target {
                     Some(DragTarget::Group { project, from, to }) if *project == project_index => {
@@ -608,6 +617,8 @@ impl Workspace {
                 if record.expanded || filtering {
                     list.extend(members.into_iter().map(agent));
                 }
+                // Even in a folded group: it is being written, not stored.
+                list.extend(drafts(Some(&record.name)));
             }
             // An action, not content: a filtered list is something to
             // read, and this is a row that offers to change it.
@@ -689,6 +700,7 @@ impl Workspace {
                 self.render_group_header(project, group, cx)
             }
             SidebarRow::NewGroup { project } => self.render_new_group_row(project, cx),
+            SidebarRow::Draft { draft } => self.render_draft_row(draft, cx),
             SidebarRow::NothingMatches => note(format!("Nothing matches “{needle}”.")),
             // Adding a project is part of the list rather than a separate
             // button: the row lines up with the project headers, with a `+`
@@ -827,7 +839,7 @@ impl Workspace {
                                     .cursor_pointer()
                                     .hover(|s| s.bg(theme::hover_bg()).text_color(theme::fg()))
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_settings_dialog(window, cx);
+                                        this.open_settings(window, cx);
                                     }))
                                     .child("⚙"),
                             ),
@@ -933,7 +945,7 @@ impl Workspace {
                     theme::accent(),
                     "+",
                     move |this, window, cx| {
-                        this.open_new_agent_dialog(project_path.clone(), None, window, cx);
+                        this.open_draft(project_path.clone(), None, window, cx);
                     },
                     cx,
                 ))
@@ -1416,7 +1428,7 @@ impl Workspace {
                         {
                             let name = name.clone();
                             move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
-                                this.open_new_agent_dialog(
+                                this.open_draft(
                                     project_path.clone(),
                                     Some(name.clone()),
                                     window,

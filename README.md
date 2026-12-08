@@ -19,8 +19,9 @@ branch, or the project's own checkout. The spawn dialog can force the choice
 `+` on a project, or `ctrl-shift-n`, opens the task form as a draft in the
 sidebar.
 
-- **Fetch origin first** (on by default) refuses to branch from a base that
-  is behind `origin`. Harmonium never updates the base branch itself.
+- **Fetch first** (on by default) fetches a remote — `origin` unless you
+  pick another — and refuses to branch from a base that is behind it.
+  Harmonium never updates the base branch itself.
 - **One task per directory**: a branch or checkout another agent already
   uses is refused, naming that agent.
 - **Side task** starts the agent without switching to it.

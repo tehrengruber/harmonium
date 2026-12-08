@@ -151,31 +151,41 @@ pub(crate) fn remote_ref_for_branch(repo: &Path, branch: &str) -> Option<String>
         .find(|r| r.split_once('/').map(|(_, b)| b == branch).unwrap_or(false))
 }
 
-/// Bring `origin` up to date, so what the base branch is measured against
-/// is current rather than whenever it was last fetched.
-///
-/// A repository with no `origin` is nothing to do rather than a failure —
-/// a worktree off a purely local branch cannot be behind anything.
-pub fn fetch_origin(repo: &Path) -> Result<()> {
-    let remotes = git(repo, &["remote"]).unwrap_or_default();
-    if !remotes.lines().any(|remote| remote.trim() == "origin") {
-        return Ok(());
-    }
-    git(repo, &["fetch", "--quiet", "origin"])
-        .map(|_| ())
-        .context("fetching origin")
+/// The repository's configured remotes, in the order git lists them.
+pub fn remotes(repo: &Path) -> Vec<String> {
+    git(repo, &["remote"])
+        .map(|s| s.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
+        .unwrap_or_default()
 }
 
-/// How many commits `origin/<branch>` has that `branch` does not.
+/// The remote a new task fetches and measures its base against unless told
+/// otherwise: `origin` when there is one, else the first configured.
+pub fn default_remote(remotes: &[String]) -> Option<&str> {
+    remotes
+        .iter()
+        .find(|remote| *remote == "origin")
+        .or(remotes.first())
+        .map(String::as_str)
+}
+
+/// Bring `remote` up to date, so what the base branch is measured against
+/// is current rather than whenever it was last fetched.
+pub fn fetch_remote(repo: &Path, remote: &str) -> Result<()> {
+    git(repo, &["fetch", "--quiet", remote])
+        .map(|_| ())
+        .with_context(|| format!("fetching {remote}"))
+}
+
+/// How many commits `<remote>/<branch>` has that `branch` does not.
 ///
 /// `None` when there is nothing to compare against — no such remote branch,
-/// or no remote at all. Zero and `None` are deliberately different: one
+/// or no such remote at all. Zero and `None` are deliberately different: one
 /// means up to date, the other means unknowable, and only the first is
 /// something to report as fine.
-pub fn commits_behind_origin(repo: &Path, branch: &str) -> Option<usize> {
-    let remote = format!("refs/remotes/origin/{branch}");
-    git(repo, &["rev-parse", "--verify", "--quiet", &remote]).ok()?;
-    let range = format!("{branch}..origin/{branch}");
+pub fn commits_behind_remote(repo: &Path, remote: &str, branch: &str) -> Option<usize> {
+    let tracking = format!("refs/remotes/{remote}/{branch}");
+    git(repo, &["rev-parse", "--verify", "--quiet", &tracking]).ok()?;
+    let range = format!("{branch}..{remote}/{branch}");
     git(repo, &["rev-list", "--count", &range])
         .ok()?
         .trim()

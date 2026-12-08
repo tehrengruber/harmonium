@@ -14,6 +14,8 @@ default-run = "harmonium"
 [package.metadata.deb]
 maintainer = "Till Ehrengruber <tehrengruber@users.noreply.github.com>"
 copyright = "Harmonium contributors"
+# Puts the license text into /usr/share/doc/harmonium/copyright.
+license-file = ["LICENSE", "0"]
 section = "devel"
 priority = "optional"
 # `$auto` resolves the libraries the binary links against (xcb, xkbcommon,
@@ -45,6 +47,8 @@ assets = [
     ["packaging/linux/icons/256x256/harmonium.png", "usr/share/icons/hicolor/256x256/apps/harmonium.png", "644"],
     ["packaging/linux/icons/512x512/harmonium.png", "usr/share/icons/hicolor/512x512/apps/harmonium.png", "644"],
     ["README.md", "usr/share/doc/harmonium/README.md", "644"],
+    # Generated, not checked in: run packaging/third-party-licenses.sh first.
+    ["packaging/THIRD-PARTY-LICENSES", "usr/share/doc/harmonium/THIRD-PARTY-LICENSES", "644"],
 ]
 
 [dependencies]

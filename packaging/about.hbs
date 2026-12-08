@@ -1,0 +1,25 @@
+Third-party software in Harmonium
+=================================
+
+Harmonium is distributed under the MIT license (see LICENSE). Its binaries
+contain the following crates, under the licenses below.
+
+{{#each overview}}
+  {{count}}  {{{name}}}
+{{/each}}
+
+{{#each licenses}}
+================================================================================
+{{{name}}}
+================================================================================
+
+Used by:
+{{#each used_by}}
+  {{crate.name}} {{crate.version}}{{#if crate.repository}} ({{crate.repository}}){{/if}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}
+{{#each crates}}@@crate {{package.name}} {{package.version}} {{package.manifest_path}}
+{{/each}}

@@ -1,0 +1,64 @@
+# cargo-about's settings for THIRD-PARTY-LICENSES; see
+# `packaging/third-party-licenses.sh`. Which licenses are acceptable at all is
+# decided in `deny.toml`; this list only has to name each of them again, in
+# the order the notices prefer one choice of a dual license over another.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "Unlicense",
+    "Unicode-3.0",
+    "BSL-1.0",
+    "CC0-1.0",
+    "MPL-2.0",
+    "GPL-2.0-only WITH GCC-exception-2.0",
+]
+# The platforms the packages are built for, as in deny.toml.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+]
+# Only what ends up in the binaries needs its notice shipped with them.
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+# Licenses are read from the crates' own files, not looked up online.
+no-clearly-defined = true
+
+# The vendored libgit2, whose COPYING (the GPL-2.0, its linking exception,
+# and the notices of what libgit2 bundles in turn) libgit2-sys does not
+# declare; see deny.toml. The checksums fail a libgit2-sys update on purpose:
+# look at what changed in the files, then update them.
+[libgit2-sys.clarify]
+license = "(MIT OR Apache-2.0) AND GPL-2.0-only WITH GCC-exception-2.0"
+
+[[libgit2-sys.clarify.files]]
+path = "LICENSE-MIT"
+license = "MIT"
+checksum = "378f5840b258e2779c39418f3f2d7b2ba96f1c7917dd6be0713f88305dbda397"
+
+[[libgit2-sys.clarify.files]]
+path = "LICENSE-APACHE"
+license = "Apache-2.0"
+checksum = "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+
+[[libgit2-sys.clarify.files]]
+path = "libgit2/COPYING"
+license = "GPL-2.0-only WITH GCC-exception-2.0"
+checksum = "e0938121c0554985fe17196ac38fc590d149268e9c46e0c0e7a2eae1354fae71"
+
+# Dual-licensed Apache-2.0 or GPL-2.0-only, and its LICENSE-GPLv2 trips up
+# the scan of license files (askalono names it by a deprecated id). The
+# notices pick Apache-2.0 anyway.
+[self_cell.clarify]
+license = "Apache-2.0"
+
+[[self_cell.clarify.files]]
+path = "LICENSE-APACHE"
+license = "Apache-2.0"
+checksum = "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"

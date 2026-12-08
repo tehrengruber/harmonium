@@ -54,6 +54,22 @@ jobs:
           path: target/release/harmonium
           if-no-files-found: error
 
+  licenses:
+    name: licenses (cargo-deny)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+
+      - name: Check dependency licenses and sources against deny.toml
+        run: cargo deny --locked check licenses sources
+
   lint:
     name: clippy (advisory)
     runs-on: ubuntu-latest

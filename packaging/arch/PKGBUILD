@@ -28,7 +28,7 @@ depends=('gcc-libs' 'glibc' 'libxkbcommon' 'libxkbcommon-x11' 'libxcb' 'libxau'
 # Needs Rust 1.100 or newer (Cargo.toml's rust-version says so when it is
 # not). Not written as a version here: `rust` provides `cargo` unversioned,
 # and so does rustup, so `cargo>=…` could never be satisfied.
-makedepends=('cargo' 'cmake' 'clang' 'pkgconf' 'git' 'wayland-protocols'
+makedepends=('cargo' 'cargo-about' 'cmake' 'clang' 'pkgconf' 'git' 'wayland-protocols'
              'vulkan-headers' 'freetype2' 'alsa-lib' 'openssl' 'zstd')
 optdepends=('vulkan-swrast: software Vulkan renderer for machines without a GPU driver'
             'claude-code: default agent and planner backend'
@@ -69,12 +69,17 @@ _cargo_env() {
   # CARGO_TARGET_DIR pointing at the tree they work in. A package build gets
   # a target directory of its own rather than writing through theirs.
   export CARGO_TARGET_DIR="$srcdir/target"
+  # Written by prepare(), embedded by build.rs for the About page.
+  export HARMONIUM_THIRD_PARTY_LICENSES="$srcdir/THIRD-PARTY-LICENSES"
 }
 
 prepare() {
   _cargo_env
   cargo fetch --locked --manifest-path "$_repo/Cargo.toml" \
     --target "$(rustc -vV | sed -n 's/host: //p')"
+  # Here rather than in build(): it reads crates of every platform the
+  # packages are built for, not just this one, and may have to download them.
+  "$_repo/packaging/third-party-licenses.sh" "$srcdir/THIRD-PARTY-LICENSES"
 }
 
 build() {
@@ -113,4 +118,7 @@ package() {
     install -Dm644 "$_icon" "$pkgdir/usr/share/icons/hicolor/$_size/apps/$pkgname.png"
   done
   install -Dm644 "$_repo/README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm644 "$_repo/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 "$srcdir/THIRD-PARTY-LICENSES" \
+    "$pkgdir/usr/share/licenses/$pkgname/THIRD-PARTY-LICENSES"
 }

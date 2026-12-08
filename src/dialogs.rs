@@ -2819,6 +2819,7 @@ pub struct SettingsView {
     pub extra_sections: Vec<(SharedString, gpui::AnyView)>,
     /// The page on the right of the view's sidebar.
     page: SettingsPage,
+    about: Entity<crate::about::AboutPage>,
     /// Environments harmonium provides.
     provided_environments: Vec<ProvidedInputs>,
     /// Every environment card, the user's and the provided, in the order
@@ -2972,6 +2973,7 @@ impl SettingsView {
             env_preset_inputs,
             extra_sections: Vec::new(),
             page: SettingsPage::General,
+            about: cx.new(|_| crate::about::AboutPage::default()),
             provided_environments: Vec::new(),
             saved_env_order: settings.environment_order.clone(),
             raise_project_on_turn_finish: settings.raise_project_on_turn_finish,
@@ -4338,6 +4340,8 @@ pub enum SettingsPage {
     Agents,
     /// An extension's section, by its index in `extra_sections`.
     Extension(usize),
+    /// The build, its license and the third-party notices.
+    About,
 }
 
 impl SettingsPage {
@@ -4345,6 +4349,7 @@ impl SettingsPage {
         match self {
             Self::General => "General".into(),
             Self::Agents => "Agents".into(),
+            Self::About => "About".into(),
             Self::Extension(index) => view
                 .extra_sections
                 .get(index)
@@ -4370,6 +4375,7 @@ impl SettingsView {
                 (0..self.extra_sections.len()).map(SettingsPage::Extension).collect(),
             ));
         }
+        groups.push((Some("Harmonium"), vec![SettingsPage::About]));
         groups
     }
 
@@ -4538,6 +4544,7 @@ impl SettingsView {
                 .map(|(_, view)| view.clone().into_any_element())
                 .into_iter()
                 .collect(),
+            SettingsPage::About => vec![self.about.clone().into_any_element()],
         }
     }
 }

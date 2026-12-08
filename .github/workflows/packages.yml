@@ -13,6 +13,8 @@ on:
       - 'Cargo.lock'
       - '.github/workflows/packages.yml'
       - '.github/actions/**'
+      - 'LICENSE'
+      - 'assets/icons/LICENSE-*'
   workflow_dispatch:
 
 concurrency:
@@ -41,6 +43,13 @@ jobs:
       - name: Install cargo-deb
         run: cargo install cargo-deb --locked
 
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about
+
+      - name: Collect third-party licenses
+        run: packaging/third-party-licenses.sh
+
       - name: Build .deb
         # cargo-deb runs the release build itself and derives library
         # dependencies from the resulting binary (dpkg-shlibdeps).
@@ -63,6 +72,8 @@ jobs:
           set -euo pipefail
           sudo apt-get install -y "$PWD/${{ steps.pkg.outputs.path }}"
           command -v harmonium harmonium-mcp
+          test -s /usr/share/doc/harmonium/THIRD-PARTY-LICENSES
+          grep -q 'MIT License' /usr/share/doc/harmonium/copyright
           dpkg -s harmonium | sed -n '1,20p'
 
       - uses: actions/upload-artifact@v4
@@ -82,7 +93,7 @@ jobs:
         run: |
           set -eux
           pacman -Syu --noconfirm --needed \
-            git sudo rust cmake clang pkgconf \
+            git sudo rust cargo-about cmake clang pkgconf \
             fontconfig freetype2 libxkbcommon libxkbcommon-x11 \
             wayland wayland-protocols vulkan-headers vulkan-icd-loader \
             libx11 libxcb libxau libxdmcp alsa-lib openssl zstd
@@ -125,6 +136,8 @@ jobs:
           done
           pacman -U --noconfirm packaging/arch/*.pkg.tar.zst
           command -v harmonium harmonium-mcp
+          test -s /usr/share/licenses/harmonium/LICENSE
+          test -s /usr/share/licenses/harmonium/THIRD-PARTY-LICENSES
 
       - uses: actions/upload-artifact@v4
         with:
@@ -147,6 +160,10 @@ jobs:
         with:
           shared-key: release
 
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about
+
       - name: Build Harmonium.app
         run: packaging/macos/bundle.sh dist
 
@@ -154,6 +171,8 @@ jobs:
         run: |
           set -eux
           for bin in dist/Harmonium.app/Contents/MacOS/*; do lipo -archs "$bin"; done
+          test -s dist/Harmonium.app/Contents/Resources/LICENSE
+          test -s dist/Harmonium.app/Contents/Resources/THIRD-PARTY-LICENSES
           codesign --verify --deep --strict dist/Harmonium.app
           plutil -lint dist/Harmonium.app/Contents/Info.plist
 

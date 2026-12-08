@@ -184,18 +184,27 @@ through `src/extension.rs`. Headless UI testing:
 `.claude/skills/headless-gui-testing/SKILL.md`. `harmonium plan <repo>
 <task…>` prints a plan without the UI.
 
-CI (`ci.yml`) builds, tests with and without extensions, and runs clippy
-(advisory). `packages.yml` builds the packages below, attaches them to `v*`
+CI (`ci.yml`) builds, tests with and without extensions, checks dependency
+licenses against `deny.toml` (`cargo deny check licenses sources`), and runs
+clippy (advisory). `packages.yml` builds the packages below, attaches them to `v*`
 releases and, on every push to `main`, replaces the `nightly` release.
 `smoke.yml` starts the app under headless sway weekly.
 
 ## Packaging
 
-- **Debian/Ubuntu**: `cargo deb` (config in `Cargo.toml`).
+Each package ships `LICENSE` and the notices of everything compiled in,
+which `packaging/third-party-licenses.sh` collects with cargo-about.
+
+- **Debian/Ubuntu**: `packaging/third-party-licenses.sh && cargo deb`
+  (config in `Cargo.toml`).
 - **Arch**: `(cd packaging/arch && makepkg -sf)`, builds the working tree.
 - **macOS**: `packaging/macos/bundle.sh dist` makes a universal
   `Harmonium.app`. It is signed ad hoc: `xattr -dr com.apple.quarantine
   /Applications/Harmonium.app`. Needs `brew install bash` (bash 4.4+).
+
+## License
+
+MIT, see `LICENSE`.
 
 ## Source layout
 

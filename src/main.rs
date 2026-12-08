@@ -10,6 +10,7 @@
 )]
 
 #[cfg(feature = "agent-state")]
+mod about;
 mod agent_state;
 mod assets;
 #[cfg(feature = "collab")]

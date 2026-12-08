@@ -1,0 +1,57 @@
+# What `cargo deny check licenses sources` holds the dependency tree to, so
+# that nothing harmonium links stops it from being distributed under MIT.
+
+[graph]
+# The platforms the packages are built for; a crate only another platform
+# pulls in is not shipped.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+]
+
+[licenses]
+# Permissive licenses: each asks at most for its notice to travel with the
+# binaries, which `packaging/third-party-licenses.sh` takes care of.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.9
+# Anything with conditions beyond a notice is allowed crate by crate, so a
+# new one has to be looked at before it gets in.
+exceptions = [
+    # MPL-2.0 binds only the crate's own files, which are used unmodified and
+    # whose source is on crates.io.
+    { crate = "option-ext", allow = ["MPL-2.0"] },
+    # Only run at build time, for gpui's macOS side; nothing of it is linked.
+    { crate = "cbindgen", allow = ["MPL-2.0"] },
+    # The vendored libgit2: its linking exception lets it be linked into a
+    # program under any license. See the clarification below.
+    { crate = "libgit2-sys", allow = ["GPL-2.0-only WITH GCC-exception-2.0"] },
+]
+
+# libgit2-sys declares only its Rust bindings' license; the libgit2 it
+# compiles in (`vendored-libgit2`) is GPL-2.0 with a linking exception, the
+# same text as SPDX's GCC-exception-2.0. Its Windows-only LGPL part is not
+# built for any target above.
+[[licenses.clarify]]
+crate = "libgit2-sys"
+expression = "(MIT OR Apache-2.0) AND GPL-2.0-only WITH GCC-exception-2.0"
+license-files = []
+
+[sources]
+# A git or other registry dependency would bypass the license fields this
+# check reads, so only crates.io is allowed.
+unknown-registry = "deny"
+unknown-git = "deny"

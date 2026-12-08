@@ -51,6 +51,9 @@ pub struct LaunchPlan {
     /// The environments the agent is given, in the order they apply.
     pub chain: state::EnvChain,
     pub setups: Vec<state::Setup>,
+    /// The preset's setup, which runs in place of `setups` and is handed
+    /// them; `None` runs them one by one.
+    pub preset_setup: Option<state::PresetSetup>,
     pub workdir: PathBuf,
     /// The command line to run, after the test/debug override; `None` to
     /// resolve the environment alone, as a shell tab wants it.
@@ -100,8 +103,12 @@ impl LaunchPlan {
     /// variables point at real, so launching into a half-made setup only
     /// moves the error somewhere less obvious.
     pub fn run_setups(&self, env: &[(String, String)]) -> Result<(), String> {
+        if let Some(preset) = &self.preset_setup {
+            return run_setup(&preset.from, &preset.script(&self.setups), env, &self.workdir);
+        }
         for setup in &self.setups {
-            run_setup(&setup.environment, &setup.script, env, &self.workdir)?;
+            let from = format!("environment `{}`", setup.environment);
+            run_setup(&from, &setup.script, env, &self.workdir)?;
         }
         Ok(())
     }
@@ -129,6 +136,7 @@ impl LaunchPlan {
             task: self.task,
             vars: prepared.resolved.vars,
             setups: self.setups,
+            preset_setup: self.preset_setup,
             problem,
         }
     }
@@ -170,6 +178,8 @@ pub struct ResolvedLaunch {
     pub vars: Vec<ResolvedVar>,
     /// The setup scripts that run before it, by environment, in order.
     pub setups: Vec<state::Setup>,
+    /// What runs in their place, handed them; see [`LaunchPlan::preset_setup`].
+    pub preset_setup: Option<state::PresetSetup>,
     /// Why there is nothing to show, when there is not.
     pub problem: Option<String>,
 }
@@ -551,8 +561,8 @@ pub fn planner_argv(prelude: &str, preset: &state::Resolved, model: &str) -> Vec
     shell::bash_command(prelude, &preset.planner_command(model))
 }
 
-/// Run one environment's setup script with bash, in `workdir`, with the
-/// agent's resolved environment. `Err` carries what to put in the status
+/// Run the setup script of `from` (``environment `x` ``, ``preset `y` ``)
+/// with bash, in `workdir`, with the agent's resolved environment. `Err` carries what to put in the status
 /// line; the script's own stderr is in it, since that is what says why.
 ///
 /// `-e` and nothing stricter: a setup is a script someone wrote, so it
@@ -560,15 +570,15 @@ pub fn planner_argv(prelude: &str, preset: &state::Resolved, model: &str) -> Vec
 /// earlier `mkdir` that failed — but it may name variables that are unset
 /// and glob as any script does.
 pub fn run_setup(
-    name: &str,
+    from: &str,
     script: &str,
     vars: &[(String, String)],
     workdir: &Path,
 ) -> Result<(), String> {
-    log::info(format!("environment `{name}`: running its setup"));
+    log::info(format!("{from}: running its setup"));
     shell::run_bash("-e", script, vars, Some(workdir))
         .map(|_| ())
-        .map_err(|error| format!("environment `{name}`: its setup {error}"))
+        .map_err(|error| format!("{from}: its setup {error}"))
 }
 
 #[cfg(test)]

@@ -604,6 +604,7 @@ pub(crate) mod tests {
             env_presets: vec![ENVIRONMENT.into()],
             group: None,
             cli: Default::default(),
+            setup: Default::default(),
         }
     }
 

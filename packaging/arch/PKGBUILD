@@ -30,10 +30,13 @@ depends=('gcc-libs' 'glibc' 'libxkbcommon' 'libxkbcommon-x11' 'libxcb' 'libxau'
 # and so does rustup, so `cargo>=…` could never be satisfied.
 makedepends=('cargo' 'cargo-about' 'cmake' 'clang' 'pkgconf' 'git' 'wayland-protocols'
              'vulkan-headers' 'freetype2' 'alsa-lib' 'openssl' 'zstd')
+# check() runs the opencode preset's setup, which builds its config with jq.
+checkdepends=('jq')
 optdepends=('vulkan-swrast: software Vulkan renderer for machines without a GPU driver'
             'claude-code: default agent and planner backend'
             'github-cli: feeds open pull requests to the task planner'
-            'ttf-dejavu: default UI and terminal fonts')
+            'ttf-dejavu: default UI and terminal fonts'
+            'jq: the opencode preset hands opencode its MCP server and plugin')
 # makepkg turns LTO on by default, which puts GCC's LTO bitcode into the
 # static libraries our C dependencies build — tree-sitter's, by way of gpui.
 # rustc links with lld, which does not load GCC's LTO plugin, so every symbol

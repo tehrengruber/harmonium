@@ -27,8 +27,9 @@ targets = [
 # Only what ends up in the binaries needs its notice shipped with them.
 ignore-build-dependencies = true
 ignore-dev-dependencies = true
-# Licenses are read from the crates' own files, not looked up online.
-no-clearly-defined = true
+# Licenses are read from the crates' own files, not looked up online:
+# cargo-about 0.8 dropped its ClearlyDefined lookup, and 0.9 reads the old
+# `no-clearly-defined` key as a crate's name, so the key must not come back.
 
 # The vendored libgit2, whose COPYING (the GPL-2.0, its linking exception,
 # and the notices of what libgit2 bundles in turn) libgit2-sys does not

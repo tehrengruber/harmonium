@@ -6,13 +6,14 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, App, ClickEvent, Div, ElementId, Hsla, ImageCacheError, ImageSource,
+    div, px, rems, App, ClickEvent, Div, ElementId, Hsla, ImageCacheError, ImageSource,
     InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window,
+    StatefulInteractiveElement as _, StyleRefinement, Styled as _, Window,
 };
+use gpui_base::text::CodeBlock;
 use gpui_component::spinner::Spinner;
-use gpui_component::text::{SelectionFormat, TextView};
-use gpui_component::{Icon, Sizable as _};
+use gpui_component::text::{SelectionFormat, TextView, TextViewStyle};
+use gpui_component::{ActiveTheme as _, Icon, Sizable as _};
 
 use crate::theme;
 
@@ -124,12 +125,36 @@ fn in_line_with_field(text: impl IntoElement) -> Div {
 /// from the network or from disk, and only web and mail links stay links,
 /// the rest drawn as their text, so no click hands the system a path or a
 /// scheme to open. LaTeX math is typeset; see `crate::math`.
+///
+/// A code block is sized in rems, as the terminal is: left to the library it
+/// takes the theme's `mono_font_size`, a fixed 13px, which stays put as the
+/// font-size setting moves. That value can't be scaled instead, since the
+/// library's diff already multiplies it by the rem.
+///
+/// A block's language is drawn by [`code_block_header`], in a bar across the
+/// block's top, rather than left to the library, whose label sits in a line of
+/// its own as tall as a line of code. The library's hook for it, and the
+/// padding that makes room for it, are one setting per view, not per block: a
+/// message with any labelled block gives every block a bar, and one without
+/// keeps the library's plain blocks.
 pub fn markdown(id: impl Into<ElementId>, text: impl Into<SharedString>) -> TextView {
+    let text = text.into();
+    let labelled = has_labelled_fence(&text);
     let view = TextView::markdown(id, text);
     #[cfg(feature = "math")]
     let view = view.plugin(crate::math::InlineMath).plugin(crate::math::DisplayMath);
-    view
-        .selectable(true)
+    let code_block = StyleRefinement::default()
+        .text_size(rems(theme::MONO_REMS))
+        .py(rems(CODE_PAD_REMS));
+    let view = if labelled {
+        // Clipped, so the bar ends at the block's border.
+        let code_block = code_block.overflow_hidden().pt(rems(BAR_REMS + CODE_PAD_REMS));
+        view.style(TextViewStyle::default().code_block(code_block))
+            .code_block_actions(|block, _, cx| code_block_header(block, cx))
+    } else {
+        view.style(TextViewStyle::default().code_block(code_block))
+    };
+    view.selectable(true)
         .selection_format(SelectionFormat::Source)
         .image_source(|_| {
             ImageSource::Custom(Arc::new(|_, _| {
@@ -143,4 +168,93 @@ pub fn markdown(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Text
                 .any(|scheme| url.starts_with(scheme))
                 .then(|| link.clone())
         })
+}
+
+/// Where the library puts a code block's corner element: `top_2`,
+/// `right_2`.
+const CORNER_REMS: f32 = 0.5;
+/// The room above and below the code, short of the library's 14px so a
+/// block stays compact; the bar, when there is one, comes on top of it.
+const CODE_PAD_REMS: f32 = 0.5;
+/// The language's text size, the bar's padding around it, and the bar's
+/// height.
+const LABEL_REMS: f32 = 0.625;
+const BAR_PAD_REMS: f32 = 0.25;
+const BAR_REMS: f32 = LABEL_REMS + 2. * BAR_PAD_REMS;
+
+/// A bar across a code block's top, in a shade of its own, the language at
+/// its right end. The library places this element in the block's corner and
+/// gives it no width of its own, so the bar is set back out to the block's
+/// edge and drawn far wider than any block: the block clips it to its own
+/// width (see [`markdown`]).
+fn code_block_header(block: &CodeBlock, cx: &App) -> Div {
+    div()
+        .absolute()
+        .top(rems(-CORNER_REMS))
+        .right(rems(-CORNER_REMS))
+        .w(px(10_000.))
+        .h(rems(BAR_REMS))
+        .flex()
+        .items_center()
+        .justify_end()
+        .px(rems(0.75))
+        .bg(theme::code_header())
+        .border_b_1()
+        .border_color(theme::rule())
+        .font_family(cx.theme().font_family.clone())
+        .text_size(rems(LABEL_REMS))
+        .line_height(rems(LABEL_REMS))
+        .text_color(theme::fg_dim())
+        .when_some(block.lang().filter(|lang| !lang.is_empty()), |bar, lang| {
+            bar.child(lang)
+        })
+}
+
+/// Whether some fenced code block in `text` names its language. A line-wise
+/// look, not a Markdown parse: a miss costs only whether blocks get a bar.
+fn has_labelled_fence(text: &str) -> bool {
+    let mut open: Option<(char, usize)> = None;
+    for line in text.lines() {
+        let line = line.trim_start();
+        let Some(mark) = line.chars().next().filter(|c| *c == '`' || *c == '~') else {
+            continue;
+        };
+        let run = line.chars().take_while(|c| *c == mark).count();
+        if run < 3 {
+            continue;
+        }
+        let info = line[run..].trim();
+        match open {
+            None => {
+                if !info.is_empty() {
+                    return true;
+                }
+                open = Some((mark, run));
+            }
+            Some((m, n)) if m == mark && run >= n && info.is_empty() => open = None,
+            Some(_) => {}
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_labelled_fence;
+
+    #[test]
+    fn a_fence_naming_its_language_is_labelled() {
+        assert!(has_labelled_fence("text\n\n```rust\nfn main() {}\n```\n"));
+        assert!(has_labelled_fence("~~~ python\nx = 1\n~~~\n"));
+        assert!(has_labelled_fence("```\nplain\n```\n\n```bash\nls\n```\n"));
+    }
+
+    #[test]
+    fn fences_without_a_language_and_their_contents_are_not() {
+        assert!(!has_labelled_fence("no code at all, `inline` only"));
+        assert!(!has_labelled_fence("```\nplain\n```\n"));
+        // A fence line inside a longer fence is content, not a block.
+        assert!(!has_labelled_fence("````\n```rust\n````\n"));
+        assert!(!has_labelled_fence("~~~\n```rust\n~~~\n"));
+    }
 }

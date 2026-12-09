@@ -249,10 +249,13 @@ pub fn label_font_size(cx: &App) -> Pixels {
     px(f32::from(rem_size(cx) * 0.625).max(MIN_FONT_SIZE))
 }
 
-/// Terminal cell font size: a step under the UI text, where a monospace face
-/// of the same nominal size reads larger.
+/// Monospace text — terminal cells, code blocks — in rems: a step under the
+/// UI text, where a monospace face of the same nominal size reads larger.
+pub const MONO_REMS: f32 = 0.8125;
+
+/// Terminal cell font size; see [`MONO_REMS`].
 pub fn terminal_font_size(cx: &App) -> Pixels {
-    rem_size(cx) * 0.8125
+    rem_size(cx) * MONO_REMS
 }
 
 /// Corner radius, for everything the app rounds. One step off a square
@@ -329,6 +332,10 @@ pub fn border() -> Hsla {
 /// display can draw, so the only way left to make one lighter is its colour.
 pub fn rule() -> Hsla {
     pick(0x1c1c1c, 0xdcdee3)
+}
+/// The bar across a code block's top, a step off the block's own ground.
+pub fn code_header() -> Hsla {
+    pick(0x222222, 0xe6e7ea)
 }
 pub fn accent() -> Hsla {
     pick(0x4aa5f0, 0x2b6fd0)

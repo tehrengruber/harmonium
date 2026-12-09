@@ -16,7 +16,7 @@ use gpui_component::diff::{
     DiffState,
 };
 use gpui_component::input::{
-    Editor as CodeEditor, EditorState, InputEvent, InputState, TextareaState,
+    Editor as CodeEditor, EditorState, Input, InputEvent, InputState, TextareaState,
 };
 use gpui_component::list::ListItem;
 use gpui_component::radio::Radio;
@@ -28,6 +28,7 @@ use gpui_component::tree::{tree, TreeEvent, TreeState};
 use gpui_component::ActiveTheme as _;
 use gpui_component::IndexPath;
 use gpui_component::Sizable as _;
+use gpui_component::ThemeStyled as _;
 use std::ops::Not as _;
 
 use super::agent::{AgentReview, Asked, Shown};
@@ -1543,7 +1544,7 @@ impl ReviewTab {
         })
     }
 
-    fn toolbar(&self, review: &Review, busy: bool, cx: &mut Context<Self>) -> Div {
+    fn toolbar(&self, review: &Review, busy: bool, window: &Window, cx: &mut Context<Self>) -> Div {
         let base = &review.base.base;
         // Three groups that wrap as wholes, so no label is left on a line
         // without what it labels.
@@ -1571,17 +1572,40 @@ impl ReviewTab {
                 },
             )));
         }
+        // The Ref chip and the field naming the ref, joined into one
+        // control under one border, which is the focus ring while the field
+        // has focus.
         let is_ref = matches!(base, Base::Ref(_));
-        row = row
-            .child(
-                chip("base-ref", is_ref)
-                    .child(match base {
-                        Base::Ref(reference) => format!("Ref {reference}"),
-                        _ => "Ref".into(),
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| this.use_reference(window, cx))),
-            )
-            .child(div().w_32().child(ui::field(&self.reference)));
+        let typing = self.reference.focus_handle(cx).is_focused(window);
+        row = row.child(
+            div()
+                .flex()
+                .items_center()
+                .border_1()
+                .border_color(cx.theme().input)
+                .rounded(theme::CORNER_RADIUS)
+                .when(typing, |this| this.focus_ring_style(window, cx))
+                .child(
+                    chip("base-ref", is_ref)
+                        .border_0()
+                        .border_r_1()
+                        .rounded_r_none()
+                        .child("Ref")
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.use_reference(window, cx)),
+                        ),
+                )
+                .child(
+                    div().w_32().child(
+                        Input::new(&self.reference)
+                            .bordered(false)
+                            .px_1p5()
+                            .py_0p5()
+                            .h_auto()
+                            .rounded_l_none(),
+                    ),
+                ),
+        );
 
         let bases = row;
         let compare = group()
@@ -2356,7 +2380,7 @@ impl Render for ReviewTab {
             .on_action(cx.listener(|this, _: &crate::SearchTerminal, window, cx| {
                 this.open_search(window, cx)
             }))
-            .child(div().px_2().child(self.toolbar(&review, busy, cx)));
+            .child(div().px_2().child(self.toolbar(&review, busy, window, cx)));
         column = column.children(
             self.note_rows(cx)
                 .into_iter()

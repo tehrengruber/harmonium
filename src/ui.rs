@@ -12,15 +12,17 @@
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, px, transparent_black, AnyElement, App, Context, Div, ElementId, Entity, Focusable as _,
-    InteractiveElement as _, IntoElement, KeyBinding, MouseButton, NoAction, ParentElement as _,
-    RenderOnce, SharedString, Stateful, Styled as _, Window,
+    div, px, transparent_black, AnyElement, App, Bounds, Context, Div, ElementId, Entity,
+    FocusHandle, Focusable, Global, InteractiveElement as _, IntoElement, KeyBinding, MouseButton,
+    NoAction, ParentElement as _, Pixels, Point, RenderOnce, SharedString, Stateful, Styled as _,
+    Window,
 };
 use gpui_base::SelectableText;
 use gpui_component::input::{
     Editor, EditorState, GutterStyle, Input, InputState, Textarea, TextareaState,
 };
 use gpui_component::{ActiveTheme as _, Sizable as _, ThemeStyled as _};
+use std::rc::Rc;
 
 use crate::theme;
 
@@ -178,25 +180,25 @@ pub fn disabled_field(state: &Entity<InputState>) -> AnyElement {
 /// other field's is.
 impl TextState for TextareaState {
     fn field(state: &Entity<Self>) -> AnyElement {
-        Textarea::new(state)
+        let field = Textarea::new(state)
             .xsmall()
             .text_sm()
             .px_0p5()
             .py_0p5()
-            .h_auto()
-            .into_any_element()
+            .h_auto();
+        wheel_when_focused(state, TextareaState::input_bounds, field)
     }
     fn text(state: &Entity<Self>, cx: &App) -> SharedString {
         state.read(cx).value()
     }
     fn readonly_field(state: &Entity<Self>) -> AnyElement {
-        Textarea::new(state)
+        let field = Textarea::new(state)
             .xsmall()
             .text_sm()
             .appearance(false)
             .h_auto()
-            .readonly(true)
-            .into_any_element()
+            .readonly(true);
+        wheel_when_focused(state, TextareaState::input_bounds, field)
     }
 }
 
@@ -219,6 +221,10 @@ pub fn shell_state(
         // a line or three in a dialog, where ctrl-f belongs to the dialog.
         .searchable(false)
         .active_line_only_when_focused(true)
+        // A code editor keeps half its height empty below the last line to
+        // scroll into, which in a box a line or three high scrolls the text
+        // clean out of it.
+        .scroll_beyond_last_line(Some(0))
         .soft_wrap(true)
 }
 
@@ -252,7 +258,8 @@ impl ShellField {
 }
 
 impl RenderOnce for ShellField {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        note_if_focused(&self.state, EditorState::input_bounds, window, cx);
         let rows = self
             .state
             .read(cx)
@@ -296,6 +303,73 @@ impl TextState for EditorState {
         shell_field(state, usize::MAX)
             .readonly(true)
             .into_any_element()
+    }
+}
+
+/// The text box that last had the keyboard, and how to find where it is: a
+/// page that keeps the wheel from its fields lets the focused one have it,
+/// so a box can be scrolled by clicking into it first. Written by the box
+/// itself whenever it is drawn focused, and checked against the focus when
+/// read, so a box that lost the keyboard is never taken for one that has
+/// it. Its bounds are those of its last paint; one no longer drawn keeps
+/// them, which at worst hands a spot of the page to a wheel that bubbles
+/// back to the page anyway.
+struct FocusedBox {
+    focus: FocusHandle,
+    bounds: Rc<dyn Fn(&App) -> Option<Bounds<Pixels>>>,
+}
+
+impl Global for FocusedBox {}
+
+/// Whether `position` is over the text box that has the keyboard.
+pub fn over_focused_box(position: Point<Pixels>, window: &Window, cx: &App) -> bool {
+    let Some(FocusedBox { focus, bounds }) = cx.try_global::<FocusedBox>() else {
+        return false;
+    };
+    focus.is_focused(window) && bounds(cx).is_some_and(|bounds| bounds.contains(&position))
+}
+
+/// Records `state` as the focused box, if it is; see [`FocusedBox`].
+fn note_if_focused<S: Focusable>(
+    state: &Entity<S>,
+    bounds: fn(&S) -> Bounds<Pixels>,
+    window: &Window,
+    cx: &mut App,
+) {
+    let focus = state.focus_handle(cx);
+    if !focus.is_focused(window) {
+        return;
+    }
+    let state = state.downgrade();
+    let bounds = Rc::new(move |cx: &App| state.upgrade().map(|state| bounds(state.read(cx))));
+    cx.set_global(FocusedBox { focus, bounds });
+}
+
+/// `field`, noting `state` as the focused box while it is drawn focused.
+fn wheel_when_focused<S: Focusable>(
+    state: &Entity<S>,
+    bounds: fn(&S) -> Bounds<Pixels>,
+    field: impl IntoElement,
+) -> AnyElement {
+    NotesFocus {
+        state: state.clone(),
+        bounds,
+        field: field.into_any_element(),
+    }
+    .into_any_element()
+}
+
+#[derive(IntoElement)]
+struct NotesFocus<S: Focusable> {
+    state: Entity<S>,
+    bounds: fn(&S) -> Bounds<Pixels>,
+    field: AnyElement,
+}
+
+impl<S: Focusable> RenderOnce for NotesFocus<S> {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        note_if_focused(&self.state, self.bounds, window, cx);
+        self.field
     }
 }
 

@@ -460,6 +460,8 @@ struct DialogBody {
     id: &'static str,
     /// The width the dialog asked for, which caps the rows' minimum.
     width: DialogWidth,
+    /// See [`DialogBody::wheel_scrolls_body`].
+    wheel_scrolls_body: bool,
     children: Vec<AnyElement>,
 }
 
@@ -467,8 +469,69 @@ fn dialog_body(id: &'static str, width: DialogWidth) -> DialogBody {
     DialogBody {
         id,
         width,
+        wheel_scrolls_body: false,
         children: Vec::new(),
     }
+}
+
+impl DialogBody {
+    /// The wheel scrolls the body wherever the pointer is, never a field
+    /// under it unless that field has the keyboard: in a page of fields, a
+    /// wheel that a box took whenever it had more to show stopped the page
+    /// under every long command. Clicking into a box is what asks for its
+    /// own scroll.
+    fn wheel_scrolls_body(mut self) -> Self {
+        self.wheel_scrolls_body = true;
+        self
+    }
+}
+
+/// Takes the wheel over `bounds` before anything inside them sees it, and
+/// scrolls `scroll` as the scroller it tracks would have.
+///
+/// gpui only offers scroll listeners for the bubble phase, where the field
+/// under the pointer comes first, so this listens for the capture phase
+/// itself. Its hitbox lies under the body and blocks nothing; it is hovered
+/// exactly when the body is, so a popover drawn over the body keeps its
+/// wheel.
+fn wheel_to_body(scroll: ScrollHandle) -> impl IntoElement {
+    gpui::canvas(
+        |bounds, window, _| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
+        move |_, hitbox, window, _| {
+            let view = window.current_view();
+            // Read where the body is drawn, as gpui's own scroller does: by
+            // the time an event arrives there is no text style to read it in.
+            let line_height = window.line_height();
+            window.on_mouse_event(move |event: &gpui::ScrollEvent, phase, window, cx| {
+                if phase != gpui::DispatchPhase::Capture
+                    || !hitbox.should_handle_scroll(window)
+                    || ui::over_focused_box(event.position, window, cx)
+                {
+                    return;
+                }
+                cx.stop_propagation();
+                let mut delta = event.delta.pixel_delta(line_height);
+                // One axis at a time, as the scroller itself does.
+                if delta.x.abs() > delta.y.abs() {
+                    delta.y = px(0.);
+                } else {
+                    delta.x = px(0.);
+                }
+                let old = scroll.offset();
+                let max = scroll.max_offset();
+                let new = gpui::point(
+                    (old.x + delta.x).clamp(-max.x, px(0.)),
+                    (old.y + delta.y).clamp(-max.y, px(0.)),
+                );
+                if new != old {
+                    scroll.set_offset(new);
+                    cx.notify(view);
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_full()
 }
 
 impl ParentElement for DialogBody {
@@ -494,6 +557,9 @@ impl RenderOnce for DialogBody {
             .flex_1()
             .min_h_0()
             .m(-ring_room)
+            .when(self.wheel_scrolls_body, |this| {
+                this.child(wheel_to_body(scroll.clone()))
+            })
             .child(
                 div()
                     .id(self.id)
@@ -4898,7 +4964,9 @@ impl Render for SettingsView {
                             .child(page.title(self)),
                     )
                     .child(
-                        dialog_body("settings-body", SETTINGS_WIDTH).children(self.render_page(cx)),
+                        dialog_body("settings-body", SETTINGS_WIDTH)
+                            .wheel_scrolls_body()
+                            .children(self.render_page(cx)),
                     )
                     .child(dialog_buttons(
                         "Save",
@@ -6507,5 +6575,178 @@ mod tests {
             dialog.read_with(cx, |dialog, cx| dialog.values(cx)).runs,
             own("claude", "HOST=gpu01")
         );
+    }
+
+    /// A body of fields: a shell box holding `lines` lines, shown `rows`
+    /// high, with enough rows under it that the body has to scroll.
+    struct WheelForm {
+        command: Entity<EditorState>,
+        rows: usize,
+        wheel_scrolls_body: bool,
+    }
+
+    impl Render for WheelForm {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let body = dialog_body("wheel-body", SETTINGS_WIDTH);
+            let body = if self.wheel_scrolls_body {
+                body.wheel_scrolls_body()
+            } else {
+                body
+            };
+            dialog_frame(window).child(
+                body.child(
+                    div()
+                        .debug_selector(|| "wheel-field".into())
+                        .child(ui::shell_field(&self.command, self.rows)),
+                )
+                .children((0..200).map(|row| div().child(format!("row {row}")))),
+            )
+        }
+    }
+
+    fn wheel_form(
+        cx: &mut gpui::TestAppContext,
+        lines: usize,
+        rows: usize,
+        wheel_scrolls_body: bool,
+    ) -> (Entity<EditorState>, &mut gpui::VisualTestContext) {
+        cx.update(gpui_component::init);
+        let text = (0..lines)
+            .map(|line| format!("echo {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let keep = holder.clone();
+        let (_, cx) = cx.add_window_view(move |window, cx| {
+            let command = shell_area("", &text, window, cx);
+            *keep.borrow_mut() = Some(command.clone());
+            WheelForm {
+                command,
+                rows,
+                wheel_scrolls_body,
+            }
+        });
+        cx.run_until_parked();
+        let command = holder.borrow().clone().expect("the form was built");
+        (command, cx)
+    }
+
+    fn wheel_down_over_field(cx: &mut gpui::VisualTestContext) {
+        let field = cx
+            .debug_bounds("wheel-field")
+            .expect("the field was never drawn");
+        cx.simulate_event(gpui::ScrollEvent {
+            position: field.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-40.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+    }
+
+    /// A one-line command has nowhere to scroll to: the editor's habit of
+    /// leaving room below the last line scrolled it out of its own box.
+    #[gpui::test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "debug selectors are only recorded in debug builds"
+    )]
+    fn a_one_line_command_does_not_scroll_out_of_its_box(cx: &mut gpui::TestAppContext) {
+        let (command, cx) = wheel_form(cx, 1, 6, false);
+        wheel_down_over_field(cx);
+        let offset = command.read_with(cx, |state, _| state.scroll_offset());
+        assert_eq!(offset.y, px(0.), "the command scrolled out of its box");
+    }
+
+    /// Over a box with more to show than it has room for, the wheel still
+    /// scrolls the page around it and leaves the box where it is.
+    #[gpui::test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "debug selectors are only recorded in debug builds"
+    )]
+    fn the_wheel_over_a_field_scrolls_the_body(cx: &mut gpui::TestAppContext) {
+        let (command, cx) = wheel_form(cx, 30, 3, true);
+        let before = cx
+            .debug_bounds("wheel-field")
+            .expect("the field was never drawn")
+            .origin
+            .y;
+        wheel_down_over_field(cx);
+        let after = cx
+            .debug_bounds("wheel-field")
+            .expect("the field was never drawn")
+            .origin
+            .y;
+        assert!(after < before, "the body did not scroll: field at {before}");
+        let offset = command.read_with(cx, |state, _| state.scroll_offset());
+        assert_eq!(offset.y, px(0.), "the field scrolled instead of the body");
+    }
+
+    /// Clicked into, the box has the wheel again: the body stays put and
+    /// the box scrolls.
+    #[gpui::test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "debug selectors are only recorded in debug builds"
+    )]
+    fn the_wheel_over_the_focused_field_scrolls_it(cx: &mut gpui::TestAppContext) {
+        let (command, cx) = wheel_form(cx, 30, 3, true);
+        cx.update(|window, cx| command.read(cx).focus_handle(cx).focus(window, cx));
+        cx.run_until_parked();
+        let before = cx
+            .debug_bounds("wheel-field")
+            .expect("the field was never drawn")
+            .origin
+            .y;
+        wheel_down_over_field(cx);
+        let after = cx
+            .debug_bounds("wheel-field")
+            .expect("the field was never drawn")
+            .origin
+            .y;
+        assert_eq!(after, before, "the body scrolled under the focused field");
+        let offset = command.read_with(cx, |state, _| state.scroll_offset());
+        assert!(offset.y < px(0.), "the focused field did not scroll");
+    }
+
+    /// A focused box with nothing more to show leaves the wheel to the
+    /// body, as an unfocused one does.
+    #[gpui::test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "debug selectors are only recorded in debug builds"
+    )]
+    fn the_wheel_over_a_focused_field_that_fits_scrolls_the_body(cx: &mut gpui::TestAppContext) {
+        let (command, cx) = wheel_form(cx, 2, 3, true);
+        cx.update(|window, cx| command.read(cx).focus_handle(cx).focus(window, cx));
+        cx.run_until_parked();
+        let before = cx
+            .debug_bounds("wheel-field")
+            .expect("the field was never drawn")
+            .origin
+            .y;
+        wheel_down_over_field(cx);
+        let after = cx
+            .debug_bounds("wheel-field")
+            .expect("the field was never drawn")
+            .origin
+            .y;
+        assert!(after < before, "the body did not scroll: field at {before}");
+    }
+
+    /// The same box scrolls itself where the body does not ask for the
+    /// wheel: proof that the test above is about the body taking it.
+    #[gpui::test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "debug selectors are only recorded in debug builds"
+    )]
+    fn without_the_body_taking_the_wheel_an_overflowing_field_scrolls(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (command, cx) = wheel_form(cx, 30, 3, false);
+        wheel_down_over_field(cx);
+        let offset = command.read_with(cx, |state, _| state.scroll_offset());
+        assert!(offset.y < px(0.), "the field did not scroll at all");
     }
 }

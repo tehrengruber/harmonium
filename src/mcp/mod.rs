@@ -286,6 +286,7 @@ impl Paths {
 fn install_binary(to: &Path) -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
     let from = std::env::current_exe()?.with_file_name("harmonium-mcp");
+    crate::platform::seal_shipped_binary(&from);
     let partial = to.with_extension("partial");
     let _ = std::fs::remove_file(&partial);
     std::fs::copy(&from, &partial).with_context(|| format!("cannot copy {}", from.display()))?;

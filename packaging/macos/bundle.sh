@@ -38,11 +38,9 @@ for bin in harmonium harmonium-mcp harmonium-pdf harmonium-math; do
   lipo -create "${builds[@]}" -output "$app/Contents/MacOS/$bin"
 done
 codesign --force --sign - --deep "$app"
-# harmonium-mcp must always be not writable: sandboxed agents run it (see
-# `install_binary` in src/mcp/mod.rs). A dragged-in app belongs to whoever
-# installed it, so read-only is what a zip can ship. After codesign, which
-# writes the signature into it.
-chmod 555 "$app/Contents/MacOS/harmonium-mcp"
+# harmonium-mcp is left writable here: lifting the quarantine writes to it.
+# The app makes it read-only on its first start (`seal_shipped_binary` in
+# src/platform/macos.rs).
 zip="harmonium-$version-macos-universal.zip"
 (cd "$out" && rm -f "$zip" && ditto -c -k --keepParent Harmonium.app "$zip")
 echo "$app"

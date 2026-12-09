@@ -70,3 +70,7 @@ pub(super) fn limit_memory(bytes: u64) -> io::Result<()> {
 
 /// A desktop session already gives its apps the user's environment.
 pub fn inherit_login_environment() {}
+
+/// The packages install `harmonium-mcp` read-only already, and a build
+/// tree's copy is cargo's to replace.
+pub fn seal_shipped_binary(_path: &Path) {}

@@ -188,3 +188,18 @@ fn login_environment(shell: &str) -> Option<Vec<u8>> {
         + MARKER.len();
     Some(output[start..].to_vec())
 }
+
+/// Make `harmonium-mcp` in the app bundle read-only, as the packages install
+/// it on Linux. Done by the app, on its first start, rather than shipped so:
+/// lifting Gatekeeper's quarantine (`xattr -dr`) writes to every file in the
+/// bundle, and is refused on a read-only one. Best effort, since a bundle the
+/// user cannot write is already what this asks for.
+pub fn seal_shipped_binary(path: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return;
+    };
+    if metadata.mode() & 0o222 != 0 {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o555));
+    }
+}

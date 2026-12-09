@@ -67,6 +67,10 @@ chosen projects, groups or agents without asking (`→`), or both ways (`⇄`),
 for a time (a project's: Settings → Collaboration → *Ask again after*,
 unless changed).
 
+claude gets messages and review comments over a development channel.
+opencode shows no channel: its `messages` plugin hands each one to the
+session and confirms it, and `harmonium-mcp` runs `--tools-only` there.
+
 Messages and review threads render Markdown, including LaTeX math (`$…$`,
 `$$…$$`), typeset in a separate, resource-limited `harmonium-math` process.
 
@@ -122,7 +126,8 @@ flag, or one-shot flags plus a model when planning; how the CLI spells these
 is set per preset (Prompt / Resume / One-shot / Model Arg, Planner Model), so
 non-Claude CLIs work. Shipped presets: `claude-code`, the sandboxed
 [claude-isol](https://github.com/tehrengruber/claude-container-isolation)
-variants, and `opencode` (each when installed).
+variants, and `opencode` (each when installed). Settings → **Add default
+presets** adds the ones missing from your list.
 
 - A preset can **extend** one other; the parent's command is
   `$HARMONIUM_PARENT_PRESET_CMD`, its Env comes first. A **Template** only

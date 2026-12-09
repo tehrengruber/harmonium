@@ -1,6 +1,7 @@
 //! The Messages tab and the settings section.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use gpui::{
     div, list, prelude::FluentBuilder as _, px, AnyElement, AnyView, App, AppContext as _, Context,
@@ -11,10 +12,16 @@ use gpui_component::input::InputState;
 use gpui_component::scroll::{Scrollbar, ScrollbarAxis, ScrollbarMode};
 use gpui_component::ActiveTheme as _;
 
-use super::store::{EntryKind, LoggedMessage, Settings};
-use crate::extension::Host;
+use super::store::{
+    self, Direction, EntryKind, Lasts, LoggedMessage, Permission, Permissions, Settings, Target,
+    PROJECT_LASTS,
+};
+use crate::extension::{AgentPicker, Host, PickerHooks, PickerRow};
 use crate::state::AgentId;
 use crate::{theme, thread, ui};
+use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_component::Sizable as _;
 
 /// Something an agent asked for that waits on the user.
 pub struct Request {
@@ -572,5 +579,349 @@ mod tests {
     fn an_answer_to_someone_else_starts_a_thread_of_its_own() {
         let log = [to("b", "1", None), to("c", "2", Some("1"))];
         assert_eq!(threads(&log, "a"), vec![vec![1], vec![0]]);
+    }
+}
+
+/// Who an agent may message without the user being asked, picked from the
+/// sidebar's list in the form that spawns or edits it, and for how long.
+pub struct PermissionsView {
+    host: Host,
+    /// The agent they are for; `None` for a task not spawned yet.
+    agent: Option<AgentId>,
+    pub held: Permissions,
+    picker: Entity<AgentPicker>,
+}
+
+/// What a permission can be picked to last, the project's aside.
+const LASTING: [Lasts; 5] = [
+    Lasts::Hours(1),
+    Lasts::Hours(8),
+    Lasts::Hours(24),
+    Lasts::Hours(7 * 24),
+    Lasts::Always,
+];
+
+fn lasting(lasts: Lasts) -> String {
+    match lasts {
+        Lasts::Hours(hours) if hours % 24 == 0 && hours > 24 => format!("{} days", hours / 24),
+        Lasts::Hours(hours) => format!("{hours} h"),
+        Lasts::Always => "always".into(),
+        Lasts::Project => "project's".into(),
+    }
+}
+
+impl PermissionsView {
+    /// Unfolded at `project`, the one the agent is in. What has run out is
+    /// not shown as picked: it no longer permits anything.
+    pub fn new(
+        host: &Host,
+        agent: Option<AgentId>,
+        project: PathBuf,
+        mut held: Permissions,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let now = store::now();
+        let live: Vec<bool> = held
+            .picked
+            .iter()
+            .map(|picked| held.live(picked, now))
+            .collect();
+        let mut live = live.into_iter();
+        held.picked.retain(|_| live.next().unwrap_or(false));
+        let this = cx.entity().downgrade();
+        let (picked, clicked, trailing) = (this.clone(), this.clone(), this);
+        let hooks = PickerHooks {
+            picked: Box::new(move |row, cx| {
+                picked
+                    .upgrade()
+                    .is_some_and(|view| view.read(cx).picked(row).is_some())
+            }),
+            // The row is the arrow's shorthand: messaging one way is the
+            // usual thing to allow, and both ways the deliberate one.
+            click: Box::new(move |row, _, cx| {
+                let _ = clicked.update(cx, |view, cx| view.click(row, cx));
+            }),
+            trailing: Box::new(move |row, cx| {
+                let view = trailing.upgrade()?;
+                view.read(cx).controls(row, &view, cx)
+            }),
+        };
+        Self {
+            host: host.clone(),
+            picker: host.agent_picker(Some(project), hooks, cx),
+            agent,
+            held,
+        }
+    }
+
+    /// What picking `row` permits, if it can be picked: an agent cannot be
+    /// given leave to message itself.
+    fn target(&self, row: &PickerRow) -> Option<Target> {
+        Some(match row {
+            PickerRow::Project { path } => Target::Project { path: path.clone() },
+            PickerRow::Group { project, name } => Target::Group {
+                project: project.clone(),
+                name: name.clone(),
+            },
+            PickerRow::Agent { id, .. } if self.agent.as_ref() == Some(id) => return None,
+            PickerRow::Agent { id, project } => Target::Agent {
+                id: id.clone(),
+                project: project.clone(),
+            },
+        })
+    }
+
+    fn picked(&self, row: &PickerRow) -> Option<&Permission> {
+        let target = self.target(row)?;
+        self.held
+            .picked
+            .iter()
+            .find(|permission| permission.target == target)
+    }
+
+    /// The way the project or group around `row` is picked, which `row`
+    /// is then too, the widest first.
+    fn inherited(&self, row: &PickerRow, cx: &App) -> Option<Direction> {
+        let (project, group) = match row {
+            PickerRow::Project { .. } => return None,
+            PickerRow::Group { project, .. } => (project.clone(), None),
+            PickerRow::Agent { id, project } => (
+                project.clone(),
+                self.host.agent(id, cx).and_then(|agent| agent.group),
+            ),
+        };
+        let mut around = vec![Target::Project {
+            path: project.clone(),
+        }];
+        around.extend(group.map(|name| Target::Group { project, name }));
+        let directions = self
+            .held
+            .picked
+            .iter()
+            .filter(|permission| around.contains(&permission.target))
+            .map(|permission| permission.direction);
+        directions.max_by_key(|direction| *direction == Direction::Both)
+    }
+
+    /// Pick `row` to be messaged `direction`, or unpick it if it already
+    /// is. Turning it the other way keeps how long it lasts.
+    pub(super) fn toggle(&mut self, row: &PickerRow, direction: Direction, cx: &mut Context<Self>) {
+        let Some(target) = self.target(row) else {
+            return;
+        };
+        let held = &mut self.held.picked;
+        match held
+            .iter()
+            .position(|permission| permission.target == target)
+        {
+            Some(at) if held[at].direction == direction => {
+                held.remove(at);
+            }
+            Some(at) => held[at].direction = direction,
+            None => held.push(Permission {
+                target,
+                direction,
+                lasts: Lasts::Project,
+                since: store::now(),
+            }),
+        }
+        cx.notify();
+    }
+
+    /// A click on the row: picks it one way, or unpicks it whichever way
+    /// it was picked.
+    fn click(&mut self, row: &PickerRow, cx: &mut Context<Self>) {
+        let direction = self
+            .picked(row)
+            .map_or(Direction::To, |picked| picked.direction);
+        self.toggle(row, direction, cx);
+    }
+
+    /// Have `row` last `lasts` from now — a project, and what in it takes
+    /// the project's, all of it.
+    fn set_lasts(&mut self, row: &PickerRow, lasts: Lasts, cx: &mut Context<Self>) {
+        let Some(target) = self.target(row) else {
+            return;
+        };
+        let now = store::now();
+        match &target {
+            Target::Project { path } => {
+                if lasts == PROJECT_LASTS {
+                    self.held.projects.remove(path);
+                } else {
+                    self.held.projects.insert(path.clone(), lasts);
+                }
+                for picked in &mut self.held.picked {
+                    let takes_projects = matches!(picked.target, Target::Project { .. })
+                        || picked.lasts == Lasts::Project;
+                    if takes_projects && picked.target.project() == path.as_path() {
+                        picked.since = now;
+                    }
+                }
+            }
+            _ => {
+                if let Some(picked) = self
+                    .held
+                    .picked
+                    .iter_mut()
+                    .find(|permission| permission.target == target)
+                {
+                    picked.lasts = lasts;
+                    picked.since = now;
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// How long `row` lasts, as a menu to pick from: on a project, always,
+    /// since what is in it may take the project's; elsewhere once picked.
+    fn lasts_menu(
+        &self,
+        row: &PickerRow,
+        key: &str,
+        view: &Entity<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let target = self.target(row)?;
+        let project = self.held.project_lasts(target.project());
+        let (current, options) = match row {
+            PickerRow::Project { .. } => (project, LASTING.to_vec()),
+            _ => {
+                let picked = self.picked(row)?;
+                let mut options = vec![Lasts::Project];
+                options.extend(LASTING);
+                (picked.lasts, options)
+            }
+        };
+        let label = match current {
+            Lasts::Project => format!("{} (project)", lasting(project)),
+            lasts => lasting(lasts),
+        };
+        let (view, row) = (view.clone(), row.clone());
+        let button = Button::new(SharedString::from(format!("lasts{key}")))
+            .ghost()
+            .xsmall()
+            .label(label)
+            .tooltip("How long this lasts from when it was picked")
+            .dropdown_menu(move |mut menu, _, _| {
+                for lasts in &options {
+                    let lasts = *lasts;
+                    let label = match lasts {
+                        Lasts::Project => format!("As the project: {}", lasting(project)),
+                        lasts => lasting(lasts),
+                    };
+                    let (view, row) = (view.clone(), row.clone());
+                    menu = menu.item(
+                        PopupMenuItem::new(label)
+                            .checked(lasts == current)
+                            .on_click(move |_, _, cx| {
+                                view.update(cx, |view, cx| view.set_lasts(&row, lasts, cx));
+                            }),
+                    );
+                }
+                menu
+            });
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .justify_end()
+                .w(gpui::px(LASTS_WIDTH))
+                // Or the row hears the click too, and picks itself.
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_up(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(button)
+                .into_any_element(),
+        )
+    }
+
+    /// How long it lasts, then the two arrows, at the end of a row that can
+    /// be picked.
+    fn controls(&self, row: &PickerRow, view: &Entity<Self>, cx: &App) -> Option<gpui::AnyElement> {
+        let target = self.target(row)?;
+        let picked = self.picked(row).map(|picked| picked.direction);
+        let inherited = self.inherited(row, cx);
+        let key = match &target {
+            Target::Project { path } => format!("p:{}", path.display()),
+            Target::Group { project, name } => format!("g:{}:{name}", project.display()),
+            Target::Agent { id, .. } => format!("a:{id}"),
+        };
+        let arrow = |direction: Direction, glyph: &'static str, help: &'static str| {
+            let on = picked == Some(direction);
+            let implied = !on && inherited == Some(direction);
+            let (view, row) = (view.clone(), row.clone());
+            let id = SharedString::from(format!("{glyph}{key}"));
+            div()
+                .id(id.clone())
+                .debug_selector(move || format!("permission{id}"))
+                .flex_none()
+                .px_1()
+                .rounded(theme::CORNER_RADIUS)
+                .border_1()
+                .text_sm()
+                .border_color(if on {
+                    theme::accent()
+                } else {
+                    gpui::transparent_black()
+                })
+                .text_color(if on || implied {
+                    theme::accent()
+                } else {
+                    theme::fg_dim()
+                })
+                .hover(|s| s.bg(theme::hover_bg()).text_color(theme::fg()))
+                .tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(help).build(window, cx)
+                })
+                .on_click(move |_, _, cx| {
+                    // Or the row hears the click too, and undoes it.
+                    cx.stop_propagation();
+                    view.update(cx, |view, cx| view.toggle(&row, direction, cx));
+                })
+                .child(glyph)
+        };
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_0p5()
+                .child(
+                    self.lasts_menu(row, &key, view)
+                        .unwrap_or_else(|| div().w(gpui::px(LASTS_WIDTH)).into_any_element()),
+                )
+                .child(arrow(
+                    Direction::To,
+                    "→",
+                    "May message it without asking you. Clicking the row does the same.",
+                ))
+                .child(arrow(
+                    Direction::Both,
+                    "⇄",
+                    "May message it, and be messaged by it, without asking you.",
+                ))
+                .into_any_element(),
+        )
+    }
+}
+
+/// Room for the longest of how long a row lasts, so the arrows after it
+/// line up down the list.
+const LASTS_WIDTH: f32 = 130.;
+
+impl Render for PermissionsView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(self.picker.clone())
+            .child(div().text_color(theme::fg_dim()).text_xs().child(
+                "Who this agent may message without asking you: click a project, group \
+                 or agent, or ⇄ to let it message this agent too, and pick how long it \
+                 lasts. A project's lasts 24 h unless changed, and what is picked inside \
+                 it lasts as the project's unless given its own. Anyone else is asked \
+                 for as before.",
+            ))
     }
 }

@@ -1075,6 +1075,7 @@ pub(crate) mod tests {
             name: "a".into(),
             project: "p".into(),
             project_path: "/p".into(),
+            group: None,
             branch: None,
             workdir: "/p".into(),
             preset: None,

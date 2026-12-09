@@ -44,6 +44,7 @@ use crate::ui;
 mod drafts;
 mod log_panel;
 mod main_pane;
+pub(crate) mod picker;
 mod sidebar;
 
 pub(crate) use sidebar::init as init_filter_keys;
@@ -725,6 +726,37 @@ impl Workspace {
         cx.notify();
     }
 
+    /// What extensions add to the form `form` describes.
+    fn form_sections(
+        &self,
+        form: &extension::AgentForm,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Vec<extension::FormSection> {
+        self.extensions
+            .iter()
+            .filter_map(|extension| extension.agent_form_section(form, window, cx))
+            .collect()
+    }
+
+    /// Hand the agent to what extensions' sections of its form save, after
+    /// this update: they may use the [`Host`].
+    fn save_sections(
+        saves: Vec<std::rc::Rc<dyn Fn(&AgentId, &mut App)>>,
+        agent: &AgentId,
+        cx: &mut App,
+    ) {
+        if saves.is_empty() {
+            return;
+        }
+        let agent = agent.clone();
+        cx.defer(move |cx| {
+            for save in saves {
+                save(&agent, cx);
+            }
+        });
+    }
+
     pub(crate) fn extension_row(&self, agent: &AgentId, cx: &App) -> RowDecoration {
         let mut row = RowDecoration::default();
         for extension in &self.extensions {
@@ -812,6 +844,7 @@ impl Workspace {
             name: agent.name.clone(),
             project: project.name.clone(),
             project_path: project.path.clone(),
+            group: project.group_of(agent).map(str::to_string),
             branch: agent.branch.clone(),
             workdir: agent.workdir.clone(),
             preset: agent.preset.clone(),
@@ -865,6 +898,11 @@ impl Workspace {
     ) -> gpui::AnyView {
         let environments = self.offered_environments(cx);
         let last_used = self.last_spawned_preset(&request.project_path);
+        let form = extension::AgentForm {
+            project_path: request.project_path.clone(),
+            agent: None,
+        };
+        let sections = self.form_sections(&form, window, cx);
         let dialog = cx.new(|cx| {
             let mut dialog = NewAgentForm::new(
                 request.project_path.clone(),
@@ -876,6 +914,7 @@ impl Workspace {
                 cx,
             );
             dialog.prefill(&request, window, cx);
+            dialog.sections = sections;
             dialog
         });
         // Shared by both ways out: a spawn that fails to plan leaves the form
@@ -2000,6 +2039,7 @@ impl Workspace {
             runs,
             env_presets,
             side_task,
+            section_saves,
             ..
         } = form;
         let id = uuid::Uuid::new_v4().to_string();
@@ -2046,6 +2086,7 @@ impl Workspace {
             // there, with its worktree; it starts once it is given another.
             Err(message) => self.show_error(message, cx),
         }
+        Self::save_sections(section_saves, &id, cx);
         // A brand-new agent has nothing saved to restore.
         self.restored.insert(id.clone());
         self.active_tabs.insert(id.clone(), id.clone());
@@ -2776,8 +2817,14 @@ impl Workspace {
         // preset edited later must not change what this dialog offers.
         let presets = self.state.settings.presets.clone();
         let env_presets = self.offered_environments(cx);
+        let form = extension::AgentForm {
+            project_path: self.state.project_for_agent(&id)?.path.clone(),
+            agent: Some(id.clone()),
+        };
+        let sections = self.form_sections(&form, window, cx);
         let dialog = cx.new(|cx| AgentDialog::new(&presets, &env_presets, window, cx));
         dialog.update(cx, |dialog, cx| {
+            dialog.sections = sections;
             dialog.set_values(&name, &runs, &attached, window, cx)
         });
         cx.subscribe_in(
@@ -2795,6 +2842,13 @@ impl Workspace {
                         record.set_runs(values.runs);
                         record.env_presets = values.env_presets;
                         cx.emit(WorkspaceEvent::AgentChanged { agent: id.clone() });
+                        let saves = dialog
+                            .read(cx)
+                            .sections
+                            .iter()
+                            .map(|s| s.save.clone())
+                            .collect();
+                        Self::save_sections(saves, &id, cx);
                     }
                     this.close_dialog(window, cx);
                     this.persist(cx);

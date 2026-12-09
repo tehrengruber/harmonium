@@ -225,6 +225,47 @@ impl Workspace {
             .into_any_element()
     }
 
+    /// [`Self::session_indicator`] for the agent as it is now.
+    pub(super) fn agent_indicator(&self, agent: &AgentId, cx: &App) -> AnyElement {
+        let exited = self
+            .terminals
+            .get(agent)
+            .is_some_and(|view| view.read(cx).terminal.read(cx).exited);
+        Self::session_indicator(
+            self.terminals.contains_key(agent),
+            exited,
+            self.activities.get(agent).copied(),
+        )
+    }
+
+    /// A group header's name: small, dim and uppercase, so it reads as a
+    /// label rather than as another row. gpui has no letter-spacing, which
+    /// is what a label this small would otherwise want.
+    pub(super) fn group_label(name: &str, cx: &App) -> Div {
+        div()
+            .min_w_0()
+            .overflow_hidden()
+            .text_color(theme::fg_dim())
+            .text_size(theme::label_font_size(cx))
+            .whitespace_nowrap()
+            .child(SharedString::from(name.to_uppercase()))
+    }
+
+    /// The rule after a group's name, on the label's baseline, not through
+    /// its middle, so it reads as an underline running off the end of the
+    /// word. The row centres its children, and centring includes the margin
+    /// box — so a top margin of 2n drops the line by n. (`items_baseline`
+    /// lands near the x-height instead, and inset is ignored for a flex
+    /// child.)
+    pub(super) fn group_rule(cx: &App) -> Div {
+        div()
+            .flex_1()
+            .min_w_0()
+            .mt(px(f32::from(theme::label_font_size(cx)) * 0.6))
+            .h(px(1.))
+            .bg(theme::rule())
+    }
+
     /// An agent's name, with what extensions add to it on the same line, so
     /// the row keeps its height.
     pub(super) fn agent_label(name: String, decoration: RowDecoration) -> Div {
@@ -532,7 +573,22 @@ impl Workspace {
     /// filter, folds and any drag in progress applied. Drawing it is
     /// [`Self::render_sidebar`]'s job, one element per row.
     pub(super) fn sidebar_rows(&self, cx: &App) -> Vec<SidebarRow> {
-        let needle = self.filter_needle(cx);
+        self.list_rows(
+            &ListView {
+                needle: self.filter_needle(cx),
+                project_open: &|project| project.expanded,
+                group_open: &|_, group| group.expanded,
+                editing: true,
+            },
+            cx,
+        )
+    }
+
+    /// The rows of a list of the projects and their agents, as `view` has
+    /// it: the sidebar's, or an [`picker::AgentPicker`]'s, which is the same
+    /// list with folds of its own and nothing to change it by.
+    pub(super) fn list_rows(&self, view: &ListView<'_>, cx: &App) -> Vec<SidebarRow> {
+        let needle = view.needle.as_str();
         let filtering = !needle.is_empty();
         let mut list = Vec::new();
 
@@ -542,7 +598,7 @@ impl Workspace {
 
         let project_order = {
             let (from, to) = match &self.drag_target {
-                Some(DragTarget::Project { from, to }) => (Some(*from), Some(*to)),
+                Some(DragTarget::Project { from, to }) if view.editing => (Some(*from), Some(*to)),
                 _ => (None, None),
             };
             Self::preview_order(self.state.projects.len(), from, to)
@@ -550,7 +606,7 @@ impl Workspace {
         let mut matched_any = false;
         for project_index in project_order {
             let project = &self.state.projects[project_index];
-            let kept = filter_project(project, &needle);
+            let kept = filter_project(project, needle);
             if kept == Filtered::Nothing {
                 continue;
             }
@@ -558,7 +614,7 @@ impl Workspace {
             // A match inside a folded project has to be reachable, so a
             // filter opens what it needs to show. The saved fold is
             // untouched: clearing the filter puts the list back as it was.
-            let expanded = project.expanded || filtering;
+            let expanded = (view.project_open)(project) || filtering;
             list.push(SidebarRow::Project {
                 project: project_index,
                 expanded,
@@ -567,19 +623,25 @@ impl Workspace {
                 continue;
             }
             let drafts = |group: Option<&str>| {
-                self.drafts_in(&project.path, group, cx)
-                    .into_iter()
-                    .map(|draft| SidebarRow::Draft { draft })
+                let drafts = if view.editing {
+                    self.drafts_in(&project.path, group, cx)
+                } else {
+                    Vec::new()
+                };
+                drafts.into_iter().map(|draft| SidebarRow::Draft { draft })
             };
             if project.agents.is_empty()
                 && project.groups.is_empty()
-                && self.drafts_in(&project.path, None, cx).is_empty()
+                && drafts(None).next().is_none()
             {
                 list.push(SidebarRow::NoAgents {
                     project: project_index,
                 });
             }
-            let mut rows = project.previewed_agents(self.pending_agent_move(project_index));
+            let pending = self
+                .pending_agent_move(project_index)
+                .filter(|_| view.editing);
+            let mut rows = project.previewed_agents(pending);
             if let Filtered::Agents(kept) = &kept {
                 rows.retain(|row| kept.contains(&row.index));
             }
@@ -598,7 +660,9 @@ impl Workspace {
             list.extend(drafts(None));
             let group_order = {
                 let (from, to) = match &self.drag_target {
-                    Some(DragTarget::Group { project, from, to }) if *project == project_index => {
+                    Some(DragTarget::Group { project, from, to })
+                        if *project == project_index && view.editing =>
+                    {
                         (Some(*from), Some(*to))
                     }
                     _ => (None, None),
@@ -625,7 +689,7 @@ impl Workspace {
                 });
                 // A folded group keeps its header: it is still a drop
                 // target, and the only way back to what it holds.
-                if record.expanded || filtering {
+                if (view.group_open)(project, record) || filtering {
                     list.extend(members.into_iter().map(agent));
                 }
                 // Even in a folded group: it is being written, not stored.
@@ -633,7 +697,7 @@ impl Workspace {
             }
             // An action, not content: a filtered list is something to
             // read, and this is a row that offers to change it.
-            if !filtering {
+            if !filtering && view.editing {
                 list.push(SidebarRow::NewGroup {
                     project: project_index,
                 });
@@ -643,7 +707,9 @@ impl Workspace {
         if filtering && !matched_any {
             list.push(SidebarRow::NothingMatches);
         }
-        list.push(SidebarRow::NewProject);
+        if view.editing {
+            list.push(SidebarRow::NewProject);
+        }
         list
     }
 
@@ -1014,11 +1080,7 @@ impl Workspace {
             .get(&agent.id)
             .is_some_and(|view| view.read(cx).terminal.read(cx).exited);
         let decoration = self.extension_row(&agent.id, cx);
-        let indicator = Self::session_indicator(
-            self.terminals.contains_key(&agent.id),
-            exited,
-            self.activities.get(&agent.id).copied(),
-        );
+        let indicator = self.agent_indicator(&agent.id, cx);
         let resume_id = agent.id.clone();
         let remove_id = agent.id.clone();
         let remove_name = agent.name.clone();
@@ -1374,31 +1436,8 @@ impl Workspace {
                     .text_xs()
                     .child(if expanded { "▾" } else { "▸" }),
             )
-            .child(
-                div()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .text_color(theme::fg_dim())
-                    .text_size(theme::label_font_size(cx))
-                    .whitespace_nowrap()
-                    // Uppercase so it reads as a label rather than as another
-                    // row. gpui has no letter-spacing, which is what a label
-                    // this small would otherwise want.
-                    .child(SharedString::from(name.to_uppercase())),
-            )
-            // On the label's baseline, not through its middle, so it reads
-            // as an underline running off the end of the word. The row centres
-            // its children, and centring includes the margin box — so a top
-            // margin of 2n drops the line by n. (`items_baseline` lands near
-            // the x-height instead, and inset is ignored for a flex child.)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .mt(px(f32::from(theme::label_font_size(cx)) * 0.6))
-                    .h(px(1.))
-                    .bg(theme::rule()),
-            )
+            .child(Self::group_label(&name, cx))
+            .child(Self::group_rule(cx))
             // Only under the pointer, and taking width only then, so at rest
             // the rule runs the full width of the header instead of stopping
             // short at space held for something invisible.
@@ -1497,6 +1536,19 @@ pub(super) enum Filtered {
 ///
 /// `needle` is taken as typed and folded here. Expecting it folded already
 /// made this quietly wrong for anyone who passed what was in the box.
+/// Which rows a list of the projects and agents shows; see
+/// [`Workspace::list_rows`].
+pub(super) struct ListView<'a> {
+    pub(super) needle: String,
+    /// Whether a project is unfolded, and a group in one: the saved folds
+    /// in the sidebar, a picker's own elsewhere.
+    pub(super) project_open: &'a dyn Fn(&ProjectRecord) -> bool,
+    pub(super) group_open: &'a dyn Fn(&ProjectRecord, &AgentGroup) -> bool,
+    /// The sidebar's own: drafts, a drag's preview, and the rows that add a
+    /// group or a project.
+    pub(super) editing: bool,
+}
+
 pub(super) fn filter_project(project: &ProjectRecord, needle: &str) -> Filtered {
     let needle = needle.to_lowercase();
     if needle.is_empty() || project.name.to_lowercase().contains(&needle) {

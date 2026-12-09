@@ -7,9 +7,9 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::vte::ansi::CursorShape;
 use gpui::{
     fill, point, px, relative, size, App, Bounds, DispatchPhase, Element, Entity, GlobalElementId,
-    Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, ShapedLine,
-    SharedString, Style, StrikethroughStyle, TextRun, UnderlineStyle, Window,
+    Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, ShapedLine, SharedString,
+    StrikethroughStyle, Style, TextRun, UnderlineStyle, Window,
 };
 
 use super::{resolve_color, rgb_to_hsla, MouseReport, Terminal, TerminalSize, NO_BUTTON};
@@ -61,7 +61,10 @@ fn grid_point_at(
     } else {
         Side::Right
     };
-    (GridPoint::new(Line(row - display_offset), Column(col)), side)
+    (
+        GridPoint::new(Line(row - display_offset), Column(col)),
+        side,
+    )
 }
 
 /// Lines to scroll per tick for a drag held `overshoot` past a viewport edge
@@ -187,8 +190,7 @@ impl Element for TerminalElement {
                 if flags.contains(Flags::DIM) {
                     fg.a = 0.6;
                 }
-                let selected = selection
-                    .is_some_and(|range| range.contains(indexed.point));
+                let selected = selection.is_some_and(|range| range.contains(indexed.point));
                 if selected {
                     bg = theme::terminal_selection_bg();
                 }
@@ -235,8 +237,9 @@ impl Element for TerminalElement {
                     color: Some(fg),
                     wavy: false,
                 });
-                let strikethrough =
-                    flags.contains(Flags::STRIKEOUT).then(|| StrikethroughStyle {
+                let strikethrough = flags
+                    .contains(Flags::STRIKEOUT)
+                    .then(|| StrikethroughStyle {
                         thickness: px(1.),
                         color: Some(fg),
                     });
@@ -282,8 +285,8 @@ impl Element for TerminalElement {
                     size: size(cell_width, line_height),
                 };
                 let ch = term.grid()[cursor_point].c;
-                let overlay = (shape == CursorShape::Block && self.focused && ch != ' ')
-                    .then(|| {
+                let overlay =
+                    (shape == CursorShape::Block && self.focused && ch != ' ').then(|| {
                         window.text_system().shape_line(
                             SharedString::from(ch.to_string()),
                             font_size,
@@ -315,9 +318,12 @@ impl Element for TerminalElement {
             .into_iter()
             .zip(row_runs)
             .map(|(text, runs)| {
-                window
-                    .text_system()
-                    .shape_line(SharedString::from(text), font_size, &runs, Some(cell_width))
+                window.text_system().shape_line(
+                    SharedString::from(text),
+                    font_size,
+                    &runs,
+                    Some(cell_width),
+                )
             })
             .collect();
 
@@ -353,10 +359,7 @@ impl Element for TerminalElement {
 
         let line_height = prepaint.line_height;
         for (row, line) in prepaint.lines.iter().enumerate() {
-            let origin = point(
-                bounds.origin.x,
-                bounds.origin.y + line_height * row as f32,
-            );
+            let origin = point(bounds.origin.x, bounds.origin.y + line_height * row as f32);
             let _ = line.paint(origin, line_height, gpui::TextAlign::Left, None, window, cx);
         }
 
@@ -365,7 +368,14 @@ impl Element for TerminalElement {
                 CursorShape::Block => {
                     window.paint_quad(fill(cursor.bounds, cursor.color));
                     if let Some(overlay) = &cursor.overlay {
-                        let _ = overlay.paint(cursor.bounds.origin, line_height, gpui::TextAlign::Left, None, window, cx);
+                        let _ = overlay.paint(
+                            cursor.bounds.origin,
+                            line_height,
+                            gpui::TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
                     }
                 }
                 CursorShape::HollowBlock => {
@@ -577,5 +587,3 @@ impl Element for TerminalElement {
         });
     }
 }
-
-

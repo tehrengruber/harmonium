@@ -26,7 +26,10 @@ pub fn attach(
             .as_str()
             .ok_or_else(|| format!("`{name}` must be a path, as a string"))?;
         let file = read(path, workdir)?;
-        arguments.insert(name.clone(), serde_json::to_value(file).expect("serializes"));
+        arguments.insert(
+            name.clone(),
+            serde_json::to_value(file).expect("serializes"),
+        );
     }
     Ok(())
 }
@@ -41,7 +44,8 @@ fn read(path: &str, workdir: &Path) -> Result<FileArg, String> {
         .ok_or_else(|| format!("{path}: only UTF-8 paths are supported"))?
         .to_string();
     // Checked before opening: opening a FIFO would wait for a writer.
-    let meta = std::fs::metadata(&target).map_err(|error| format!("cannot open {path}: {error}"))?;
+    let meta =
+        std::fs::metadata(&target).map_err(|error| format!("cannot open {path}: {error}"))?;
     if !meta.is_file() {
         return Err(format!("{path} is not a regular file"));
     }
@@ -87,7 +91,10 @@ mod tests {
     }
 
     fn attach_one(path: &str, workdir: &Path) -> Result<Value, String> {
-        let mut arguments = json!({ "path": path, "other": 1 }).as_object().unwrap().clone();
+        let mut arguments = json!({ "path": path, "other": 1 })
+            .as_object()
+            .unwrap()
+            .clone();
         attach(&mut arguments, &["path".into()], workdir)?;
         assert_eq!(arguments["other"], 1, "another argument was touched");
         Ok(arguments["path"].clone())
@@ -99,7 +106,11 @@ mod tests {
         let work = dir.work();
         let absolute = work.join("sub/a.png").canonicalize().unwrap();
         let expected = json!({ "path": absolute.to_str().unwrap(), "content": "cGl4ZWxz" });
-        for path in ["sub/a.png", "./sub/../sub/a.png", absolute.to_str().unwrap()] {
+        for path in [
+            "sub/a.png",
+            "./sub/../sub/a.png",
+            absolute.to_str().unwrap(),
+        ] {
             assert_eq!(attach_one(path, &work).unwrap(), expected, "{path}");
         }
         // Outside the working directory too, through `..` or a symlink.
@@ -115,8 +126,12 @@ mod tests {
     #[test]
     fn only_regular_files_are_read() {
         let dir = Dir::new("kinds");
-        assert!(attach_one("sub", &dir.work()).unwrap_err().contains("not a regular file"));
-        assert!(attach_one("missing.png", &dir.work()).unwrap_err().contains("cannot open"));
+        assert!(attach_one("sub", &dir.work())
+            .unwrap_err()
+            .contains("not a regular file"));
+        assert!(attach_one("missing.png", &dir.work())
+            .unwrap_err()
+            .contains("cannot open"));
         let mut arguments = json!({ "path": 3 }).as_object().unwrap().clone();
         assert!(attach(&mut arguments, &["path".into()], &dir.work()).is_err());
     }

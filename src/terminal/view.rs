@@ -50,7 +50,8 @@ impl TerminalView {
         // leaves to the app.
         if crate::platform::keys::is_paste(keystroke) {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                self.terminal.update(cx, |terminal, _| terminal.paste(&text));
+                self.terminal
+                    .update(cx, |terminal, _| terminal.paste(&text));
             }
             cx.stop_propagation();
             return;

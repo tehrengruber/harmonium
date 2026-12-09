@@ -56,7 +56,10 @@ impl Document {
 /// Starts a renderer on `bytes`. Blocks while it reads them.
 pub fn open(bytes: Vec<u8>) -> Result<Document, String> {
     let (renderer, sizes) = Renderer::open(bytes)?;
-    let sizes = sizes.into_iter().map(|(width, height)| size(width, height)).collect();
+    let sizes = sizes
+        .into_iter()
+        .map(|(width, height)| size(width, height))
+        .collect();
     Ok(Document { renderer, sizes })
 }
 
@@ -111,7 +114,12 @@ pub struct PdfView {
 }
 
 impl PdfView {
-    pub fn new(path: String, document: Document, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        path: String,
+        document: Document,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let Document { renderer, sizes } = document;
         let stopper = renderer.stopper();
         let (requests, results, started) = drive(renderer);
@@ -129,7 +137,10 @@ impl PdfView {
         let results = cx.spawn(async move |this, cx| {
             let mut results = results;
             while let Some((request, result)) = results.next().await {
-                if this.update(cx, |this, cx| this.rendered(request, result, cx)).is_err() {
+                if this
+                    .update(cx, |this, cx| this.rendered(request, result, cx))
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -155,7 +166,14 @@ impl PdfView {
             });
         Self {
             path,
-            pages: sizes.into_iter().map(|size| Page { size, image: None, failed: false }).collect(),
+            pages: sizes
+                .into_iter()
+                .map(|size| Page {
+                    size,
+                    image: None,
+                    failed: false,
+                })
+                .collect(),
             widest,
             zoom: Zoom::FitWidth,
             scroll: ScrollHandle::new(),
@@ -176,7 +194,9 @@ impl PdfView {
         cx: &mut Context<Self>,
     ) {
         self.in_flight = None;
-        let Some(page) = self.pages.get_mut(request.page as usize) else { return };
+        let Some(page) = self.pages.get_mut(request.page as usize) else {
+            return;
+        };
         match result {
             Ok(image) => {
                 if let Some(old) = page.image.replace(image) {
@@ -203,7 +223,13 @@ impl PdfView {
         let heights = self.heights();
         let tops = page_tops(&heights, scale);
         let scrolled = -self.scroll.offset().y.as_f32();
-        let kept = pages_between(&tops, &heights, scale, scrolled - 2. * viewport, scrolled + 3. * viewport);
+        let kept = pages_between(
+            &tops,
+            &heights,
+            scale,
+            scrolled - 2. * viewport,
+            scrolled + 3. * viewport,
+        );
         for (index, page) in self.pages.iter_mut().enumerate() {
             if !kept.contains(&index) {
                 if let Some(image) = page.image.take() {
@@ -214,10 +240,16 @@ impl PdfView {
         if self.in_flight.is_some() || self.stopped {
             return;
         }
-        let mut wanted =
-            pages_between(&tops, &heights, scale, scrolled - viewport / 2., scrolled + 1.5 * viewport);
+        let mut wanted = pages_between(
+            &tops,
+            &heights,
+            scale,
+            scrolled - viewport / 2.,
+            scrolled + 1.5 * viewport,
+        );
         let centre = scrolled + viewport / 2.;
-        let distance = |&index: &usize| ((tops[index] + heights[index] * scale / 2. - centre).abs()) as i64;
+        let distance =
+            |&index: &usize| ((tops[index] + heights[index] * scale / 2. - centre).abs()) as i64;
         wanted.sort_by_key(distance);
         let pixels_per_point = scale * window.scale_factor();
         for index in wanted {
@@ -231,7 +263,11 @@ impl PdfView {
                 have < width as f32 * 0.9 || have > width as f32 * 2.
             });
             if stale {
-                let request = Request { page: index as u32, width, height };
+                let request = Request {
+                    page: index as u32,
+                    width,
+                    height,
+                };
                 if self.requests.send(request).is_err() {
                     self.stopped = true;
                 } else {
@@ -328,7 +364,11 @@ type Rendered = (Request, Result<Arc<RenderImage>, RenderError>);
 /// in, rendered pages out. The flag is whether the thread started.
 fn drive(
     mut renderer: Renderer,
-) -> (mpsc::Sender<Request>, futures::channel::mpsc::UnboundedReceiver<Rendered>, bool) {
+) -> (
+    mpsc::Sender<Request>,
+    futures::channel::mpsc::UnboundedReceiver<Rendered>,
+    bool,
+) {
     let (requests, incoming) = mpsc::channel::<Request>();
     let (results, outgoing) = futures::channel::mpsc::unbounded();
     let started = std::thread::Builder::new()
@@ -429,12 +469,15 @@ impl Render for PdfView {
             };
             // The image would take its pixel size as its own: a box around
             // it sets the size instead.
-            let frame = div().flex_none().bg(gpui::white()).map(|frame| match &page.image {
-                Some(image) => frame.child(img(image.clone()).size_full()),
-                None if page.failed => frame.child(notice("This page could not be rendered.")),
-                None if stopped => frame.child(notice("Rendering stopped.")),
-                None => frame,
-            });
+            let frame = div()
+                .flex_none()
+                .bg(gpui::white())
+                .map(|frame| match &page.image {
+                    Some(image) => frame.child(img(image.clone()).size_full()),
+                    None if page.failed => frame.child(notice("This page could not be rendered.")),
+                    None if stopped => frame.child(notice("Rendering stopped.")),
+                    None => frame,
+                });
             if fit {
                 // Laid out by proportion, so it follows the tab's width
                 // without waiting for a measurement.
@@ -504,7 +547,10 @@ impl Render for PdfView {
 /// The size in pixels to render a page of `size` points at, for
 /// `pixels_per_point`: shrunk, keeping its shape, to what a request may ask.
 fn pixel_size(size: Size<f32>, pixels_per_point: f32) -> (u32, u32) {
-    let (width, height) = (size.width * pixels_per_point, size.height * pixels_per_point);
+    let (width, height) = (
+        size.width * pixels_per_point,
+        size.height * pixels_per_point,
+    );
     let side = protocol::MAX_SIDE as f32;
     let shrink = 1_f32
         .min(side / width)

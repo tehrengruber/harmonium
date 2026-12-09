@@ -154,7 +154,12 @@ pub(crate) fn remote_ref_for_branch(repo: &Path, branch: &str) -> Option<String>
 /// The repository's configured remotes, in the order git lists them.
 pub fn remotes(repo: &Path) -> Vec<String> {
     git(repo, &["remote"])
-        .map(|s| s.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
+        .map(|s| {
+            s.lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect()
+        })
         .unwrap_or_default()
 }
 

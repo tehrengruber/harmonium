@@ -19,7 +19,7 @@ use std::sync::mpsc;
 
 use anyhow::Context as _;
 use futures::StreamExt as _;
-use gpui::{AppContext as _, App, Context, Entity, Window};
+use gpui::{App, AppContext as _, Context, Entity, Window};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -290,8 +290,7 @@ fn install_binary(to: &Path) -> anyhow::Result<()> {
     let from = std::env::current_exe()?.with_file_name("harmonium-mcp");
     let partial = to.with_extension("partial");
     let _ = std::fs::remove_file(&partial);
-    std::fs::copy(&from, &partial)
-        .with_context(|| format!("cannot copy {}", from.display()))?;
+    std::fs::copy(&from, &partial).with_context(|| format!("cannot copy {}", from.display()))?;
     std::fs::set_permissions(&partial, std::fs::Permissions::from_mode(0o555))?;
     std::fs::rename(&partial, to)?;
     Ok(())
@@ -307,22 +306,27 @@ fn environment(paths: &Paths) -> ProvidedEnvironment {
             // A path: used as it is, whatever characters it holds.
             state::EnvVar::literal(
                 "HARMONIUM_CONTROL_DIR",
-                paths.control.to_string_lossy().into_owned()),
+                paths.control.to_string_lossy().into_owned(),
+            ),
             // Where `launch` writes it.
             var(
                 "HARMONIUM_MCP_CONFIG",
-                "$HARMONIUM_CONTROL_DIR/agents/$HARMONIUM_TASK_AGENT_ID.json".into()),
+                "$HARMONIUM_CONTROL_DIR/agents/$HARMONIUM_TASK_AGENT_ID.json".into(),
+            ),
             var(
                 TOKEN_FILE_VAR,
-                "$HARMONIUM_CONTROL_DIR/agents/$HARMONIUM_TASK_AGENT_ID.token".into()),
+                "$HARMONIUM_CONTROL_DIR/agents/$HARMONIUM_TASK_AGENT_ID.token".into(),
+            ),
             state::EnvVar::literal(SERVER_VAR, paths.binary.to_string_lossy().into_owned()),
             state::EnvVar::literal(
                 "HARMONIUM_MCP_SOCKET",
-                paths.socket.to_string_lossy().into_owned()),
+                paths.socket.to_string_lossy().into_owned(),
+            ),
             // Where `launch` stages it.
             var(
                 SHARE_VAR,
-                "$HARMONIUM_CONTROL_DIR/shares/$HARMONIUM_TASK_AGENT_ID".into()),
+                "$HARMONIUM_CONTROL_DIR/shares/$HARMONIUM_TASK_AGENT_ID".into(),
+            ),
             // Each flag in `--flag=value` form: claude's options take any
             // number of values, and spaced out, the task after them would be
             // read as one more. An array, so a path with a space in it
@@ -333,7 +337,8 @@ fn environment(paths: &Paths) -> ProvidedEnvironment {
                     "(--mcp-config=\"$HARMONIUM_MCP_CONFIG\" \
                      --dangerously-load-development-channels=server:{SERVER_NAME} \
                      --allowedTools=mcp__{SERVER_NAME})"
-                )),
+                ),
+            ),
         ]),
         // An addition rather than fixed: it is claude-isol's, and someone
         // sandboxing another way says something else. The agent's share, not
@@ -345,7 +350,8 @@ fn environment(paths: &Paths) -> ProvidedEnvironment {
             SANDBOX_VAR,
             "(-v \"$HARMONIUM_MCP_SHARE:$HARMONIUM_CONTROL_DIR:ro\" \
               --socket \"$HARMONIUM_MCP_SOCKET\")"
-                .into())]),
+                .into(),
+        )]),
         // The config, the token, the share and what names them are one
         // agent's; the server, without them, would be refused.
         agent_only: vec![
@@ -375,7 +381,8 @@ fn write_config(agent: &AgentInfo, token: &str, paths: &Paths) -> anyhow::Result
         }
     });
     let config = config.to_string();
-    let write = |to: PathBuf, contents: &[u8]| crate::fsutil::write_atomic(&to, contents, Some(0o600));
+    let write =
+        |to: PathBuf, contents: &[u8]| crate::fsutil::write_atomic(&to, contents, Some(0o600));
     write(paths.config(&agent.id), config.as_bytes())?;
     write(paths.token(&agent.id), token.as_bytes())?;
     // Only a sandbox needs it, and one without it says so when it starts.
@@ -456,7 +463,6 @@ impl Extension for McpExtension {
             }],
         }
     }
-
 }
 
 struct Conn {
@@ -807,7 +813,13 @@ pub(crate) mod tests {
                 agent: agent.into(),
                 token: token.into(),
             };
-            self.event(ServerEvent::Received { conn, message: hello }, cx);
+            self.event(
+                ServerEvent::Received {
+                    conn,
+                    message: hello,
+                },
+                cx,
+            );
             received
         }
 
@@ -844,9 +856,10 @@ pub(crate) mod tests {
 
     pub fn response(received: &mpsc::Receiver<AppMessage>) -> (u64, Result<Value, String>) {
         match received.try_recv().expect("an answer") {
-            AppMessage::Response { id, result, error } => {
-                (id, error.map_or_else(|| Ok(result.unwrap_or_default()), Err))
-            }
+            AppMessage::Response { id, result, error } => (
+                id,
+                error.map_or_else(|| Ok(result.unwrap_or_default()), Err),
+            ),
             other => panic!("expected a response, got {other:?}"),
         }
     }
@@ -915,7 +928,11 @@ pub(crate) mod tests {
             params: None,
         };
         fixture.event(ServerEvent::Received { conn: 1, message }, cx);
-        assert_eq!(response(&a), (8, Ok(serde_json::json!({}))), "no params is {{}}");
+        assert_eq!(
+            response(&a),
+            (8, Ok(serde_json::json!({}))),
+            "no params is {{}}"
+        );
         fixture.call(1, 9, "nope", Value::Null, cx);
         assert_eq!(response(&a), (9, Err("unknown tool: nope".into())));
     }
@@ -924,9 +941,15 @@ pub(crate) mod tests {
     fn a_connection_without_the_agents_token_is_dropped(cx: &mut TestAppContext) {
         let (fixture, cx) = with_echo(cx);
         let forged = fixture.hello(1, "a", "t-b", cx);
-        assert!(forged.try_recv().is_err(), "a forged connection was welcomed");
+        assert!(
+            forged.try_recv().is_err(),
+            "a forged connection was welcomed"
+        );
         fixture.call(1, 1, "echo", serde_json::json!({}), cx);
-        assert!(forged.try_recv().is_err(), "a forged connection was answered");
+        assert!(
+            forged.try_recv().is_err(),
+            "a forged connection was answered"
+        );
         fixture.mcp.hub.read_with(cx, |hub, _| {
             assert!(!hub.agents.contains_key("a"));
         });
@@ -1106,12 +1129,20 @@ pub(crate) mod tests {
             .value
             .replace("$HARMONIUM_CONTROL_DIR", &control)
             .replace("$HARMONIUM_TASK_AGENT_ID", "1");
-        assert_eq!(Path::new(&config_path), config, "the environment names another file");
+        assert_eq!(
+            Path::new(&config_path),
+            config,
+            "the environment names another file"
+        );
         let token_path = env.vars()[2]
             .value
             .replace("$HARMONIUM_CONTROL_DIR", &control)
             .replace("$HARMONIUM_TASK_AGENT_ID", "1");
-        assert_eq!(Path::new(&token_path), token, "the server is pointed at another token");
+        assert_eq!(
+            Path::new(&token_path),
+            token,
+            "the server is pointed at another token"
+        );
         // Resolved as a launch resolves them: each value evaluated with the
         // ones before it, so the flags carry the config path rather than a
         // reference to it.
@@ -1128,8 +1159,16 @@ pub(crate) mod tests {
                 .envs(vars.env())
                 .output()
                 .unwrap();
-            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-            String::from_utf8(output.stdout).unwrap().lines().map(String::from).collect::<Vec<_>>()
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .map(String::from)
+                .collect::<Vec<_>>()
         };
         assert_eq!(
             printed(AGENT_FLAGS),
@@ -1145,7 +1184,10 @@ pub(crate) mod tests {
         let share = paths.share("1");
         let mut staged: Vec<String> = walkdir(&share);
         staged.sort();
-        assert_eq!(staged, ["agents/1.json", "agents/1.token", "harmonium-mcp", "sock"]);
+        assert_eq!(
+            staged,
+            ["agents/1.json", "agents/1.token", "harmonium-mcp", "sock"]
+        );
         assert_eq!(
             std::fs::read(share.join("agents/1.json")).unwrap(),
             std::fs::read(&config).unwrap()
@@ -1173,9 +1215,17 @@ pub(crate) mod tests {
         let mut found = Vec::new();
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
-            let name = path.strip_prefix(dir).unwrap().to_string_lossy().into_owned();
+            let name = path
+                .strip_prefix(dir)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
             if path.is_dir() {
-                found.extend(walkdir(&path).into_iter().map(|inner| format!("{name}/{inner}")));
+                found.extend(
+                    walkdir(&path)
+                        .into_iter()
+                        .map(|inner| format!("{name}/{inner}")),
+                );
             } else {
                 found.push(name);
             }

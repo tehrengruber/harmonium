@@ -76,7 +76,12 @@ fn open_pull_request(dir: &Path, branch: &str) -> Result<(), String> {
     }
     let out = match Command::new("gh")
         .args(["pr", "list", "--state", "open", "--head", branch])
-        .args(["--json", "number,url", "--jq", ".[] | \"#\\(.number) \\(.url)\""])
+        .args([
+            "--json",
+            "number,url",
+            "--jq",
+            ".[] | \"#\\(.number) \\(.url)\"",
+        ])
         .current_dir(dir)
         .output()
     {
@@ -95,7 +100,11 @@ fn open_pull_request(dir: &Path, branch: &str) -> Result<(), String> {
         ));
     }
     let prs = String::from_utf8_lossy(&out.stdout);
-    let prs: Vec<&str> = prs.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let prs: Vec<&str> = prs
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
     if prs.is_empty() {
         return Ok(());
     }

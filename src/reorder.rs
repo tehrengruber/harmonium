@@ -16,9 +16,9 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, AnyElement, App, AppContext as _, Bounds, Context, DragMoveEvent, InteractiveElement as _,
-    IntoElement, ParentElement as _, Pixels, Point, Render, Size, Stateful, Div,
-    StatefulInteractiveElement as _, Styled as _, Window,
+    div, AnyElement, App, AppContext as _, Bounds, Context, Div, DragMoveEvent,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Point, Render, Size,
+    Stateful, StatefulInteractiveElement as _, Styled as _, Window,
 };
 
 use crate::theme;
@@ -68,7 +68,12 @@ impl Render for NoDragView {
 
 impl<K: Copy + Eq + Hash + 'static> ReorderList<K> {
     pub fn new(id: &'static str, order: Vec<K>) -> Self {
-        Self { order, id, lifted: None, bounds: Default::default() }
+        Self {
+            order,
+            id,
+            lifted: None,
+            bounds: Default::default(),
+        }
     }
 
     /// Move the item at `from` to `to`, the others closing up behind it.
@@ -165,15 +170,17 @@ impl<K: Copy + Eq + Hash + 'static> ReorderList<K> {
             .gap_2()
             .children(items)
             .children(lifted)
-            .on_drag_move(cx.listener(move |view, event: &DragMoveEvent<ReorderDrag>, _, cx| {
-                if event.drag(cx).list != list {
-                    return;
-                }
-                if let Some(lifted) = &mut access(view).lifted {
-                    lifted.pointer = event.event.position;
-                    cx.notify();
-                }
-            }))
+            .on_drag_move(
+                cx.listener(move |view, event: &DragMoveEvent<ReorderDrag>, _, cx| {
+                    if event.drag(cx).list != list {
+                        return;
+                    }
+                    if let Some(lifted) = &mut access(view).lifted {
+                        lifted.pointer = event.event.position;
+                        cx.notify();
+                    }
+                }),
+            )
             .on_drop(cx.listener(move |view, drag: &ReorderDrag, _, cx| {
                 if drag.list == list {
                     access(view).lifted = None;
@@ -207,13 +214,15 @@ impl<K: Copy + Eq + Hash + 'static> ReorderList<K> {
             .id((list, position))
             .relative()
             .child(measure)
-            .on_drag_move(cx.listener(move |view, event: &DragMoveEvent<ReorderDrag>, _, cx| {
-                if event.drag(cx).list == list
-                    && access(view).drag_over(position, event.bounds, event.event.position.y)
-                {
-                    cx.notify();
-                }
-            }))
+            .on_drag_move(
+                cx.listener(move |view, event: &DragMoveEvent<ReorderDrag>, _, cx| {
+                    if event.drag(cx).list == list
+                        && access(view).drag_over(position, event.bounds, event.event.position.y)
+                    {
+                        cx.notify();
+                    }
+                }),
+            )
             .map(|wrapper| match lifted {
                 Some(lifted) => wrapper
                     .h(lifted.size.height)

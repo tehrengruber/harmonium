@@ -35,7 +35,8 @@ use super::file_tree;
 use super::message::{compared_from, language, suggestion_hunk, utc};
 use super::repo::Base;
 use super::store::{
-    Asking, By, Message, Point, Removed, Review, ReviewId, Side, Target, Thread, ThreadId, Verdict, View,
+    Asking, By, Message, Point, Removed, Review, ReviewId, Side, Target, Thread, ThreadId, Verdict,
+    View,
 };
 use crate::extension::TabLabel;
 use crate::mcp::Mcp;
@@ -953,8 +954,10 @@ impl ReviewTab {
         let text = text.to_string();
         let code = self.code_for(&what, cx);
         let placeholder = match what {
-            Writing::Reply(_) => "Reply: add to the review (secondary-enter), or comment now \
-                                  (secondary-shift-enter)…",
+            Writing::Reply(_) => {
+                "Reply: add to the review (secondary-enter), or comment now \
+                                  (secondary-shift-enter)…"
+            }
             _ => "Add to the review (secondary-enter), or comment now (secondary-shift-enter)…",
         };
         let input = cx.new(|cx| {
@@ -3273,7 +3276,10 @@ pub fn target_of(
 /// The new lines and the lines taken out of a pick across the sides of
 /// `file`, in patch order between its ends, either of which may come first.
 fn picked_across(range: &DiffLineRange, file: &DiffFile) -> (Vec<usize>, Vec<usize>) {
-    let ends = [(range.side(), range.start()), (range.end_side(), range.end())];
+    let ends = [
+        (range.side(), range.start()),
+        (range.end_side(), range.end()),
+    ];
     let (mut new, mut old) = (Vec::new(), Vec::new());
     let mut inside = false;
     for (position, _) in file.source_lines() {

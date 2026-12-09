@@ -333,10 +333,7 @@ impl Review {
             kept.insert(review.to);
         }
         for thread in &self.threads {
-            if let Target::Lines {
-                state, removed, ..
-            } = &thread.target
-            {
+            if let Target::Lines { state, removed, .. } = &thread.target {
                 kept.insert(*state);
                 kept.extend(removed.as_ref().map(|removed| removed.state));
             }

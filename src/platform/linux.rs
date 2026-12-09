@@ -57,7 +57,10 @@ pub fn shared_memory(name: &CStr, len: u64) -> io::Result<File> {
 
 /// Cap the address space of the process this runs in, between fork and exec.
 pub(super) fn limit_memory(bytes: u64) -> io::Result<()> {
-    let limit = libc::rlimit { rlim_cur: bytes, rlim_max: bytes };
+    let limit = libc::rlimit {
+        rlim_cur: bytes,
+        rlim_max: bytes,
+    };
     // SAFETY: a plain system call on a value we own.
     if unsafe { libc::setrlimit(libc::RLIMIT_AS, &limit) } < 0 {
         return Err(io::Error::last_os_error());

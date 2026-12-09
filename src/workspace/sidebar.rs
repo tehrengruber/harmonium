@@ -9,7 +9,10 @@ use gpui::{actions, KeyBinding};
 /// passes enter, tab and escape on, being single-line.
 const FILTER_CONTEXT: &str = "SidebarFilter";
 
-actions!(sidebar_filter, [NextMatch, PreviousMatch, OpenMatch, LeaveFilter]);
+actions!(
+    sidebar_filter,
+    [NextMatch, PreviousMatch, OpenMatch, LeaveFilter]
+);
 
 /// Call after the component library's own `init`, whose root bindings these
 /// override.
@@ -18,7 +21,11 @@ pub(crate) fn init(cx: &mut App) {
         // Into the filter from wherever the keyboard is — the terminal leaves
         // ctrl-shift chords to the app. Not from another text field, whose
         // dialog would be left behind without the keyboard.
-        KeyBinding::new(crate::platform::keys::FOCUS_FILTER, crate::FocusFilter, Some("!Input")),
+        KeyBinding::new(
+            crate::platform::keys::FOCUS_FILTER,
+            crate::FocusFilter,
+            Some("!Input"),
+        ),
         KeyBinding::new("tab", NextMatch, Some(FILTER_CONTEXT)),
         KeyBinding::new("shift-tab", PreviousMatch, Some(FILTER_CONTEXT)),
         KeyBinding::new("enter", OpenMatch, Some(FILTER_CONTEXT)),
@@ -389,7 +396,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.drag_target = None;
-        let Some(mut order) = self.state.agent(agent).map(|record| self.tab_order(record, cx)) else {
+        let Some(mut order) = self
+            .state
+            .agent(agent)
+            .map(|record| self.tab_order(record, cx))
+        else {
             return;
         };
         let index = |id: &str| order.iter().position(|tab| tab == id);
@@ -680,9 +691,7 @@ impl Workspace {
                 .into_any_element()
         };
         let list = self.sidebar_rows(cx).into_iter().map(|row| match row {
-            SidebarRow::NoProjects => {
-                note("No projects yet — pick a git repository below.".into())
-            }
+            SidebarRow::NoProjects => note("No projects yet — pick a git repository below.".into()),
             SidebarRow::Project { project, expanded } => {
                 self.render_project_row(project, expanded, cx)
             }
@@ -899,12 +908,8 @@ impl Workspace {
                         Some(DragTarget::Project { from, to }) => Some((*from, *to)),
                         _ => None,
                     };
-                    let shown_before = Self::shown_before(
-                        this.state.projects.len(),
-                        pending,
-                        project_index,
-                        from,
-                    );
+                    let shown_before =
+                        Self::shown_before(this.state.projects.len(), pending, project_index, from);
                     let middle = event.bounds.origin.y + event.bounds.size.height / 2.;
                     if !Self::past_middle(shown_before, middle, event.event.position.y) {
                         return;
@@ -958,7 +963,7 @@ impl Workspace {
                     cx,
                 ))
             })
-        .into_any_element()
+            .into_any_element()
     }
 
     /// `filtering`: whether the filter's highlight applies.
@@ -984,14 +989,14 @@ impl Workspace {
                 // Escape abandons the rename. A dialog gets
                 // this from its overlay; an inline edit has
                 // no overlay, so the row owns the key.
-                .on_key_down(cx.listener(
-                    |this, event: &gpui::KeyDownEvent, _window, cx| {
+                .on_key_down(
+                    cx.listener(|this, event: &gpui::KeyDownEvent, _window, cx| {
                         if event.keystroke.key == "escape" {
                             this.cancel_inline_edit(cx);
                             cx.stop_propagation();
                         }
-                    },
-                ))
+                    }),
+                )
                 .child(ui::field(&edit.input))
                 .into_any_element();
         }
@@ -999,8 +1004,7 @@ impl Workspace {
         let id = agent.id.clone();
         let dbl_id = agent.id.clone();
         let is_selected = self.selected.as_ref() == Some(&agent.id);
-        let is_highlighted =
-            filtering && self.filter_highlight.as_ref() == Some(&agent.id);
+        let is_highlighted = filtering && self.filter_highlight.as_ref() == Some(&agent.id);
         // An agent with no terminal has not been restored yet,
         // which is not the same as one whose session died: the
         // first is normal and silent, the second is the case worth
@@ -1065,8 +1069,7 @@ impl Workspace {
                     if from == target {
                         return;
                     }
-                    let Some(project) = this.state.projects.get(project_index)
-                    else {
+                    let Some(project) = this.state.projects.get(project_index) else {
                         return;
                     };
                     // Positions in the *previewed* list, not
@@ -1074,24 +1077,16 @@ impl Workspace {
                     // pointer is travelling over, and with
                     // groups a pending move can have changed
                     // which run the row is in.
-                    let rows = project
-                        .previewed_agents(this.pending_agent_move(project_index));
+                    let rows = project.previewed_agents(this.pending_agent_move(project_index));
                     let shown = |id: &AgentId| {
                         rows.iter()
                             .position(|row| &project.agents[row.index].id == id)
                     };
-                    let (Some(hovered), Some(dragged)) =
-                        (shown(&target), shown(&from))
-                    else {
+                    let (Some(hovered), Some(dragged)) = (shown(&target), shown(&from)) else {
                         return;
                     };
-                    let middle =
-                        event.bounds.origin.y + event.bounds.size.height / 2.;
-                    if !Self::past_middle(
-                        hovered < dragged,
-                        middle,
-                        event.event.position.y,
-                    ) {
+                    let middle = event.bounds.origin.y + event.bounds.size.height / 2.;
+                    if !Self::past_middle(hovered < dragged, middle, event.event.position.y) {
                         return;
                     }
                     // The row adopts the group of whatever it
@@ -1118,33 +1113,22 @@ impl Workspace {
                     if drag.project != project_index {
                         return;
                     }
-                    let group = this.state.projects.get(project_index).and_then(
-                        |project| {
-                            let agent = project
-                                .agents
-                                .iter()
-                                .find(|agent| agent.id == target)?;
-                            project.group_of(agent).map(str::to_string)
-                        },
-                    );
-                    this.move_agent(
-                        project_index,
-                        &drag.id,
-                        Some(&target),
-                        group,
-                        cx,
-                    );
+                    let group = this.state.projects.get(project_index).and_then(|project| {
+                        let agent = project.agents.iter().find(|agent| agent.id == target)?;
+                        project.group_of(agent).map(str::to_string)
+                    });
+                    this.move_agent(project_index, &drag.id, Some(&target), group, cx);
                 }
             }))
-            .on_click(cx.listener(
-                move |this, event: &gpui::ClickEvent, window, cx| {
+            .on_click(
+                cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                     if event.click_count() >= 2 {
                         this.start_inline_edit(dbl_id.clone(), window, cx);
                     } else {
                         this.select_agent(&id, window, cx);
                     }
-                },
-            ))
+                }),
+            )
             .on_hover(cx.listener({
                 let row = hovered_row.clone();
                 move |this, hovered: &bool, _window, cx| {
@@ -1213,7 +1197,7 @@ impl Workspace {
                     cx,
                 ))
             })
-        .into_any_element()
+            .into_any_element()
     }
 
     /// A group header: fold triangle, label, a rule running out to the end

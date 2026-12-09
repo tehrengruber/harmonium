@@ -177,7 +177,6 @@ fn default_true() -> bool {
     true
 }
 
-
 /// One variable of an [`Env`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct EnvVar {
@@ -193,12 +192,20 @@ pub struct EnvVar {
 impl EnvVar {
     /// A value given to a process exactly as written.
     pub fn literal(name: impl Into<String>, value: impl Into<String>) -> Self {
-        Self { name: name.into(), value: value.into(), expand: false }
+        Self {
+            name: name.into(),
+            value: value.into(),
+            expand: false,
+        }
     }
 
     /// A value bash evaluates; see [`EnvVar::expand`].
     pub fn expanded(name: impl Into<String>, value: impl Into<String>) -> Self {
-        Self { name: name.into(), value: value.into(), expand: true }
+        Self {
+            name: name.into(),
+            value: value.into(),
+            expand: true,
+        }
     }
 
     /// Literal, yet written the way bash assigns an array: almost certainly
@@ -256,7 +263,6 @@ impl Env {
         env
     }
 
-
     pub fn vars(&self) -> &[EnvVar] {
         &self.vars
     }
@@ -298,7 +304,6 @@ impl Env {
         }
         changed
     }
-
 }
 
 #[derive(Serialize, Deserialize)]
@@ -346,13 +351,19 @@ impl Serialize for Env {
 /// against.
 #[cfg(test)]
 pub(crate) fn env_text(vars: &[EnvVar]) -> String {
-    vars.iter().map(|var| format!("{}={}", var.name, var.value)).collect::<Vec<_>>().join(" ")
+    vars.iter()
+        .map(|var| format!("{}={}", var.name, var.value))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// A chain as one line, the environments in the order they apply.
 #[cfg(test)]
 pub(crate) fn chain_text(chain: &[Env]) -> String {
-    chain.iter().map(|env| env_text(env.vars())).filter(|text| !text.is_empty())
+    chain
+        .iter()
+        .map(|env| env_text(env.vars()))
+        .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -374,7 +385,9 @@ pub(crate) fn env_of<const N: usize>(vars: [(&str, &str); N]) -> Env {
 #[cfg(test)]
 pub(crate) fn test_env(text: &str) -> Env {
     Env::from_vars(text.split_whitespace().map(|word| {
-        let (name, value) = word.split_once('=').expect("a test environment is NAME=value words");
+        let (name, value) = word
+            .split_once('=')
+            .expect("a test environment is NAME=value words");
         EnvVar::expanded(name, value)
     }))
 }
@@ -401,7 +414,11 @@ impl<'de> Deserialize<'de> for Env {
                 let mut vars = Vec::new();
                 while let Some(entry) = seq.next_element::<ReadEntry>()? {
                     vars.push(match entry.expand {
-                        Some(expand) => EnvVar { name: entry.name, value: entry.value, expand },
+                        Some(expand) => EnvVar {
+                            name: entry.name,
+                            value: entry.value,
+                            expand,
+                        },
                         None => EnvVar::from_before_assignments(entry.name, entry.value),
                     });
                 }
@@ -556,7 +573,10 @@ impl ProjectRecord {
             .agents
             .iter()
             .enumerate()
-            .map(|(index, agent)| AgentRow { index, group: self.group_of(agent).map(str::to_string) })
+            .map(|(index, agent)| AgentRow {
+                index,
+                group: self.group_of(agent).map(str::to_string),
+            })
             .collect();
         let Some(pending) = pending else {
             return rows;
@@ -575,7 +595,9 @@ impl ProjectRecord {
             // group has no run to find, and the index then doesn't matter —
             // rows are drawn per group, so it lands under that header either
             // way.
-            None => rows.iter().position(|row| row.group.as_deref() == pending.group),
+            None => rows
+                .iter()
+                .position(|row| row.group.as_deref() == pending.group),
         }
         .unwrap_or(rows.len());
         rows.insert(insert, moved);
@@ -668,7 +690,10 @@ impl PresetRecord {
     /// cannot disagree about order or about what is in it — they differ only
     /// in that one is collapsed to be stored.
     pub fn env_chain(&self, presets: &[PresetRecord]) -> EnvChain {
-        self.ancestry(presets).into_iter().map(|preset| preset.env.clone()).collect()
+        self.ancestry(presets)
+            .into_iter()
+            .map(|preset| preset.env.clone())
+            .collect()
     }
 
     /// The presets this one is built out of, the oldest ancestor first and
@@ -761,7 +786,10 @@ fn with_git_root_mount(command: &str) -> Option<String> {
         return None;
     }
     let mut words: Vec<&str> = command.split_whitespace().collect();
-    let at = words.iter().position(|word| *word == "--").unwrap_or(words.len());
+    let at = words
+        .iter()
+        .position(|word| *word == "--")
+        .unwrap_or(words.len());
     words.splice(at..at, MOUNT_GIT_ROOT.split(' '));
     Some(words.join(" "))
 }
@@ -947,7 +975,8 @@ impl Resolved {
     /// mode, a model — the preset's own, else `model` from the settings — and
     /// (appended by the planner itself) the prompt.
     pub fn planner_command(&self, model: &str) -> String {
-        self.cli.oneshot(&self.command, self.cli.planner_model(model))
+        self.cli
+            .oneshot(&self.command, self.cli.planner_model(model))
     }
 }
 
@@ -1068,7 +1097,12 @@ impl AgentRecord {
                 self.cli = AgentCli::default();
                 self.setup = String::new();
             }
-            Runs::Own { command, env, cli, setup } => {
+            Runs::Own {
+                command,
+                env,
+                cli,
+                setup,
+            } => {
                 self.preset = None;
                 self.command = (!command.trim().is_empty()).then_some(command);
                 self.env = env;
@@ -1184,7 +1218,11 @@ impl ValidFor {
     /// Whether the preset `preset` — and an agent following it — is offered
     /// it, looking through what the preset extends.
     pub fn allows_preset(&self, preset: Option<&str>, presets: &[PresetRecord]) -> bool {
-        self.allows_lineage(preset.map(|name| preset_lineage(name, presets)).unwrap_or_default())
+        self.allows_lineage(
+            preset
+                .map(|name| preset_lineage(name, presets))
+                .unwrap_or_default(),
+        )
     }
 }
 
@@ -1228,12 +1266,18 @@ fn preset_lineage<'a>(name: &'a str, presets: &'a [PresetRecord]) -> Vec<&'a str
 pub fn sort_by_environment_order<T>(items: &mut [T], order: &[String], name: impl Fn(&T) -> &str) {
     items.sort_by_key(|item| {
         let name = name(item);
-        order.iter().position(|held| held == name).unwrap_or(usize::MAX)
+        order
+            .iter()
+            .position(|held| held == name)
+            .unwrap_or(usize::MAX)
     });
 }
 
 pub fn resolve_env_presets(names: &[String], presets: &[EnvPresetRecord]) -> EnvChain {
-    env_presets_in_order(names, presets).into_iter().map(|preset| preset.env.clone()).collect()
+    env_presets_in_order(names, presets)
+        .into_iter()
+        .map(|preset| preset.env.clone())
+        .collect()
 }
 
 /// The environments one launch is composed of, in the order they apply.
@@ -1256,7 +1300,10 @@ pub type EnvChain = Vec<Env>;
 /// and which of the two was meant is the only thing it cannot decide for
 /// itself.
 pub fn chain_vars(chain: &[Env]) -> Vec<EnvVar> {
-    chain.iter().flat_map(|env| env.vars().iter().cloned()).collect()
+    chain
+        .iter()
+        .flat_map(|env| env.vars().iter().cloned())
+        .collect()
 }
 
 /// A chain without the variables named in `names`.
@@ -1279,7 +1326,10 @@ pub fn resolve_env_setups(names: &[String], presets: &[EnvPresetRecord]) -> Vec<
     env_presets_in_order(names, presets)
         .into_iter()
         .filter(|preset| !preset.setup.trim().is_empty())
-        .map(|preset| Setup { environment: preset.name.clone(), script: preset.setup.clone() })
+        .map(|preset| Setup {
+            environment: preset.name.clone(),
+            script: preset.setup.clone(),
+        })
         .collect()
 }
 
@@ -1461,7 +1511,10 @@ impl PresetSetup {
     /// environments' setups run one by one, as they did before presets had
     /// setups — which [`DEFAULT_PRESET_SETUP`] only imitates.
     pub fn new(from: String, setup: &str) -> Option<Self> {
-        (!setup.trim().is_empty()).then(|| Self { from, script: setup.to_string() })
+        (!setup.trim().is_empty()).then(|| Self {
+            from,
+            script: setup.to_string(),
+        })
     }
 
     /// What bash runs: [`ENV_SETUPS_VAR`] and [`ENV_SETUP_NAMES_VAR`]
@@ -1470,8 +1523,10 @@ impl PresetSetup {
     /// them.
     pub fn script(&self, environments: &[Setup]) -> String {
         use crate::shell::quote;
-        let names: Vec<String> =
-            environments.iter().map(|setup| quote(&setup.environment)).collect();
+        let names: Vec<String> = environments
+            .iter()
+            .map(|setup| quote(&setup.environment))
+            .collect();
         let scripts: Vec<String> = environments
             .iter()
             .map(|setup| format!("[{}]={}", quote(&setup.environment), quote(&setup.script)))
@@ -1499,8 +1554,16 @@ fn fold_setups<'a>(chain: impl IntoIterator<Item = &'a PresetRecord>) -> String 
         if preset.setup.trim().is_empty() {
             return parent;
         }
-        let parent = if parent.is_empty() { DEFAULT_PRESET_SETUP } else { &parent };
-        format!("{PARENT_SETUP_VAR}={}\n{}", crate::shell::quote(parent), preset.setup)
+        let parent = if parent.is_empty() {
+            DEFAULT_PRESET_SETUP
+        } else {
+            &parent
+        };
+        format!(
+            "{PARENT_SETUP_VAR}={}\n{}",
+            crate::shell::quote(parent),
+            preset.setup
+        )
     })
 }
 
@@ -1605,9 +1668,15 @@ fn opencode_preset(environments: &[SeededEnvironment], jq: bool) -> PresetRecord
 /// Only a preset still exactly as it was seeded is touched.
 fn migrate_seeded_opencode(presets: &mut [PresetRecord]) {
     let seeded = opencode_preset(&[], false);
-    let before = AgentCli { planner_model: None, ..seeded.cli.clone() };
+    let before = AgentCli {
+        planner_model: None,
+        ..seeded.cli.clone()
+    };
     for preset in presets {
-        if preset.command.trim() == seeded.command && preset.parent.is_none() && preset.cli == before {
+        if preset.command.trim() == seeded.command
+            && preset.parent.is_none()
+            && preset.cli == before
+        {
             crate::log::info(format!(
                 "preset `{}`: now plans with {OPENCODE_PLANNER_MODEL}",
                 preset.name
@@ -1806,17 +1875,30 @@ fn words(head: &str, tail: &str) -> String {
 }
 
 fn environment_names(environments: &[SeededEnvironment]) -> Vec<String> {
-    environments.iter().map(|environment| environment.name.to_string()).collect()
+    environments
+        .iter()
+        .map(|environment| environment.name.to_string())
+        .collect()
 }
 
 fn claude_flags(environments: &[SeededEnvironment]) -> String {
-    let flags = environments.iter().map(|environment| environment.claude_flags);
-    flags.filter(|flags| !flags.is_empty()).collect::<Vec<_>>().join(" ")
+    let flags = environments
+        .iter()
+        .map(|environment| environment.claude_flags);
+    flags
+        .filter(|flags| !flags.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn sandbox_flags(environments: &[SeededEnvironment]) -> String {
-    let flags = environments.iter().map(|environment| environment.sandbox_flags);
-    flags.filter(|flags| !flags.is_empty()).collect::<Vec<_>>().join(" ")
+    let flags = environments
+        .iter()
+        .map(|environment| environment.sandbox_flags);
+    flags
+        .filter(|flags| !flags.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Bring the presets seeded before they named the environments up to the
@@ -1857,8 +1939,9 @@ fn migrate_seeded_environments(presets: &mut [PresetRecord], environments: &[See
             && same(&preset.command, &isolation_base_command())
         {
             upgrade(preset, words(&isolation_base_command(), &sandbox), true);
-        } else if let Some((_, flag)) =
-            SEEDED_SANDBOXES.iter().find(|(name, _)| *name == preset.name)
+        } else if let Some((_, flag)) = SEEDED_SANDBOXES
+            .iter()
+            .find(|(name, _)| *name == preset.name)
         {
             // Saved before the base existed: the whole sandbox in one line.
             let wrapper = words(&words(ISOLATION_WRAPPER, flag), MOUNT_GIT_ROOT);
@@ -1878,7 +1961,9 @@ fn migrate_seeded_environments(presets: &mut [PresetRecord], environments: &[See
         return;
     }
     for preset in presets.iter_mut() {
-        let Some((_, flag)) = SEEDED_SANDBOXES.iter().find(|(name, _)| *name == preset.name)
+        let Some((_, flag)) = SEEDED_SANDBOXES
+            .iter()
+            .find(|(name, _)| *name == preset.name)
         else {
             continue;
         };
@@ -2015,7 +2100,10 @@ impl AppState {
         rename(&mut settings.planner_env_presets);
         rename(&mut settings.environment_order);
         if let Some(additions) = settings.env_additions.remove(old) {
-            settings.env_additions.entry(new.to_string()).or_insert(additions);
+            settings
+                .env_additions
+                .entry(new.to_string())
+                .or_insert(additions);
             changed = true;
         }
         changed
@@ -2055,11 +2143,15 @@ impl AppState {
 
     /// Every agent, project by project.
     pub fn agents(&self) -> impl Iterator<Item = &AgentRecord> {
-        self.projects.iter().flat_map(|project| project.agents.iter())
+        self.projects
+            .iter()
+            .flat_map(|project| project.agents.iter())
     }
 
     pub fn agents_mut(&mut self) -> impl Iterator<Item = &mut AgentRecord> {
-        self.projects.iter_mut().flat_map(|project| project.agents.iter_mut())
+        self.projects
+            .iter_mut()
+            .flat_map(|project| project.agents.iter_mut())
     }
 
     /// Every use of the variable `old` made to `new`: in commands, and in
@@ -2089,7 +2181,12 @@ impl AppState {
             .flat_map(|p| p.agents.iter_mut())
             .map(|agent| &mut agent.env)
             .chain(settings.presets.iter_mut().map(|preset| &mut preset.env))
-            .chain(settings.env_presets.iter_mut().map(|preset| &mut preset.env))
+            .chain(
+                settings
+                    .env_presets
+                    .iter_mut()
+                    .map(|preset| &mut preset.env),
+            )
             .chain(settings.env_additions.values_mut());
         for env in envs {
             changed |= env.rename_var(old, new);
@@ -2421,7 +2518,9 @@ fn parse_state_with(contents: &str, environments: &[SeededEnvironment]) -> Resul
     });
     if let Some(last) = legacy_last {
         for project in &mut state.projects {
-            project.last_spawned_preset.get_or_insert_with(|| last.clone());
+            project
+                .last_spawned_preset
+                .get_or_insert_with(|| last.clone());
         }
     }
     for preset in &mut state.settings.presets {
@@ -2512,12 +2611,18 @@ mod tests {
     fn agents_are_stored_in_the_order_they_are_shown() {
         // Interleaved on the way in; the ungrouped run and each group's
         // members come out contiguous and in `groups` order.
-        let mut project = project(&["review", "later"], &["a@review", "b", "c@later", "d@review"]);
+        let mut project = project(
+            &["review", "later"],
+            &["a@review", "b", "c@later", "d@review"],
+        );
         project.normalize_agent_order();
         let order: Vec<&str> = project.agents.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(order, ["b", "a", "d", "c"]);
         // Stable: `a` was before `d` in the input and stays before it.
-        assert_eq!(shown(&project, None), ["b", "a@review", "d@review", "c@later"]);
+        assert_eq!(
+            shown(&project, None),
+            ["b", "a@review", "d@review", "c@later"]
+        );
     }
 
     #[test]
@@ -2698,7 +2803,10 @@ mod tests {
     #[test]
     fn an_empty_model_or_model_flag_passes_no_model() {
         let modelless = PresetRecord {
-            cli: AgentCli { planner_model: None, ..opencode_cli() },
+            cli: AgentCli {
+                planner_model: None,
+                ..opencode_cli()
+            },
             ..opencode_preset(&[], true)
         };
         assert_eq!(modelless.resolved(&[]).planner_command(""), "opencode run");
@@ -2842,7 +2950,9 @@ mod tests {
     #[test]
     fn a_preset_plans_with_its_own_model_over_the_settings() {
         assert_eq!(
-            opencode_preset(&[], true).resolved(&[]).planner_command("haiku"),
+            opencode_preset(&[], true)
+                .resolved(&[])
+                .planner_command("haiku"),
             format!("opencode run --model {OPENCODE_PLANNER_MODEL}")
         );
         let child = PresetRecord {
@@ -2853,11 +2963,16 @@ mod tests {
         };
         let presets = [opencode_preset(&[], true), child];
         assert!(
-            presets[1].resolved(&presets).planner_command("haiku").ends_with(OPENCODE_PLANNER_MODEL),
+            presets[1]
+                .resolved(&presets)
+                .planner_command("haiku")
+                .ends_with(OPENCODE_PLANNER_MODEL),
             "inherited along with the flags"
         );
         assert_eq!(
-            preset("claude", None).resolved(&[]).planner_command("sonnet"),
+            preset("claude", None)
+                .resolved(&[])
+                .planner_command("sonnet"),
             "claude -p --model sonnet"
         );
     }
@@ -2898,7 +3013,9 @@ mod tests {
     /// what is ticked — after the environments' own setups have run.
     #[test]
     fn opencode_is_given_the_environments_as_its_config() {
-        let opencode = seeded_presets(false, Some(true), ENVIRONMENTS).pop().unwrap();
+        let opencode = seeded_presets(false, Some(true), ENVIRONMENTS)
+            .pop()
+            .unwrap();
         assert_eq!(opencode.env_presets, ["harmonium", "agent state"]);
         assert_eq!(opencode.command, "opencode --standalone");
         assert!(!opencode.setup.is_empty());
@@ -2913,15 +3030,20 @@ mod tests {
         };
         let script = preset.script(std::slice::from_ref(&environment));
         let exported = |vars: &[(&str, &str)]| {
-            let vars: Vec<(String, String)> =
-                vars.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect();
+            let vars: Vec<(String, String)> = vars
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect();
             let exports: std::collections::HashMap<String, String> =
                 crate::launch::run_setup(&preset.from, &script, &vars, &std::env::temp_dir())
                     .unwrap()
                     .into_iter()
                     .collect();
             assert_eq!(exports.len(), 2, "{exports:?}");
-            assert_eq!(exports["FROM_ENVIRONMENT"], "ran", "the environments' setups ran");
+            assert_eq!(
+                exports["FROM_ENVIRONMENT"], "ran",
+                "the environments' setups ran"
+            );
             serde_json::from_str::<serde_json::Value>(&exports["OPENCODE_CONFIG_CONTENT"]).unwrap()
         };
         let ticked = [
@@ -2959,7 +3081,9 @@ mod tests {
         );
 
         // Without jq, opencode as it is, extending nothing.
-        let plain = seeded_presets(false, Some(false), ENVIRONMENTS).pop().unwrap();
+        let plain = seeded_presets(false, Some(false), ENVIRONMENTS)
+            .pop()
+            .unwrap();
         assert_eq!(plain.command, "opencode");
         assert!(plain.env_presets.is_empty());
         assert!(plain.setup.is_empty());
@@ -3034,7 +3158,10 @@ mod tests {
 
         // Already mounting it — including under a hand-written mount that
         // spells the same variable differently.
-        assert_eq!(with_git_root_mount("claude-isol -v $HARMONIUM_TASK_GIT_ROOT:/repo --"), None);
+        assert_eq!(
+            with_git_root_mount("claude-isol -v $HARMONIUM_TASK_GIT_ROOT:/repo --"),
+            None
+        );
         assert_eq!(
             with_git_root_mount(&format!("claude-isol {MOUNT_GIT_ROOT} --")),
             None
@@ -3069,7 +3196,12 @@ mod tests {
     #[test]
     fn a_child_preset_is_its_parents_command_plus_its_own_flags() {
         let presets = vec![
-            extending("base", "claude-isol -v $HARMONIUM_TASK_GIT_ROOT:/repo", "", None),
+            extending(
+                "base",
+                "claude-isol -v $HARMONIUM_TASK_GIT_ROOT:/repo",
+                "",
+                None,
+            ),
             extending(
                 "bubblewrap",
                 &format!("${PARENT_COMMAND_VAR} --local --"),
@@ -3102,7 +3234,10 @@ mod tests {
                 ..extending("child", &format!("${PARENT_COMMAND_VAR}"), "", Some("base"))
             },
         ];
-        assert_eq!(presets[1].resolved(&presets).env_presets, ["cluster", "gpu", "debug"]);
+        assert_eq!(
+            presets[1].resolved(&presets).env_presets,
+            ["cluster", "gpu", "debug"]
+        );
     }
 
     /// Environment is inherited, and the child has the last word — including
@@ -3134,8 +3269,18 @@ mod tests {
     fn inheritance_runs_the_whole_chain() {
         let presets = vec![
             extending("root", "wrapper", "A=1", None),
-            extending("middle", &format!("${PARENT_COMMAND_VAR} --middle"), "B=2", Some("root")),
-            extending("leaf", &format!("${PARENT_COMMAND_VAR} --leaf"), "C=3", Some("middle")),
+            extending(
+                "middle",
+                &format!("${PARENT_COMMAND_VAR} --middle"),
+                "B=2",
+                Some("root"),
+            ),
+            extending(
+                "leaf",
+                &format!("${PARENT_COMMAND_VAR} --leaf"),
+                "C=3",
+                Some("middle"),
+            ),
         ];
         let resolved = presets[2].resolved(&presets);
         assert_eq!(resolved.command, "wrapper --middle --leaf");
@@ -3175,7 +3320,12 @@ mod tests {
         let presets = vec![
             extending("root", "wrapper", "A=1", None),
             extending("middle", "own-command --middle", "B=2", Some("root")),
-            extending("leaf", &format!("${PARENT_COMMAND_VAR} --leaf"), "C=3", Some("middle")),
+            extending(
+                "leaf",
+                &format!("${PARENT_COMMAND_VAR} --leaf"),
+                "C=3",
+                Some("middle"),
+            ),
         ];
         let resolved = presets[2].resolved(&presets);
         assert_eq!(resolved.command, "own-command --middle --leaf");
@@ -3191,8 +3341,18 @@ mod tests {
     fn a_splice_does_not_rescan_what_it_inserted() {
         let presets = vec![
             extending("root", &format!("wrapper ${PARENT_COMMAND_VAR}"), "", None),
-            extending("middle", &format!("${PARENT_COMMAND_VAR} --middle"), "", Some("root")),
-            extending("leaf", &format!("${PARENT_COMMAND_VAR} --leaf"), "", Some("middle")),
+            extending(
+                "middle",
+                &format!("${PARENT_COMMAND_VAR} --middle"),
+                "",
+                Some("root"),
+            ),
+            extending(
+                "leaf",
+                &format!("${PARENT_COMMAND_VAR} --leaf"),
+                "",
+                Some("middle"),
+            ),
         ];
         assert_eq!(
             presets[2].resolved(&presets).command,
@@ -3210,7 +3370,11 @@ mod tests {
         ];
         // Whatever it resolves to, it resolves — the point is that it returns.
         let resolved = loop_presets[0].resolved(&loop_presets);
-        assert!(resolved.command.ends_with(" a"), "got {:?}", resolved.command);
+        assert!(
+            resolved.command.ends_with(" a"),
+            "got {:?}",
+            resolved.command
+        );
 
         let orphan = vec![extending("only", "run --flag", "X=1", Some("gone"))];
         let resolved = orphan[0].resolved(&orphan);
@@ -3223,12 +3387,30 @@ mod tests {
     /// id and reaches bash as written.
     #[test]
     fn splicing_only_replaces_the_parent_command_variable() {
-        assert_eq!(splice_parent_command("a ${HARMONIUM_PARENT_PRESET_CMD} b", "P"), "a P b");
-        assert_eq!(splice_parent_command("$HARMONIUM_PARENT_PRESET_CMD_2", "P"), "$HARMONIUM_PARENT_PRESET_CMD_2");
-        assert_eq!(splice_parent_command("$$HARMONIUM_PARENT_PRESET_CMD", "P"), "$$HARMONIUM_PARENT_PRESET_CMD");
-        assert_eq!(splice_parent_command("$HARMONIUM_TASK_WORKDIR", "P"), "$HARMONIUM_TASK_WORKDIR");
+        assert_eq!(
+            splice_parent_command("a ${HARMONIUM_PARENT_PRESET_CMD} b", "P"),
+            "a P b"
+        );
+        assert_eq!(
+            splice_parent_command("$HARMONIUM_PARENT_PRESET_CMD_2", "P"),
+            "$HARMONIUM_PARENT_PRESET_CMD_2"
+        );
+        assert_eq!(
+            splice_parent_command("$$HARMONIUM_PARENT_PRESET_CMD", "P"),
+            "$$HARMONIUM_PARENT_PRESET_CMD"
+        );
+        assert_eq!(
+            splice_parent_command("$HARMONIUM_TASK_WORKDIR", "P"),
+            "$HARMONIUM_TASK_WORKDIR"
+        );
         // Used twice, and with nothing around it.
-        assert_eq!(splice_parent_command("$HARMONIUM_PARENT_PRESET_CMD $HARMONIUM_PARENT_PRESET_CMD", "P"), "P P");
+        assert_eq!(
+            splice_parent_command(
+                "$HARMONIUM_PARENT_PRESET_CMD $HARMONIUM_PARENT_PRESET_CMD",
+                "P"
+            ),
+            "P P"
+        );
     }
 
     /// A base preset is a fragment: `claude-isol` and a mount, with no `--`,
@@ -3243,7 +3425,10 @@ mod tests {
             .find(|p| p.name == ISOLATION_BASE_PRESET)
             .expect("the base is seeded when the wrapper is installed");
         assert!(base.template, "the base is only there to be extended");
-        assert!(!base.command.contains(" --"), "a template holding the separator would not need to be one");
+        assert!(
+            !base.command.contains(" --"),
+            "a template holding the separator would not need to be one"
+        );
         for child in presets
             .iter()
             .filter(|p| p.parent.as_deref() == Some(ISOLATION_BASE_PRESET))
@@ -3259,7 +3444,12 @@ mod tests {
     fn resolving_a_chain_off_a_template_produces_something_runnable() {
         let mut base = extending("base", "wrapper -v /repo", "", None);
         base.template = true;
-        let child = extending("child", &format!("${PARENT_COMMAND_VAR} --"), "", Some("base"));
+        let child = extending(
+            "child",
+            &format!("${PARENT_COMMAND_VAR} --"),
+            "",
+            Some("base"),
+        );
         let presets = vec![base, child];
         let resolved = presets[1].resolved(&presets);
         assert_eq!(resolved.command, "wrapper -v /repo --");
@@ -3318,13 +3508,14 @@ mod tests {
         // before that with a `bash` or `split` flag beside it. Both read,
         // the flag ignored — whether a value splits is decided by the
         // quoting where the command names it.
-        let object: Env = serde_json::from_str(
-            r#"{"ZED":{"value":"1"},"GREETING":{"value":"hello there"}}"#,
-        )
-        .unwrap();
-        assert_eq!(object.vars(), [var("ZED", "1"), var("GREETING", "\"hello there\"")]);
-        let older: Env =
-            serde_json::from_str(r#"{"FLAGS":{"value":"--a","split":true}}"#).unwrap();
+        let object: Env =
+            serde_json::from_str(r#"{"ZED":{"value":"1"},"GREETING":{"value":"hello there"}}"#)
+                .unwrap();
+        assert_eq!(
+            object.vars(),
+            [var("ZED", "1"), var("GREETING", "\"hello there\"")]
+        );
+        let older: Env = serde_json::from_str(r#"{"FLAGS":{"value":"--a","split":true}}"#).unwrap();
         assert_eq!(older.vars(), [var("FLAGS", "--a")]);
 
         // A name given twice is two assignments, kept in order: the second
@@ -3333,7 +3524,10 @@ mod tests {
             r#"[{"name":"PATH","value":"/a"},{"name":"PATH","value":"$PATH:/b"}]"#,
         )
         .unwrap();
-        assert_eq!(repeated.vars(), [var("PATH", "/a"), var("PATH", "$PATH:/b")]);
+        assert_eq!(
+            repeated.vars(),
+            [var("PATH", "/a"), var("PATH", "$PATH:/b")]
+        );
         assert_eq!(serde_json::from_str::<Env>("null").unwrap(), Env::default());
     }
 
@@ -3404,12 +3598,21 @@ mod tests {
         let plain = env_preset("plain", "K=v", &[]);
         let json = serde_json::to_string(&plain).unwrap();
         assert!(!json.contains("setup"), "{json}");
-        assert!(serde_json::from_str::<EnvPresetRecord>(&json).unwrap().setup.is_empty());
+        assert!(serde_json::from_str::<EnvPresetRecord>(&json)
+            .unwrap()
+            .setup
+            .is_empty());
 
-        let scripted = EnvPresetRecord { setup: "mkdir -p x".into(), ..plain };
+        let scripted = EnvPresetRecord {
+            setup: "mkdir -p x".into(),
+            ..plain
+        };
         let json = serde_json::to_string(&scripted).unwrap();
         assert!(json.contains("\"setup\":\"mkdir -p x\""), "{json}");
-        assert_eq!(serde_json::from_str::<EnvPresetRecord>(&json).unwrap(), scripted);
+        assert_eq!(
+            serde_json::from_str::<EnvPresetRecord>(&json).unwrap(),
+            scripted
+        );
     }
 
     /// A preset saved before presets had setups loads with none and is
@@ -3422,9 +3625,15 @@ mod tests {
         let saved = serde_json::to_string(&loaded).unwrap();
         assert!(!saved.contains("setup"), "{saved}");
 
-        let scripted = PresetRecord { setup: "mkdir -p x".into(), ..loaded };
+        let scripted = PresetRecord {
+            setup: "mkdir -p x".into(),
+            ..loaded
+        };
         let saved = serde_json::to_string(&scripted).unwrap();
-        assert_eq!(serde_json::from_str::<PresetRecord>(&saved).unwrap(), scripted);
+        assert_eq!(
+            serde_json::from_str::<PresetRecord>(&saved).unwrap(),
+            scripted
+        );
     }
 
     /// Empty inherits; a child's own setup gets its parent's to eval, and a
@@ -3447,16 +3656,27 @@ mod tests {
             preset("adds", Some("base"), "echo child"),
         ];
         let setup = |name: &str| {
-            presets.iter().find(|p| p.name == name).unwrap().resolved(&presets).setup
+            presets
+                .iter()
+                .find(|p| p.name == name)
+                .unwrap()
+                .resolved(&presets)
+                .setup
         };
         assert_eq!(setup("plain"), "");
         assert_eq!(setup("plain child"), "");
-        let base = format!("{PARENT_SETUP_VAR}={}\necho base", crate::shell::quote(DEFAULT_PRESET_SETUP));
+        let base = format!(
+            "{PARENT_SETUP_VAR}={}\necho base",
+            crate::shell::quote(DEFAULT_PRESET_SETUP)
+        );
         assert_eq!(setup("base"), base);
         assert_eq!(setup("inherits"), base);
         assert_eq!(
             setup("adds"),
-            format!("{PARENT_SETUP_VAR}={}\necho child", crate::shell::quote(&base))
+            format!(
+                "{PARENT_SETUP_VAR}={}\necho child",
+                crate::shell::quote(&base)
+            )
         );
         assert!(PresetSetup::new("preset `plain`".into(), &setup("plain")).is_none());
     }
@@ -3483,15 +3703,33 @@ mod tests {
         };
         let presets = vec![
             preset("root", None, "echo root; eval \"$HARMONIUM_PARENT_SETUP\""),
-            preset("middle", Some("root"), "eval \"$HARMONIUM_PARENT_SETUP\"; echo middle"),
-            preset("leaf", Some("middle"), "echo leaf; eval \"$HARMONIUM_PARENT_SETUP\""),
-            preset("picky", None, "env=\"it's second\"; eval \"${HARMONIUM_ENV_SETUPS[$env]}\""),
+            preset(
+                "middle",
+                Some("root"),
+                "eval \"$HARMONIUM_PARENT_SETUP\"; echo middle",
+            ),
+            preset(
+                "leaf",
+                Some("middle"),
+                "echo leaf; eval \"$HARMONIUM_PARENT_SETUP\"",
+            ),
+            preset(
+                "picky",
+                None,
+                "env=\"it's second\"; eval \"${HARMONIUM_ENV_SETUPS[$env]}\"",
+            ),
         ];
         let run = |name: &str| {
-            let setup = presets.iter().find(|p| p.name == name).unwrap().resolved(&presets).setup;
+            let setup = presets
+                .iter()
+                .find(|p| p.name == name)
+                .unwrap()
+                .resolved(&presets)
+                .setup;
             let setup = PresetSetup::new(name.into(), &setup).unwrap();
             let script = setup.script(&environments);
-            crate::shell::run_bash("-e", &script, &[], None).unwrap_or_else(|e| panic!("{e}\n{script}"))
+            crate::shell::run_bash("-e", &script, &[], None)
+                .unwrap_or_else(|e| panic!("{e}\n{script}"))
         };
         assert_eq!(run("leaf"), "leaf\nroot\nfirst 1\nsecond 1\nmiddle\n");
         assert_eq!(run("picky"), "second \n");
@@ -3515,10 +3753,16 @@ mod tests {
         let loaded: EnvPresetRecord = serde_json::from_str(&json).unwrap();
         assert!(!loaded.agents_only);
 
-        let marked = EnvPresetRecord { agents_only: true, ..plain };
+        let marked = EnvPresetRecord {
+            agents_only: true,
+            ..plain
+        };
         let json = serde_json::to_string(&marked).unwrap();
         assert!(json.contains("\"agents_only\":true"), "{json}");
-        assert_eq!(serde_json::from_str::<EnvPresetRecord>(&json).unwrap(), marked);
+        assert_eq!(
+            serde_json::from_str::<EnvPresetRecord>(&json).unwrap(),
+            marked
+        );
     }
 
     /// Valid everywhere saves as nothing; a restriction round-trips.
@@ -3528,12 +3772,18 @@ mod tests {
         let json = serde_json::to_string(&plain).unwrap();
         assert!(!json.contains("valid_for"), "{json}");
         let narrowed = EnvPresetRecord {
-            valid_for: ValidFor { presets: vec!["p".into()], environments: Vec::new() },
+            valid_for: ValidFor {
+                presets: vec!["p".into()],
+                environments: Vec::new(),
+            },
             ..plain
         };
         let json = serde_json::to_string(&narrowed).unwrap();
         assert!(json.contains(r#""valid_for":{"presets":["p"]}"#), "{json}");
-        assert_eq!(serde_json::from_str::<EnvPresetRecord>(&json).unwrap(), narrowed);
+        assert_eq!(
+            serde_json::from_str::<EnvPresetRecord>(&json).unwrap(),
+            narrowed
+        );
     }
 
     /// A preset named covers the presets extending it, not its parents or
@@ -3551,15 +3801,24 @@ mod tests {
             preset("container", Some("base")),
             preset("plain", None),
         ];
-        let valid = ValidFor { presets: vec!["base".into()], environments: vec!["gpu".into()] };
+        let valid = ValidFor {
+            presets: vec!["base".into()],
+            environments: vec!["gpu".into()],
+        };
         assert!(valid.allows_preset(Some("base"), &presets));
         assert!(valid.allows_preset(Some("container"), &presets));
         assert!(!valid.allows_preset(Some("plain"), &presets));
         assert!(!valid.allows_preset(None, &presets));
 
-        let narrower = ValidFor { presets: vec!["container".into()], ..ValidFor::default() };
+        let narrower = ValidFor {
+            presets: vec!["container".into()],
+            ..ValidFor::default()
+        };
         assert!(!narrower.allows_preset(Some("base"), &presets));
-        let helper = ValidFor { environments: vec!["gpu".into()], ..ValidFor::default() };
+        let helper = ValidFor {
+            environments: vec!["gpu".into()],
+            ..ValidFor::default()
+        };
         assert!(!helper.allows_preset(Some("base"), &presets));
 
         let everywhere = ValidFor::default();
@@ -3572,11 +3831,17 @@ mod tests {
         let mut state = AppState::default();
         state.settings.env_presets = vec![EnvPresetRecord {
             name: "helper".into(),
-            valid_for: ValidFor { presets: Vec::new(), environments: vec!["gpu".into()] },
+            valid_for: ValidFor {
+                presets: Vec::new(),
+                environments: vec!["gpu".into()],
+            },
             ..EnvPresetRecord::default()
         }];
         assert!(state.rename_environment("gpu", "cuda"));
-        assert_eq!(state.settings.env_presets[0].valid_for.environments, ["cuda"]);
+        assert_eq!(
+            state.settings.env_presets[0].valid_for.environments,
+            ["cuda"]
+        );
     }
 
     /// Several presets at once, each one's ancestors ahead of it, and the
@@ -3649,7 +3914,6 @@ mod tests {
         assert_eq!(presets_text(&["only".to_string()], &orphan), "X=1");
         assert_eq!(presets_text(&["missing".to_string()], &orphan), "");
     }
-
 
     /// What [`resolve_env_presets`] composes, as the line it would be
     /// edited as — so an entry a later environment overrides is visible
@@ -3734,7 +3998,11 @@ mod tests {
         // Edited at the root of the chain.
         presets[0].command = "wrapper --mount /x".into();
         presets[0].env = test_env("HOST=two");
-        assert_eq!(own.launch(&presets).unwrap(), own_expected, "own command, untouched");
+        assert_eq!(
+            own.launch(&presets).unwrap(),
+            own_expected,
+            "own command, untouched"
+        );
         assert_eq!(
             following.launch(&presets).unwrap(),
             Launch {
@@ -3751,7 +4019,10 @@ mod tests {
         // the one with its own command does not even notice.
         presets.remove(1);
         let refused = following.launch(&presets).unwrap_err();
-        assert!(refused.contains("`sandbox`") && refused.contains("no longer exists"), "{refused}");
+        assert!(
+            refused.contains("`sandbox`") && refused.contains("no longer exists"),
+            "{refused}"
+        );
         assert_eq!(own.launch(&presets).unwrap(), own_expected);
     }
 
@@ -3759,7 +4030,10 @@ mod tests {
     /// with no command of its own does, rather than running the task alone.
     #[test]
     fn a_followed_preset_with_no_command_starts_claude() {
-        let presets = vec![PresetRecord { name: "bare".into(), ..PresetRecord::default() }];
+        let presets = vec![PresetRecord {
+            name: "bare".into(),
+            ..PresetRecord::default()
+        }];
         let launch = record(Some("bare"), None, "").launch(&presets).unwrap();
         assert_eq!(launch.start, "claude");
         assert_eq!(launch.resume, format!("claude {RESUME_FLAG}"));
@@ -3785,13 +4059,24 @@ mod tests {
     fn renaming_presets_moves_the_agents_that_follow_them() {
         let mut state = AppState::default();
         let mut project = ProjectRecord::new(PathBuf::from("/r"));
-        for (id, preset) in [("1", Some("a")), ("2", Some("b")), ("3", Some("c")), ("4", None)] {
-            project.agents.push(AgentRecord { id: id.into(), ..record(preset, None, "") });
+        for (id, preset) in [
+            ("1", Some("a")),
+            ("2", Some("b")),
+            ("3", Some("c")),
+            ("4", None),
+        ] {
+            project.agents.push(AgentRecord {
+                id: id.into(),
+                ..record(preset, None, "")
+            });
         }
         state.projects.push(project);
         state.rename_presets(&[("a".into(), "b".into()), ("b".into(), "a".into())]);
-        let presets: Vec<Option<&str>> =
-            state.projects[0].agents.iter().map(|agent| agent.preset.as_deref()).collect();
+        let presets: Vec<Option<&str>> = state.projects[0]
+            .agents
+            .iter()
+            .map(|agent| agent.preset.as_deref())
+            .collect();
         assert_eq!(presets, [Some("b"), Some("a"), Some("c"), None]);
     }
 
@@ -3888,7 +4173,10 @@ mod tests {
         .unwrap();
 
         let preset = &state.settings.presets[0];
-        assert_eq!(preset.command, format!("claude-isol --local {MOUNT_GIT_ROOT} --"));
+        assert_eq!(
+            preset.command,
+            format!("claude-isol --local {MOUNT_GIT_ROOT} --")
+        );
 
         // The agent's own snapshot too, or it would resume without git — and
         // the resume line follows the command rather than being patched
@@ -3921,10 +4209,8 @@ mod tests {
     /// here rather than through `HARMONIUM_DATA_DIR`, so these tests don't race
     /// the other modules' tests over one process-wide variable.
     fn temp_dir(test: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "harmonium-state-{}-{test}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("harmonium-state-{}-{test}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -3983,7 +4269,10 @@ mod tests {
         drop(first);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
         while StateFile::load_from(file.clone()).is_err() {
-            assert!(std::time::Instant::now() < deadline, "the session was not handed on");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the session was not handed on"
+            );
             std::thread::yield_now();
         }
     }
@@ -4100,7 +4389,9 @@ mod tests {
         let shipped = default_presets().len();
         let counts: Vec<usize> = [(true, true), (true, false), (false, true), (false, false)]
             .iter()
-            .map(|(isolation, opencode)| seeded_presets(*isolation, opencode.then_some(true), &[]).len())
+            .map(|(isolation, opencode)| {
+                seeded_presets(*isolation, opencode.then_some(true), &[]).len()
+            })
             .collect();
         assert!(counts.contains(&shipped), "{shipped} not in {counts:?}");
     }
@@ -4134,7 +4425,12 @@ mod tests {
         let presets = seeded_presets(true, None, ENVIRONMENTS);
         for preset in presets.iter().filter(|preset| !preset.template) {
             let resolved = preset.resolved(&presets);
-            assert_eq!(resolved.env_presets, ["harmonium", "agent state"], "{}", preset.name);
+            assert_eq!(
+                resolved.env_presets,
+                ["harmonium", "agent state"],
+                "{}",
+                preset.name
+            );
             let command = &resolved.command;
             let claude = match command.split_once(" -- ") {
                 Some((wrapper, claude)) => {
@@ -4159,8 +4455,10 @@ mod tests {
     #[test]
     fn seeded_presets_without_environments_name_none() {
         let presets = seeded_presets(true, None, &[]);
-        let commands: Vec<String> =
-            presets.iter().map(|preset| preset.resolved(&presets).command).collect();
+        let commands: Vec<String> = presets
+            .iter()
+            .map(|preset| preset.resolved(&presets).command)
+            .collect();
         assert_eq!(
             commands,
             [
@@ -4184,7 +4482,11 @@ mod tests {
             let launch = agent.launch(&presets).unwrap();
             assert_eq!(launch.resume, format!("{} {RESUME_FLAG}", launch.start));
             for environment in ENVIRONMENTS {
-                assert!(launch.resume.contains(environment.claude_flags), "{}", launch.resume);
+                assert!(
+                    launch.resume.contains(environment.claude_flags),
+                    "{}",
+                    launch.resume
+                );
             }
         }
     }
@@ -4325,7 +4627,11 @@ mod tests {
         let projects = r#"[{"path":"/p","name":"p","agents":[]},
             {"path":"/q","name":"q","agents":[],"last_spawned_preset":"a"}]"#;
         let lasts = |state: &AppState| -> Vec<Option<String>> {
-            state.projects.iter().map(|p| p.last_spawned_preset.clone()).collect()
+            state
+                .projects
+                .iter()
+                .map(|p| p.last_spawned_preset.clone())
+                .collect()
         };
         for settings in [r#""last_preset":1"#, r#""last_spawned_preset":"b""#] {
             let state = parse_state(&format!(
@@ -4381,13 +4687,10 @@ mod tests {
             valid_for: Default::default(),
             setup: String::new(),
         });
-        state
-            .settings
-            .env_additions
-            .insert(
-                "old".into(),
-                Env::from_vars([var("X", "$OLD_FLAGS"), EnvVar::literal("Y", "$OLD_FLAGS")]),
-            );
+        state.settings.env_additions.insert(
+            "old".into(),
+            Env::from_vars([var("X", "$OLD_FLAGS"), EnvVar::literal("Y", "$OLD_FLAGS")]),
+        );
 
         assert!(state.rename_environment("old", "new"));
         assert!(state.rename_variable("OLD_FLAGS", "NEW_FLAGS"));

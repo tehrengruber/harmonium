@@ -15,9 +15,17 @@ use crate::log;
 pub type ConnId = u64;
 
 pub enum ServerEvent {
-    Connected { conn: ConnId, writer: mpsc::Sender<AppMessage> },
-    Received { conn: ConnId, message: ClientMessage },
-    Closed { conn: ConnId },
+    Connected {
+        conn: ConnId,
+        writer: mpsc::Sender<AppMessage>,
+    },
+    Received {
+        conn: ConnId,
+        message: ClientMessage,
+    },
+    Closed {
+        conn: ConnId,
+    },
 }
 
 /// Listen on `path`, replacing a socket a previous run left behind — the
@@ -56,7 +64,11 @@ fn accept(listener: UnixListener, events: UnboundedSender<ServerEvent>) {
     }
 }
 
-fn serve(conn: ConnId, stream: UnixStream, events: UnboundedSender<ServerEvent>) -> std::io::Result<()> {
+fn serve(
+    conn: ConnId,
+    stream: UnixStream,
+    events: UnboundedSender<ServerEvent>,
+) -> std::io::Result<()> {
     let mut write_half = stream.try_clone()?;
     let (writer, outgoing) = mpsc::channel::<AppMessage>();
     std::thread::Builder::new()

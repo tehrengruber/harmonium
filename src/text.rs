@@ -76,7 +76,10 @@ mod tests {
     #[test]
     fn an_excerpt_drops_terminal_colours() {
         assert_eq!(
-            excerpt("\x1b[91m\x1b[1mError: \x1b[0mInvalid model reference: haiku\n", 200),
+            excerpt(
+                "\x1b[91m\x1b[1mError: \x1b[0mInvalid model reference: haiku\n",
+                200
+            ),
             "Error: Invalid model reference: haiku"
         );
         assert_eq!(without_escapes("a\x1b]0;title\x07b\x1b]8;;x\x1b\\c"), "abc");

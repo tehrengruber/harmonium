@@ -24,7 +24,8 @@ pub fn default_data_dir() -> PathBuf {
 /// Homebrew's, on Apple silicon and on Intel. /bin/bash is 3.2, too old.
 pub const BASH_DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin"];
 /// What to do when no bash is new enough.
-pub const INSTALL_BASH: &str = "macOS ships bash 3.2; install a current one with `brew install bash`.";
+pub const INSTALL_BASH: &str =
+    "macOS ships bash 3.2; install a current one with `brew install bash`.";
 
 /// The system font, by the name CoreText knows it under.
 pub const DEFAULT_UI_FONT: &str = ".SystemUIFont";
@@ -46,7 +47,13 @@ pub fn process_cwd(pid: u32) -> Option<PathBuf> {
     let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
     // SAFETY: the buffer is as large as we say, and the kernel writes no more.
     let written = unsafe {
-        libc::proc_pidinfo(pid, libc::PROC_PIDVNODEPATHINFO, 0, info.as_mut_ptr().cast(), size)
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
     };
     if written != size {
         return None;
@@ -128,7 +135,11 @@ pub fn inherit_login_environment() {
         let (name, value) = (&entry[..split], &entry[split + 1..]);
         let name = std::ffi::OsStr::from_bytes(name);
         let value = std::ffi::OsStr::from_bytes(value);
-        if name.is_empty() || ["PWD", "OLDPWD", "SHLVL", "_", "TERM"].iter().any(|n| name == *n) {
+        if name.is_empty()
+            || ["PWD", "OLDPWD", "SHLVL", "_", "TERM"]
+                .iter()
+                .any(|n| name == *n)
+        {
             continue;
         }
         if name == "PATH" || std::env::var_os(name).is_none() {
@@ -146,7 +157,12 @@ fn login_environment(shell: &str) -> Option<Vec<u8>> {
     use std::process::{Command, Stdio};
     const MARKER: &[u8] = b"\0harmonium-environment\0";
     let mut child = Command::new(shell)
-        .args(["-l", "-i", "-c", "printf '\\0harmonium-environment\\0'; /usr/bin/env -0"])
+        .args([
+            "-l",
+            "-i",
+            "-c",
+            "printf '\\0harmonium-environment\\0'; /usr/bin/env -0",
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -166,6 +182,9 @@ fn login_environment(shell: &str) -> Option<Vec<u8>> {
     let _ = child.wait();
     let output = output?;
     // Whatever the profile printed itself comes before the marker.
-    let start = output.windows(MARKER.len()).position(|window| window == MARKER)? + MARKER.len();
+    let start = output
+        .windows(MARKER.len())
+        .position(|window| window == MARKER)?
+        + MARKER.len();
     Some(output[start..].to_vec())
 }

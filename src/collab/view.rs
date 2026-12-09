@@ -203,12 +203,9 @@ impl Render for MessagesView {
         // be laid out in content space and slide away with the threads.
         // Left out with no threads to scroll, where it would draw over the
         // empty space under a request.
-        let threads = div()
-            .relative()
-            .flex_1()
-            .min_h_0()
-            .child(column)
-            .when(!self.log.is_empty(), |threads| {
+        let threads = div().relative().flex_1().min_h_0().child(column).when(
+            !self.log.is_empty(),
+            |threads| {
                 threads.child(
                     div()
                         .absolute()
@@ -224,7 +221,8 @@ impl Render for MessagesView {
                                 .mode(ScrollbarMode::Always),
                         ),
                 )
-            });
+            },
+        );
         div()
             .size_full()
             .flex()

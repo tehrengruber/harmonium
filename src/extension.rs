@@ -15,8 +15,8 @@
 use std::path::PathBuf;
 
 use gpui::{
-    div, AnyView, App, Div, InteractiveElement as _, IntoElement, ParentElement as _, SharedString, Styled as _,
-    Subscription, WeakEntity, Window,
+    div, AnyView, App, Div, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    Styled as _, Subscription, WeakEntity, Window,
 };
 use gpui_component::tab::Tab;
 
@@ -187,8 +187,14 @@ impl TabLabel {
     /// [`tab`](Self::tab) with `close` after the badge or dot: a tab's
     /// suffix is one element, and setting another replaces it.
     pub fn closable_tab(&self, close: impl IntoElement) -> Tab {
-        Self::bare_tab(&self.title)
-            .suffix(div().flex().items_center().gap_1().children(self.marker()).child(close))
+        Self::bare_tab(&self.title).suffix(
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .children(self.marker())
+                .child(close),
+        )
     }
 
     fn bare_tab(title: &SharedString) -> Tab {
@@ -200,7 +206,11 @@ impl TabLabel {
 
     /// The badge as a count, or a dot for attention without one.
     fn marker(&self) -> Option<Div> {
-        let tint = if self.attention { theme::accent() } else { theme::fg_dim() };
+        let tint = if self.attention {
+            theme::accent()
+        } else {
+            theme::fg_dim()
+        };
         match self.badge {
             Some(count) => Some(
                 div()
@@ -212,9 +222,7 @@ impl TabLabel {
                     .text_color(tint)
                     .child(SharedString::from(count.to_string())),
             ),
-            None if self.attention => {
-                Some(div().text_xs().text_color(theme::accent()).child("●"))
-            }
+            None if self.attention => Some(div().text_xs().text_color(theme::accent()).child("●")),
             None => None,
         }
     }
@@ -240,7 +248,10 @@ pub enum WorkspaceEvent {
     /// What the agent's session is doing changed, as [`AgentInfo::activity`]
     /// reports it: set through [`Host::set_activity`], or cleared because
     /// the session started, exited or was torn down. Only real changes.
-    ActivityChanged { agent: AgentId, activity: Option<Activity> },
+    ActivityChanged {
+        agent: AgentId,
+        activity: Option<Activity>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -369,21 +380,25 @@ impl Host {
     }
 
     pub fn agents(&self, cx: &App) -> Vec<AgentInfo> {
-        self.read(cx, |workspace, cx| workspace.agents(cx)).unwrap_or_default()
+        self.read(cx, |workspace, cx| workspace.agents(cx))
+            .unwrap_or_default()
     }
 
     /// One agent, if it is still there.
     pub fn agent(&self, agent: &AgentId, cx: &App) -> Option<AgentInfo> {
-        self.read(cx, |workspace, cx| workspace.agent(agent, cx)).flatten()
+        self.read(cx, |workspace, cx| workspace.agent(agent, cx))
+            .flatten()
     }
 
     /// Asks git for each project's default branch, so not for every frame.
     pub fn projects(&self, cx: &App) -> Vec<ProjectInfo> {
-        self.read(cx, |workspace, cx| workspace.projects(cx)).unwrap_or_default()
+        self.read(cx, |workspace, cx| workspace.projects(cx))
+            .unwrap_or_default()
     }
 
     pub fn has_agent(&self, agent: &AgentId, cx: &App) -> bool {
-        self.read(cx, |workspace, cx| workspace.has_agent(agent, cx)).unwrap_or(false)
+        self.read(cx, |workspace, cx| workspace.has_agent(agent, cx))
+            .unwrap_or(false)
     }
 
     /// Start the agent's session if it isn't running — resuming it, as
@@ -395,15 +410,22 @@ impl Host {
     /// Show the agent, as clicking its row would. Nothing happens for one
     /// that is gone.
     pub fn select_agent(&self, agent: &AgentId, window: &mut Window, cx: &mut App) {
-        self.update(cx, |workspace, cx| workspace.select_agent(agent, window, cx));
+        self.update(cx, |workspace, cx| {
+            workspace.select_agent(agent, window, cx)
+        });
     }
 
     /// Show the agent with one of its extension tabs, by its
     /// [`AgentTabKind::id`], opening the tab's view if it has none yet.
     /// Nothing happens for an agent that is gone or does not have the tab.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the review extension is its first user"))]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the review extension is its first user")
+    )]
     pub fn select_tab(&self, agent: &AgentId, tab: &str, window: &mut Window, cx: &mut App) {
-        self.update(cx, |workspace, cx| workspace.select_tab(agent, tab, window, cx));
+        self.update(cx, |workspace, cx| {
+            workspace.select_tab(agent, tab, window, cx)
+        });
     }
 
     /// Open `view` in a new tab of the agent's, titled `title`, after its
@@ -419,8 +441,10 @@ impl Host {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<String> {
-        self.update(cx, |workspace, cx| workspace.open_tab(agent, title, view, window, cx))
-            .flatten()
+        self.update(cx, |workspace, cx| {
+            workspace.open_tab(agent, title, view, window, cx)
+        })
+        .flatten()
     }
 
     /// Put `view` and `title` in place of an [opened](Self::open_tab) tab's,
@@ -436,8 +460,10 @@ impl Host {
         window: &mut Window,
         cx: &mut App,
     ) -> bool {
-        self.update(cx, |workspace, cx| workspace.replace_tab(agent, tab, title, view, window, cx))
-            .unwrap_or(false)
+        self.update(cx, |workspace, cx| {
+            workspace.replace_tab(agent, tab, title, view, window, cx)
+        })
+        .unwrap_or(false)
     }
 
     /// The spawn dialog's form as a view to place anywhere. Submitting it
@@ -450,7 +476,9 @@ impl Host {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<AnyView> {
-        self.update(cx, |workspace, cx| workspace.spawn_form(request, done, window, cx))
+        self.update(cx, |workspace, cx| {
+            workspace.spawn_form(request, done, window, cx)
+        })
     }
 
     /// Say what the agent's session is doing; `None` when it can no longer
@@ -458,7 +486,9 @@ impl Host {
     /// whose session is not running, and forgotten when it stops or is
     /// started again. When two extensions set it, the last one wins.
     pub fn set_activity(&self, agent: &AgentId, activity: Option<Activity>, cx: &mut App) {
-        self.update(cx, |workspace, cx| workspace.set_activity(agent, activity, cx));
+        self.update(cx, |workspace, cx| {
+            workspace.set_activity(agent, activity, cx)
+        });
     }
 
     /// Remove the agent as the user's × does, without asking: its session
@@ -502,8 +532,7 @@ mod tests {
     /// Each extension, and the extensions it builds on. Extensions are
     /// compiled out by feature, so nothing may name one but those built on
     /// it — and the line in `main.rs` that registers it.
-    const EXTENSIONS: &[(&str, &[&str])] =
-        &[
+    const EXTENSIONS: &[(&str, &[&str])] = &[
         ("mcp", &[]),
         ("collab", &["mcp"]),
         ("review", &["mcp"]),
@@ -513,7 +542,14 @@ mod tests {
 
     /// What harmonium is made of besides the extensions and what they may
     /// use: its model (`state`), the log, the theme and shared widgets.
-    const CORE: &[&str] = &["workspace", "dialogs", "planner", "terminal", "launch", "git"];
+    const CORE: &[&str] = &[
+        "workspace",
+        "dialogs",
+        "planner",
+        "terminal",
+        "launch",
+        "git",
+    ];
 
     /// The Host's methods without a workspace method of the same name.
     const HOST_ONLY: &[&str] = &["new", "read", "update", "subscribe", "is_open", "notify"];
@@ -524,7 +560,13 @@ mod tests {
     fn every_host_method_is_a_workspace_method_of_the_same_name() {
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let host = std::fs::read_to_string(src.join("extension.rs")).unwrap();
-        let host = host.split("impl Host {").nth(1).unwrap().split("\n}\n").next().unwrap();
+        let host = host
+            .split("impl Host {")
+            .nth(1)
+            .unwrap()
+            .split("\n}\n")
+            .next()
+            .unwrap();
         let workspace: String = std::fs::read_dir(src.join("workspace"))
             .unwrap()
             .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())

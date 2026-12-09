@@ -39,7 +39,12 @@ impl Workspace {
             return;
         }
         // Folded away, the entry could not be seen being made.
-        if let Some(project) = self.state.projects.iter_mut().find(|p| p.path == project_path) {
+        if let Some(project) = self
+            .state
+            .projects
+            .iter_mut()
+            .find(|p| p.path == project_path)
+        {
             project.expanded = true;
             if let Some(record) = group
                 .as_ref()
@@ -68,20 +73,32 @@ impl Workspace {
         });
         let id = self.next_draft;
         self.next_draft += 1;
-        let subscription = cx.subscribe_in(&form, window, move |this, form, event, window, cx| {
-            match event {
-                NewAgentEvent::Spawn => this.spawn_agent(form, None, window, cx),
-                NewAgentEvent::Cancel => this.discard_draft(id, window, cx),
-            }
+        let subscription =
+            cx.subscribe_in(
+                &form,
+                window,
+                move |this, form, event, window, cx| match event {
+                    NewAgentEvent::Spawn => this.spawn_agent(form, None, window, cx),
+                    NewAgentEvent::Cancel => this.discard_draft(id, window, cx),
+                },
+            );
+        self.drafts.push(Draft {
+            id,
+            form,
+            _subscription: subscription,
         });
-        self.drafts.push(Draft { id, form, _subscription: subscription });
         self.show_draft(id, window, cx);
     }
 
     /// ctrl-shift-n: a new task where the user is — in the selected agent's
     /// group, or the first group of its project when it has none. On a
     /// draft, that draft; with nothing on screen, the first project.
-    pub(super) fn new_task(&mut self, _: &crate::NewTask, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn new_task(
+        &mut self,
+        _: &crate::NewTask,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(id) = self.shown_draft {
             self.show_draft(id, window, cx);
             return;
@@ -211,7 +228,13 @@ impl Workspace {
         let indicator = if form.planning {
             Some(Self::row_icon("icons/hourglass.svg", theme::fg_dim()).into_any_element())
         } else if form.error.is_some() {
-            Some(div().text_color(theme::error()).text_xs().child("●").into_any_element())
+            Some(
+                div()
+                    .text_color(theme::error())
+                    .text_xs()
+                    .child("●")
+                    .into_any_element(),
+            )
         } else {
             None
         };
@@ -224,12 +247,23 @@ impl Workspace {
             // Dashed: there is no agent yet, only the description of one.
             .border_1()
             .border_dashed()
-            .border_color(if is_shown { theme::accent() } else { theme::border() })
+            .border_color(if is_shown {
+                theme::accent()
+            } else {
+                theme::border()
+            })
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 this.set_hovered_row(HoveredRow::Draft(id), *hovered, cx);
             }))
             .on_click(cx.listener(move |this, _, window, cx| this.show_draft(id, window, cx)))
-            .child(div().flex_none().w_3().flex().justify_center().children(indicator))
+            .child(
+                div()
+                    .flex_none()
+                    .w_3()
+                    .flex()
+                    .justify_center()
+                    .children(indicator),
+            )
             .child(Self::row_label("New task", theme::fg()).italic())
             .when(is_hovered, |row| {
                 row.child(Self::row_action(

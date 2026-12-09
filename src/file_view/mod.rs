@@ -41,14 +41,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use base64::Engine as _;
-use gpui::{AppContext as _, App, Image, ImageFormat, Window};
+use gpui::{App, AppContext as _, Image, ImageFormat, Window};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::extension::{Extension, Host, WorkspaceEvent};
-use crate::state::AgentId;
 use crate::mcp::protocol::{FileArg, Tool, MAX_FILE_BYTES};
 use crate::mcp::{self, Call, Mcp};
+use crate::state::AgentId;
 
 mod image_view;
 mod pdf;
@@ -73,11 +73,20 @@ pub fn install(host: &Host, mcp: &Mcp, cx: &mut App) {
     let forgets = owned.clone();
     host.subscribe(cx, move |event, _| {
         if let WorkspaceEvent::AgentRemoved { agent } = event {
-            forgets.borrow_mut().retain(|(owner, _): &(AgentId, String)| owner != agent);
+            forgets
+                .borrow_mut()
+                .retain(|(owner, _): &(AgentId, String)| owner != agent);
         }
     })
     .detach();
-    mcp.register(Rc::new(FileTools { host: host.clone(), mcp: mcp.clone(), owned }), cx);
+    mcp.register(
+        Rc::new(FileTools {
+            host: host.clone(),
+            mcp: mcp.clone(),
+            owned,
+        }),
+        cx,
+    );
     host.register_extension(FileView, cx);
 }
 
@@ -131,7 +140,12 @@ impl mcp::Tools for FileTools {
     }
 
     fn call(&self, call: Call, window: &mut Window, cx: &mut App) {
-        let Call { caller, tool, params, reply } = call;
+        let Call {
+            caller,
+            tool,
+            params,
+            reply,
+        } = call;
         let params: ShowFileParams = match serde_json::from_value(params) {
             Ok(params) => params,
             Err(error) => {
@@ -168,7 +182,11 @@ impl mcp::Tools for FileTools {
                                 .to_string();
                             let path = shown.path.clone();
                             let (format, width, height, pages, view) = match shown.content {
-                                Content::Image { image, width, height } => {
+                                Content::Image {
+                                    image,
+                                    width,
+                                    height,
+                                } => {
                                     let format = image.format.extension();
                                     let size = (width, height);
                                     let view = cx.new(|_| ImageView::new(path, image, size));
@@ -176,17 +194,27 @@ impl mcp::Tools for FileTools {
                                 }
                                 Content::Pdf(document) => {
                                     let count = document.pages();
-                                    let view = cx.new(|cx| PdfView::new(path, document, window, cx));
+                                    let view =
+                                        cx.new(|cx| PdfView::new(path, document, window, cx));
                                     ("pdf", None, None, Some(count), view.into())
                                 }
                             };
                             let shown_in = match tab {
                                 Some(tab) => {
-                                    if host.replace_tab(&caller.id, &tab, title.into(), view, window, cx) {
+                                    if host.replace_tab(
+                                        &caller.id,
+                                        &tab,
+                                        title.into(),
+                                        view,
+                                        window,
+                                        cx,
+                                    ) {
                                         Ok(tab)
                                     } else {
                                         // Closed by the user: gone for good.
-                                        owned.borrow_mut().remove(&(caller.id.clone(), tab.clone()));
+                                        owned
+                                            .borrow_mut()
+                                            .remove(&(caller.id.clone(), tab.clone()));
                                         Err(not_yours(&tab))
                                     }
                                 }
@@ -195,7 +223,9 @@ impl mcp::Tools for FileTools {
                                     .inspect(|tab| {
                                         owned.borrow_mut().insert((caller.id.clone(), tab.clone()));
                                     })
-                                    .ok_or_else(|| "harmonium no longer has you as an agent".into()),
+                                    .ok_or_else(|| {
+                                        "harmonium no longer has you as an agent".into()
+                                    }),
                             };
                             shown_in.map(|tab| ShowFileResult {
                                 tab,
@@ -254,7 +284,11 @@ struct Loaded {
 }
 
 enum Content {
-    Image { image: Arc<Image>, width: u32, height: u32 },
+    Image {
+        image: Arc<Image>,
+        width: u32,
+        height: u32,
+    },
     Pdf(pdf::Document),
 }
 
@@ -264,18 +298,31 @@ fn load(file: FileArg) -> Result<Loaded, String> {
     let FileArg { path, content } = file;
     // Checked here too: the sender is the agent's, and need not have.
     if content.len() as u64 > MAX_FILE_BYTES.div_ceil(3) * 4 {
-        return Err(format!("{path} is larger than {} MiB", MAX_FILE_BYTES / 1024 / 1024));
+        return Err(format!(
+            "{path} is larger than {} MiB",
+            MAX_FILE_BYTES / 1024 / 1024
+        ));
     }
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(content)
         .map_err(|error| format!("{path}: the content is not base64: {error}"))?;
     if pdf::is_pdf(&bytes) {
         let document = pdf::open(bytes).map_err(|error| format!("{path}: {error}"))?;
-        return Ok(Loaded { path, content: Content::Pdf(document) });
+        return Ok(Loaded {
+            path,
+            content: Content::Pdf(document),
+        });
     }
     let (format, width, height) = check(&bytes).map_err(|error| format!("{path}: {error}"))?;
     let image = Arc::new(Image::from_bytes(format, bytes));
-    Ok(Loaded { path, content: Content::Image { image, width, height } })
+    Ok(Loaded {
+        path,
+        content: Content::Image {
+            image,
+            width,
+            height,
+        },
+    })
 }
 
 /// What `bytes` are, if they are an image safe to show: its format and size.
@@ -349,17 +396,32 @@ mod tests {
     fn an_image_is_told_by_its_content() {
         // Named like text, still an image.
         let loaded = load(file("/work/notes.txt", PNG)).unwrap();
-        let Content::Image { image, width, height } = loaded.content else { panic!("not an image") };
+        let Content::Image {
+            image,
+            width,
+            height,
+        } = loaded.content
+        else {
+            panic!("not an image")
+        };
         assert_eq!((image.format, width, height), (ImageFormat::Png, 1, 1));
         // Named like an image, still not one.
-        let error = load(file("/work/secret.png", b"password=hunter2\n")).err().unwrap();
+        let error = load(file("/work/secret.png", b"password=hunter2\n"))
+            .err()
+            .unwrap();
         assert!(error.contains("not an image"), "{error}");
-        assert!(!error.contains("hunter2"), "the answer leaked the file: {error}");
+        assert!(
+            !error.contains("hunter2"),
+            "the answer leaked the file: {error}"
+        );
     }
 
     #[test]
     fn content_that_is_not_base64_or_too_large_is_refused() {
-        let broken = FileArg { path: "a.png".into(), content: "not base64!".into() };
+        let broken = FileArg {
+            path: "a.png".into(),
+            content: "not base64!".into(),
+        };
         assert!(load(broken).err().unwrap().contains("not base64"));
         let huge = FileArg {
             path: "a.png".into(),

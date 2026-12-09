@@ -35,17 +35,17 @@ mod reorder;
 mod review;
 mod shell;
 mod shell_syntax;
-mod text;
 mod state;
 mod terminal;
+mod text;
 mod theme;
 mod thread;
 mod ui;
 mod workspace;
 
 use gpui::{
-    actions, px, size, App, AppContext as _, Bounds, KeyBinding, TitlebarOptions,
-    WindowBounds, WindowOptions,
+    actions, px, size, App, AppContext as _, Bounds, KeyBinding, TitlebarOptions, WindowBounds,
+    WindowOptions,
 };
 
 /// The windows' identity: the Wayland app_id, and on X11 both halves of
@@ -56,7 +56,10 @@ use gpui::{
 /// breaks both.
 pub const APP_ID: &str = "harmonium";
 
-actions!(harmonium, [Quit, NewTerminalTab, NewTask, SearchTerminal, FocusFilter]);
+actions!(
+    harmonium,
+    [Quit, NewTerminalTab, NewTask, SearchTerminal, FocusFilter]
+);
 
 /// The saved session, claimed for this process — or a message and a non-zero
 /// exit. Both failures end the same way, because both would end in one session
@@ -225,7 +228,10 @@ fn main() {
                 let workspace =
                     cx.new(|cx| workspace::Workspace::new(state, state_file, window, cx));
                 // Everything an extension does goes through this handle.
-                #[cfg_attr(not(any(feature = "mcp", feature = "agent-state")), allow(unused_variables))]
+                #[cfg_attr(
+                    not(any(feature = "mcp", feature = "agent-state")),
+                    allow(unused_variables)
+                )]
                 let host = extension::Host::new(workspace.downgrade());
                 #[cfg(feature = "mcp")]
                 #[cfg_attr(

@@ -95,7 +95,11 @@ fn run() -> io::Result<()> {
     let mut context = RenderContext::new(1, 1);
     let mut resources = Resources::default();
     while let Some(request) = protocol::read_request(&mut input)? {
-        let Request { page, width, height } = request;
+        let Request {
+            page,
+            width,
+            height,
+        } = request;
         let Some(page) = pages.get(page as usize) else {
             protocol::write_rendered(&mut output, false)?;
             continue;
@@ -107,7 +111,14 @@ fn run() -> io::Result<()> {
             f64::from(width) / f64::from(page_width),
             f64::from(height) / f64::from(page_height),
         ) * page.initial_transform(true).to_kurbo();
-        hayro::render_into(page, &cache, &settings, &render_settings, &mut context, transform);
+        hayro::render_into(
+            page,
+            &cache,
+            &settings,
+            &render_settings,
+            &mut context,
+            transform,
+        );
         context.flush();
         // Straight into the shared memory, without a pixmap of our own.
         let pixels = &mut shm[..request.bytes()];
@@ -116,7 +127,10 @@ fn run() -> io::Result<()> {
         context.render_with(
             target,
             &mut resources,
-            RasterizerSettings { target_init: TargetInit::Clear(WHITE), ..Default::default() },
+            RasterizerSettings {
+                target_init: TargetInit::Clear(WHITE),
+                ..Default::default()
+            },
         );
         // vello writes RGBA; gpui draws BGRA. On white every pixel is
         // opaque, so premultiplied or not is the same.

@@ -47,9 +47,11 @@ pub fn bash_problem() -> Option<String> {
 fn found_bash() -> &'static Option<String> {
     static FOUND: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     FOUND.get_or_init(|| {
-        crate::platform::bash_candidates().into_iter().find(|candidate| {
-            bash_version(Path::new(candidate)).is_some_and(|version| version >= MIN_BASH)
-        })
+        crate::platform::bash_candidates()
+            .into_iter()
+            .find(|candidate| {
+                bash_version(Path::new(candidate)).is_some_and(|version| version >= MIN_BASH)
+            })
     })
 }
 

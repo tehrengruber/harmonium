@@ -51,7 +51,10 @@ struct Running {
 
 impl Stopper {
     pub fn stop(&self) {
-        let mut running = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut running = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         running.stopped = true;
         if let Some(child) = running.child.as_mut() {
             let _ = child.kill();
@@ -59,12 +62,20 @@ impl Stopper {
     }
 
     fn stopped(&self) -> bool {
-        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).stopped
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .stopped
     }
 
     /// Ends the process, if any, and reaps it.
     fn end(&self) {
-        let child = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).child.take();
+        let child = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .child
+            .take();
         if let Some(mut child) = child {
             let _ = child.kill();
             let _ = child.wait();
@@ -200,7 +211,11 @@ impl Renderer {
         let input = child.stdin.take().expect("piped");
         let output = child.stdout.take().expect("piped");
         {
-            let mut running = self.stopper.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut running = self
+                .stopper
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if running.stopped {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -208,8 +223,11 @@ impl Renderer {
             }
             running.child = Some(child);
         }
-        let mut process =
-            Process { input: BufWriter::new(input), output: BufReader::new(output), rendered: false };
+        let mut process = Process {
+            input: BufWriter::new(input),
+            output: BufReader::new(output),
+            rendered: false,
+        };
         protocol::write_document(&mut process.input, &self.document)?;
         let loaded = protocol::read_loaded(&mut process.output)?;
         Ok((process, loaded))
@@ -262,7 +280,10 @@ pub(crate) mod tests {
             b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
             format!(
                 "<< /Type /Pages /Kids [{}] /Count {n} >>",
-                (0..n).map(|i| format!("{} 0 R", 3 + 2 * i)).collect::<Vec<_>>().join(" ")
+                (0..n)
+                    .map(|i| format!("{} 0 R", 3 + 2 * i))
+                    .collect::<Vec<_>>()
+                    .join(" ")
             )
             .into_bytes(),
         ];
@@ -273,7 +294,9 @@ pub(crate) mod tests {
             )
             .into_bytes();
             page.extend_from_slice(resources);
-            page.extend_from_slice(b" /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> >>");
+            page.extend_from_slice(
+                b" /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> >>",
+            );
             objects.push(page);
             let mut stream = format!("<< /Length {} >>\nstream\n", content.len()).into_bytes();
             stream.extend_from_slice(content);
@@ -294,12 +317,17 @@ pub(crate) mod tests {
     const TEXT: &[u8] = b"BT /F1 24 Tf 20 40 Td (Hello) Tj ET";
 
     fn request(page: u32, width: u32, height: u32) -> Request {
-        Request { page, width, height }
+        Request {
+            page,
+            width,
+            height,
+        }
     }
 
     #[test]
     fn pages_come_back_as_pixels() {
-        let (mut renderer, sizes) = Renderer::open(pdf(&[(200, 100, TEXT), (50, 50, b"")], &[], b"")).unwrap();
+        let (mut renderer, sizes) =
+            Renderer::open(pdf(&[(200, 100, TEXT), (50, 50, b"")], &[], b"")).unwrap();
         assert_eq!(sizes, [(200., 100.), (50., 50.)]);
         let pixels = renderer.render(request(0, 400, 200)).unwrap();
         assert_eq!(pixels.len(), 400 * 200 * 4);
@@ -307,14 +335,19 @@ pub(crate) mod tests {
         assert_eq!(&pixels[..4], &[255, 255, 255, 255]);
         assert!(pixels.as_chunks::<4>().0.iter().any(|pixel| pixel[0] < 128));
         // Again, at another size, from the same process.
-        assert_eq!(renderer.render(request(0, 100, 50)).unwrap().len(), 100 * 50 * 4);
+        assert_eq!(
+            renderer.render(request(0, 100, 50)).unwrap().len(),
+            100 * 50 * 4
+        );
         assert_eq!(renderer.restarts, 0);
         assert_eq!(renderer.render(request(5, 10, 10)), Err(RenderError::Page));
     }
 
     #[test]
     fn documents_that_are_not_shown_say_why() {
-        let error = Renderer::open(b"%PDF-1.4\nnothing here".to_vec()).err().unwrap();
+        let error = Renderer::open(b"%PDF-1.4\nnothing here".to_vec())
+            .err()
+            .unwrap();
         assert_eq!(error, "not a readable PDF");
         let many: Vec<(u32, u32, &[u8])> = vec![(10, 10, b""); protocol::MAX_PAGES + 1];
         let error = Renderer::open(pdf(&many, &[], b"")).err().unwrap();
@@ -334,7 +367,10 @@ pub(crate) mod tests {
         renderer.render(request(0, 100, 100)).unwrap();
         // Dies on a renderer that had rendered before: retried on a fresh
         // one, which dies too.
-        assert_eq!(renderer.render(request(1, 100, 100)), Err(RenderError::Page));
+        assert_eq!(
+            renderer.render(request(1, 100, 100)),
+            Err(RenderError::Page)
+        );
         assert_eq!(renderer.restarts, 1);
         // The next page gets a new renderer.
         renderer.render(request(0, 100, 100)).unwrap();
@@ -349,15 +385,24 @@ pub(crate) mod tests {
         let document = pdf(&[(100, 100, draw)], &[image], b"/XObject << /Im1 5 0 R >>");
         let (mut renderer, _) = Renderer::open(document).unwrap();
         for _ in 0..RESTARTS + 1 {
-            assert_eq!(renderer.render(request(0, 100, 100)), Err(RenderError::Page));
+            assert_eq!(
+                renderer.render(request(0, 100, 100)),
+                Err(RenderError::Page)
+            );
         }
-        assert_eq!(renderer.render(request(0, 100, 100)), Err(RenderError::Stopped));
+        assert_eq!(
+            renderer.render(request(0, 100, 100)),
+            Err(RenderError::Stopped)
+        );
     }
 
     #[test]
     fn a_stopped_renderer_renders_nothing() {
         let (mut renderer, _) = Renderer::open(pdf(&[(100, 100, TEXT)], &[], b"")).unwrap();
         renderer.stopper().stop();
-        assert_eq!(renderer.render(request(0, 10, 10)), Err(RenderError::Stopped));
+        assert_eq!(
+            renderer.render(request(0, 10, 10)),
+            Err(RenderError::Stopped)
+        );
     }
 }

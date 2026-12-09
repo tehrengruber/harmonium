@@ -199,8 +199,11 @@ mod tests {
         let flagged = ["--agent", "a2"].map(String::from).into_iter();
         assert_eq!(parse_args(flagged, env).unwrap().agent, "a2", "a flag wins");
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(parse_args(std::iter::empty(), |_| Some(String::new()))
-            .unwrap_err()
-            .contains("--token"), "an empty variable is not a value");
+        assert!(
+            parse_args(std::iter::empty(), |_| Some(String::new()))
+                .unwrap_err()
+                .contains("--token"),
+            "an empty variable is not a value"
+        );
     }
 }

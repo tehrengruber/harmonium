@@ -8,8 +8,7 @@ use std::sync::LazyLock;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     div, svg, AnyElement, Context, ElementId, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Window,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
 };
 
 use crate::theme;
@@ -43,7 +42,10 @@ fn parse(file: &str) -> Vec<Group> {
     let lines: Vec<&str> = file.lines().collect();
     let is_rule = |line: &str| line.len() >= 40 && line.chars().all(|c| c == '=');
     let heading_at = |i: usize| {
-        i + 2 < lines.len() && is_rule(lines[i]) && is_rule(lines[i + 2]) && !lines[i + 1].is_empty()
+        i + 2 < lines.len()
+            && is_rule(lines[i])
+            && is_rule(lines[i + 2])
+            && !lines[i + 1].is_empty()
     };
     let mut groups: Vec<Group> = Vec::new();
     let mut i = 0;
@@ -73,7 +75,10 @@ fn parse(file: &str) -> Vec<Group> {
         let notice = Notice { used_by, text };
         match groups.iter_mut().find(|group| group.license == license) {
             Some(group) => group.notices.push(notice),
-            None => groups.push(Group { license, notices: vec![notice] }),
+            None => groups.push(Group {
+                license,
+                notices: vec![notice],
+            }),
         }
     }
     groups
@@ -106,7 +111,11 @@ fn build_rows() -> Vec<(&'static str, String)> {
         ("Commit", commit),
         (
             "Build",
-            format!("{}, {}", env!("HARMONIUM_PROFILE"), env!("HARMONIUM_TARGET")),
+            format!(
+                "{}, {}",
+                env!("HARMONIUM_PROFILE"),
+                env!("HARMONIUM_TARGET")
+            ),
         ),
     ]
 }
@@ -155,7 +164,11 @@ impl AboutPage {
             .on_click(cx.listener(move |this, _, _, cx| this.toggle(row, cx)))
             .child(
                 svg()
-                    .path(if open { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" })
+                    .path(if open {
+                        "icons/chevron-down.svg"
+                    } else {
+                        "icons/chevron-right.svg"
+                    })
                     .size_3()
                     .flex_none()
                     .mt_1()
@@ -196,15 +209,24 @@ fn license_text(id: impl Into<ElementId>, text: impl Into<SharedString>) -> AnyE
 
 impl Render for AboutPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut rows = vec![
-            section("Harmonium", Some(env!("CARGO_PKG_DESCRIPTION")), true),
-        ];
+        let mut rows = vec![section(
+            "Harmonium",
+            Some(env!("CARGO_PKG_DESCRIPTION")),
+            true,
+        )];
         rows.extend(build_rows().into_iter().map(|(label, value)| {
             div()
                 .flex()
                 .items_start()
                 .gap_2()
-                .child(div().w_24().flex_none().text_xs().text_color(theme::fg_dim()).child(label))
+                .child(
+                    div()
+                        .w_24()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(theme::fg_dim())
+                        .child(label),
+                )
                 .child(
                     div()
                         .flex_1()
@@ -215,7 +237,11 @@ impl Render for AboutPage {
                 )
                 .into_any_element()
         }));
-        rows.push(section("License", Some("Harmonium is distributed under the MIT license."), false));
+        rows.push(section(
+            "License",
+            Some("Harmonium is distributed under the MIT license."),
+            false,
+        ));
         rows.push(license_text("license-text", LICENSE));
 
         let groups = &*GROUPS;
@@ -280,18 +306,20 @@ impl Render for AboutPage {
                 rows.push(
                     div()
                         .pl_4()
-                        .child(self.disclosure(
-                            ElementId::Name(format!("license-{g}-{n}").into()),
-                            row,
-                            notice
-                                .used_by
-                                .iter()
-                                .map(|crate_| crate_name(crate_))
-                                .collect::<Vec<_>>()
-                                .join(", "),
-                            None,
-                            cx,
-                        ))
+                        .child(
+                            self.disclosure(
+                                ElementId::Name(format!("license-{g}-{n}").into()),
+                                row,
+                                notice
+                                    .used_by
+                                    .iter()
+                                    .map(|crate_| crate_name(crate_))
+                                    .collect::<Vec<_>>()
+                                    .join(", "),
+                                None,
+                                cx,
+                            ),
+                        )
                         .into_any_element(),
                 );
                 if self.open.contains(&row) {
@@ -328,7 +356,10 @@ mod tests {
         );
         let groups = parse(&file);
         let names: Vec<_> = groups.iter().map(|g| g.license.as_str()).collect();
-        assert_eq!(names, ["MIT License", "Apache License 2.0", "Icons (assets/icons)"]);
+        assert_eq!(
+            names,
+            ["MIT License", "Apache License 2.0", "Icons (assets/icons)"]
+        );
         assert_eq!(
             groups[0].notices,
             [
@@ -336,12 +367,18 @@ mod tests {
                     used_by: vec!["a 1.0.0".into(), "b 2.0.0 (https://b)".into()],
                     text: "MIT text a\n\nmore".into(),
                 },
-                Notice { used_by: vec!["d 3.0.0".into()], text: "MIT text d".into() },
+                Notice {
+                    used_by: vec!["d 3.0.0".into()],
+                    text: "MIT text d".into()
+                },
             ]
         );
         assert_eq!(
             groups[2].notices,
-            [Notice { used_by: vec![], text: "ISC text".into() }]
+            [Notice {
+                used_by: vec![],
+                text: "ISC text".into()
+            }]
         );
     }
 

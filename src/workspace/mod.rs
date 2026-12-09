@@ -8,35 +8,34 @@ use std::path::{Path, PathBuf};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, px, svg, AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Div, ElementId, Entity,
-    FocusHandle, Focusable, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
-    Point, Render, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _,
+    div, px, svg, AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Div, ElementId,
+    Entity, FocusHandle, Focusable, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
+    Pixels, Point, Render, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _,
     Styled as _, Subscription, Task, WeakEntity, Window,
 };
 
 use gpui_component::input::{InputEvent, InputState, SelectAll, TextareaState};
 use gpui_component::WindowExt as _;
 
-use crate::dialogs::{
-    AgentDialog, AgentEvent,
-    NewAgentForm, NewAgentEvent, SearchDialog, SearchEvent, SettingsView, SettingsEvent,
-    SettingsValues,
-};
 use crate::dialogs::{self, FirstFocus as _};
+use crate::dialogs::{
+    AgentDialog, AgentEvent, NewAgentEvent, NewAgentForm, SearchDialog, SearchEvent, SettingsEvent,
+    SettingsValues, SettingsView,
+};
 use crate::extension::{
-    self, Activity, AgentInfo, Extension, ProjectInfo, ProvidedEnvironment, RowDecoration,
-    SettingsSection, SpawnDone,
-    SpawnOutcome, SpawnRequest, AgentTabKind, TabLabel, WorkspaceEvent,
+    self, Activity, AgentInfo, AgentTabKind, Extension, ProjectInfo, ProvidedEnvironment,
+    RowDecoration, SettingsSection, SpawnDone, SpawnOutcome, SpawnRequest, TabLabel,
+    WorkspaceEvent,
 };
 use crate::git;
 use crate::launch::{self, Spawn};
 use crate::log;
 use crate::planner;
-use crate::state::{
-    AgentGroup, AgentId, AgentRecord, AppState, PendingAgentMove, ProjectRecord,
-    SaveError, StateFile, TerminalTabRecord,
-};
 use crate::state;
+use crate::state::{
+    AgentGroup, AgentId, AgentRecord, AppState, PendingAgentMove, ProjectRecord, SaveError,
+    StateFile, TerminalTabRecord,
+};
 use crate::terminal::view::TerminalView;
 use crate::terminal::{Terminal, TerminalEvent};
 use crate::theme;
@@ -47,9 +46,9 @@ mod log_panel;
 mod main_pane;
 mod sidebar;
 
+pub(crate) use sidebar::init as init_filter_keys;
 #[cfg(test)]
 use sidebar::{filter_project, Filtered};
-pub(crate) use sidebar::init as init_filter_keys;
 
 /// Lines the log field grows to before it scrolls. The buffer it shows
 /// holds 500 entries, and a wrapped one costs more than a row — so this is
@@ -157,16 +156,31 @@ enum SidebarRow {
     /// The line saying there are no projects yet.
     NoProjects,
     /// `expanded` as drawn, which a filter can force.
-    Project { project: usize, expanded: bool },
+    Project {
+        project: usize,
+        expanded: bool,
+    },
     /// The line under an open project that holds neither agents nor groups.
-    NoAgents { project: usize },
+    NoAgents {
+        project: usize,
+    },
     /// `agent` indexes the project's `agents`.
-    Agent { project: usize, agent: usize },
+    Agent {
+        project: usize,
+        agent: usize,
+    },
     /// `group` indexes the project's `groups`.
-    GroupHeader { project: usize, group: usize },
-    NewGroup { project: usize },
+    GroupHeader {
+        project: usize,
+        group: usize,
+    },
+    NewGroup {
+        project: usize,
+    },
     /// An agent being described, by draft id.
-    Draft { draft: u64 },
+    Draft {
+        draft: u64,
+    },
     /// The line saying the filter left nothing.
     NothingMatches,
     NewProject,
@@ -202,11 +216,17 @@ enum EditTarget {
     /// A group header. Groups have no id of their own, so this is positional;
     /// the edit is transient enough that nothing gets to reorder underneath
     /// it, and the paths that could — removing a project or a group — end it.
-    Group { project: usize, group: usize },
+    Group {
+        project: usize,
+        group: usize,
+    },
     /// A terminal tab, named by the agent that owns it and the tab's own id.
     /// Both are stable, so — unlike a group — dragging tabs around under an
     /// open rename still renames the tab the user opened.
-    Tab { agent: AgentId, tab: String },
+    Tab {
+        agent: AgentId,
+        tab: String,
+    },
 }
 
 /// Inline editing of a name in place: an agent or group in the sidebar,
@@ -360,9 +380,8 @@ impl Workspace {
         });
         theme::set_mode(state.settings.theme, cx);
         theme::set_fonts(&state.settings.ui_font, &state.settings.terminal_font);
-        let filter = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Filter projects and agents…")
-        });
+        let filter =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter projects and agents…"));
         // The log is a field rather than a column of labels so it can be
         // selected and copied. Multi-line and wrapping, because the lines
         // that matter are the long ones.
@@ -459,7 +478,9 @@ impl Workspace {
         }
         for (old, new) in former.variables {
             if self.state.rename_variable(old, new) {
-                log::info(format!("renamed ${old} to ${new} in commands and environments"));
+                log::info(format!(
+                    "renamed ${old} to ${new} in commands and environments"
+                ));
             }
         }
         self.extension_tab_kinds.extend(extension.agent_tab_kinds());
@@ -540,7 +561,10 @@ impl Workspace {
     /// Show `agent` with its extension tab `kind`, opening the tab's view
     /// the first time. Nothing happens for an agent that is gone or does
     /// not have the tab.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the review extension is its first user"))]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the review extension is its first user")
+    )]
     pub(crate) fn select_tab(
         &mut self,
         agent: &AgentId,
@@ -549,14 +573,21 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if !self.has_agent(agent, cx)
-            || self.extension_tabs(agent, cx).all(|(kind, _)| kind.id.as_ref() != tab)
+            || self
+                .extension_tabs(agent, cx)
+                .all(|(kind, _)| kind.id.as_ref() != tab)
         {
             return;
         }
         if self.selected.as_ref() != Some(agent) {
             self.select_agent(agent, window, cx);
         }
-        self.show_tab(agent.clone(), format!("{EXTENSION_TAB_PREFIX}{tab}"), window, cx);
+        self.show_tab(
+            agent.clone(),
+            format!("{EXTENSION_TAB_PREFIX}{tab}"),
+            window,
+            cx,
+        );
     }
 
     /// Open the extension tab `kind`'s view for `agent` if it has none.
@@ -571,7 +602,11 @@ impl Workspace {
         if self.extension_views.contains_key(&key) {
             return;
         }
-        let Some(tab) = self.extension_tab_kinds.iter().find(|tab| tab.id.as_ref() == kind) else {
+        let Some(tab) = self
+            .extension_tab_kinds
+            .iter()
+            .find(|tab| tab.id.as_ref() == kind)
+        else {
             return;
         };
         let view = (tab.open)(agent, window, cx);
@@ -594,7 +629,12 @@ impl Workspace {
         self.opened_tabs
             .entry(agent.clone())
             .or_default()
-            .push(OpenedTab { id: id.clone(), title, view, unseen: true });
+            .push(OpenedTab {
+                id: id.clone(),
+                title,
+                view,
+                unseen: true,
+            });
         self.reveal_opened_tab(agent, &id, window, cx);
         Some(id)
     }
@@ -644,7 +684,9 @@ impl Workspace {
     /// Whether any tab opened for `agent` has something the user has not
     /// seen.
     fn has_unseen_tab(&self, agent: &AgentId) -> bool {
-        self.opened_tabs.get(agent).is_some_and(|tabs| tabs.iter().any(|opened| opened.unseen))
+        self.opened_tabs
+            .get(agent)
+            .is_some_and(|tabs| tabs.iter().any(|opened| opened.unseen))
     }
 
     /// The user has `agent`'s tab `tab` on screen now.
@@ -660,7 +702,10 @@ impl Workspace {
 
     /// The opened tab `tab` of `agent`'s, if it is still open.
     fn opened_tab(&self, agent: &str, tab: &str) -> Option<&OpenedTab> {
-        self.opened_tabs.get(agent)?.iter().find(|opened| opened.id == tab)
+        self.opened_tabs
+            .get(agent)?
+            .iter()
+            .find(|opened| opened.id == tab)
     }
 
     fn close_opened_tab(&mut self, agent: &AgentId, tab: &str, cx: &mut Context<Self>) {
@@ -670,7 +715,11 @@ impl Workspace {
                 self.opened_tabs.remove(agent);
             }
         }
-        if self.active_tabs.get(agent).is_some_and(|active| active == tab) {
+        if self
+            .active_tabs
+            .get(agent)
+            .is_some_and(|active| active == tab)
+        {
             self.active_tabs.insert(agent.clone(), agent.clone());
         }
         cx.notify();
@@ -712,7 +761,10 @@ impl Workspace {
             if turn_finished && self.state.settings.raise_project_on_turn_finish {
                 self.raise_project_of(agent, cx);
             }
-            cx.emit(WorkspaceEvent::ActivityChanged { agent: agent.to_string(), activity });
+            cx.emit(WorkspaceEvent::ActivityChanged {
+                agent: agent.to_string(),
+                activity,
+            });
             cx.notify();
         }
     }
@@ -856,7 +908,10 @@ impl Workspace {
     /// Type the answer to any prompt an extension is waiting for on this
     /// terminal, once it shows.
     fn answer_prompts(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some(terminal) = self.terminals.get(id).map(|view| view.read(cx).terminal.clone())
+        let Some(terminal) = self
+            .terminals
+            .get(id)
+            .map(|view| view.read(cx).terminal.clone())
         else {
             return;
         };
@@ -907,20 +962,18 @@ impl Workspace {
     /// cut skips. Tab working directories ride along for the same reason —
     /// they change with no other event to hang a save off.
     fn start_history_autosave(&mut self, cx: &mut Context<Self>) {
-        self.history_task = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(HISTORY_AUTOSAVE).await;
-                let updated = this.update(cx, |this, cx| {
-                    for terminal in this.live_terminals(cx) {
-                        terminal.update(cx, |terminal, _| terminal.autosave_history());
-                    }
-                    if this.capture_cwds(cx) {
-                        this.persist(cx);
-                    }
-                });
-                if updated.is_err() {
-                    return;
+        self.history_task = Some(cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(HISTORY_AUTOSAVE).await;
+            let updated = this.update(cx, |this, cx| {
+                for terminal in this.live_terminals(cx) {
+                    terminal.update(cx, |terminal, _| terminal.autosave_history());
                 }
+                if this.capture_cwds(cx) {
+                    this.persist(cx);
+                }
+            });
+            if updated.is_err() {
+                return;
             }
         }));
     }
@@ -991,13 +1044,16 @@ impl Workspace {
         let command = command.map(|command| {
             std::env::var("HARMONIUM_AGENT_BIN").unwrap_or_else(|_| command.to_string())
         });
-        let preset_setup = record.launch(&self.state.settings.presets).ok().and_then(|launch| {
-            let from = match &record.preset {
-                Some(preset) => format!("preset `{preset}`"),
-                None => format!("agent `{}`", record.name),
-            };
-            state::PresetSetup::new(from, &launch.setup)
-        });
+        let preset_setup = record
+            .launch(&self.state.settings.presets)
+            .ok()
+            .and_then(|launch| {
+                let from = match &record.preset {
+                    Some(preset) => format!("preset `{preset}`"),
+                    None => format!("agent `{}`", record.name),
+                };
+                state::PresetSetup::new(from, &launch.setup)
+            });
         Some(launch::LaunchPlan {
             task,
             chain: self.agent_env(record, cx),
@@ -1029,7 +1085,9 @@ impl Workspace {
             return;
         };
         cx.spawn_in(window, async move |this, cx| {
-            let launch = cx.background_spawn(async move { plan.describe(problem) }).await;
+            let launch = cx
+                .background_spawn(async move { plan.describe(problem) })
+                .await;
             this.update_in(cx, |_, window, cx| {
                 let dialog = cx.new(|cx| dialogs::ResolvedDialog::new(name, launch, cx));
                 cx.subscribe_in(&dialog, window, |this, _, event, window, cx| match event {
@@ -1060,7 +1118,10 @@ impl Workspace {
             Ok(launch) => (Some(launch.resume), None),
             Err(problem) => (None, Some(problem)),
         };
-        Some((self.launch_plan(id, command.as_deref(), Vec::new(), cx)?, problem))
+        Some((
+            self.launch_plan(id, command.as_deref(), Vec::new(), cx)?,
+            problem,
+        ))
     }
 
     /// Start an agent's session — `command` and `extra_args` — and the shell
@@ -1088,13 +1149,21 @@ impl Workspace {
             self.starting.remove(id);
             return;
         };
-        let auto_answers = if starting { self.launch_extensions(id, cx) } else { Vec::new() };
+        let auto_answers = if starting {
+            self.launch_extensions(id, cx)
+        } else {
+            Vec::new()
+        };
         let id = id.to_string();
         cx.spawn(async move |this, cx| {
             let (prepared, setup) = cx
                 .background_spawn(async move {
                     let mut prepared = plan.resolve();
-                    let setup = if starting { plan.run_setups(&mut prepared.env) } else { Ok(()) };
+                    let setup = if starting {
+                        plan.run_setups(&mut prepared.env)
+                    } else {
+                        Ok(())
+                    };
                     (prepared, setup)
                 })
                 .await;
@@ -1109,7 +1178,11 @@ impl Workspace {
 
     /// Tell the extensions a session is being launched, and collect the
     /// prompts they want answered on its way up.
-    fn launch_extensions(&mut self, id: &str, cx: &mut Context<Self>) -> Vec<extension::AutoAnswer> {
+    fn launch_extensions(
+        &mut self,
+        id: &str,
+        cx: &mut Context<Self>,
+    ) -> Vec<extension::AutoAnswer> {
         // Whatever the last session was doing, this one has not started on.
         self.store_activity(id, None, cx);
         let Some(agent) = self.agent(&id.to_string(), cx) else {
@@ -1147,14 +1220,23 @@ impl Workspace {
                 // An empty command would run the task as one.
                 (Ok(()), None) => Err("Empty agent command".to_string()),
                 (Ok(()), Some(spawn)) => {
-                    self.start_terminal(id, launch::replaying_scrollback(id, spawn), workdir, false, cx);
+                    self.start_terminal(
+                        id,
+                        launch::replaying_scrollback(id, spawn),
+                        workdir,
+                        false,
+                        cx,
+                    );
                     Ok(())
                 }
             };
             match started {
                 Ok(()) if self.terminals.contains_key(id) && !auto_answers.is_empty() => {
                     let launched = std::time::Instant::now();
-                    let pending = PendingAnswers { launched, answers: auto_answers };
+                    let pending = PendingAnswers {
+                        launched,
+                        answers: auto_answers,
+                    };
                     self.auto_answers.insert(id.to_string(), pending);
                 }
                 Ok(()) => {
@@ -1241,8 +1323,8 @@ impl Workspace {
     }
 
     fn set_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {
-        let new_size = (theme::base_font_size(cx) + delta)
-            .clamp(theme::MIN_FONT_SIZE, theme::MAX_FONT_SIZE);
+        let new_size =
+            (theme::base_font_size(cx) + delta).clamp(theme::MIN_FONT_SIZE, theme::MAX_FONT_SIZE);
         cx.set_global(theme::FontSettings { base: new_size });
         // The corner radius the library's widgets round by is a fraction of
         // the rem resolved to pixels, so it has to be re-resolved whenever
@@ -1320,7 +1402,10 @@ impl Workspace {
                     self.save_conflict = true;
                     log::error(message.clone());
                 }
-                self.status = Some(Status { message, level: log::Level::Error });
+                self.status = Some(Status {
+                    message,
+                    level: log::Level::Error,
+                });
                 cx.notify();
             }
             Err(error) => self.show_error(format!("Failed to save state: {error}"), cx),
@@ -1339,7 +1424,10 @@ impl Workspace {
     fn show_error(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
         let message = message.into();
         log::error(message.clone());
-        self.status = Some(Status { message, level: log::Level::Error });
+        self.status = Some(Status {
+            message,
+            level: log::Level::Error,
+        });
         cx.notify();
     }
 
@@ -1414,11 +1502,14 @@ impl Workspace {
         let tasks = project.agents.len();
         if tasks > 0 {
             let name = project.name.clone();
-            self.show_error(format!(
+            self.show_error(
+                format!(
                     "{name}: still has {tasks} task{} — remove {} first",
                     if tasks == 1 { "" } else { "s" },
                     if tasks == 1 { "it" } else { "them" }
-                ), cx);
+                ),
+                cx,
+            );
             return;
         }
         // An inline edit is positional for groups: the indices behind this
@@ -1478,21 +1569,25 @@ impl Workspace {
             );
             dialog
         });
-        cx.subscribe_in(&dialog, window, move |this, dialog, event, window, cx| match event {
-            SettingsEvent::Save => {
-                for save in saves.borrow_mut().drain(..) {
-                    save(cx);
+        cx.subscribe_in(
+            &dialog,
+            window,
+            move |this, dialog, event, window, cx| match event {
+                SettingsEvent::Save => {
+                    for save in saves.borrow_mut().drain(..) {
+                        save(cx);
+                    }
+                    let values = dialog.read(cx).values(cx);
+                    this.save_settings(values, window, cx);
                 }
-                let values = dialog.read(cx).values(cx);
-                this.save_settings(values, window, cx);
-            }
-            SettingsEvent::Cancel => this.close_settings(window, cx),
-            // Font size and theme apply immediately, not on save: the state
-            // they change is the workspace's (and the theme globals'), which
-            // is why the dialog only asks for the change.
-            SettingsEvent::AdjustFontSize(delta) => this.set_font_size(*delta, cx),
-            SettingsEvent::SetTheme(mode) => this.set_theme(*mode, cx),
-        })
+                SettingsEvent::Cancel => this.close_settings(window, cx),
+                // Font size and theme apply immediately, not on save: the state
+                // they change is the workspace's (and the theme globals'), which
+                // is why the dialog only asks for the change.
+                SettingsEvent::AdjustFontSize(delta) => this.set_font_size(*delta, cx),
+                SettingsEvent::SetTheme(mode) => this.set_theme(*mode, cx),
+            },
+        )
         .detach();
         // The view replaces the terminal on screen, so it has to take the
         // keyboard too: otherwise typing goes into a PTY nobody can see.
@@ -1534,7 +1629,10 @@ impl Workspace {
             window.focus(&focus, cx);
             return;
         }
-        if let Some(focus) = self.shown_draft().map(|draft| draft.form.read(cx).first_focus(cx)) {
+        if let Some(focus) = self
+            .shown_draft()
+            .map(|draft| draft.form.read(cx).first_focus(cx))
+        {
             window.focus(&focus, cx);
             return;
         }
@@ -1620,7 +1718,11 @@ impl Workspace {
 
     /// The preset `project_path`'s last task was spawned with.
     fn last_spawned_preset(&self, project_path: &Path) -> Option<String> {
-        let project = self.state.projects.iter().find(|p| p.path == project_path)?;
+        let project = self
+            .state
+            .projects
+            .iter()
+            .find(|p| p.path == project_path)?;
         project.last_spawned_preset.clone()
     }
 
@@ -1655,10 +1757,18 @@ impl Workspace {
         // A preset never to be preselected is not remembered either: the
         // next task opens on the one used before it.
         let remembered = form.picked.clone().filter(|name| {
-            self.state.settings.presets.iter().any(|p| &p.name == name && !p.never_default)
+            self.state
+                .settings
+                .presets
+                .iter()
+                .any(|p| &p.name == name && !p.never_default)
         });
         if let Some(name) = remembered {
-            let project = self.state.projects.iter_mut().find(|p| p.path == form.project_path);
+            let project = self
+                .state
+                .projects
+                .iter_mut()
+                .find(|p| p.path == form.project_path);
             if let Some(project) = project {
                 project.last_spawned_preset = Some(name);
             }
@@ -1675,7 +1785,8 @@ impl Workspace {
             let repo_for_bg = form.project_path.clone();
             let task_for_bg = form.task.clone();
             let base = form.base_branch.clone();
-            let (fetch, remote, workspace_mode) = (form.fetch, form.remote.clone(), form.workspace_mode);
+            let (fetch, remote, workspace_mode) =
+                (form.fetch, form.remote.clone(), form.workspace_mode);
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -1830,8 +1941,10 @@ impl Workspace {
                 .iter()
                 .flat_map(|provided| provided.agent_only.clone())
                 .collect();
-            let chain =
-                state::chain_without(self.environment_with(&ticked, &preset.env, cx), &agents_only);
+            let chain = state::chain_without(
+                self.environment_with(&ticked, &preset.env, cx),
+                &agents_only,
+            );
             (preset, chain)
         });
         move || {
@@ -1843,13 +1956,21 @@ impl Workspace {
                     // All of them, the task variables too: bash fills in
                     // what the command names from the planner's
                     // environment, and the arrays ahead of it.
-                    (launch::planner_argv(&resolved.prelude(), &preset, &model), vars)
+                    (
+                        launch::planner_argv(&resolved.prelude(), &preset, &model),
+                        vars,
+                    )
                 }
                 // A command of its own, or the default: still bash, so still
                 // given the task variables to name.
                 None => (Vec::new(), task_vars),
             };
-            planner::PlannerSettings { command, preset_argv, env, model }
+            planner::PlannerSettings {
+                command,
+                preset_argv,
+                env,
+                model,
+            }
         }
     }
 
@@ -1858,7 +1979,9 @@ impl Workspace {
     /// same files is the hazard, and it doesn't get safer just because the
     /// directory happens to be the repository root rather than a worktree.
     fn occupant_of(&self, workspace: &planner::Workspace) -> Option<&AgentRecord> {
-        self.state.agents().find(|agent| agent.workdir == workspace.workdir)
+        self.state
+            .agents()
+            .find(|agent| agent.workdir == workspace.workdir)
     }
 
     /// Add the agent `form` describes in the place the planner found, and
@@ -1870,8 +1993,15 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<SpawnOutcome> {
-        let dialogs::SpawnForm { project_path, task, group, runs, env_presets, side_task, .. } =
-            form;
+        let dialogs::SpawnForm {
+            project_path,
+            task,
+            group,
+            runs,
+            env_presets,
+            side_task,
+            ..
+        } = form;
         let id = uuid::Uuid::new_v4().to_string();
         let record = new_agent_record(id.clone(), &task, &workspace, runs, env_presets);
         // Resolved the way every later start resolves it, so the first one
@@ -1922,7 +2052,10 @@ impl Workspace {
         if !side_task {
             self.select_agent(&id, window, cx);
         }
-        Some(SpawnOutcome::Spawned { agent: id, name: workspace.agent_name })
+        Some(SpawnOutcome::Spawned {
+            agent: id,
+            name: workspace.agent_name,
+        })
     }
 
     /// The `+` in the tab bar, and its ctrl-shift-t binding: append a
@@ -2028,7 +2161,12 @@ impl Workspace {
 
     fn open_search_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Nothing to search in without a live terminal on screen.
-        if self.selected.as_ref().and_then(|id| self.active_terminal(id)).is_none() {
+        if self
+            .selected
+            .as_ref()
+            .and_then(|id| self.active_terminal(id))
+            .is_none()
+        {
             self.show_error("No terminal to search", cx);
             return;
         }
@@ -2036,7 +2174,11 @@ impl Workspace {
         // the stale result line are reset. The weak handle upgrades only
         // while the dialog layer still shows the dialog, so this can't
         // stack a second panel.
-        if let Some(dialog) = self.search_dialog.as_ref().and_then(|dialog| dialog.upgrade()) {
+        if let Some(dialog) = self
+            .search_dialog
+            .as_ref()
+            .and_then(|dialog| dialog.upgrade())
+        {
             dialog.update(cx, |dialog, cx| {
                 dialog.status = None;
                 cx.notify();
@@ -2050,10 +2192,14 @@ impl Workspace {
         }
         let dialog = cx.new(|cx| SearchDialog::new(window, cx));
         self.search_dialog = Some(dialog.downgrade());
-        cx.subscribe_in(&dialog, window, |this, dialog, event, window, cx| match event {
-            SearchEvent::Search { forward } => this.find_in_terminal(dialog, *forward, cx),
-            SearchEvent::Close => this.close_dialog(window, cx),
-        })
+        cx.subscribe_in(
+            &dialog,
+            window,
+            |this, dialog, event, window, cx| match event {
+                SearchEvent::Search { forward } => this.find_in_terminal(dialog, *forward, cx),
+                SearchEvent::Close => this.close_dialog(window, cx),
+            },
+        )
         .detach();
         dialogs::present_focused(&dialog, dialogs::SEARCH_WIDTH, window, cx);
     }
@@ -2088,13 +2234,11 @@ impl Workspace {
         let terminal = view.read(cx).terminal.clone();
         let outcome = terminal.update(cx, |terminal, cx| terminal.search(&query, options, cx));
         let message = match outcome {
-            Ok(crate::terminal::SearchOutcome::Found { wrapped: true }) => {
-                Some(if forward {
-                    "Wrapped to the top".to_string()
-                } else {
-                    "Wrapped to the bottom".to_string()
-                })
-            }
+            Ok(crate::terminal::SearchOutcome::Found { wrapped: true }) => Some(if forward {
+                "Wrapped to the top".to_string()
+            } else {
+                "Wrapped to the bottom".to_string()
+            }),
             Ok(crate::terminal::SearchOutcome::Found { wrapped: false }) => None,
             Ok(crate::terminal::SearchOutcome::NoMatch) => {
                 (!query.is_empty()).then(|| format!("No matches for `{query}`"))
@@ -2153,12 +2297,7 @@ impl Workspace {
     }
 
     /// Remove a terminal tab. Refuses to remove the agent's own first tab.
-    fn remove_terminal_tab(
-        &mut self,
-        agent_id: AgentId,
-        tab_id: String,
-        cx: &mut Context<Self>,
-    ) {
+    fn remove_terminal_tab(&mut self, agent_id: AgentId, tab_id: String, cx: &mut Context<Self>) {
         if tab_id == agent_id {
             return;
         }
@@ -2391,7 +2530,11 @@ impl Workspace {
         if self.selected.as_ref() == Some(id) {
             self.selected = None;
         }
-        if self.pending_focus.as_ref().is_some_and(|pending| &pending.agent == id) {
+        if self
+            .pending_focus
+            .as_ref()
+            .is_some_and(|pending| &pending.agent == id)
+        {
             self.pending_focus = None;
         }
     }
@@ -2434,7 +2577,11 @@ impl Workspace {
     /// The one way an agent is removed: the sidebar's × and an agent closing
     /// itself (`Host::remove_agent`) both come here, so a check that should
     /// stop a removal belongs here and holds for both.
-    pub(crate) fn remove_agent(&mut self, id: &AgentId, cx: &mut Context<Self>) -> Result<(), String> {
+    pub(crate) fn remove_agent(
+        &mut self,
+        id: &AgentId,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
         let Some(record) = self.state.agent(id).cloned() else {
             return Err(format!("no agent {id}"));
         };
@@ -2448,14 +2595,20 @@ impl Workspace {
                     ));
                 }
                 Err(error) => {
-                    return Err(format!("{}: cannot check the worktree: {error:#}", record.name));
+                    return Err(format!(
+                        "{}: cannot check the worktree: {error:#}",
+                        record.name
+                    ));
                 }
                 Ok(false) => {}
             }
             // Before the teardown below: if git refuses, nothing has been
             // killed yet and the agent is left exactly as it was.
             if let Err(error) = git::remove_worktree(&repo, &workdir) {
-                return Err(format!("{}: cannot remove the worktree: {error:#}", record.name));
+                return Err(format!(
+                    "{}: cannot remove the worktree: {error:#}",
+                    record.name
+                ));
             }
             log::info(format!(
                 "agent {}: worktree {} removed, branch {} kept",
@@ -2482,7 +2635,10 @@ impl Workspace {
     }
 
     fn active_terminal(&self, agent_id: &str) -> Option<&Entity<TerminalView>> {
-        let tab_id = self.active_tabs.get(agent_id).map_or(agent_id, String::as_str);
+        let tab_id = self
+            .active_tabs
+            .get(agent_id)
+            .map_or(agent_id, String::as_str);
         self.terminals.get(tab_id)
     }
 
@@ -2514,7 +2670,12 @@ impl Workspace {
 
     /// Show the agent, as clicking its row would. Nothing happens for one
     /// that is gone.
-    pub(crate) fn select_agent(&mut self, agent: &AgentId, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn select_agent(
+        &mut self,
+        agent: &AgentId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.has_agent(agent, cx) {
             return;
         }
@@ -2546,7 +2707,10 @@ impl Workspace {
         // own shortcuts reach.
         window.focus(&self.focus_handle, cx);
         let (ready, started) = futures::channel::oneshot::channel();
-        self.pending_focus = Some(PendingFocus { agent: id.clone(), ready });
+        self.pending_focus = Some(PendingFocus {
+            agent: id.clone(),
+            ready,
+        });
         cx.spawn_in(window, async move |this, cx| {
             if started.await.is_err() {
                 return;
@@ -2616,8 +2780,10 @@ impl Workspace {
         dialog.update(cx, |dialog, cx| {
             dialog.set_values(&name, &runs, &attached, window, cx)
         });
-        cx.subscribe_in(&dialog, window, move |this, dialog, event, window, cx| {
-            match event {
+        cx.subscribe_in(
+            &dialog,
+            window,
+            move |this, dialog, event, window, cx| match event {
                 AgentEvent::Cancel => this.close_dialog(window, cx),
                 AgentEvent::ShowResolved => this.show_resolved(&id, window, cx),
                 AgentEvent::Save => {
@@ -2634,8 +2800,8 @@ impl Workspace {
                     this.persist(cx);
                     cx.notify();
                 }
-            }
-        })
+            },
+        )
         .detach();
         dialogs::present_focused(&dialog, dialogs::AGENT_WIDTH, window, cx);
         Some(dialog)
@@ -2833,7 +2999,6 @@ impl Workspace {
         self.persist(cx);
         cx.notify();
     }
-
 }
 
 /// The record a spawn creates. A preset it follows is held by name and
@@ -2867,8 +3032,6 @@ fn new_agent_record(
     record.set_runs(runs);
     record
 }
-
-
 
 fn shellexpand_home(path: &str) -> String {
     if let Some(rest) = path.strip_prefix("~/") {
@@ -2922,8 +3085,8 @@ impl Render for Workspace {
             .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
                 if this.resizing_sidebar {
                     if event.pressed_button == Some(gpui::MouseButton::Left) {
-                        this.state.settings.sidebar_width = f32::from(event.position.x)
-                            .clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
+                        this.state.settings.sidebar_width =
+                            f32::from(event.position.x).clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
                         cx.notify();
                     } else {
                         // Button released outside the window.
@@ -3014,9 +3177,9 @@ impl Render for WindowRoot {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::shell;
     use crate::state::PresetRecord;
-    use super::*;
 
     impl Workspace {
         /// An agent's process environment, resolved here and now.
@@ -3045,7 +3208,6 @@ mod tests {
         )
     }
 
-
     /// What the program `argv` — as [`shell::bash_command`] builds it — starts
     /// gets, run with `vars` and `extra` after it: one line per argument,
     /// its own name first. The programs these tests name are not there, so
@@ -3057,8 +3219,15 @@ mod tests {
         extra: &[&str],
     ) -> Result<Vec<String>, String> {
         let mut argv = argv.to_vec();
-        argv[3] = format!("command_not_found_handle() {{ printf '%s\n' \"$@\"; }}; {}", argv[3]);
-        assert_eq!(argv[0], shell::bash_path(), "spawned by path, not found through PATH");
+        argv[3] = format!(
+            "command_not_found_handle() {{ printf '%s\n' \"$@\"; }}; {}",
+            argv[3]
+        );
+        assert_eq!(
+            argv[0],
+            shell::bash_path(),
+            "spawned by path, not found through PATH"
+        );
         let output = std::process::Command::new(shell::bash_path())
             .args(&argv[1..])
             .args(extra)
@@ -3068,7 +3237,10 @@ mod tests {
             .output()
             .expect("bash runs");
         if output.status.success() {
-            Ok(String::from_utf8_lossy(&output.stdout).lines().map(str::to_string).collect())
+            Ok(String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .map(str::to_string)
+                .collect())
         } else {
             Err(String::from_utf8_lossy(&output.stderr).into_owned())
         }
@@ -3083,12 +3255,12 @@ mod tests {
         command: &str,
         vars: &[(&str, &str)],
     ) -> Result<Vec<String>, String> {
-        let vars: Vec<(String, String)> =
-            vars.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect();
+        let vars: Vec<(String, String)> = vars
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
         received(&shell::bash_command(prelude, command), &vars, &["the task"])
     }
-
-
 
     /// What became of the variables bash reads, now that nothing is
     /// written into the command.
@@ -3148,7 +3320,10 @@ mod tests {
         // An empty value disappears where it is named bare, and is an
         // empty argument where it is quoted — bash's rule, now that
         // nothing quotes a reference on the way past.
-        assert_eq!(launched("claude $EMPTY", &vars).unwrap(), ["claude", "the task"]);
+        assert_eq!(
+            launched("claude $EMPTY", &vars).unwrap(),
+            ["claude", "the task"]
+        );
         assert_eq!(
             launched("claude \"$EMPTY\"", &vars).unwrap(),
             ["claude", "", "the task"]
@@ -3163,8 +3338,11 @@ mod tests {
         let error = launched("claude $HARMONIUM_NOT_SET", &vars).unwrap_err();
         assert!(error.contains("HARMONIUM_NOT_SET"), "{error}");
         assert_eq!(
-            launched("claude ${HARMONIUM_NOT_SET:-} ${HARMONIUM_NOT_SET:---x}", &vars)
-                .unwrap(),
+            launched(
+                "claude ${HARMONIUM_NOT_SET:-} ${HARMONIUM_NOT_SET:---x}",
+                &vars
+            )
+            .unwrap(),
             ["claude", "--x", "the task"]
         );
         // A substitution is a command of its own, by bash's rules.
@@ -3173,7 +3351,10 @@ mod tests {
             ["claude", "/some", "dir", "the task"]
         );
         // And a value is never taken for a pattern of file names.
-        assert_eq!(launched("claude *", &vars).unwrap(), ["claude", "*", "the task"]);
+        assert_eq!(
+            launched("claude *", &vars).unwrap(),
+            ["claude", "*", "the task"]
+        );
     }
 
     #[test]
@@ -3181,7 +3362,10 @@ mod tests {
         assert_eq!(
             vars(),
             vec![
-                ("HARMONIUM_PROJECT_NAME".to_string(), "Harmonium".to_string()),
+                (
+                    "HARMONIUM_PROJECT_NAME".to_string(),
+                    "Harmonium".to_string()
+                ),
                 (
                     "HARMONIUM_TASK_GIT_ROOT".to_string(),
                     "/repos/harmonium".to_string()
@@ -3205,7 +3389,9 @@ mod tests {
         assert_eq!(base, launch::planner_task_env("harmonium", root));
         // The project is named whether or not there is a task in it — unlike
         // the branch and the agent id, which the planner runs without.
-        assert!(base.iter().any(|(k, v)| k == "HARMONIUM_PROJECT_NAME" && v == "harmonium"));
+        assert!(base
+            .iter()
+            .any(|(k, v)| k == "HARMONIUM_PROJECT_NAME" && v == "harmonium"));
     }
 
     /// A name set twice in *one* environment is two assignments, and
@@ -3234,7 +3420,8 @@ mod tests {
             launch::resolve_env(
                 &[state::env_of([("PATH", "/nowhere"), ("KEEP", "$PATH/x")])],
                 &[]
-            ).env(),
+            )
+            .env(),
             vec![
                 ("PATH".to_string(), "/nowhere".to_string()),
                 ("KEEP".to_string(), "/nowhere/x".to_string()),
@@ -3251,7 +3438,9 @@ mod tests {
     fn a_value_is_bash_source_evaluated_in_order(_cx: &mut gpui::TestAppContext) {
         let resolve = |entries: &[(&str, &str)]| {
             let env = state::Env::from_vars(
-                entries.iter().map(|(name, value)| state::EnvVar::expanded(*name, *value)),
+                entries
+                    .iter()
+                    .map(|(name, value)| state::EnvVar::expanded(*name, *value)),
             );
             launch::resolve_env(&[env], &vars()).env()
         };
@@ -3267,7 +3456,10 @@ mod tests {
         // it overrides by naming it — which is what the splice used to do.
         assert_eq!(
             resolve(&[("A", "one"), ("B", "$A-two")]),
-            vec![("A".into(), "one".to_string()), ("B".into(), "one-two".to_string())]
+            vec![
+                ("A".into(), "one".to_string()),
+                ("B".into(), "one-two".to_string())
+            ]
         );
 
         // Bash's own syntax, not ours: a default, and a command.
@@ -3293,7 +3485,10 @@ mod tests {
         // An array is the command's alone: not in the environment, which
         // holds strings, but resolved all the same.
         let arrays = launch::resolve_env(
-            &[state::env_of([("A", "(-e 'CARGO_*' -v '/a b:/w')"), ("B", "(\"${A[@]}\" --x)")])],
+            &[state::env_of([
+                ("A", "(-e 'CARGO_*' -v '/a b:/w')"),
+                ("B", "(\"${A[@]}\" --x)"),
+            ])],
             &[],
         );
         assert_eq!(arrays.env(), Vec::new());
@@ -3333,14 +3528,17 @@ mod tests {
         assert_eq!(resolve(&[("F", "$NOPE_UNSET")]), Vec::new());
     }
 
-
     #[test]
     fn preset_env_is_parsed_and_expanded() {
         let vars = vars();
         assert_eq!(
-            launch::resolve_env(&[state::test_env("FOO=bar CLAUDE_CONFIG_DIR=$HARMONIUM_TASK_WORKDIR/.claude")],
+            launch::resolve_env(
+                &[state::test_env(
+                    "FOO=bar CLAUDE_CONFIG_DIR=$HARMONIUM_TASK_WORKDIR/.claude"
+                )],
                 &vars
-            ).env(),
+            )
+            .env(),
             vec![
                 ("FOO".to_string(), "bar".to_string()),
                 (
@@ -3352,16 +3550,23 @@ mod tests {
         // Quoted values keep their spaces, and later entries see earlier ones.
         assert_eq!(
             launch::resolve_env(
-                &[state::env_of([("GREETING", "\"hello there\""), ("LOUD", "$GREETING!")])],
+                &[state::env_of([
+                    ("GREETING", "\"hello there\""),
+                    ("LOUD", "$GREETING!")
+                ])],
                 &vars
-            ).env(),
+            )
+            .env(),
             vec![
                 ("GREETING".to_string(), "hello there".to_string()),
                 ("LOUD".to_string(), "hello there!".to_string()),
             ]
         );
         // Non-assignments are dropped rather than silently becoming something.
-        assert_eq!(launch::resolve_env(&[state::test_env("")], &vars).env(), Vec::new());
+        assert_eq!(
+            launch::resolve_env(&[state::test_env("")], &vars).env(),
+            Vec::new()
+        );
     }
 
     /// The other half of preset inheritance: `PresetRecord::resolved` puts the
@@ -3378,7 +3583,8 @@ mod tests {
                 state::test_env("HOST=builder MODE=$MODE-remote"),
             ],
             &[],
-        ).env();
+        )
+        .env();
         let value = |name: &str| {
             env.iter()
                 .rev()
@@ -3394,9 +3600,7 @@ mod tests {
     /// which still wins. And the order is the one settings lists, not the
     /// order they were attached in.
     #[gpui::test]
-    fn an_agents_environment_presets_are_applied_ahead_of_its_own(
-        cx: &mut gpui::TestAppContext,
-    ) {
+    fn an_agents_environment_presets_are_applied_ahead_of_its_own(cx: &mut gpui::TestAppContext) {
         let (workspace, cx) = test_window(cx);
         workspace.update(cx, |this, _| {
             let env_preset = |name: &str, env: &str, extends: &[&str]| state::EnvPresetRecord {
@@ -3481,7 +3685,6 @@ mod tests {
         assert_eq!(resolved.command, "wrapper --middle --leaf");
     }
 
-
     /// `$(…)` in an environment value is run by bash and replaced with what
     /// it printed — the point being to get a shell and everything a shell
     /// does inside the parentheses.
@@ -3490,9 +3693,12 @@ mod tests {
         let vars = vec![("HARMONIUM_TASK_WORKDIR".to_string(), "/".to_string())];
         let value = |entries: &[(&str, &str)]| {
             let env = state::Env::from_vars(
-                entries.iter().map(|(name, value)| state::EnvVar::expanded(*name, *value)),
+                entries
+                    .iter()
+                    .map(|(name, value)| state::EnvVar::expanded(*name, *value)),
             );
-            launch::resolve_env(&[env], &vars).env()
+            launch::resolve_env(&[env], &vars)
+                .env()
                 .into_iter()
                 .find(|(name, _)| name == "V")
                 .map(|(_, value)| value)
@@ -3518,7 +3724,10 @@ mod tests {
         // command produced, not something to expand — a secret holding one
         // is the case that matters, and a shell does not re-expand either.
         assert_eq!(value(&[("V", "$(printf 'pw-a$HOME-b')")]), "pw-a$HOME-b");
-        assert_eq!(value(&[("V", "$(printf '%s' '$(echo nested)')")]), "$(echo nested)");
+        assert_eq!(
+            value(&[("V", "$(printf '%s' '$(echo nested)')")]),
+            "$(echo nested)"
+        );
         // The text *around* a substitution is still expanded as always.
         assert_eq!(value(&[("W", "w"), ("V", "$W-$(echo s)-$W")]), "w-s-w");
         // The shell gets the variables resolved so far, so it can use them.
@@ -3530,7 +3739,6 @@ mod tests {
         // And the task variables.
         assert_eq!(value(&[("V", "$(echo $HARMONIUM_TASK_WORKDIR)")]), "/");
     }
-
 
     /// The other half of the same ordering: a preset's Env entry overrides a
     /// task variable of the same name, and that has to hold for what reads it
@@ -3545,15 +3753,22 @@ mod tests {
             Path::new("/data/worktrees/fix-login"),
             None,
         );
-        let preset = launch::resolve_env(&[state::test_env("HARMONIUM_TASK_WORKDIR=/elsewhere")], &vars).env();
+        let preset = launch::resolve_env(
+            &[state::test_env("HARMONIUM_TASK_WORKDIR=/elsewhere")],
+            &vars,
+        )
+        .env();
         vars.extend(preset);
         assert_eq!(
-            launch::resolve_env(&[state::test_env("MOUNT=-v$HARMONIUM_TASK_WORKDIR:/w")], &vars).env(),
+            launch::resolve_env(
+                &[state::test_env("MOUNT=-v$HARMONIUM_TASK_WORKDIR:/w")],
+                &vars
+            )
+            .env(),
             vec![("MOUNT".to_string(), "-v/elsewhere:/w".to_string())],
             "a later reference sees the override, not the task variable"
         );
     }
-
 
     /// A window shaped like the real one: our workspace inside the `Root`
     /// that owns the dialog layer. The tests below only open and close
@@ -3639,7 +3854,9 @@ mod tests {
             })
         });
         let target = workspace
-            .read_with(cx, |this, _| this.inline_edit.as_ref().map(|e| e.target.clone()))
+            .read_with(cx, |this, _| {
+                this.inline_edit.as_ref().map(|e| e.target.clone())
+            })
             .expect("the rename is open");
         assert_eq!(
             target,
@@ -3651,7 +3868,10 @@ mod tests {
 
         let names = |cx: &mut gpui::VisualTestContext| {
             workspace.read_with(cx, |this, _| {
-                this.state.agent("a1").unwrap().terminals
+                this.state
+                    .agent("a1")
+                    .unwrap()
+                    .terminals
                     .iter()
                     .map(|tab| (tab.id.clone(), tab.name.clone()))
                     .collect::<Vec<_>>()
@@ -3660,11 +3880,7 @@ mod tests {
 
         workspace.update(cx, |this, cx| {
             // A drag reorders the tabs while the rename sits open on one.
-            this.state
-                .agent_mut("a1")
-                .unwrap()
-                .terminals
-                .swap(0, 1);
+            this.state.agent_mut("a1").unwrap().terminals.swap(0, 1);
             this.commit_inline_edit(&target, "build watch", cx);
         });
         assert_eq!(
@@ -3760,7 +3976,10 @@ mod tests {
         let project = |name: &str, agents: &[&str]| {
             let mut record = ProjectRecord::new(PathBuf::from(format!("/repos/{name}")));
             record.name = name.to_string();
-            record.agents = agents.iter().map(|agent| super::tests::agent(agent, None)).collect();
+            record.agents = agents
+                .iter()
+                .map(|agent| super::tests::agent(agent, None))
+                .collect();
             record
         };
         // The example from the request, spelled out.
@@ -3794,7 +4013,10 @@ mod tests {
     /// opened by the filter so a match inside it is reachable, and the rows
     /// that survive are exactly the ones asked for.
     #[gpui::test]
-    #[cfg_attr(not(debug_assertions), ignore = "debug selectors are only recorded in debug builds")]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "debug selectors are only recorded in debug builds"
+    )]
     fn the_filter_draws_a_matching_project_whole_and_a_matching_agent_alone(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -3808,7 +4030,10 @@ mod tests {
 
             let mut other = ProjectRecord::new(PathBuf::from("/repos/some_project"));
             other.name = "some_project".into();
-            other.agents = vec![agent("some_pattern_agent", None), agent("another-agent", None)];
+            other.agents = vec![
+                agent("some_pattern_agent", None),
+                agent("another-agent", None),
+            ];
 
             this.state.projects = vec![named, other];
             cx.notify();
@@ -3821,14 +4046,16 @@ mod tests {
 
         // Nothing typed: both projects, and the folded one shows no agents.
         assert!(drawn(cx, "project:some_pattern_bla"));
-        assert!(!drawn(cx, "agent:unrelated-one"), "a folded project shows no agents");
+        assert!(
+            !drawn(cx, "agent:unrelated-one"),
+            "a folded project shows no agents"
+        );
 
         cx.update(|window, cx| {
             workspace.update(cx, |this, cx| {
-                this.filter
-                    .update(cx, |state, cx| {
-                        state.set_value("pattern".to_string(), window, cx)
-                    });
+                this.filter.update(cx, |state, cx| {
+                    state.set_value("pattern".to_string(), window, cx)
+                });
             })
         });
         cx.run_until_parked();
@@ -3884,8 +4111,9 @@ mod tests {
         });
         cx.update(|window, cx| {
             workspace.update(cx, |this, cx| {
-                this.filter
-                    .update(cx, |state, cx| state.set_value("hit".to_string(), window, cx));
+                this.filter.update(cx, |state, cx| {
+                    state.set_value("hit".to_string(), window, cx)
+                });
                 window.focus(&this.filter.focus_handle(cx), cx);
             })
         });
@@ -3896,19 +4124,31 @@ mod tests {
         };
         let id = |name: &str| Some(AgentId::from(name));
         cx.simulate_keystrokes("tab");
-        assert_eq!(highlight(cx), id("loose-hit"), "ungrouped rows are drawn first");
+        assert_eq!(
+            highlight(cx),
+            id("loose-hit"),
+            "ungrouped rows are drawn first"
+        );
         cx.simulate_keystrokes("tab");
         assert_eq!(highlight(cx), id("grouped-hit"));
         cx.simulate_keystrokes("tab");
         assert_eq!(highlight(cx), id("other-hit"), "then the next project's");
         cx.simulate_keystrokes("tab");
-        assert_eq!(highlight(cx), id("loose-hit"), "the last wraps to the first");
+        assert_eq!(
+            highlight(cx),
+            id("loose-hit"),
+            "the last wraps to the first"
+        );
         cx.simulate_keystrokes("shift-tab");
         assert_eq!(highlight(cx), id("other-hit"), "and back");
 
         cx.simulate_keystrokes("enter");
         workspace.read_with(cx, |this, cx| {
-            assert_eq!(this.selected, id("other-hit"), "enter opens the highlighted match");
+            assert_eq!(
+                this.selected,
+                id("other-hit"),
+                "enter opens the highlighted match"
+            );
             assert_eq!(this.filter.read(cx).value(), "", "and empties the filter");
             assert_eq!(this.filter_highlight, None);
         });
@@ -3916,8 +4156,9 @@ mod tests {
         // Without a highlight, enter takes the first match.
         cx.update(|window, cx| {
             workspace.update(cx, |this, cx| {
-                this.filter
-                    .update(cx, |state, cx| state.set_value("hit".to_string(), window, cx));
+                this.filter.update(cx, |state, cx| {
+                    state.set_value("hit".to_string(), window, cx)
+                });
                 window.focus(&this.filter.focus_handle(cx), cx);
             })
         });
@@ -3928,15 +4169,20 @@ mod tests {
         // Escape gives up: the filter empties and nothing else is opened.
         cx.update(|window, cx| {
             workspace.update(cx, |this, cx| {
-                this.filter
-                    .update(cx, |state, cx| state.set_value("hit".to_string(), window, cx));
+                this.filter.update(cx, |state, cx| {
+                    state.set_value("hit".to_string(), window, cx)
+                });
                 window.focus(&this.filter.focus_handle(cx), cx);
             })
         });
         cx.run_until_parked();
         cx.simulate_keystrokes("tab escape");
         workspace.read_with(cx, |this, cx| {
-            assert_eq!(this.filter.read(cx).value(), "", "escape empties the filter");
+            assert_eq!(
+                this.filter.read(cx).value(),
+                "",
+                "escape empties the filter"
+            );
             assert_eq!(this.filter_highlight, None);
             assert_eq!(this.selected, id("loose-hit"), "and opens nothing");
         });
@@ -3953,7 +4199,11 @@ mod tests {
         cx.run_until_parked();
         let filter_focused = |cx: &mut gpui::VisualTestContext| {
             cx.update(|window, cx| {
-                workspace.read(cx).filter.focus_handle(cx).is_focused(window)
+                workspace
+                    .read(cx)
+                    .filter
+                    .focus_handle(cx)
+                    .is_focused(window)
             })
         };
 
@@ -3989,7 +4239,9 @@ mod tests {
         cx.run_until_parked();
         let select = |cx: &mut gpui::VisualTestContext, name: &str| {
             let id = AgentId::from(name);
-            cx.update(|window, cx| workspace.update(cx, |this, cx| this.select_agent(&id, window, cx)));
+            cx.update(|window, cx| {
+                workspace.update(cx, |this, cx| this.select_agent(&id, window, cx))
+            });
         };
         let focused = |cx: &mut gpui::VisualTestContext, name: &str| {
             cx.update(|window, cx| {
@@ -4007,26 +4259,42 @@ mod tests {
 
         // Opened from the filter: out of it at once, into the terminal later.
         cx.update(|window, cx| {
-            workspace.update(cx, |this, cx| window.focus(&this.filter.focus_handle(cx), cx))
+            workspace.update(cx, |this, cx| {
+                window.focus(&this.filter.focus_handle(cx), cx)
+            })
         });
         select(cx, "plain");
-        assert!(focused(cx, "workspace"), "the keyboard stayed in the filter");
+        assert!(
+            focused(cx, "workspace"),
+            "the keyboard stayed in the filter"
+        );
         cx.run_until_parked();
-        assert!(focused(cx, "plain"), "the started terminal did not get the keyboard");
+        assert!(
+            focused(cx, "plain"),
+            "the started terminal did not get the keyboard"
+        );
 
         // Another agent opened before the first one's terminal is up.
         select(cx, "superseded");
         select(cx, "chosen");
         cx.run_until_parked();
-        assert!(focused(cx, "chosen"), "the later selection lost the keyboard");
+        assert!(
+            focused(cx, "chosen"),
+            "the later selection lost the keyboard"
+        );
 
         // The keyboard put somewhere else while the terminal starts.
         select(cx, "interrupted");
         cx.update(|window, cx| {
-            workspace.update(cx, |this, cx| window.focus(&this.filter.focus_handle(cx), cx))
+            workspace.update(cx, |this, cx| {
+                window.focus(&this.filter.focus_handle(cx), cx)
+            })
         });
         cx.run_until_parked();
-        assert!(focused(cx, "filter"), "the terminal took the keyboard back from the filter");
+        assert!(
+            focused(cx, "filter"),
+            "the terminal took the keyboard back from the filter"
+        );
 
         // The agent removed while its terminal starts.
         select(cx, "removed");
@@ -4035,13 +4303,19 @@ mod tests {
             this.teardown_agent(&record, cx);
         });
         cx.run_until_parked();
-        assert!(focused(cx, "workspace"), "a removed agent's terminal took the keyboard");
+        assert!(
+            focused(cx, "workspace"),
+            "a removed agent's terminal took the keyboard"
+        );
     }
 
     /// A match below the fold is no use highlighted where it cannot be seen:
     /// stepping to it scrolls the list to show it.
     #[gpui::test]
-    #[cfg_attr(not(debug_assertions), ignore = "debug selectors are only recorded in debug builds")]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "debug selectors are only recorded in debug builds"
+    )]
     fn tab_scrolls_the_highlighted_match_into_view(cx: &mut gpui::TestAppContext) {
         let (workspace, cx) = test_window(cx);
         workspace.update(cx, |this, cx| {
@@ -4053,8 +4327,9 @@ mod tests {
         });
         cx.update(|window, cx| {
             workspace.update(cx, |this, cx| {
-                this.filter
-                    .update(cx, |state, cx| state.set_value("hit".to_string(), window, cx));
+                this.filter.update(cx, |state, cx| {
+                    state.set_value("hit".to_string(), window, cx)
+                });
                 window.focus(&this.filter.focus_handle(cx), cx);
             })
         });
@@ -4065,12 +4340,18 @@ mod tests {
             let row = cx.debug_bounds(what).expect("the row is drawn");
             row.top() >= list.top() && row.bottom() <= list.bottom()
         };
-        assert!(!visible(cx, "agent:hit-199"), "the test needs a list taller than the window");
+        assert!(
+            !visible(cx, "agent:hit-199"),
+            "the test needs a list taller than the window"
+        );
 
         // Shift-tab from nothing goes to the last match, at the very bottom.
         cx.simulate_keystrokes("shift-tab");
         cx.run_until_parked();
-        assert!(visible(cx, "agent:hit-199"), "the highlighted row was left off screen");
+        assert!(
+            visible(cx, "agent:hit-199"),
+            "the highlighted row was left off screen"
+        );
 
         // And wrapping round brings the top back.
         cx.simulate_keystrokes("tab");
@@ -4139,14 +4420,34 @@ mod tests {
         };
         assert_eq!(
             planner(cx),
-            ["isol", "--", "claude", "/repo", "-p", "--model", "haiku", "the prompt"]
+            [
+                "isol",
+                "--",
+                "claude",
+                "/repo",
+                "-p",
+                "--model",
+                "haiku",
+                "the prompt"
+            ]
         );
         workspace.update(cx, |this, _| {
             this.state.settings.planner_env_presets = vec!["provided".into()];
         });
         assert_eq!(
             planner(cx),
-            ["isol", "-v", "/x:/x", "--", "claude", "/repo", "-p", "--model", "haiku", "the prompt"]
+            [
+                "isol",
+                "-v",
+                "/x:/x",
+                "--",
+                "claude",
+                "/repo",
+                "-p",
+                "--model",
+                "haiku",
+                "the prompt"
+            ]
         );
     }
 
@@ -4209,7 +4510,9 @@ mod tests {
     }
 
     /// One agent, `a1`, with no session yet.
-    fn one_agent(cx: &mut gpui::TestAppContext) -> (Entity<Workspace>, &mut gpui::VisualTestContext) {
+    fn one_agent(
+        cx: &mut gpui::TestAppContext,
+    ) -> (Entity<Workspace>, &mut gpui::VisualTestContext) {
         let (workspace, cx) = test_window(cx);
         workspace.update(cx, |this, _| {
             let mut project = ProjectRecord::new(PathBuf::from("/repo"));
@@ -4276,7 +4579,8 @@ mod tests {
         assert_eq!(resolved.problem, None);
         // The command is handed to bash as written, the arrays declared
         // ahead of it in bash's own words — nothing quoted by harmonium.
-        let declaration = "declare -a EXTRA=([0]=\"-e\" [1]=\"CARGO_*\" [2]=\"-v\" [3]=\"/a b:/w\")";
+        let declaration =
+            "declare -a EXTRA=([0]=\"-e\" [1]=\"CARGO_*\" [2]=\"-v\" [3]=\"/a b:/w\")";
         assert_eq!(
             resolved.argv,
             vec![
@@ -4291,29 +4595,56 @@ mod tests {
         // The same function the launch calls, so the two cannot disagree.
         let spawned = workspace.read_with(cx, |this, cx| {
             let command = "claude --where $MOUNT \"${EXTRA[@]}\" --continue";
-            this.launch_plan("a1", Some(command), Vec::new(), cx).unwrap().resolve()
+            this.launch_plan("a1", Some(command), Vec::new(), cx)
+                .unwrap()
+                .resolve()
         });
         assert_eq!(resolved.argv, spawned.argv, "shown is what runs");
         // And what bash makes of it, word by word: the text value split
         // where the command names it bare, the array element by element.
         assert_eq!(
             resolved.words,
-            Some(Ok(["claude", "--where", "-v", "/repo:/w", "-e", "CARGO_*", "-v", "/a b:/w", "--continue"]
-                .map(String::from)
-                .to_vec()))
+            Some(Ok([
+                "claude",
+                "--where",
+                "-v",
+                "/repo:/w",
+                "-e",
+                "CARGO_*",
+                "-v",
+                "/a b:/w",
+                "--continue"
+            ]
+            .map(String::from)
+            .to_vec()))
         );
         let result = |name: &str| {
-            resolved.vars.iter().find(|resolved| resolved.var.name == name).unwrap().result.clone()
+            resolved
+                .vars
+                .iter()
+                .find(|resolved| resolved.var.name == name)
+                .unwrap()
+                .result
+                .clone()
         };
-        assert_eq!(result("MOUNT"), Ok(launch::Resolution::Text("-v /repo:/w".into())));
+        assert_eq!(
+            result("MOUNT"),
+            Ok(launch::Resolution::Text("-v /repo:/w".into()))
+        );
         assert!(matches!(
             result("EXTRA"),
             Ok(launch::Resolution::Array { elements, .. }) if elements == ["-e", "CARGO_*", "-v", "/a b:/w"]
         ));
         let error = result("BROKEN").unwrap_err();
-        assert!(error.contains("NOT_SET_ANYWHERE"), "bash's own message, naming it: {error}");
         assert!(
-            resolved.task.iter().any(|(k, _)| k == "HARMONIUM_TASK_WORKDIR"),
+            error.contains("NOT_SET_ANYWHERE"),
+            "bash's own message, naming it: {error}"
+        );
+        assert!(
+            resolved
+                .task
+                .iter()
+                .any(|(k, _)| k == "HARMONIUM_TASK_WORKDIR"),
             "including the task variables the rest is written in terms of"
         );
         assert_eq!(
@@ -4377,8 +4708,14 @@ mod tests {
         workspace.read_with(cx, |this, _| {
             let Status { message, level } = this.status.clone().expect("the refusal is shown");
             assert_eq!(level, log::Level::Error, "{message}");
-            assert!(message.contains("needs a mount"), "names the environment: {message}");
-            assert!(message.contains("exited 3"), "says how it failed: {message}");
+            assert!(
+                message.contains("needs a mount"),
+                "names the environment: {message}"
+            );
+            assert!(
+                message.contains("exited 3"),
+                "says how it failed: {message}"
+            );
             assert!(
                 message.contains("no such directory"),
                 "carries the script's own stderr, which is what says why: {message}"
@@ -4401,7 +4738,11 @@ mod tests {
         set(&workspace, Some(Activity::Working), cx);
         assert_eq!(reported(&workspace, cx).activity, Some(Activity::Working));
         set(&workspace, Some(Activity::Done), cx);
-        assert_eq!(reported(&workspace, cx).activity, Some(Activity::Done), "last one wins");
+        assert_eq!(
+            reported(&workspace, cx).activity,
+            Some(Activity::Done),
+            "last one wins"
+        );
         set(&workspace, None, cx);
         assert_eq!(reported(&workspace, cx).activity, None, "unset");
 
@@ -4424,7 +4765,9 @@ mod tests {
         let _ptys = crate::terminal::tests::RealPtys::allow(&cx.executor());
         let (workspace, cx) = one_agent(cx);
         workspace.update(cx, |this, _| {
-            this.state.projects.insert(0, ProjectRecord::new(PathBuf::from("/other")));
+            this.state
+                .projects
+                .insert(0, ProjectRecord::new(PathBuf::from("/other")));
         });
         let first = |cx: &mut gpui::VisualTestContext| {
             workspace.read_with(cx, |this, _| this.state.projects[0].path.clone())
@@ -4435,13 +4778,19 @@ mod tests {
         set(&workspace, Some(Activity::Done), cx);
         assert_eq!(first(cx), PathBuf::from("/other"), "off by default");
 
-        workspace.update(cx, |this, _| this.state.settings.raise_project_on_turn_finish = true);
+        workspace.update(cx, |this, _| {
+            this.state.settings.raise_project_on_turn_finish = true
+        });
         set(&workspace, None, cx);
         set(&workspace, Some(Activity::Done), cx);
         assert_eq!(first(cx), PathBuf::from("/other"), "no turn was running");
 
         set(&workspace, Some(Activity::Working), cx);
-        assert_eq!(first(cx), PathBuf::from("/other"), "a turn starting is no news");
+        assert_eq!(
+            first(cx),
+            PathBuf::from("/other"),
+            "a turn starting is no news"
+        );
         set(&workspace, Some(Activity::Done), cx);
         assert_eq!(first(cx), PathBuf::from("/repo"), "raised");
     }
@@ -4451,7 +4800,10 @@ mod tests {
     fn listen(
         workspace: &Entity<Workspace>,
         cx: &mut gpui::VisualTestContext,
-    ) -> (std::rc::Rc<std::cell::RefCell<Vec<WorkspaceEvent>>>, gpui::Subscription) {
+    ) -> (
+        std::rc::Rc<std::cell::RefCell<Vec<WorkspaceEvent>>>,
+        gpui::Subscription,
+    ) {
         let heard = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let host = crate::extension::Host::new(workspace.downgrade());
         let record = heard.clone();
@@ -4463,7 +4815,10 @@ mod tests {
                     assert_eq!(reported, *activity, "heard before the update was over");
                 }
                 if let WorkspaceEvent::AgentRemoved { agent } = event {
-                    assert!(!host.has_agent(agent, cx), "heard before the agent was gone");
+                    assert!(
+                        !host.has_agent(agent, cx),
+                        "heard before the agent was gone"
+                    );
                 }
                 host.agents(cx);
                 record.borrow_mut().push(event.clone());
@@ -4486,10 +4841,17 @@ mod tests {
         set(&workspace, Some(Activity::Working), cx);
         set(&workspace, Some(Activity::Done), cx);
         start(&workspace, "sleep 30", cx);
-        let changed = |activity| WorkspaceEvent::ActivityChanged { agent: "a1".into(), activity };
+        let changed = |activity| WorkspaceEvent::ActivityChanged {
+            agent: "a1".into(),
+            activity,
+        };
         assert_eq!(
             *heard.borrow(),
-            [changed(Some(Activity::Working)), changed(Some(Activity::Done)), changed(None)],
+            [
+                changed(Some(Activity::Working)),
+                changed(Some(Activity::Done)),
+                changed(None)
+            ],
             "not running, then working, done, and cleared by the restart"
         );
     }
@@ -4505,7 +4867,9 @@ mod tests {
             this.commit_inline_edit(&EditTarget::Agent(a1.clone()), "renamed", cx);
             this.commit_inline_edit(&EditTarget::Agent(a1.clone()), "renamed", cx);
         });
-        workspace.update(cx, |this, cx| this.remove_agent(&a1, cx)).unwrap();
+        workspace
+            .update(cx, |this, cx| this.remove_agent(&a1, cx))
+            .unwrap();
         assert_eq!(
             *heard.borrow(),
             [
@@ -4527,7 +4891,10 @@ mod tests {
         // A real process on a real clock.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while reported(&workspace, cx).running {
-            assert!(std::time::Instant::now() < deadline, "the session never exited");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the session never exited"
+            );
             std::thread::sleep(std::time::Duration::from_millis(20));
             cx.run_until_parked();
         }
@@ -4570,16 +4937,26 @@ mod tests {
     /// The agent's tab row: its session, its shell tabs with their close
     /// buttons, an extension's tab with its badge, and the "+".
     #[gpui::test]
-    #[cfg_attr(not(debug_assertions), ignore = "debug selectors are only recorded in debug builds")]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "debug selectors are only recorded in debug builds"
+    )]
     fn the_tab_row_draws_every_kind_of_tab(cx: &mut gpui::TestAppContext) {
         let (workspace, cx) = one_agent(cx);
         let shown = std::rc::Rc::new(std::cell::Cell::new(true));
         let opened = std::rc::Rc::new(std::cell::Cell::new(0));
         workspace.update(cx, |this, _| {
-            this.register_extension(Notes { shown: shown.clone(), opened });
+            this.register_extension(Notes {
+                shown: shown.clone(),
+                opened,
+            });
             this.unspawned_terminals = Some(Vec::new());
             this.state.agent_mut("a1").unwrap().terminals = ["t1", "t2"]
-                .map(|id| TerminalTabRecord { id: id.into(), name: id.into(), cwd: None })
+                .map(|id| TerminalTabRecord {
+                    id: id.into(),
+                    name: id.into(),
+                    cwd: None,
+                })
                 .into();
         });
         cx.update(|window, cx| {
@@ -4595,27 +4972,43 @@ mod tests {
         let xs = [agent, t1, t2, notes, add].map(|bounds| bounds.origin.x);
         assert!(xs.is_sorted(), "out of order: {xs:?}");
         assert!(drawn(cx, "close:t1").is_some() && drawn(cx, "close:t2").is_some());
-        assert!(drawn(cx, "tab-badge").is_some(), "the extension tab's badge");
+        assert!(
+            drawn(cx, "tab-badge").is_some(),
+            "the extension tab's badge"
+        );
 
         shown.set(false);
         workspace.update(cx, |_, cx| cx.notify());
         cx.run_until_parked();
-        assert!(drawn(cx, "tab:ext:notes").is_none(), "a tab its extension took away");
+        assert!(
+            drawn(cx, "tab:ext:notes").is_none(),
+            "a tab its extension took away"
+        );
     }
 
     /// Extension tabs move along the row like shell tabs, and keep their
     /// place while their extension has them hidden; the session stays first.
     #[gpui::test]
-    #[cfg_attr(not(debug_assertions), ignore = "debug selectors are only recorded in debug builds")]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "debug selectors are only recorded in debug builds"
+    )]
     fn an_extension_tab_moves_among_the_shell_tabs(cx: &mut gpui::TestAppContext) {
         let (workspace, cx) = one_agent(cx);
         let shown = std::rc::Rc::new(std::cell::Cell::new(true));
         let opened = std::rc::Rc::new(std::cell::Cell::new(0));
         workspace.update(cx, |this, _| {
-            this.register_extension(Notes { shown: shown.clone(), opened });
+            this.register_extension(Notes {
+                shown: shown.clone(),
+                opened,
+            });
             this.unspawned_terminals = Some(Vec::new());
             this.state.agent_mut("a1").unwrap().terminals = ["t1", "t2"]
-                .map(|id| TerminalTabRecord { id: id.into(), name: id.into(), cwd: None })
+                .map(|id| TerminalTabRecord {
+                    id: id.into(),
+                    name: id.into(),
+                    cwd: None,
+                })
                 .into();
         });
         cx.update(|window, cx| {
@@ -4623,7 +5016,9 @@ mod tests {
         });
         let a1 = "a1".to_string();
         let order = |cx: &mut gpui::VisualTestContext| {
-            workspace.read_with(cx, |this, cx| this.tab_order(this.state.agent("a1").unwrap(), cx))
+            workspace.read_with(cx, |this, cx| {
+                this.tab_order(this.state.agent("a1").unwrap(), cx)
+            })
         };
 
         workspace.update(cx, |this, cx| this.move_tab(&a1, "ext:notes", "t1", cx));
@@ -4643,11 +5038,15 @@ mod tests {
 
         // A new shell lands after the shell it follows by default.
         workspace.update(cx, |this, _| {
-            this.state.agent_mut("a1").unwrap().terminals.push(TerminalTabRecord {
-                id: "t3".into(),
-                name: "t3".into(),
-                cwd: None,
-            });
+            this.state
+                .agent_mut("a1")
+                .unwrap()
+                .terminals
+                .push(TerminalTabRecord {
+                    id: "t3".into(),
+                    name: "t3".into(),
+                    cwd: None,
+                });
         });
         assert_eq!(order(cx), ["ext:notes", "t2", "t3", "t1"]);
     }
@@ -4660,7 +5059,10 @@ mod tests {
         let shown = std::rc::Rc::new(std::cell::Cell::new(false));
         let opened = std::rc::Rc::new(std::cell::Cell::new(0));
         workspace.update(cx, |this, _| {
-            this.register_extension(Notes { shown: shown.clone(), opened: opened.clone() });
+            this.register_extension(Notes {
+                shown: shown.clone(),
+                opened: opened.clone(),
+            });
             let mut project = ProjectRecord::new(PathBuf::from("/repo"));
             project.agents.push(agent("a1", None));
             this.state.projects.push(project);
@@ -4679,7 +5081,10 @@ mod tests {
         let host = extension::Host::new(workspace.downgrade());
         cx.update(|window, cx| host.select_tab(&a1, "notes", window, cx));
         assert_eq!(opened.get(), 0, "a tab the agent does not have was opened");
-        assert_eq!(workspace.read_with(cx, |this, _| this.selected.clone()), None);
+        assert_eq!(
+            workspace.read_with(cx, |this, _| this.selected.clone()),
+            None
+        );
 
         // Drawing does not open it; selecting it does, once.
         shown.set(true);
@@ -4691,8 +5096,15 @@ mod tests {
         }
         assert_eq!(opened.get(), 1, "opened again rather than kept");
         workspace.read_with(cx, |this, cx| {
-            assert_eq!(this.selected.as_ref(), Some(&a1), "the agent is not selected");
-            assert_eq!(this.active_tabs[&a1], format!("{EXTENSION_TAB_PREFIX}notes"));
+            assert_eq!(
+                this.selected.as_ref(),
+                Some(&a1),
+                "the agent is not selected"
+            );
+            assert_eq!(
+                this.active_tabs[&a1],
+                format!("{EXTENSION_TAB_PREFIX}notes")
+            );
             assert!(this.extension_view(&a1, "notes", cx).is_some());
         });
 
@@ -4704,16 +5116,19 @@ mod tests {
             assert_eq!(this.extension_views.len(), 1);
         });
 
-        workspace.update(cx, |this, cx| this.remove_agent(&a1, cx)).unwrap();
+        workspace
+            .update(cx, |this, cx| this.remove_agent(&a1, cx))
+            .unwrap();
         workspace.read_with(cx, |this, _| {
-            assert!(this.extension_views.is_empty(), "the view outlived its agent")
+            assert!(
+                this.extension_views.is_empty(),
+                "the view outlived its agent"
+            )
         });
     }
 
     #[gpui::test]
-    fn an_opened_tab_is_shown_until_closed_and_goes_with_its_agent(
-        cx: &mut gpui::TestAppContext,
-    ) {
+    fn an_opened_tab_is_shown_until_closed_and_goes_with_its_agent(cx: &mut gpui::TestAppContext) {
         let (workspace, cx) = test_window(cx);
         workspace.update(cx, |this, _| {
             let mut project = ProjectRecord::new(PathBuf::from("/repo"));
@@ -4724,9 +5139,7 @@ mod tests {
         });
         let (a1, a2): (AgentId, AgentId) = ("a1".into(), "a2".into());
         let host = extension::Host::new(workspace.downgrade());
-        cx.update(|window, cx| {
-            workspace.update(cx, |this, cx| this.select_agent(&a2, window, cx))
-        });
+        cx.update(|window, cx| workspace.update(cx, |this, cx| this.select_agent(&a2, window, cx)));
         let open = |cx: &mut gpui::VisualTestContext, agent: &AgentId| {
             cx.update(|window, cx| {
                 let view = cx.new(|_| Blank).into();
@@ -4757,7 +5170,10 @@ mod tests {
         workspace.read_with(cx, |this, _| {
             assert_eq!(this.active_tabs[&a1], first);
             assert_eq!(this.opened_tabs[&a1].len(), 2, "replacing opened another");
-            assert_eq!(this.opened_tab(&a1, &first).unwrap().title.as_ref(), "new.png");
+            assert_eq!(
+                this.opened_tab(&a1, &first).unwrap().title.as_ref(),
+                "new.png"
+            );
         });
         // Only the agent's own tabs.
         let elsewhere = cx.update(|window, cx| {
@@ -4770,21 +5186,30 @@ mod tests {
         // shows, clicking the other sees that one.
         workspace.read_with(cx, |this, cx| {
             assert!(this.opened_tabs[&a1].iter().all(|opened| opened.unseen));
-            assert!(this.extension_row(&a1, cx).attention, "the agent's row does not say so");
+            assert!(
+                this.extension_row(&a1, cx).attention,
+                "the agent's row does not say so"
+            );
         });
-        cx.update(|window, cx| {
-            workspace.update(cx, |this, cx| this.select_agent(&a1, window, cx))
-        });
+        cx.update(|window, cx| workspace.update(cx, |this, cx| this.select_agent(&a1, window, cx)));
         workspace.read_with(cx, |this, cx| {
-            assert!(!this.opened_tab(&a1, &first).unwrap().unseen, "shown but still unseen");
+            assert!(
+                !this.opened_tab(&a1, &first).unwrap().unseen,
+                "shown but still unseen"
+            );
             assert!(this.opened_tab(&a1, &second).unwrap().unseen);
             assert!(this.extension_row(&a1, cx).attention);
         });
         cx.update(|window, cx| {
-            workspace.update(cx, |this, cx| this.show_tab(a1.clone(), second.clone(), window, cx))
+            workspace.update(cx, |this, cx| {
+                this.show_tab(a1.clone(), second.clone(), window, cx)
+            })
         });
         workspace.read_with(cx, |this, cx| {
-            assert!(!this.extension_row(&a1, cx).attention, "everything seen but still marked");
+            assert!(
+                !this.extension_row(&a1, cx).attention,
+                "everything seen but still marked"
+            );
         });
         // Replaced while on screen: seen at once.
         cx.update(|window, cx| {
@@ -4812,8 +5237,14 @@ mod tests {
         });
         assert!(!closed, "a closed tab came back");
 
-        assert_eq!(open(cx, &"gone".into()), None, "a tab for an agent that is not there");
-        workspace.update(cx, |this, cx| this.remove_agent(&a1, cx)).unwrap();
+        assert_eq!(
+            open(cx, &"gone".into()),
+            None,
+            "a tab for an agent that is not there"
+        );
+        workspace
+            .update(cx, |this, cx| this.remove_agent(&a1, cx))
+            .unwrap();
         workspace.read_with(cx, |this, _| {
             assert!(this.opened_tabs.is_empty(), "the tab outlived its agent")
         });
@@ -4865,12 +5296,18 @@ mod tests {
             this.state.projects.push(project);
         });
         workspace.read_with(cx, |this, cx| {
-            let offered: Vec<String> =
-                this.offered_environments(cx).into_iter().map(|env| env.name).collect();
+            let offered: Vec<String> = this
+                .offered_environments(cx)
+                .into_iter()
+                .map(|env| env.name)
+                .collect();
             assert!(offered.contains(&"provided".to_string()));
             let vars = this.agent_task_env("a1", cx);
             let value = |name: &str| {
-                vars.iter().rev().find(|(key, _)| key == name).map(|(_, v)| v.clone())
+                vars.iter()
+                    .rev()
+                    .find(|(key, _)| key == name)
+                    .map(|(_, v)| v.clone())
             };
             assert_eq!(
                 value("EXT_FILE").as_deref(),
@@ -4895,15 +5332,18 @@ mod tests {
         // What the user adds replaces the default additions, and cannot
         // replace what the extension sets.
         workspace.update(cx, |this, _| {
-            this.state
-                .settings
-                .env_additions
-                .insert("provided".into(), state::test_env("EXT_DIR=/elsewhere OTHER=1"));
+            this.state.settings.env_additions.insert(
+                "provided".into(),
+                state::test_env("EXT_DIR=/elsewhere OTHER=1"),
+            );
         });
         workspace.read_with(cx, |this, cx| {
             let vars = this.agent_task_env("a1", cx);
             let value = |name: &str| {
-                vars.iter().rev().find(|(key, _)| key == name).map(|(_, v)| v.clone())
+                vars.iter()
+                    .rev()
+                    .find(|(key, _)| key == name)
+                    .map(|(_, v)| v.clone())
             };
             assert_eq!(value("EXT_DIR").as_deref(), Some("/x"));
             assert_eq!(value("OTHER").as_deref(), Some("1"));
@@ -4938,12 +5378,13 @@ mod tests {
     }
 
     #[gpui::test]
-    #[cfg_attr(not(debug_assertions), ignore = "debug selectors are only recorded in debug builds")]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "debug selectors are only recorded in debug builds"
+    )]
     fn a_status_message_can_be_dismissed(cx: &mut gpui::TestAppContext) {
         let (workspace, cx) = test_window(cx);
-        workspace.update(cx, |this, cx| {
-            this.show_error("something went wrong", cx)
-        });
+        workspace.update(cx, |this, cx| this.show_error("something went wrong", cx));
         cx.run_until_parked();
         assert!(
             cx.debug_bounds("dismiss-status").is_some(),
@@ -4953,7 +5394,10 @@ mod tests {
         workspace.update(cx, |this, cx| this.dismiss_status(cx));
         cx.run_until_parked();
         workspace.read_with(cx, |this, _| assert!(this.status.is_none()));
-        assert!(cx.debug_bounds("dismiss-status").is_none(), "the line is gone");
+        assert!(
+            cx.debug_bounds("dismiss-status").is_none(),
+            "the line is gone"
+        );
 
         // And it is still in the log, which is the point of dismissing
         // being cheap.
@@ -4977,9 +5421,7 @@ mod tests {
         crate::log::info("log-field-probe: a plain note");
         crate::log::error("log-field-probe: a thing that failed");
 
-        cx.update(|window, cx| {
-            workspace.update(cx, |this, cx| this.toggle_log_panel(window, cx))
-        });
+        cx.update(|window, cx| workspace.update(cx, |this, cx| this.toggle_log_panel(window, cx)));
         cx.run_until_parked();
 
         let shown = workspace.read_with(cx, |this, cx| this.log_text.read(cx).value().to_string());
@@ -5016,9 +5458,17 @@ mod tests {
 
         workspace.update(cx, |this, cx| this.remove_project(0, cx));
         workspace.read_with(cx, |this, _| {
-            assert_eq!(this.state.projects.len(), 2, "the project was removed anyway");
+            assert_eq!(
+                this.state.projects.len(),
+                2,
+                "the project was removed anyway"
+            );
             let status = this.status.as_ref().expect("a refusal is reported");
-            assert_eq!(status.level, log::Level::Error, "it is an error, not a note");
+            assert_eq!(
+                status.level,
+                log::Level::Error,
+                "it is an error, not a note"
+            );
             assert!(
                 status.message.contains("occupied") && status.message.contains("2 tasks"),
                 "the message has to name the project and how many are in the way: {}",
@@ -5045,7 +5495,10 @@ mod tests {
     /// they belong to a group by name and the list is drawn group by group,
     /// so nothing about the agents themselves has to move.
     #[gpui::test]
-    #[cfg_attr(not(debug_assertions), ignore = "debug selectors are only recorded in debug builds")]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "debug selectors are only recorded in debug builds"
+    )]
     fn dragging_a_group_moves_the_run_under_it(cx: &mut gpui::TestAppContext) {
         let (workspace, cx) = test_window(cx);
         workspace.update(cx, |this, cx| {
@@ -5068,7 +5521,10 @@ mod tests {
                     .y,
             )
         }
-        assert!(y(cx, "group:alpha") < y(cx, "group:beta"), "wrong starting order");
+        assert!(
+            y(cx, "group:alpha") < y(cx, "group:beta"),
+            "wrong starting order"
+        );
         assert!(
             y(cx, "agent:in-alpha") < y(cx, "group:beta"),
             "alpha's agent should sit under alpha's header"
@@ -5105,7 +5561,10 @@ mod tests {
     /// a drag — without it the rows do not move until the drop, and there is
     /// nothing to aim at.
     #[gpui::test]
-    #[cfg_attr(not(debug_assertions), ignore = "debug selectors are only recorded in debug builds")]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "debug selectors are only recorded in debug builds"
+    )]
     fn dragging_a_header_previews_the_move_before_the_drop(cx: &mut gpui::TestAppContext) {
         let (workspace, cx) = test_window(cx);
         workspace.update(cx, |this, cx| {
@@ -5145,7 +5604,11 @@ mod tests {
             assert!(
                 matches!(
                     this.drag_target,
-                    Some(DragTarget::Group { project: 0, from: 0, to: 1 })
+                    Some(DragTarget::Group {
+                        project: 0,
+                        from: 0,
+                        to: 1
+                    })
                 ),
                 "the hovered header did not claim the drag"
             );
@@ -5183,9 +5646,7 @@ mod tests {
     /// snapping back. That path is a `match` over every kind of drag, and a
     /// new kind missing from it would preview a move the release threw away.
     #[gpui::test]
-    fn a_group_preview_released_outside_the_list_is_still_committed(
-        cx: &mut gpui::TestAppContext,
-    ) {
+    fn a_group_preview_released_outside_the_list_is_still_committed(cx: &mut gpui::TestAppContext) {
         let (workspace, cx) = test_window(cx);
         workspace.update(cx, |this, cx| {
             let mut project = ProjectRecord::new(PathBuf::from("/repo"));
@@ -5218,7 +5679,10 @@ mod tests {
     /// over the whole list, so the question is whether what lands on screen
     /// is what was asked for when some of that list is not drawn.
     #[gpui::test]
-    #[cfg_attr(not(debug_assertions), ignore = "debug selectors are only recorded in debug builds")]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "debug selectors are only recorded in debug builds"
+    )]
     fn reordering_across_a_hidden_row_moves_what_is_on_screen(cx: &mut gpui::TestAppContext) {
         let (workspace, cx) = test_window(cx);
         cx.update(|window, cx| {
@@ -5335,7 +5799,8 @@ mod tests {
                 .expect("the restart logged the command it used");
             let used = line.split('`').nth(1).unwrap_or_default().to_string();
             assert_eq!(
-                used, expected,
+                used,
+                expected,
                 "with the box {}ticked the session came back on `{used}`",
                 if ticked { "" } else { "un" }
             );
@@ -5400,7 +5865,11 @@ mod tests {
             started("following", cx),
             ("claude --after".to_string(), "after".to_string())
         );
-        assert_eq!(started("own", cx), before, "an agent's own command is its own");
+        assert_eq!(
+            started("own", cx),
+            before,
+            "an agent's own command is its own"
+        );
     }
 
     /// An agent whose preset has been removed is not started on anything
@@ -5424,8 +5893,12 @@ mod tests {
         });
         type Start = fn(&mut Workspace, &mut Context<Workspace>);
         let starts: [(&str, Start); 2] = [
-            ("restore", |this, cx| this.restore_agent(&"orphan".to_string(), cx)),
-            ("resume", |this, cx| this.resume_agent("orphan".to_string(), false, cx)),
+            ("restore", |this, cx| {
+                this.restore_agent(&"orphan".to_string(), cx)
+            }),
+            ("resume", |this, cx| {
+                this.resume_agent("orphan".to_string(), false, cx)
+            }),
         ];
         for (how, start) in starts {
             workspace.update(cx, |this, cx| {
@@ -5434,7 +5907,10 @@ mod tests {
             });
             cx.run_until_parked();
             workspace.read_with(cx, |this, _| {
-                assert!(!this.terminals.contains_key("orphan"), "{how} started it anyway");
+                assert!(
+                    !this.terminals.contains_key("orphan"),
+                    "{how} started it anyway"
+                );
                 let Status { message, level } = this.status.clone().expect("nothing said why");
                 assert_eq!(level, log::Level::Error, "{how}: {message}");
                 assert!(message.contains("`removed`"), "{how}: {message}");
@@ -5473,9 +5949,7 @@ mod tests {
     /// own command and environment rather than keeping a stale copy beside
     /// the name; customized again, it gets them back from the dialog.
     #[gpui::test]
-    fn the_agent_dialog_saves_following_a_preset_and_customizing(
-        cx: &mut gpui::TestAppContext,
-    ) {
+    fn the_agent_dialog_saves_following_a_preset_and_customizing(cx: &mut gpui::TestAppContext) {
         let (workspace, cx) = test_window(cx);
         workspace.update(cx, |this, _| {
             this.state.settings.presets = vec![PresetRecord {
@@ -5494,15 +5968,17 @@ mod tests {
         let save = |runs: crate::state::Runs, cx: &mut gpui::VisualTestContext| {
             let dialog = cx
                 .update(|window, cx| {
-                    workspace.update(cx, |this, cx| this.open_agent_dialog("a1".into(), window, cx))
+                    workspace.update(cx, |this, cx| {
+                        this.open_agent_dialog("a1".into(), window, cx)
+                    })
                 })
                 .expect("the dialog opens");
             cx.update(|window, cx| {
-                dialog.update(cx, |dialog, cx| dialog.set_values("a1", &runs, &[], window, cx))
+                dialog.update(cx, |dialog, cx| {
+                    dialog.set_values("a1", &runs, &[], window, cx)
+                })
             });
-            cx.update(|_, cx| {
-                dialog.update(cx, |_, cx| cx.emit(crate::dialogs::AgentEvent::Save))
-            });
+            cx.update(|_, cx| dialog.update(cx, |_, cx| cx.emit(crate::dialogs::AgentEvent::Save)));
             cx.run_until_parked();
             workspace.read_with(cx, |this, _| this.state.agent("a1").cloned().unwrap())
         };
@@ -5541,7 +6017,10 @@ mod tests {
             };
             this.state.settings.presets = vec![preset("old"), preset("doomed")];
             this.state.settings.env_presets = ["cluster", "scratch", "gone"]
-                .map(|name| state::EnvPresetRecord { name: name.into(), ..Default::default() })
+                .map(|name| state::EnvPresetRecord {
+                    name: name.into(),
+                    ..Default::default()
+                })
                 .into();
             let mut project = ProjectRecord::new(PathBuf::from("/repo"));
             project.last_spawned_preset = Some("old".into());
@@ -5591,9 +6070,15 @@ mod tests {
             let preset = |id: &str| this.state.agent(id).unwrap().preset.clone();
             assert_eq!(preset("renamed").as_deref(), Some("new"));
             assert_eq!(preset("orphaned").as_deref(), Some("doomed"));
-            assert_eq!(this.state.projects[0].last_spawned_preset.as_deref(), Some("new"));
+            assert_eq!(
+                this.state.projects[0].last_spawned_preset.as_deref(),
+                Some("new")
+            );
             assert_eq!(this.state.settings.default_preset.as_deref(), Some("new"));
-            assert_eq!(this.state.agent("renamed").unwrap().env_presets, ["scratch", "cluster"]);
+            assert_eq!(
+                this.state.agent("renamed").unwrap().env_presets,
+                ["scratch", "cluster"]
+            );
         });
     }
 
@@ -5602,9 +6087,8 @@ mod tests {
     #[gpui::test]
     fn the_settings_redrawing_does_not_redraw_the_workspace(cx: &mut gpui::TestAppContext) {
         let (workspace, cx) = test_window(cx);
-        let settings = cx.update(|window, cx| {
-            workspace.update(cx, |this, cx| this.open_settings(window, cx))
-        });
+        let settings =
+            cx.update(|window, cx| workspace.update(cx, |this, cx| this.open_settings(window, cx)));
         cx.run_until_parked();
         let before = workspace.read_with(cx, |this, _| this.renders);
         for _ in 0..10 {
@@ -5618,29 +6102,42 @@ mod tests {
     /// layer stays empty, and the sidebar and terminal are not drawn under
     /// them until they are left.
     #[gpui::test]
-    #[cfg_attr(not(debug_assertions), ignore = "debug selectors are only recorded in debug builds")]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "debug selectors are only recorded in debug builds"
+    )]
     fn the_settings_replace_the_window_until_they_are_left(cx: &mut gpui::TestAppContext) {
         let (workspace, cx) = test_window(cx);
-        let settings = cx.update(|window, cx| {
-            workspace.update(cx, |this, cx| this.open_settings(window, cx))
-        });
+        let settings =
+            cx.update(|window, cx| workspace.update(cx, |this, cx| this.open_settings(window, cx)));
         cx.run_until_parked();
         assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
         let window = cx.update(|window, _| window.viewport_size());
-        let view = cx.debug_bounds("settings-view").expect("the settings were never drawn");
+        let view = cx
+            .debug_bounds("settings-view")
+            .expect("the settings were never drawn");
         assert_eq!(view.size, window, "the settings do not fill the window");
-        assert!(cx.debug_bounds("dialog-buttons").is_some(), "no way out of them");
+        assert!(
+            cx.debug_bounds("dialog-buttons").is_some(),
+            "no way out of them"
+        );
 
         settings.update(cx, |_, cx| cx.emit(SettingsEvent::Cancel));
         cx.run_until_parked();
         assert!(workspace.read_with(cx, |this, _| this.settings_view.is_none()));
-        assert!(cx.debug_bounds("settings-view").is_none(), "still drawn after cancel");
+        assert!(
+            cx.debug_bounds("settings-view").is_none(),
+            "still drawn after cancel"
+        );
     }
 
     /// Opening a dialog has to reach the dialog layer — the layer is the
     /// only owner of "open", and a dialog it never shows does not exist.
     #[gpui::test]
-    #[cfg_attr(not(debug_assertions), ignore = "debug selectors are only recorded in debug builds")]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "debug selectors are only recorded in debug builds"
+    )]
     fn opening_a_dialog_puts_it_in_the_dialog_layer(cx: &mut gpui::TestAppContext) {
         let (workspace, cx) = test_window(cx);
 
@@ -5671,9 +6168,8 @@ mod tests {
     fn opening_a_dialog_focuses_its_first_field(cx: &mut gpui::TestAppContext) {
         let (workspace, cx) = test_window(cx);
 
-        let dialog = cx.update(|window, cx| {
-            workspace.update(cx, |this, cx| this.open_settings(window, cx))
-        });
+        let dialog =
+            cx.update(|window, cx| workspace.update(cx, |this, cx| this.open_settings(window, cx)));
 
         let wanted = dialog.read_with(cx, |dialog, cx| dialog.first_focus(cx));
         assert!(
@@ -5689,7 +6185,10 @@ mod tests {
     /// its content until the buttons were off the bottom of the screen, with
     /// no way to scroll to them.
     #[gpui::test]
-    #[cfg_attr(not(debug_assertions), ignore = "debug selectors are only recorded in debug builds")]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "debug selectors are only recorded in debug builds"
+    )]
     fn a_dialog_taller_than_the_window_keeps_its_buttons_on_screen(cx: &mut gpui::TestAppContext) {
         let (workspace, cx) = test_window(cx);
 
@@ -5711,10 +6210,11 @@ mod tests {
                 .collect();
             cx.notify();
         });
-        let settings = cx.update(|window, cx| {
-            workspace.update(cx, |this, cx| this.open_settings(window, cx))
+        let settings =
+            cx.update(|window, cx| workspace.update(cx, |this, cx| this.open_settings(window, cx)));
+        settings.update(cx, |view, cx| {
+            view.show_page(dialogs::SettingsPage::Agents, cx)
         });
-        settings.update(cx, |view, cx| view.show_page(dialogs::SettingsPage::Agents, cx));
         cx.run_until_parked();
 
         let window_height = cx.update(|window, _| window.viewport_size().height);
@@ -5736,7 +6236,10 @@ mod tests {
     /// it collapsed every field towards nothing and put the buttons at the
     /// right-hand edge of the rows out of reach.
     #[gpui::test]
-    #[cfg_attr(not(debug_assertions), ignore = "debug selectors are only recorded in debug builds")]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "debug selectors are only recorded in debug builds"
+    )]
     fn a_dialog_covers_most_of_the_window_but_never_squeezes_its_rows(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -5747,7 +6250,9 @@ mod tests {
             this.state.projects.push(project);
         });
         cx.update(|window, cx| {
-            workspace.update(cx, |this, cx| this.open_agent_dialog("a1".into(), window, cx))
+            workspace.update(cx, |this, cx| {
+                this.open_agent_dialog("a1".into(), window, cx)
+            })
         });
         cx.run_until_parked();
 
@@ -5816,7 +6321,10 @@ mod tests {
     /// it is never visible at once. Measured as the dialog getting taller,
     /// which is the only thing a wrap can be seen as from out here.
     #[gpui::test]
-    #[cfg_attr(not(debug_assertions), ignore = "debug selectors are only recorded in debug builds")]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "debug selectors are only recorded in debug builds"
+    )]
     fn a_long_preset_command_wraps_into_a_taller_row(cx: &mut gpui::TestAppContext) {
         fn row_height(cx: &mut gpui::TestAppContext, command: &str) -> f32 {
             let (workspace, cx) = test_window(cx);
@@ -5839,7 +6347,9 @@ mod tests {
             let settings = cx.update(|window, cx| {
                 workspace.update(cx, |this, cx| this.open_settings(window, cx))
             });
-            settings.update(cx, |view, cx| view.show_page(dialogs::SettingsPage::Agents, cx));
+            settings.update(cx, |view, cx| {
+                view.show_page(dialogs::SettingsPage::Agents, cx)
+            });
             cx.run_until_parked();
             // A second frame: a field only learns the width it wraps at once
             // it has been laid out, and the value is in place before any of
@@ -5884,7 +6394,10 @@ mod tests {
     /// against the window for that reason, and the body scrolls whatever the
     /// cap misjudges. Either way the buttons stay reachable.
     #[gpui::test]
-    #[cfg_attr(not(debug_assertions), ignore = "debug selectors are only recorded in debug builds")]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "debug selectors are only recorded in debug builds"
+    )]
     fn a_long_agent_command_keeps_the_dialog_on_screen(cx: &mut gpui::TestAppContext) {
         let (workspace, cx) = test_window(cx);
 
@@ -5956,7 +6469,10 @@ mod tests {
                 program: "/bin/sh".to_string(),
                 // Prints, then stays up: a process that exits takes the grid
                 // with it before there is anything to read.
-                args: vec!["-c".to_string(), "printf 'the new session\n'; sleep 30".to_string()],
+                args: vec![
+                    "-c".to_string(),
+                    "printf 'the new session\n'; sleep 30".to_string(),
+                ],
                 env: Vec::new(),
             },
         );
@@ -6079,9 +6595,7 @@ mod tests {
         let output = handed_over
             .find("the old session")
             .expect("the old output is in the hand-off");
-        let rule = handed_over
-            .find('─')
-            .expect("the rule is in the hand-off");
+        let rule = handed_over.find('─').expect("the rule is in the hand-off");
         assert!(
             output < rule,
             "the rule was written above the output it marks the end of: \
@@ -6127,7 +6641,11 @@ mod tests {
             agent.workdir = dir.clone();
             agent.command = Some("claude".into());
             agent.terminals = ["t1", "t2"]
-                .map(|id| TerminalTabRecord { id: id.into(), name: id.into(), cwd: None })
+                .map(|id| TerminalTabRecord {
+                    id: id.into(),
+                    name: id.into(),
+                    cwd: None,
+                })
                 .into();
             agent.env = state::Env::from_vars([state::EnvVar::expanded(
                 "SECRET",
@@ -6136,7 +6654,9 @@ mod tests {
         });
         let runs = || std::fs::read_to_string(&counter).unwrap_or_default().len();
 
-        cx.update(|window, cx| workspace.update(cx, |this, cx| this.select_agent(&"a1".into(), window, cx)));
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| this.select_agent(&"a1".into(), window, cx))
+        });
         cx.run_until_parked();
         workspace.read_with(cx, |this, _| {
             assert_eq!(
@@ -6145,16 +6665,28 @@ mod tests {
                 "the session and both tabs started"
             );
             assert_eq!(
-                this.agent_envs["a1"].iter().find(|(name, _)| name == "SECRET"),
+                this.agent_envs["a1"]
+                    .iter()
+                    .find(|(name, _)| name == "SECRET"),
                 Some(&("SECRET".to_string(), "s3cret".to_string()))
             );
         });
-        assert_eq!(runs(), 1, "resolved once for the session and its restored tabs");
+        assert_eq!(
+            runs(),
+            1,
+            "resolved once for the session and its restored tabs"
+        );
 
-        cx.update(|window, cx| workspace.update(cx, |this, cx| this.add_next_shell_tab("a1".into(), window, cx)));
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.add_next_shell_tab("a1".into(), window, cx)
+            })
+        });
         cx.run_until_parked();
         assert_eq!(runs(), 1, "a new tab takes the session's environment");
-        workspace.read_with(cx, |this, _| assert_eq!(this.unspawned_terminals.as_ref().unwrap().len(), 4));
+        workspace.read_with(cx, |this, _| {
+            assert_eq!(this.unspawned_terminals.as_ref().unwrap().len(), 4)
+        });
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -6162,10 +6694,11 @@ mod tests {
     /// to another agent and come back to the description as they left it,
     /// and throwing it away goes back to where they were.
     #[gpui::test]
-    #[cfg_attr(not(debug_assertions), ignore = "debug selectors are only recorded in debug builds")]
-    fn a_new_agent_is_a_draft_the_user_can_leave_and_come_back_to(
-        cx: &mut gpui::TestAppContext,
-    ) {
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "debug selectors are only recorded in debug builds"
+    )]
+    fn a_new_agent_is_a_draft_the_user_can_leave_and_come_back_to(cx: &mut gpui::TestAppContext) {
         let (workspace, cx) = test_window(cx);
         workspace.update(cx, |this, _| {
             this.unspawned_terminals = Some(Vec::new());
@@ -6180,14 +6713,25 @@ mod tests {
             })
         });
         cx.run_until_parked();
-        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)), "a draft is no dialog");
-        assert!(cx.debug_bounds("draft:0").is_some(), "no sidebar entry for the draft");
-        assert!(cx.debug_bounds("new-agent-page").is_some(), "the form is not in the pane");
+        assert!(
+            !cx.update(|window, cx| window.has_active_dialog(cx)),
+            "a draft is no dialog"
+        );
+        assert!(
+            cx.debug_bounds("draft:0").is_some(),
+            "no sidebar entry for the draft"
+        );
+        assert!(
+            cx.debug_bounds("new-agent-page").is_some(),
+            "the form is not in the pane"
+        );
         let form = workspace.read_with(cx, |this, _| this.drafts[0].form.clone());
         assert!(cx.update(|window, cx| form.read(cx).first_focus(cx).is_focused(window)));
         cx.update(|window, cx| {
             let input = form.read(cx).input.clone();
-            input.update(cx, |input, cx| input.set_value("look into the flaky test", window, cx));
+            input.update(cx, |input, cx| {
+                input.set_value("look into the flaky test", window, cx)
+            });
         });
 
         // Off to another agent: the draft stays in the sidebar.
@@ -6196,17 +6740,25 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("new-agent-page").is_none());
-        assert!(cx.debug_bounds("draft:0").is_some(), "the draft went with the selection");
+        assert!(
+            cx.debug_bounds("draft:0").is_some(),
+            "the draft went with the selection"
+        );
 
         // And back, as it was left. The project's + goes to the same draft.
         cx.update(|window, cx| {
-            workspace.update(cx, |this, cx| this.open_draft(PathBuf::from("/repo"), None, window, cx))
+            workspace.update(cx, |this, cx| {
+                this.open_draft(PathBuf::from("/repo"), None, window, cx)
+            })
         });
         workspace.read_with(cx, |this, cx| {
             assert_eq!(this.drafts.len(), 1, "a second draft for the same place");
             assert_eq!(this.shown_draft, Some(0));
             assert_eq!(this.selected, None);
-            assert_eq!(this.drafts[0].form.read(cx).task(cx), "look into the flaky test");
+            assert_eq!(
+                this.drafts[0].form.read(cx).task(cx),
+                "look into the flaky test"
+            );
         });
 
         // Discarding it goes back to the agent shown before.

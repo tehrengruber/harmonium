@@ -82,6 +82,10 @@ pub struct AgentReview {
     pub sending: bool,
     /// The project's default branch, as of the last refresh.
     pub default_branch: Option<String>,
+    /// The branch the agent's branch tracks, as of the last refresh.
+    pub upstream: Option<String>,
+    /// The branches the base can be picked from, as of the last refresh.
+    pub branches: Vec<String>,
     pub busy: bool,
     pending: Pending,
     /// Bumped with every change to the review, so a job that started from
@@ -116,6 +120,8 @@ enum Done {
     Refreshed {
         refreshed: store::Refreshed,
         shown: Option<Shown>,
+        upstream: Option<String>,
+        branches: Vec<String>,
     },
     Shown(Option<Shown>),
     Captured {
@@ -143,6 +149,8 @@ impl AgentReview {
             notice: None,
             sending: false,
             default_branch: None,
+            upstream: None,
+            branches: Vec::new(),
             busy: false,
             pending: Pending::default(),
             generation: 0,
@@ -328,7 +336,14 @@ impl AgentReview {
                 let mut after = review;
                 after.apply(refreshed.clone());
                 let shown = show(&after, &workdir, &agent)?;
-                Ok(Done::Refreshed { refreshed, shown })
+                let upstream = repo::upstream(&workdir);
+                let branches = repo::branches(&workdir);
+                Ok(Done::Refreshed {
+                    refreshed,
+                    shown,
+                    upstream,
+                    branches,
+                })
             })
         } else if self.pending.show {
             self.pending.show = false;
@@ -354,7 +369,14 @@ impl AgentReview {
             Ok(done) => {
                 self.error = None;
                 let shown = match done {
-                    Done::Refreshed { refreshed, shown } => {
+                    Done::Refreshed {
+                        refreshed,
+                        shown,
+                        upstream,
+                        branches,
+                    } => {
+                        self.upstream = upstream;
+                        self.branches = branches;
                         // The base's trouble, and any ref compared at that
                         // is not a commit, together.
                         let problems: Vec<String> = refreshed

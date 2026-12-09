@@ -96,7 +96,9 @@ already shows every session, has focus: harmonium's window is
 ## Review
 
 The **Review** tab of an agent shows its diff against its base (split or
-unified, files collapsible). Select lines to comment, optionally with a
+unified, files collapsible). **From** picks what it is compared from: the
+PR base, the default branch, the upstream, `HEAD`, a past review, or any
+branch or typed ref. Select lines to comment, optionally with a
 suggested change; `ctrl-enter` adds a comment to the review,
 `ctrl-shift-enter` sends it now. `ctrl-f` (or **Find**) searches the whole
 diff, the field in a file's title just that file. Send the review as

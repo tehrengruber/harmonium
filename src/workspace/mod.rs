@@ -4974,11 +4974,10 @@ mod tests {
         assert_eq!(reported(&workspace, cx).activity, None);
     }
 
-    /// An extension giving agents one tab, `notes`: shown while `shown`
-    /// says so, its views counted as they are opened.
+    /// An extension giving agents one tab, `notes`, shown while `shown`
+    /// says so.
     struct Notes {
         shown: std::rc::Rc<std::cell::Cell<bool>>,
-        opened: std::rc::Rc<std::cell::Cell<usize>>,
     }
     struct Blank;
     impl Render for Blank {
@@ -4988,7 +4987,7 @@ mod tests {
     }
     impl Extension for Notes {
         fn agent_tab_kinds(&self) -> Vec<AgentTabKind> {
-            let (shown, opened) = (self.shown.clone(), self.opened.clone());
+            let shown = self.shown.clone();
             vec![AgentTabKind {
                 id: "notes".into(),
                 label: Box::new(move |_, _| {
@@ -4998,10 +4997,7 @@ mod tests {
                         attention: true,
                     })
                 }),
-                open: Box::new(move |_, _, cx| {
-                    opened.set(opened.get() + 1);
-                    cx.new(|_| Blank).into()
-                }),
+                open: Box::new(|_, _, cx| cx.new(|_| Blank).into()),
             }]
         }
     }
@@ -5016,11 +5012,9 @@ mod tests {
     fn the_tab_row_draws_every_kind_of_tab(cx: &mut gpui::TestAppContext) {
         let (workspace, cx) = one_agent(cx);
         let shown = std::rc::Rc::new(std::cell::Cell::new(true));
-        let opened = std::rc::Rc::new(std::cell::Cell::new(0));
         workspace.update(cx, |this, _| {
             this.register_extension(Notes {
                 shown: shown.clone(),
-                opened,
             });
             this.unspawned_terminals = Some(Vec::new());
             this.state.agent_mut("a1").unwrap().terminals = ["t1", "t2"]
@@ -5068,11 +5062,9 @@ mod tests {
     fn an_extension_tab_moves_among_the_shell_tabs(cx: &mut gpui::TestAppContext) {
         let (workspace, cx) = one_agent(cx);
         let shown = std::rc::Rc::new(std::cell::Cell::new(true));
-        let opened = std::rc::Rc::new(std::cell::Cell::new(0));
         workspace.update(cx, |this, _| {
             this.register_extension(Notes {
                 shown: shown.clone(),
-                opened,
             });
             this.unspawned_terminals = Some(Vec::new());
             this.state.agent_mut("a1").unwrap().terminals = ["t1", "t2"]
@@ -5129,11 +5121,9 @@ mod tests {
     ) {
         let (workspace, cx) = test_window(cx);
         let shown = std::rc::Rc::new(std::cell::Cell::new(false));
-        let opened = std::rc::Rc::new(std::cell::Cell::new(0));
         workspace.update(cx, |this, _| {
             this.register_extension(Notes {
                 shown: shown.clone(),
-                opened: opened.clone(),
             });
             let mut project = ProjectRecord::new(PathBuf::from("/repo"));
             project.agents.push(agent("a1", None));
@@ -5147,12 +5137,24 @@ mod tests {
                     .collect::<Vec<_>>()
             })
         };
+        // The views the workspace keeps: one per tab opened.
+        let views = |cx: &mut gpui::VisualTestContext| {
+            workspace.read_with(cx, |this, _| {
+                this.extension_views
+                    .values()
+                    .map(|view| view.entity_id())
+                    .collect::<Vec<_>>()
+            })
+        };
 
         // A label that says None is no tab: there is nothing to select.
         assert!(tabs(cx).is_empty());
         let host = extension::Host::new(workspace.downgrade());
         cx.update(|window, cx| host.select_tab(&a1, "notes", window, cx));
-        assert_eq!(opened.get(), 0, "a tab the agent does not have was opened");
+        assert!(
+            views(cx).is_empty(),
+            "a tab the agent does not have was opened"
+        );
         assert_eq!(
             workspace.read_with(cx, |this, _| this.selected.clone()),
             None
@@ -5162,11 +5164,12 @@ mod tests {
         shown.set(true);
         assert_eq!(tabs(cx), ["notes"]);
         cx.run_until_parked();
-        assert_eq!(opened.get(), 0, "opened before it was selected");
-        for _ in 0..2 {
-            cx.update(|window, cx| host.select_tab(&a1, "notes", window, cx));
-        }
-        assert_eq!(opened.get(), 1, "opened again rather than kept");
+        assert!(views(cx).is_empty(), "opened before it was selected");
+        cx.update(|window, cx| host.select_tab(&a1, "notes", window, cx));
+        let opened = views(cx);
+        assert_eq!(opened.len(), 1, "selecting it did not open it");
+        cx.update(|window, cx| host.select_tab(&a1, "notes", window, cx));
+        assert_eq!(views(cx), opened, "opened again rather than kept");
         workspace.read_with(cx, |this, cx| {
             assert_eq!(
                 this.selected.as_ref(),

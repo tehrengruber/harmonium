@@ -340,7 +340,7 @@ pub struct Workspace {
     extension_tab_kinds: Vec<AgentTabKind>,
     /// The views of extension tabs opened so far, by agent and tab kind.
     /// Kept until the agent is removed.
-    extension_views: HashMap<(AgentId, SharedString), gpui::AnyView>,
+    extension_views: HashMap<(AgentId, SharedString), crate::extension::TabView>,
     /// Tabs extensions opened for an agent, in the order they were opened,
     /// until the user closes them or the agent is removed. Never saved.
     opened_tabs: HashMap<AgentId, Vec<OpenedTab>>,
@@ -556,7 +556,25 @@ impl Workspace {
             .find(|(tab, _)| tab.id.as_ref() == kind)?;
         self.extension_views
             .get(&(agent.clone(), SharedString::from(kind.to_string())))
-            .cloned()
+            .map(|tab| tab.view.clone())
+    }
+
+    /// Where the keyboard goes while `agent_id`'s active tab is shown: its
+    /// terminal, or the focus an extension's tab asked for.
+    fn active_focus(&self, agent_id: &AgentId, cx: &App) -> Option<gpui::FocusHandle> {
+        if let Some(view) = self.active_terminal(agent_id) {
+            return Some(view.focus_handle(cx));
+        }
+        let kind = self
+            .active_tabs
+            .get(agent_id)?
+            .strip_prefix(EXTENSION_TAB_PREFIX)?;
+        self.extension_tabs(agent_id, cx)
+            .find(|(tab, _)| tab.id.as_ref() == kind)?;
+        self.extension_views
+            .get(&(agent_id.clone(), SharedString::from(kind.to_string())))?
+            .focus
+            .clone()
     }
 
     /// Show `agent` with its extension tab `kind`, opening the tab's view
@@ -1675,12 +1693,11 @@ impl Workspace {
             window.focus(&focus, cx);
             return;
         }
-        let terminal = self
+        let focus = self
             .selected
             .clone()
-            .and_then(|id| self.active_terminal(&id))
-            .map(|view| view.focus_handle(cx));
-        window.focus(&terminal.unwrap_or_else(|| self.focus_handle.clone()), cx);
+            .and_then(|id| self.active_focus(&id, cx));
+        window.focus(&focus.unwrap_or_else(|| self.focus_handle.clone()), cx);
         cx.notify();
     }
 
@@ -2752,8 +2769,7 @@ impl Workspace {
         self.restore_agent(&id, cx);
         // Whatever an earlier selection was still waiting for is moot.
         self.pending_focus = None;
-        if let Some(view) = self.active_terminal(&id) {
-            let handle = view.focus_handle(cx);
+        if let Some(handle) = self.active_focus(&id, cx) {
             window.focus(&handle, cx);
             cx.notify();
             return;
@@ -2802,15 +2818,12 @@ impl Workspace {
         self.mark_tab_seen(&agent_id, &tab_id);
         self.active_tabs.insert(agent_id.clone(), tab_id);
         self.inline_edit = None;
-        match self.active_terminal(&agent_id) {
-            Some(view) => {
-                let handle = view.focus_handle(cx);
-                window.focus(&handle, cx);
-            }
-            // A contributed tab: typing must not go on into the terminal
-            // that is no longer on screen.
-            None => window.focus(&self.focus_handle, cx),
-        }
+        // A contributed tab without a focus of its own: typing must not go
+        // on into the terminal that is no longer on screen.
+        let focus = self
+            .active_focus(&agent_id, cx)
+            .unwrap_or_else(|| self.focus_handle.clone());
+        window.focus(&focus, cx);
         cx.notify();
     }
 
@@ -4985,6 +4998,12 @@ mod tests {
             div()
         }
     }
+    struct Focused(gpui::FocusHandle);
+    impl Render for Focused {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().track_focus(&self.0)
+        }
+    }
     impl Extension for Notes {
         fn agent_tab_kinds(&self) -> Vec<AgentTabKind> {
             let shown = self.shown.clone();
@@ -4997,7 +5016,13 @@ mod tests {
                         attention: true,
                     })
                 }),
-                open: Box::new(|_, _, cx| cx.new(|_| Blank).into()),
+                open: Box::new(|_, _, cx| {
+                    let focus = cx.focus_handle();
+                    crate::extension::TabView {
+                        view: cx.new(|_| Focused(focus.clone())).into(),
+                        focus: Some(focus),
+                    }
+                }),
             }]
         }
     }
@@ -5142,7 +5167,7 @@ mod tests {
             workspace.read_with(cx, |this, _| {
                 this.extension_views
                     .values()
-                    .map(|view| view.entity_id())
+                    .map(|tab| tab.view.entity_id())
                     .collect::<Vec<_>>()
             })
         };
@@ -5181,6 +5206,12 @@ mod tests {
                 format!("{EXTENSION_TAB_PREFIX}notes")
             );
             assert!(this.extension_view(&a1, "notes", cx).is_some());
+        });
+        // The keyboard is the tab's own, not the workspace's.
+        cx.update(|window, cx| {
+            let view = workspace.read(cx).extension_view(&a1, "notes", cx).unwrap();
+            let focus = view.downcast::<Focused>().unwrap().read(cx).0.clone();
+            assert!(focus.is_focused(window), "the tab has no keyboard");
         });
 
         // A tab that has gone away while selected leaves the pane to the

@@ -16,8 +16,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::{
-    div, AnyView, App, Div, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    Styled as _, Subscription, WeakEntity, Window,
+    div, AnyView, App, Div, Entity, FocusHandle, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, WeakEntity, Window,
 };
 use gpui_component::tab::Tab;
 
@@ -203,7 +203,24 @@ pub struct AgentTabKind {
 }
 
 pub type TabLabelFn = Box<dyn Fn(&AgentId, &App) -> Option<TabLabel>>;
-pub type TabOpenFn = Box<dyn Fn(&AgentId, &mut Window, &mut App) -> AnyView>;
+pub type TabOpenFn = Box<dyn Fn(&AgentId, &mut Window, &mut App) -> TabView>;
+
+/// An [`AgentTabKind`]'s view, and where the keyboard goes while it is
+/// shown. Without a focus the workspace keeps the keyboard, and the view
+/// gets no keys at all — not even the shortcuts that would act on it.
+pub struct TabView {
+    pub view: AnyView,
+    pub focus: Option<FocusHandle>,
+}
+
+impl<V: Render> From<Entity<V>> for TabView {
+    fn from(view: Entity<V>) -> Self {
+        Self {
+            view: view.into(),
+            focus: None,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TabLabel {

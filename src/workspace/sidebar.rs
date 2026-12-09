@@ -673,7 +673,7 @@ impl Workspace {
                 let record = &project.groups[group];
                 let members: Vec<usize> = rows
                     .iter()
-                    .filter(|row| row.group.as_deref() == Some(record.name.as_str()))
+                    .filter(|row| row.group.as_ref() == Some(&record.id))
                     .map(|row| row.index)
                     .collect();
                 // A project that matched shows all of itself, empty
@@ -693,7 +693,7 @@ impl Workspace {
                     list.extend(members.into_iter().map(agent));
                 }
                 // Even in a folded group: it is being written, not stored.
-                list.extend(drafts(Some(&record.name)));
+                list.extend(drafts(Some(&record.id)));
             }
             // An action, not content: a filtered list is something to
             // read, and this is a row that offers to change it.
@@ -1307,7 +1307,7 @@ impl Workspace {
             return div().into_any_element();
         };
         let expanded = group.expanded;
-        let name = group.name.clone();
+        let (id, name) = (group.id.clone(), group.name.clone());
         let project_path = project.path.clone();
         // At rest the header is just label and rule; the actions appear
         // under the pointer, and the rule gives up the width.
@@ -1388,7 +1388,7 @@ impl Workspace {
             // A header is an unambiguous target — there is no "which half"
             // to resolve — so it claims the drag as soon as it is hovered.
             .on_drag_move(cx.listener({
-                let name = name.clone();
+                let id = id.clone();
                 move |this, event: &gpui::DragMoveEvent<AgentDrag>, _, cx| {
                     if !Self::spans_row(event.bounds, event.event.position) {
                         return;
@@ -1402,20 +1402,20 @@ impl Workspace {
                             project_index,
                             from: drag.id.clone(),
                             to: None,
-                            group: Some(name.clone()),
+                            group: Some(id.clone()),
                         },
                         cx,
                     );
                 }
             }))
             .on_drop(cx.listener({
-                let name = name.clone();
+                let id = id.clone();
                 move |this, drag: &AgentDrag, _, cx| {
                     if this.apply_drag_target(cx) {
                         return;
                     }
                     if drag.project == project_index {
-                        this.move_agent(project_index, &drag.id, None, Some(name.clone()), cx);
+                        this.move_agent(project_index, &drag.id, None, Some(id.clone()), cx);
                     }
                 }
             }))
@@ -1449,14 +1449,9 @@ impl Workspace {
                         theme::accent(),
                         "+",
                         {
-                            let name = name.clone();
+                            let id = id.clone();
                             move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
-                                this.open_draft(
-                                    project_path.clone(),
-                                    Some(name.clone()),
-                                    window,
-                                    cx,
-                                );
+                                this.open_draft(project_path.clone(), Some(id.clone()), window, cx);
                             }
                         },
                         cx,

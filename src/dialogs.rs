@@ -31,7 +31,9 @@ use crate::extension::{FormSection, ProvidedEnvironment};
 use crate::planner;
 use crate::reorder::ReorderList;
 use crate::state;
-use crate::state::{Env, EnvPresetRecord, PresetRecord, Runs, SettingsRecord, WorkspaceMode};
+use crate::state::{
+    AgentId, Env, EnvPresetRecord, PresetRecord, Runs, SettingsRecord, WorkspaceMode,
+};
 use crate::theme;
 use crate::ui;
 
@@ -760,10 +762,12 @@ fn offered_to_agent<'a>(
 }
 
 pub struct SpawnForm {
+    /// The id to spawn the agent with: see [`NewAgentForm::agent`].
+    pub agent: AgentId,
     pub project_path: PathBuf,
     pub task: String,
-    /// Group the new agent lands in.
-    pub group: Option<String>,
+    /// Group the new agent lands in, by id.
+    pub group: Option<crate::state::GroupId>,
     /// The preset picked, by name — remembered for the next form whether or
     /// not the task was customized away from it.
     pub picked: Option<String>,
@@ -801,10 +805,13 @@ pub enum NewAgentEvent {
 
 /// Task entry for spawning an agent into a project (and optionally a group).
 pub struct NewAgentForm {
+    /// The id the agent is spawned with, known from the start so the form's
+    /// sections can refer to it.
+    pub agent: AgentId,
     pub project_path: PathBuf,
-    /// Group the new agent lands in, when the spawn was started from a
-    /// group header rather than the project row.
-    pub group: Option<String>,
+    /// Group the new agent lands in, by id, when the spawn was started from
+    /// a group header rather than the project row.
+    pub group: Option<crate::state::GroupId>,
     pub input: Entity<TextareaState>,
     pub planning: bool,
     /// Index into the settings' preset list, not into the chips: templates
@@ -961,6 +968,7 @@ impl NewAgentForm {
             },
         ));
         Self {
+            agent: crate::state::new_agent_id(),
             remote_select,
             remotes,
             remote,
@@ -1207,6 +1215,7 @@ impl NewAgentForm {
     pub fn form(&self, cx: &App) -> SpawnForm {
         let (runs, env_presets) = self.overrides(cx);
         SpawnForm {
+            agent: self.agent.clone(),
             project_path: self.project_path.clone(),
             task: self.task(cx),
             group: self.group.clone(),

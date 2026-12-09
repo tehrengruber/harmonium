@@ -69,7 +69,9 @@ impl Reviews {
                     });
                 }
             }
-            WorkspaceEvent::ActivityChanged { .. } => {}
+            WorkspaceEvent::ActivityChanged { .. }
+            | WorkspaceEvent::ProjectRemoved { .. }
+            | WorkspaceEvent::GroupRemoved { .. } => {}
             WorkspaceEvent::AgentRemoved { agent } => self.forget(agent, cx),
         }
     }

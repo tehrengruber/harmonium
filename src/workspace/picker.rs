@@ -10,6 +10,7 @@ use gpui_component::{ActiveTheme as _, ThemeStyled as _};
 
 use super::sidebar::ListView;
 use super::*;
+use crate::state::GroupId;
 
 /// The most of the list shown before it scrolls.
 const MAX_HEIGHT: f32 = 260.;
@@ -17,9 +18,18 @@ const MAX_HEIGHT: f32 = 260.;
 /// A row that can be picked.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PickerRow {
-    Project { path: PathBuf },
-    Group { project: PathBuf, name: String },
-    Agent { id: AgentId, project: PathBuf },
+    Project {
+        path: PathBuf,
+    },
+    /// The group of that id in the project at `project`.
+    Group {
+        project: PathBuf,
+        id: GroupId,
+    },
+    Agent {
+        id: AgentId,
+        project: PathBuf,
+    },
 }
 
 pub struct PickerHooks {
@@ -38,7 +48,7 @@ pub struct AgentPicker {
     open_projects: HashSet<PathBuf>,
     /// Groups are open unless folded here: inside an unfolded project,
     /// what it holds is what the user came to see.
-    closed_groups: HashSet<(PathBuf, String)>,
+    closed_groups: HashSet<GroupId>,
     hooks: Rc<PickerHooks>,
     /// Narrows the list as the sidebar's filter does, its folds aside.
     filter: Entity<InputState>,
@@ -178,11 +188,7 @@ impl Render for AgentPicker {
             &ListView {
                 needle: needle.clone(),
                 project_open: &|project| self.open_projects.contains(&project.path),
-                group_open: &|project, group| {
-                    !self
-                        .closed_groups
-                        .contains(&(project.path.clone(), group.name.clone()))
-                },
+                group_open: &|_, group| !self.closed_groups.contains(&group.id),
                 editing: false,
             },
             cx,
@@ -251,7 +257,7 @@ impl Render for AgentPicker {
             } => {
                 let project = &projects[project_index];
                 let record = &project.groups[group];
-                let key = (project.path.clone(), record.name.clone());
+                let key = record.id.clone();
                 let expanded = !self.closed_groups.contains(&key);
                 let fold = Self::fold(
                     ("picker-group-fold", project_index * 1000 + group),
@@ -266,7 +272,7 @@ impl Render for AgentPicker {
                 .text_xs();
                 let row = PickerRow::Group {
                     project: project.path.clone(),
-                    name: record.name.clone(),
+                    id: record.id.clone(),
                 };
                 Some(
                     self.row(

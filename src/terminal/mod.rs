@@ -21,7 +21,7 @@ use futures::channel::mpsc::UnboundedSender;
 use futures::StreamExt as _;
 use gpui::{
     px, App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, Keystroke, Pixels,
-    Size, Task,
+    Size, Task, TouchPhase,
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -225,6 +225,10 @@ pub struct Terminal {
     /// repeats the scroll because a pointer held still emits no more events.
     autoscroll: Option<DragAutoscroll>,
     autoscroll_task: Option<Task<()>>,
+    /// Part of a line scrolled but not yet applied. Trackpads send many
+    /// deltas far smaller than a line, which only add up to whole lines
+    /// together.
+    scroll_remainder: f32,
     /// Whether this terminal's scrollback is written to disk on shutdown and
     /// replayed on the next start. Only shell tabs persist; agent terminals
     /// resume via their own session command and repaint themselves.
@@ -328,6 +332,7 @@ impl Terminal {
                 mouse_pressed: false,
                 autoscroll: None,
                 autoscroll_task: None,
+                scroll_remainder: 0.,
                 persist_history,
                 save_history_on_drop: true,
                 unsaved_output: false,
@@ -581,6 +586,13 @@ impl Terminal {
     pub fn scroll_lines(&mut self, delta: i32, cx: &mut Context<Self>) {
         self.term.lock().scroll_display(Scroll::Delta(delta));
         cx.notify();
+    }
+
+    /// Add a scroll of `lines` (fractional; positive scrolls up/back) to what
+    /// is left over from earlier events of the gesture, and take out the
+    /// whole lines to scroll now.
+    pub fn accumulate_scroll(&mut self, lines: f32, phase: TouchPhase) -> i32 {
+        take_whole_lines(&mut self.scroll_remainder, lines, phase)
     }
 
     /// Handle a wheel scroll of `lines` (positive scrolls up/back) with the
@@ -1081,6 +1093,17 @@ fn named_sgr(named: NamedColor, foreground: bool) -> Option<u16> {
 /// tab/agent teardown, and the window being closed by the window manager
 /// (WM_DELETE_WINDOW), where gpui removes the window — and drops its entities —
 /// before `on_app_quit` observers run.
+fn take_whole_lines(remainder: &mut f32, lines: f32, phase: TouchPhase) -> i32 {
+    // A new gesture starts afresh, not with a leftover from the last one.
+    if phase == TouchPhase::Started {
+        *remainder = 0.;
+    }
+    *remainder += lines;
+    let whole = remainder.trunc();
+    *remainder -= whole;
+    whole as i32
+}
+
 impl Drop for Terminal {
     fn drop(&mut self) {
         if self.save_history_on_drop {
@@ -1401,6 +1424,22 @@ pub fn rgb_to_hsla(rgb: AnsiRgb) -> gpui::Hsla {
 pub(crate) mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn small_scroll_deltas_add_up_to_lines() {
+        let mut rest = 0.;
+        // A trackpad's stream of a fifth of a line each: no event alone
+        // reaches half a line, but together they scroll.
+        let lines: i32 = (0..10)
+            .map(|_| take_whole_lines(&mut rest, 0.2, TouchPhase::Moved))
+            .sum();
+        assert_eq!(lines, 2);
+        assert_eq!(take_whole_lines(&mut rest, -0.7, TouchPhase::Moved), 0);
+        assert_eq!(take_whole_lines(&mut rest, -0.7, TouchPhase::Moved), -1);
+        // A new gesture drops what the last one left over.
+        assert_eq!(take_whole_lines(&mut rest, 0.9, TouchPhase::Started), 0);
+        assert!((rest - 0.9).abs() < 1e-6);
+    }
 
     type Reader = std::thread::JoinHandle<(
         EventLoop<tty::Pty, EventProxy>,

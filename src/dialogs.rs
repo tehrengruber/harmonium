@@ -139,6 +139,10 @@ fn setting_label(text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 
+/// Where a row's controls start: past the label and the gap after it. For a
+/// line under the controls that has no label of its own.
+const FIELD_INDENT: gpui::Rems = gpui::Rems(6.5);
+
 /// [`setting_label`] that explains itself on hover. A label names a control
 /// in a word or two; what choosing it does is what the tooltip is for.
 fn help_label(id: impl Into<ElementId>, text: &'static str, help: &'static str) -> Stateful<Div> {
@@ -242,6 +246,38 @@ fn shell_area<V: 'static>(
         }
         state
     })
+}
+
+/// The box a row's chips wrap in. Each row hands it to [`labelled`], so
+/// chips that run onto another line stay to the right of the label.
+fn chip_box() -> Div {
+    div().flex().flex_wrap().items_center().gap_2()
+}
+
+/// A label with its controls beside it, wrapping in their own column: a row
+/// that wrapped as a whole put its overflow under the label.
+fn labelled(label: impl IntoElement, controls: Div) -> Div {
+    div()
+        .flex()
+        .items_start()
+        .gap_2()
+        // Sized like a control, so the label is centred on the first line
+        // of chips however many lines they take.
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .py_0p5()
+                // Top and bottom only: at the sides it would push the
+                // controls off the column every other row starts them in.
+                .border_t_1()
+                .border_b_1()
+                .border_color(gpui::transparent_black())
+                .line_height(theme::CONTROL_LINE_HEIGHT)
+                .child(label),
+        )
+        .child(controls.flex_1().min_w_0())
 }
 
 /// One selector chip, styled the same in every dialog. Drawn on the shared
@@ -1034,17 +1070,7 @@ impl NewAgentForm {
         if offered.is_empty() {
             return None;
         }
-        let mut row = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .child(help_label(
-                "new-agent-extends-label",
-                "Extends",
-                "Named environments (Settings, Agents) this agent is given, ahead of \
-                 its own variables. Click one to add or remove it.",
-            ));
+        let mut row = chip_box();
         for (index, preset) in offered {
             let name = preset.name.clone();
             let on = self.attached.contains(&name);
@@ -1063,7 +1089,18 @@ impl NewAgentForm {
                     .child(crate::text::ellipsize(&preset.name, CHIP_LABEL_CHARS)),
             );
         }
-        Some(row.into_any_element())
+        Some(
+            labelled(
+                help_label(
+                    "new-agent-extends-label",
+                    "Extends",
+                    "Named environments (Settings, Agents) this agent is given, ahead of \
+                     its own variables. Click one to add or remove it.",
+                ),
+                row,
+            )
+            .into_any_element(),
+        )
     }
 
     /// Whether to fetch first, and from which remote, so a fork's
@@ -1210,17 +1247,7 @@ impl Render for NewAgentForm {
         // Preset selector.
         // Same gap the settings dialog sets between a label and its chips,
         // so a chip row reads the same wherever it appears.
-        let mut chips = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .child(help_label(
-                "new-agent-preset-label",
-                "Preset",
-                "What the agent runs. It follows the preset: a change to it in Settings \
-             reaches the agent on its next start.",
-            ));
+        let mut chips = chip_box();
         for (index, preset) in self.selectable_presets.iter().map(|(i, p)| (*i, p)) {
             chips = chips.child(
                 chip(("preset-chip", index), Some(index) == self.preset)
@@ -1247,7 +1274,15 @@ impl Render for NewAgentForm {
                     .on_click(cx.listener(|this, _, _, cx| this.customize(cx))),
             );
         }
-        panel = panel.child(chips);
+        panel = panel.child(labelled(
+            help_label(
+                "new-agent-preset-label",
+                "Preset",
+                "What the agent runs. It follows the preset: a change to it in Settings \
+                 reaches the agent on its next start.",
+            ),
+            chips,
+        ));
         if self.customized {
             panel = panel
                 .child(
@@ -1281,16 +1316,7 @@ impl Render for NewAgentForm {
 
         // Workspace selector. The task description still names the agent in
         // every mode; this only picks where it works.
-        let mut modes = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .child(help_label(
-                "new-agent-workspace-label",
-                "Workspace",
-                "Where the agent works. Its name comes from the task in every mode.",
-            ));
+        let mut modes = chip_box();
         for (index, mode) in WorkspaceMode::ALL.into_iter().enumerate() {
             let about = match mode {
                 WorkspaceMode::Auto => {
@@ -1314,7 +1340,14 @@ impl Render for NewAgentForm {
                     .child(mode.label()),
             );
         }
-        panel = panel.child(modes);
+        panel = panel.child(labelled(
+            help_label(
+                "new-agent-workspace-label",
+                "Workspace",
+                "Where the agent works. Its name comes from the task in every mode.",
+            ),
+            modes,
+        ));
         panel = panel.child(
             div()
                 .flex()
@@ -1617,12 +1650,7 @@ impl AgentDialog {
         if offered.is_empty() {
             return None;
         }
-        let mut row = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .child(setting_label("Extends"));
+        let mut row = chip_box();
         for (index, preset) in offered {
             let name = preset.name.clone();
             let on = self.attached.contains(&name);
@@ -1640,7 +1668,7 @@ impl AgentDialog {
                     .child(crate::text::ellipsize(&preset.name, CHIP_LABEL_CHARS)),
             );
         }
-        Some(row.into_any_element())
+        Some(labelled(setting_label("Extends"), row).into_any_element())
     }
 
     fn toggle_env_preset(&mut self, name: &str, cx: &mut Context<Self>) {
@@ -1792,15 +1820,19 @@ impl Render for AgentDialog {
                 }
                 body = body.child(preset_row);
                 if gone {
-                    body = body.child(div().pl_24().text_color(theme::error()).text_sm().child(
-                        ui::selectable(
-                            "agent-preset-gone",
-                            format!(
-                                "The preset `{name}` no longer exists, so this agent \
+                    body = body.child(
+                        div()
+                            .pl(FIELD_INDENT)
+                            .text_color(theme::error())
+                            .text_sm()
+                            .child(ui::selectable(
+                                "agent-preset-gone",
+                                format!(
+                                    "The preset `{name}` no longer exists, so this agent \
                                      will not start until it is given another."
-                            ),
-                        ),
-                    ));
+                                ),
+                            )),
+                    );
                 }
                 body = body.children(self.render_env_presets(cx));
                 "Runs the preset as it is when the session starts, so editing \
@@ -1855,7 +1887,7 @@ impl Render for AgentDialog {
         };
         body = body.child(
             div()
-                .pl_24()
+                .pl(FIELD_INDENT)
                 .text_color(theme::fg_dim())
                 .text_xs()
                 .child(hint),
@@ -1863,7 +1895,8 @@ impl Render for AgentDialog {
         // Offered whichever shape the agent has: the fields above show what
         // was typed, and this shows what it becomes.
         body = body.child(
-            div().pl_24().child(
+            // A flex row, so the button keeps its own width.
+            div().flex().pl(FIELD_INDENT).child(
                 resolved_button("agent-show-resolved")
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(AgentEvent::ShowResolved))),
             ),
@@ -3828,12 +3861,7 @@ impl SettingsView {
         cx: &Context<Self>,
     ) -> gpui::AnyElement {
         let inputs = &self.env_preset_inputs[row];
-        let mut extends = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .child(setting_label("Extends"));
+        let mut extends = chip_box();
         let candidates = self.env_extends_options(row, cx);
         let offered = candidates.len();
         for (other, name) in candidates {
@@ -3878,7 +3906,9 @@ impl SettingsView {
                     ),
             )
             // Only once there is something else to extend.
-            .when(offered > 0, |card| card.child(extends))
+            .when(offered > 0, |card| {
+                card.child(labelled(setting_label("Extends"), extends))
+            })
             .child(
                 div()
                     .flex()
@@ -4160,12 +4190,7 @@ impl SettingsView {
         if offered.is_empty() {
             return None;
         }
-        let mut chips = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .child(setting_label("Environments"));
+        let mut chips = chip_box();
         let held = self.held_environments(holder);
         let id = match holder {
             EnvHolder::Preset(row) => row + 1,
@@ -4190,7 +4215,7 @@ impl SettingsView {
                     .child(crate::text::ellipsize(&name, CHIP_LABEL_CHARS)),
             );
         }
-        Some(chips.into_any_element())
+        Some(labelled(setting_label("Environments"), chips).into_any_element())
     }
 
     /// How the preset's CLI takes what harmonium appends to its command, all
@@ -4368,13 +4393,7 @@ impl SettingsView {
                 }))
                 .child(label)
         };
-        let mut row = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .child(setting_label(label))
-            .child(preset_chip(none_label.into(), None, cx));
+        let mut row = chip_box().child(preset_chip(none_label.into(), None, cx));
         for &index in &self.preset_list.order {
             let inputs = &self.preset_inputs[index];
             // A template is a fragment to extend, not a command to run, and
@@ -4394,7 +4413,7 @@ impl SettingsView {
                 cx,
             ));
         }
-        row.into_any_element()
+        labelled(setting_label(label), row).into_any_element()
     }
 }
 
@@ -4600,7 +4619,7 @@ impl SettingsView {
                 if !self.planner_command.read(cx).value().trim().is_empty() {
                     rows.push(
                         div()
-                            .pl_24()
+                            .pl(FIELD_INDENT)
                             .text_color(theme::fg_dim())
                             .text_xs()
                             .child("The model is unused while a command is set.")
@@ -4610,7 +4629,7 @@ impl SettingsView {
                 if let Some(model) = self.planner_preset_own_model(cx) {
                     rows.push(
                         div()
-                            .pl_24()
+                            .pl(FIELD_INDENT)
                             .text_color(theme::fg_dim())
                             .text_xs()
                             .child(format!(

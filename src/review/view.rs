@@ -2162,7 +2162,7 @@ struct Drawn {
     /// The draft whose delete waits to be confirmed.
     deleting: Option<(ThreadId, usize)>,
     message_folds: HashSet<(ThreadId, usize)>,
-    /// Threads commented in at once, waiting for the agent.
+    /// Threads with a comment sent at once on its way or unanswered.
     asked: HashMap<ThreadId, Asked>,
     texts: thread::Texts,
     /// Under Conversation, the messages its search finds.
@@ -2477,7 +2477,7 @@ impl ReviewTab {
             self.keep_texts(id, card, cx);
         }
         let cannot_ask = self.review.read(cx).cannot_ask(cx);
-        let asked = self.review.read(cx).asked.clone();
+        let asked = self.review.read(cx).asked(cx);
         let drawn = Rc::new(Drawn {
             tab: cx.entity().downgrade(),
             cards,
@@ -3625,7 +3625,7 @@ fn editor_of(drawn: &Rc<Drawn>, parts: &EditorParts, trailing: Option<AnyElement
     };
     let id = |name: &str| SharedString::from(format!("{key}-{name}"));
     let waiting = match which {
-        Which::Reply(thread) => drawn.asked.contains_key(&thread),
+        Which::Reply(thread) => drawn.asked.get(&thread).is_some_and(|asked| asked.busy()),
         Which::Opened => false,
     };
     let editing = matches!(what, Writing::Edit(..));
@@ -3809,13 +3809,22 @@ fn thread_card(drawn: &Rc<Drawn>, id: &str, card: &Card, in_diff: bool) -> AnyEl
                 }),
         );
     }
-    // On its reply's Comment now; in the heading while folded, where that
-    // is not shown.
-    if let Some(asked) = drawn.asked.get(&thread).filter(|_| card.live && folded) {
-        heading = heading.child(thread::progress(match asked {
-            Asked::Sending => "sending",
-            Asked::Answering => "waiting for the agent",
-        }));
+    // What is under way spins on its reply's Comment now; in the heading
+    // while folded, where that is not shown. What is not, is said here.
+    if let Some(asked) = drawn.asked.get(&thread).filter(|_| card.live) {
+        if let Some(help) = asked.help() {
+            heading = heading.child(
+                thread::status(asked.label(), theme::error())
+                    .id(SharedString::from(format!("{id}-unanswered")))
+                    .tooltip(move |window, cx| {
+                        gpui_component::tooltip::Tooltip::new(help).build(window, cx)
+                    }),
+            );
+        } else if !asked.busy() {
+            heading = heading.child(thread::status(asked.label(), theme::fg_dim()));
+        } else if folded {
+            heading = heading.child(thread::progress(asked.label()));
+        }
     }
     heading = heading.child(div().flex_1());
     // Under the last message, where it was read, beside the reply; in the

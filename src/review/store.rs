@@ -179,6 +179,18 @@ impl Thread {
     pub fn known_to_agent(&self) -> bool {
         self.messages.iter().any(Message::delivered)
     }
+
+    /// Whether the agent owes an answer to a comment sent at once: it is
+    /// the last the agent has, and the thread is open.
+    pub fn awaits_answer(&self) -> bool {
+        !self.resolved
+            && self
+                .messages
+                .iter()
+                .rev()
+                .find(|message| message.delivered())
+                .is_some_and(|message| message.sent_now)
+    }
 }
 
 /// What a comment is about.
@@ -1165,6 +1177,31 @@ mod tests {
         review.agent_resolve(asked).unwrap();
         assert!(review.thread(asked).unwrap().resolved);
         assert!(review.agent_reply(ThreadId(99), "x".into(), 4).is_err());
+    }
+
+    #[test]
+    fn a_comment_sent_now_awaits_an_answer_until_the_agent_answers_or_resolves() {
+        let mut review = compared();
+        let id = review
+            .ask_in(Asking::Target(lines(1)), "why?", None)
+            .unwrap();
+        let awaits = |review: &Review| review.thread(id).unwrap().awaits_answer();
+        assert!(!awaits(&review), "not delivered yet");
+        review.asked(id, "why?", None, 1).unwrap();
+        assert!(awaits(&review));
+        review.reply(id, "a draft after it", None, 2).unwrap();
+        assert!(awaits(&review), "the agent does not have the draft");
+        review.agent_reply(id, "because".into(), 3).unwrap();
+        assert!(!awaits(&review), "answered");
+        review.asked_draft(id, "a draft after it", None, 4).unwrap();
+        assert!(awaits(&review), "asked again");
+        review.agent_resolve(id).unwrap();
+        assert!(!awaits(&review), "resolved");
+        let commented = review.comment(lines(2), "held", None, 5).unwrap();
+        assert!(
+            !review.thread(commented).unwrap().awaits_answer(),
+            "a draft goes with the review"
+        );
     }
 
     #[test]

@@ -105,6 +105,12 @@ pub fn progress(text: impl Into<SharedString>) -> Div {
     )
 }
 
+/// Where the thread stands, where the next message will be: like
+/// [`progress`], with nothing under way.
+pub fn status(text: impl Into<SharedString>, color: gpui::Hsla) -> Div {
+    in_line_with_field(div().text_xs().text_color(color).child(text.into()))
+}
+
 /// What spins while something is under way.
 pub fn spinner() -> Spinner {
     Spinner::new()

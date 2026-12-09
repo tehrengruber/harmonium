@@ -286,8 +286,8 @@ pub fn render(
         None => "",
     };
     if !said.is_empty() {
-        out += "\nAnswer in a thread with reply_to_thread(thread, text), and resolve one with \
-                resolve_thread(thread). review_threads shows every thread's messages. The user \
+        out += "\nReply in every thread above with reply_to_thread(thread, text), and resolve \
+                one with resolve_thread(thread). review_threads shows every thread's messages. The user \
                 reads only the threads: do not repeat your answers in your session's output.\n";
     }
 
@@ -586,8 +586,8 @@ pub fn render_ask(
     out += &said_in(target, code, question, suggestion);
     let _ = write!(
         out,
-        "\n\nReply with reply_to_thread({}, text). If this asks for a change, make it and \
-         reply with what you did; if you are not sure it does, reply first. The user reads \
+        "\n\nReply with reply_to_thread({}, text), always: if this asks for a change, make it \
+         and reply with what you did; if you are not sure it does, reply first. The user reads \
          only the thread: do not repeat your reply in your session's output.\n",
         id.0
     );
@@ -1141,8 +1141,8 @@ mod tests {
              From Till, on src/lib.rs, lines 40–41 of state 4. review_threads shows the whole \
              thread.\n\n\
              ```rust\nlet a = 1;\n```\n\nWhy not a constant?\n\n\
-             Reply with reply_to_thread(7, text). If this asks for a change, make it and reply \
-             with what you did; if you are not sure it does, reply first. The user reads only \
+             Reply with reply_to_thread(7, text), always: if this asks for a change, make it and \
+             reply with what you did; if you are not sure it does, reply first. The user reads only \
              the thread: do not repeat your reply in your session's output.\n"
         );
     }

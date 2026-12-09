@@ -26,9 +26,10 @@ pub fn instructions() -> String {
     format!(
         "A message from=\"{FROM}\" is the user's: a review of your changes or a comment in one \
          of its threads. A review approves (you may commit), requests changes (make them, \
-         uncommitted until approved) or only comments (answer, change nothing). Answer a lone \
-         comment at once, or make the change it asks for and say what you did; unsure whether \
-         it asks for one, ask first.\n\n\
+         uncommitted until approved) or only comments (answer, change nothing). Reply in every \
+         thread you are sent a comment in, always with reply_to_thread: answer the comment, or \
+         make the change it asks for and say what you did; unsure whether it asks for one, ask \
+         there first. A lone comment, sent at once, is answered at once.\n\n\
          Threads are numbered and sit on lines, a file or the whole change. A review carries \
          only each thread's new messages; review_threads shows the open ones in full. Answer \
          with reply_to_thread, and resolve_thread once settled. The user reads answers only in \

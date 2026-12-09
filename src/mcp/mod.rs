@@ -82,12 +82,10 @@ pub const SEEDED: state::SeededEnvironment = state::SeededEnvironment {
 
 /// What the server tells every model, ahead of what each set of tools adds.
 const INSTRUCTIONS: &str = "\
-This server connects you to harmonium, the app that runs you alongside other coding agents.
-
+This server connects you to harmonium, the app running you alongside other coding agents. \
 Messages arrive as \
-<channel source=\"harmonium\" from=\"<sender id>\" from_name=\"<sender name>\" msg_id=\"<message id>\" reply_to=\"<message id>\" to_name=\"<your name>\">text</channel>. \
-reply_to is present only when the message answers one you sent. \
-to_name is your own name in harmonium: a message mentioning that name is about you.";
+<channel source=\"harmonium\" from=\"<sender id>\" from_name=\"<sender name>\" msg_id=\"<message id>\" reply_to=\"<message id>\" to_name=\"<your name>\">text</channel>; \
+reply_to only when it answers one you sent; to_name is your own name in harmonium.";
 
 /// A set of tools served to every agent with the environment.
 pub trait Tools: 'static {

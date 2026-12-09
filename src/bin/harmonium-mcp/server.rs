@@ -41,8 +41,8 @@ pub const LISTEN_SETTLE: Duration = Duration::from_millis(1500);
 
 /// What the server says it is when the app could not be asked.
 const UNREACHABLE: &str = "\
-This server connects you to harmonium, the app that runs you alongside other coding agents. \
-harmonium was not reachable when this session started; its tools appear once it is.";
+This server connects you to harmonium, the app running you alongside other coding agents. \
+It was unreachable when this session started; its tools appear once it is reachable.";
 
 #[derive(Clone)]
 pub struct HarmoniumServer {

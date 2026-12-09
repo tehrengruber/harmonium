@@ -58,11 +58,9 @@ use image_view::ImageView;
 use pdf::PdfView;
 
 const INSTRUCTIONS: &str = "\
-show_file shows the user a file in a new harmonium tab beside your session, \
-for something worth seeing rather than reading about: a screenshot, a rendered plot, a PDF. \
-Only images (PNG, JPEG, GIF, WebP, BMP) and PDFs are shown; anything else is refused. \
-It answers with the tab's id: pass that as tab to show a new version in the same tab \
-instead of opening another.";
+show_file opens an image (PNG, JPEG, GIF, WebP, BMP) or a PDF in a harmonium tab beside your \
+session, for what is better seen than described: a screenshot, a plot. \
+Pass the tab id it answers with as tab to update that tab instead of opening another.";
 
 /// Larger images are refused: decoded, they would take a lot of memory, and
 /// may exceed what the GPU takes as one texture.

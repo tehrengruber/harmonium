@@ -73,7 +73,8 @@ forms show it, and either can change it.
 claude gets messages and review comments over a development channel.
 opencode and pi show no channel: opencode's `messages` plugin and pi's
 `harmonium.js` extension hand each one to the session and confirm it, and
-`harmonium-mcp` runs `--tools-only` there.
+`harmonium-mcp` runs `--tools-only` there. pi shows a message as one line,
+`ctrl+o` all of it.
 
 Messages and review threads render Markdown, including LaTeX math (`$…$`,
 `$$…$$`), typeset in a separate, resource-limited `harmonium-math` process.

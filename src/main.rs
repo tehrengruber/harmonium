@@ -176,6 +176,7 @@ fn main() {
         terminal::view::init(cx);
         workspace::init_filter_keys(cx);
         dialogs::init(cx);
+        ui::init_keys(cx);
         theme::sync_component_theme(cx);
 
         cx.on_window_closed(|cx, _| {

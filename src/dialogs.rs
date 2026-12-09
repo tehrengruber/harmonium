@@ -90,7 +90,17 @@ const CHIP_LABEL_CHARS: usize = 40;
 /// frame (see [`dialog_frame`]), the new-task page and the settings.
 const FORM_CONTEXT: &str = "HarmoniumForm";
 
-gpui::actions!(form, [Submit]);
+/// Key context of [`SettingsView`], besides [`FORM_CONTEXT`].
+const SETTINGS_CONTEXT: &str = "Settings";
+
+gpui::actions!(
+    form,
+    [
+        Submit,
+        /// Leave the settings as Cancel does.
+        LeaveSettings,
+    ]
+);
 
 /// Call after the component library's own `init`.
 ///
@@ -109,6 +119,9 @@ pub fn init(cx: &mut App) {
     cx.bind_keys([
         gpui::KeyBinding::new(crate::platform::keys::SUBMIT, Submit, Some(FORM_CONTEXT)),
         gpui::KeyBinding::new("enter", gpui::NoAction, Some(FORM_CONTEXT)),
+        // Only reached when nothing focused inside the settings takes escape
+        // first — an open dropdown closes before the settings do.
+        gpui::KeyBinding::new("escape", LeaveSettings, Some(SETTINGS_CONTEXT)),
     ]);
 }
 
@@ -491,6 +504,19 @@ fn dialog_buttons<V: 'static>(
     cancel: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
     submit: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
 ) -> impl IntoElement {
+    dialog_buttons_focused(submit_label, cancel_label, None, cx, cancel, submit)
+}
+
+/// [`dialog_buttons`], with the submit button on `submit_focus`, so the
+/// dialog can put the keyboard on it.
+fn dialog_buttons_focused<V: 'static>(
+    submit_label: &'static str,
+    cancel_label: &'static str,
+    submit_focus: Option<&FocusHandle>,
+    cx: &Context<V>,
+    cancel: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+    submit: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+) -> impl IntoElement {
     div()
         .flex()
         // Wrapped for the same reason the chip rows are: a row justified to
@@ -520,6 +546,7 @@ fn dialog_buttons<V: 'static>(
                 .border_color(theme::accent())
                 .text_color(theme::on_accent())
                 .hover(|s| s.opacity(0.9))
+                .when_some(submit_focus, |s, focus| s.track_focus(focus))
                 .on_click(cx.listener(move |this, _, window, cx| submit(this, window, cx)))
                 .child(submit_label),
         )
@@ -2081,6 +2108,10 @@ pub struct ConfirmDialog {
     checkbox: Option<&'static str>,
     checked: bool,
     focus_handle: FocusHandle,
+    /// The confirm button's. The dialog opens with the keyboard on it,
+    /// since opening it was already the request: enter presses it, tab
+    /// moves to Cancel.
+    confirm_focus: FocusHandle,
 }
 
 impl ConfirmDialog {
@@ -2098,6 +2129,7 @@ impl ConfirmDialog {
             checkbox,
             checked: false,
             focus_handle: cx.focus_handle(),
+            confirm_focus: cx.focus_handle().tab_index(0).tab_stop(true),
         }
     }
 
@@ -2118,11 +2150,10 @@ impl ConfirmDialog {
 impl EventEmitter<ConfirmEvent> for ConfirmDialog {}
 
 impl FirstFocus for ConfirmDialog {
-    /// The panel itself: there is no field to type in, and the dialog still
-    /// has to hold the keyboard so escape reaches it rather than the
-    /// terminal behind it.
+    /// The confirm button — inside the dialog, so escape still reaches the
+    /// layer rather than the terminal behind it.
     fn first_focus(&self, _cx: &App) -> FocusHandle {
-        self.focus_handle.clone()
+        self.confirm_focus.clone()
     }
 }
 
@@ -2163,9 +2194,10 @@ impl Render for ConfirmDialog {
                         })),
                 )
             })
-            .child(dialog_buttons(
+            .child(dialog_buttons_focused(
                 self.confirm_label,
                 "Cancel",
+                Some(&self.confirm_focus),
                 cx,
                 |_, _, cx| cx.emit(ConfirmEvent::Cancel),
                 |_, _, cx| cx.emit(ConfirmEvent::Confirm),
@@ -4675,10 +4707,11 @@ impl Render for SettingsView {
         div()
             .id("settings-view")
             .key_context(
-                gpui::KeyContext::parse(&format!("Settings {FORM_CONTEXT}"))
+                gpui::KeyContext::parse(&format!("{SETTINGS_CONTEXT} {FORM_CONTEXT}"))
                     .expect("two identifiers"),
             )
             .on_action(cx.listener(|_, _: &Submit, _, cx| cx.emit(SettingsEvent::Save)))
+            .on_action(cx.listener(|_, _: &LeaveSettings, _, cx| cx.emit(SettingsEvent::Cancel)))
             // Focus target of last resort: with no field to hold the
             // keyboard, it would fall back to a terminal that isn't shown.
             .track_focus(&self.focus_handle)

@@ -52,24 +52,19 @@ impl Reviews {
             WorkspaceEvent::AgentAdded { agent } | WorkspaceEvent::AgentChanged { agent } => {
                 self.remember(agent, cx);
             }
-            WorkspaceEvent::ActivityChanged {
-                agent,
-                activity: Some(activity @ (Activity::Done | Activity::Waiting)),
-            } => {
-                // A turn ended: what it did is worth a look.
+            WorkspaceEvent::ActivityChanged { agent, activity } => {
                 if let Some(review) = self.agents.get(agent).cloned() {
                     review.update(cx, |review, cx| {
-                        // Waiting on the user, it may still answer after.
-                        if *activity == Activity::Done {
-                            review.turn_ended(cx);
-                        }
-                        if review.active {
+                        // Unanswered comments say what the agent is doing.
+                        cx.notify();
+                        // A turn ended: what it did is worth a look.
+                        let ended = matches!(activity, Some(Activity::Done | Activity::Waiting));
+                        if ended && review.active {
                             review.refresh(cx);
                         }
                     });
                 }
             }
-            WorkspaceEvent::ActivityChanged { .. } => {}
             WorkspaceEvent::AgentRemoved { agent } => self.forget(agent, cx),
         }
     }
@@ -523,10 +518,13 @@ mod tests {
         });
         let asked = |cx: &mut VisualTestContext| {
             review.read_with(cx, |review, _| {
-                review.asked.get(&store::ThreadId(1)).copied()
+                review
+                    .asked_while(Some(Activity::Working))
+                    .get(&store::ThreadId(1))
+                    .copied()
             })
         };
-        assert_eq!(asked(cx), Some(agent::Asked::Answering));
+        assert_eq!(asked(cx), Some(agent::Asked::Working));
 
         assert!(tool_call(
             &fixture,
@@ -592,16 +590,18 @@ mod tests {
         cx.run_until_parked();
         review.read_with(cx, |review, _| {
             assert!(review.review.as_ref().unwrap().threads.is_empty());
-            assert!(review.asked.is_empty());
+            assert!(review.asked_while(None).is_empty());
         });
     }
 
     #[gpui::test]
-    fn a_question_waits_for_its_answer_until_the_turn_ends(cx: &mut TestAppContext) {
+    fn an_unanswered_question_says_what_the_agent_is_doing_however_many_turns_pass(
+        cx: &mut TestAppContext,
+    ) {
         let (fixture, cx) = fixture(cx);
         write(&fixture.repos.clone, "lib.rs", "changed\n");
         let review = open(&fixture, "a", cx);
-        let _a = fixture.server.connect(1, "a", "t-a", cx);
+        let a = fixture.server.connect(1, "a", "t-a", cx);
         cx.update(|_, cx| {
             review.update(cx, |review, cx| {
                 review.ask(
@@ -612,21 +612,38 @@ mod tests {
                 )
             })
         });
-        cx.run_until_parked();
-        let asked = |cx: &mut VisualTestContext| {
+        let asked = |activity, cx: &mut VisualTestContext| {
             review.read_with(cx, |review, _| {
-                review.asked.get(&store::ThreadId(1)).copied()
+                review
+                    .asked_while(activity)
+                    .get(&store::ThreadId(1))
+                    .copied()
             })
         };
-        assert_eq!(asked(cx), Some(agent::Asked::Answering));
-        let activity = |activity| WorkspaceEvent::ActivityChanged {
-            agent: "a".into(),
-            activity: Some(activity),
-        };
-        hear(&fixture, activity(Activity::Waiting), cx);
-        assert_eq!(asked(cx), Some(agent::Asked::Answering), "may answer after");
-        hear(&fixture, activity(Activity::Done), cx);
-        assert_eq!(asked(cx), None, "the turn ended without an answer");
+        assert_eq!(asked(Some(Activity::Done), cx), Some(agent::Asked::Sending));
+        cx.run_until_parked();
+        use agent::Asked::{Unanswered, Waiting, Working};
+        for (activity, shown) in [
+            (Some(Activity::Working), Working),
+            (Some(Activity::Waiting), Waiting),
+            (Some(Activity::Done), Unanswered),
+            (None, Unanswered),
+            (Some(Activity::Working), Working),
+        ] {
+            assert_eq!(asked(activity, cx), Some(shown), "{activity:?}");
+        }
+        assert!(matches!(a.try_recv(), Ok(AppMessage::Message(_))));
+        assert!(tool_call(
+            &fixture,
+            &a,
+            2,
+            "reply_to_thread",
+            json!({ "thread": 1, "text": "Hm." }),
+            cx
+        )
+        .is_ok());
+        assert_eq!(asked(Some(Activity::Working), cx), None, "answered");
+        assert_eq!(asked(None, cx), None, "answered");
     }
 
     #[gpui::test]

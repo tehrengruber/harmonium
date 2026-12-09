@@ -160,6 +160,8 @@ On macOS, `cmd` replaces `ctrl-shift` and `ctrl`.
 | `ctrl-shift-f` | search the terminal's scrollback, or the review diff |
 | `ctrl-shift-p` | sidebar filter |
 | `ctrl-enter` | submit a form (spawn, save); `enter` never does |
+| `tab` / `enter`, `space` | move between / press buttons; a confirmation opens on its confirm button |
+| `escape` | leave Settings without saving |
 | `shift` + mouse | select or scroll in a terminal whose program grabs the mouse |
 | `ctrl-q` | quit |
 

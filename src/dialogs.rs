@@ -485,10 +485,15 @@ impl RenderOnce for DialogBody {
             .use_keyed_state(ElementId::from(self.id), cx, |_, _| ScrollHandle::default())
             .read(cx)
             .clone();
+        // A focused field's ring is painted outside its border, where the
+        // scrolling clips: the content gets room for it on every side, taken
+        // back from the frame so the fields stay where they were.
+        let ring_room = px(3.);
         div()
             .relative()
             .flex_1()
             .min_h_0()
+            .m(-ring_room)
             .child(
                 div()
                     .id(self.id)
@@ -503,6 +508,7 @@ impl RenderOnce for DialogBody {
                             .flex()
                             .flex_col()
                             .gap_2()
+                            .p(ring_room)
                             .min_w(min_content_width(self.width, cx))
                             .children(self.children)
                             .debug_selector(|| "dialog-body".into()),

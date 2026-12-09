@@ -550,9 +550,10 @@ impl Host {
         &self,
         open_project: Option<PathBuf>,
         hooks: PickerHooks,
+        window: &mut Window,
         cx: &mut App,
     ) -> gpui::Entity<AgentPicker> {
-        AgentPicker::new(self.workspace.clone(), open_project, hooks, cx)
+        AgentPicker::new(self.workspace.clone(), open_project, hooks, window, cx)
     }
 
     /// Hear every [`WorkspaceEvent`], each after the update that caused it.

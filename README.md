@@ -25,8 +25,10 @@ branch, or the project's own checkout. The spawn dialog can force the choice
 sidebar.
 
 - **Fetch first** (on by default) fetches a remote — `origin` unless you
-  pick another — and refuses to branch from a base that is behind it.
-  Harmonium never updates the base branch itself.
+  pick another — and refuses to branch from a base that is behind it;
+  **Ignore** on that error branches from it anyway. **Fast-forward base
+  branch** (off by default) fast-forwards it instead, its checkout too.
+  A remote base like `origin/main` is used as fetched, unchecked.
 - **One task per directory**: a branch or checkout another agent already
   uses is refused, naming that agent.
 - The view switches to the new agent only if its task form is still on

@@ -198,6 +198,28 @@ pub fn commits_behind_remote(repo: &Path, remote: &str, branch: &str) -> Option<
         .ok()
 }
 
+/// Fast-forward `branch` to `<remote>/<branch>`, refusing anything that is
+/// not a fast-forward. Where the branch is checked out, its worktree moves
+/// along with it, uncommitted changes carried as `git merge --ff-only`
+/// carries them, or refused when they would be overwritten.
+pub fn fast_forward_branch(repo: &Path, remote: &str, branch: &str) -> Result<()> {
+    let upstream = format!("refs/remotes/{remote}/{branch}");
+    match existing_worktree_for_branch(repo, branch) {
+        Some(workdir) => git(&workdir, &["merge", "--ff-only", "--quiet", &upstream]),
+        None => git(
+            repo,
+            &[
+                "fetch",
+                "--quiet",
+                ".",
+                &format!("{upstream}:refs/heads/{branch}"),
+            ],
+        ),
+    }
+    .map(|_| ())
+    .with_context(|| format!("fast-forwarding {branch} to {remote}/{branch}"))
+}
+
 /// What a new branch off `base` starts from: the local branch, or else the
 /// remote one of that name (`origin/x`, or `x` found on a remote), which a
 /// fetch has just brought up to date.

@@ -5,6 +5,9 @@
 
 use std::rc::Rc;
 
+use gpui_component::input::Input;
+use gpui_component::{ActiveTheme as _, ThemeStyled as _};
+
 use super::sidebar::ListView;
 use super::*;
 
@@ -37,6 +40,9 @@ pub struct AgentPicker {
     /// what it holds is what the user came to see.
     closed_groups: HashSet<(PathBuf, String)>,
     hooks: Rc<PickerHooks>,
+    /// Narrows the list as the sidebar's filter does, its folds aside.
+    filter: Entity<InputState>,
+    _filter_changed: Subscription,
 }
 
 impl AgentPicker {
@@ -44,13 +50,25 @@ impl AgentPicker {
         workspace: WeakEntity<Workspace>,
         open_project: Option<PathBuf>,
         hooks: PickerHooks,
+        window: &mut Window,
         cx: &mut App,
     ) -> Entity<Self> {
-        cx.new(|_| Self {
-            workspace,
-            open_projects: open_project.into_iter().collect(),
-            closed_groups: HashSet::new(),
-            hooks: Rc::new(hooks),
+        cx.new(|cx| {
+            let filter =
+                cx.new(|cx| InputState::new(window, cx).placeholder("Filter projects and agents…"));
+            let filter_changed = cx.subscribe(&filter, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
+            Self {
+                workspace,
+                open_projects: open_project.into_iter().collect(),
+                closed_groups: HashSet::new(),
+                hooks: Rc::new(hooks),
+                filter,
+                _filter_changed: filter_changed,
+            }
         })
     }
 
@@ -98,7 +116,10 @@ impl AgentPicker {
 }
 
 impl Render for AgentPicker {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The box's outline is drawn in two parts, the filter's and the
+        // rows', not by the box: a border is painted over what it holds, so
+        // one around both would hide the filter's when it shows focus.
         let list = div()
             .id("agent-picker")
             .flex()
@@ -108,17 +129,54 @@ impl Render for AgentPicker {
             .max_h(px(MAX_HEIGHT))
             .overflow_x_hidden()
             .overflow_y_scroll()
-            .rounded(theme::CORNER_RADIUS)
+            .rounded_b(theme::CORNER_RADIUS)
+            .border_x_1()
+            .border_b_1()
+            .border_color(theme::border());
+        // The filter heads the box, above the rows it narrows, and stays put
+        // while they scroll. A field without a border draws no ring, so its
+        // row does, around the field alone: the rows are not where typing
+        // goes.
+        let typing = self.filter.focus_handle(cx).is_focused(window);
+        let filter = div()
+            .row_start(1)
+            .col_start(1)
+            .rounded_t(theme::CORNER_RADIUS)
             .border_1()
             .border_color(theme::border())
-            .bg(theme::panel());
+            .when(typing, |this| this.border_color(cx.theme().ring))
+            .child(
+                Input::new(&self.filter)
+                    .bordered(false)
+                    .px_2()
+                    .py_1()
+                    .h_auto()
+                    .rounded_b_none(),
+            );
+        // The ring reaches past the row, over the rows' border, and the rows
+        // are painted after the row. So it is drawn by an element of its own,
+        // last, in the same grid cell as the row: the same size, on top.
+        let ring = div()
+            .row_start(1)
+            .col_start(1)
+            .relative()
+            .rounded_t(theme::CORNER_RADIUS)
+            .when(typing, |this| this.focus_ring_style(window, cx));
+        let picker = div()
+            .grid()
+            .grid_cols(1)
+            .grid_rows_max_content(2)
+            .rounded(theme::CORNER_RADIUS)
+            .bg(theme::panel())
+            .child(filter);
         let Some(workspace) = self.workspace.upgrade() else {
-            return list;
+            return picker.child(list.row_start(2).col_start(1)).child(ring);
         };
         let workspace = workspace.read(cx);
+        let needle = self.filter.read(cx).value().trim().to_string();
         let rows = workspace.list_rows(
             &ListView {
-                needle: String::new(),
+                needle: needle.clone(),
                 project_open: &|project| self.open_projects.contains(&project.path),
                 group_open: &|project, group| {
                     !self
@@ -262,12 +320,19 @@ impl Render for AgentPicker {
                     .into_any_element(),
                 )
             }
+            SidebarRow::NothingMatches => Some(
+                div()
+                    .p_2()
+                    .text_color(theme::fg_dim())
+                    .text_sm()
+                    .child(format!("Nothing matches “{needle}”."))
+                    .into_any_element(),
+            ),
             // Not in a list that is only read.
-            SidebarRow::NewGroup { .. }
-            | SidebarRow::Draft { .. }
-            | SidebarRow::NothingMatches
-            | SidebarRow::NewProject => None,
+            SidebarRow::NewGroup { .. } | SidebarRow::Draft { .. } | SidebarRow::NewProject => None,
         });
-        list.children(elements)
+        picker
+            .child(list.row_start(2).col_start(1).children(elements))
+            .child(ring)
     }
 }

@@ -149,7 +149,7 @@ impl Extension for CollabExtension {
     fn agent_form_section(
         &self,
         form: &extension::AgentForm,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut App,
     ) -> Option<extension::FormSection> {
         // A new task has nothing held yet, and is not read for: an agent's
@@ -162,7 +162,7 @@ impl Extension for CollabExtension {
             .unwrap_or_default();
         let (agent, project) = (form.agent.clone(), form.project_path.clone());
         let host = &self.host;
-        let view = cx.new(|cx| view::PermissionsView::new(host, agent, project, held, cx));
+        let view = cx.new(|cx| view::PermissionsView::new(host, agent, project, held, window, cx));
         let collab = self.collab.clone();
         Some(extension::FormSection {
             title: "Messaging".into(),

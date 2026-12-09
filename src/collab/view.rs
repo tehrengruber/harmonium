@@ -618,6 +618,7 @@ impl PermissionsView {
         agent: Option<AgentId>,
         project: PathBuf,
         mut held: Permissions,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let now = store::now();
@@ -648,7 +649,7 @@ impl PermissionsView {
         };
         Self {
             host: host.clone(),
-            picker: host.agent_picker(Some(project), hooks, cx),
+            picker: host.agent_picker(Some(project), hooks, window, cx),
             agent,
             held,
         }

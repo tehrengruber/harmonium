@@ -3,7 +3,7 @@
 //! sent.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -18,7 +18,7 @@ use super::repo::{self, Base};
 use super::state::{self, State, StateId};
 use super::store::{self, Asking, Review, Target, ThreadId, Verdict, View};
 use super::tools::{self, Request, FROM};
-use crate::extension::{AgentInfo, Host};
+use crate::extension::{Activity, AgentInfo, Host};
 use crate::mcp::protocol::ChannelMessage;
 use crate::mcp::{Mcp, Reply};
 use crate::state::AgentId;
@@ -93,19 +93,56 @@ pub struct AgentReview {
     generation: u64,
     /// Calls waiting for the review to be read.
     waiting_calls: Vec<(Request, Reply)>,
-    /// Threads commented in at once whose answer has not come yet. Not
-    /// saved: it only says what is under way in this run.
-    pub asked: HashMap<ThreadId, Asked>,
+    /// Threads with a comment sent at once on its way to the agent.
+    asking: HashSet<ThreadId>,
 }
 
-/// Where a comment sent at once is.
+/// Where a comment sent at once is, as far as anything is known: whether
+/// it reached the agent and was answered, and what the agent is doing.
+/// Nothing is guessed about when an answer comes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Asked {
     /// On its way to the agent.
     Sending,
-    /// The agent has it, and has not answered in the thread or ended its
-    /// turn since.
-    Answering,
+    /// Not answered yet, and the agent is working.
+    Working,
+    /// Not answered yet, and the agent waits for the user.
+    Waiting,
+    /// Not answered, and the agent is not working on it: an error.
+    Unanswered,
+}
+
+impl Asked {
+    /// Whether something is under way, to be shown spinning.
+    pub fn busy(self) -> bool {
+        matches!(self, Self::Sending | Self::Working)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sending => "sending",
+            Self::Working => "the agent is working",
+            Self::Waiting => "the agent is waiting for you",
+            Self::Unanswered => "not answered",
+        }
+    }
+
+    /// Whether it went wrong: the agent has the comment and is not
+    /// answering it.
+    pub fn failed(self) -> bool {
+        self == Self::Unanswered
+    }
+
+    /// Why it may have gone wrong, for [`Self::failed`].
+    pub fn help(self) -> Option<&'static str> {
+        self.failed().then_some(
+            "The agent has the comment but did not reply in this thread. Either:\n\
+             - it ended its turn without replying here (see its session),\n\
+             - its session ended or lost its connection, or\n\
+             - it does not report whether it is working.\n\
+             Comment now to ask again.",
+        )
+    }
 }
 
 #[derive(Default)]
@@ -155,7 +192,7 @@ impl AgentReview {
             pending: Pending::default(),
             generation: 0,
             waiting_calls: Vec::new(),
-            asked: HashMap::new(),
+            asking: HashSet::new(),
         }
     }
 
@@ -213,14 +250,30 @@ impl AgentReview {
         self.kick(cx);
     }
 
-    /// The agent's turn ended: what it was asked and did not answer in the
-    /// thread, it will not answer without being asked again.
-    pub fn turn_ended(&mut self, cx: &mut Context<Self>) {
-        let before = self.asked.len();
-        self.asked.retain(|_, asked| *asked == Asked::Sending);
-        if self.asked.len() != before {
-            cx.notify();
-        }
+    /// Where each thread's comment sent at once is, for those that have one
+    /// on its way or unanswered.
+    pub fn asked(&self, cx: &gpui::App) -> HashMap<ThreadId, Asked> {
+        self.asked_while(self.info(cx).and_then(|info| info.activity))
+    }
+
+    /// [`Self::asked`], with the agent doing `activity`.
+    pub fn asked_while(&self, activity: Option<Activity>) -> HashMap<ThreadId, Asked> {
+        let Some(review) = &self.review else {
+            return HashMap::new();
+        };
+        let unanswered = match activity {
+            Some(Activity::Working) => Asked::Working,
+            Some(Activity::Waiting) => Asked::Waiting,
+            Some(Activity::Done) | None => Asked::Unanswered,
+        };
+        let mut asked: HashMap<_, _> = review
+            .threads
+            .iter()
+            .filter(|thread| thread.awaits_answer())
+            .map(|thread| (thread.id, unanswered))
+            .collect();
+        asked.extend(self.asking.iter().map(|id| (*id, Asked::Sending)));
+        asked
     }
 
     /// Answer one of the review tools.
@@ -246,9 +299,6 @@ impl AgentReview {
         if request.changes() {
             let answer = self.agent_change(&request);
             if answer.is_ok() {
-                if let Request::Reply { thread, .. } | Request::Resolve(thread) = &request {
-                    self.asked.remove(thread);
-                }
                 self.changed(cx);
             }
             self.shared.mcp.answer(reply, answer, cx);
@@ -650,7 +700,7 @@ impl AgentReview {
             .borrow()
             .get(&info.project_path)
             .cloned();
-        self.asked.insert(id, Asked::Sending);
+        self.asking.insert(id);
         self.notice = None;
         self.error = None;
         cx.notify();
@@ -696,7 +746,7 @@ impl AgentReview {
         let (reviewer, text) = match composed {
             Ok(composed) => composed,
             Err(error) => {
-                self.asked.remove(&id);
+                self.asking.remove(&id);
                 self.edit(cx, |review| {
                     review.drop_empty(id);
                     Ok(())
@@ -724,7 +774,7 @@ impl AgentReview {
             Box::new(move |delivered, cx| {
                 this.update(cx, |this, cx| match delivered {
                     Ok(()) => {
-                        this.asked.insert(id, Asked::Answering);
+                        this.asking.remove(&id);
                         this.edit(cx, |review| {
                             if draft {
                                 review.asked_draft(id, &question, suggestion, state_now())
@@ -735,7 +785,7 @@ impl AgentReview {
                         this.notice = Some(format!("Commented in thread {}.", id.0));
                     }
                     Err(error) => {
-                        this.asked.remove(&id);
+                        this.asking.remove(&id);
                         this.edit(cx, |review| {
                             review.drop_empty(id);
                             Ok(())

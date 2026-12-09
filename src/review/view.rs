@@ -1941,10 +1941,9 @@ impl ReviewTab {
         if !self.mcp.connected(&agent.agent, cx) {
             say(
                 "Not connected: the agent receives reviews over harmonium's MCP server, which its \
-                 session has not started. It needs the harmonium environment ticked, a command that \
-                 uses \"${HARMONIUM_MCP_CLAUDE_FLAGS[@]}\" (the shipped presets do; for \
-                 claude-isol also \"${HARMONIUM_CLAUDE_ISOL_FLAGS[@]}\" in front of its --), \
-                 and a running session."
+                 session has not started. It needs the harmonium environment ticked, a command \
+                 that hands the agent what the environment adds for it, as the shipped presets \
+                 do, and a running session."
                     .into(),
                 theme::warn(),
             );
@@ -2162,7 +2161,7 @@ struct Drawn {
     /// The draft whose delete waits to be confirmed.
     deleting: Option<(ThreadId, usize)>,
     message_folds: HashSet<(ThreadId, usize)>,
-    /// Threads commented in at once, waiting for the agent.
+    /// Threads with a comment sent at once on its way or unanswered.
     asked: HashMap<ThreadId, Asked>,
     texts: thread::Texts,
     /// Under Conversation, the messages its search finds.
@@ -2477,7 +2476,7 @@ impl ReviewTab {
             self.keep_texts(id, card, cx);
         }
         let cannot_ask = self.review.read(cx).cannot_ask(cx);
-        let asked = self.review.read(cx).asked.clone();
+        let asked = self.review.read(cx).asked(cx);
         let drawn = Rc::new(Drawn {
             tab: cx.entity().downgrade(),
             cards,
@@ -3625,7 +3624,7 @@ fn editor_of(drawn: &Rc<Drawn>, parts: &EditorParts, trailing: Option<AnyElement
     };
     let id = |name: &str| SharedString::from(format!("{key}-{name}"));
     let waiting = match which {
-        Which::Reply(thread) => drawn.asked.contains_key(&thread),
+        Which::Reply(thread) => drawn.asked.get(&thread).is_some_and(|asked| asked.busy()),
         Which::Opened => false,
     };
     let editing = matches!(what, Writing::Edit(..));
@@ -3809,13 +3808,22 @@ fn thread_card(drawn: &Rc<Drawn>, id: &str, card: &Card, in_diff: bool) -> AnyEl
                 }),
         );
     }
-    // On its reply's Comment now; in the heading while folded, where that
-    // is not shown.
-    if let Some(asked) = drawn.asked.get(&thread).filter(|_| card.live && folded) {
-        heading = heading.child(thread::progress(match asked {
-            Asked::Sending => "sending",
-            Asked::Answering => "waiting for the agent",
-        }));
+    // What is under way spins on its reply's Comment now; in the heading
+    // while folded, where that is not shown. What is not, is said here.
+    if let Some(asked) = drawn.asked.get(&thread).filter(|_| card.live) {
+        if let Some(help) = asked.help() {
+            heading = heading.child(
+                thread::status(asked.label(), theme::error())
+                    .id(SharedString::from(format!("{id}-unanswered")))
+                    .tooltip(move |window, cx| {
+                        gpui_component::tooltip::Tooltip::new(help).build(window, cx)
+                    }),
+            );
+        } else if !asked.busy() {
+            heading = heading.child(thread::status(asked.label(), theme::fg_dim()));
+        } else if folded {
+            heading = heading.child(thread::progress(asked.label()));
+        }
     }
     heading = heading.child(div().flex_1());
     // Under the last message, where it was read, beside the reply; in the
@@ -3861,8 +3869,21 @@ fn thread_card(drawn: &Rc<Drawn>, id: &str, card: &Card, in_diff: bool) -> AnyEl
             .when(card.resolved, |card| card.opacity(0.7))
             .into_any_element();
     }
+    // The lines it is on come first, above what was said about them.
     if let Some(quote) = &card.quote {
         card_box = card_box.child(small_diff(quote, drawn.row_height));
+    }
+    if card.outdated.is_some() {
+        for (title, snippet) in [
+            ("Commented on", &card.quoted),
+            ("Changed since", &card.change),
+        ] {
+            if let Some(snippet) = snippet {
+                card_box = card_box
+                    .child(label(title))
+                    .child(small_diff(snippet, drawn.row_height));
+            }
+        }
     }
     let editing = drawn.editor.as_ref().map(|parts| parts.what.clone());
     for (index, message, dim) in &card.messages {
@@ -4011,18 +4032,6 @@ fn thread_card(drawn: &Rc<Drawn>, id: &str, card: &Card, in_diff: bool) -> AnyEl
                     .filter(|_| !message_folded),
                 |card, snippet| card.child(small_diff(snippet, drawn.row_height)),
             );
-    }
-    if card.outdated.is_some() {
-        for (title, snippet) in [
-            ("Commented on", &card.quoted),
-            ("Changed since", &card.change),
-        ] {
-            if let Some(snippet) = snippet {
-                card_box = card_box
-                    .child(label(title))
-                    .child(small_diff(snippet, drawn.row_height));
-            }
-        }
     }
     // Answered last, after all there is to read.
     if let Some(reply) = drawn

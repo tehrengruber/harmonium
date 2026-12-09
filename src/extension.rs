@@ -134,6 +134,9 @@ pub struct ProvidedEnvironment {
     /// the per-variable bash flag, which said nothing about who the value
     /// was for.
     pub agent_only: Vec<String>,
+    /// Its setup, run as a user's environment's is (see
+    /// [`EnvPresetRecord::setup`]): shown, not editable.
+    pub setup: String,
 }
 
 impl ProvidedEnvironment {
@@ -159,10 +162,7 @@ impl ProvidedEnvironment {
             extends: Vec::new(),
             agents_only: false,
             valid_for: Default::default(),
-            // An extension prepares its own side in `install` and `launch`,
-            // where it can do what a script cannot: mint a token, open a
-            // socket, register the agent with the app.
-            setup: String::new(),
+            setup: self.setup.clone(),
         }
     }
 }

@@ -5,8 +5,8 @@
 
 A terminal emulator for running coding agents side by side. Add git
 repositories as projects, describe a task, and harmonium starts an agent
-(Claude Code, opencode, or any CLI) in a worktree of its own, in an embedded
-terminal. Runs on Linux and macOS.
+(Claude Code, opencode, pi, or any CLI) in a worktree of its own, in an
+embedded terminal. Runs on Linux and macOS.
 
 <!-- demo-video -->
 https://github.com/user-attachments/assets/8665b3b6-a321-4add-9b84-bd041c2e77e3
@@ -25,8 +25,10 @@ branch, or the project's own checkout. The spawn dialog can force the choice
 sidebar.
 
 - **Fetch first** (on by default) fetches a remote — `origin` unless you
-  pick another — and refuses to branch from a base that is behind it.
-  Harmonium never updates the base branch itself.
+  pick another — and refuses to branch from a base that is behind it;
+  **Ignore** on that error branches from it anyway. **Fast-forward base
+  branch** (off by default) fast-forwards it instead, its checkout too.
+  A remote base like `origin/main` is used as fetched, unchecked.
 - **One task per directory**: a branch or checkout another agent already
   uses is refused, naming that agent.
 - The view switches to the new agent only if its task form is still on
@@ -59,7 +61,7 @@ and these tools:
 | --- | --- |
 | `list_agents`, `list_projects`, `send_message`, `spawn_agent` | message other agents and ask for new ones; the first message between two agents, and every spawn, waits for you to allow it in the **Messages** tab |
 | `close_after_merge` | an agent closes itself once git shows its branch merged into another agent's checkout (and no PR is open) |
-| `show_file` | opens an image (PNG, JPEG, GIF, WebP, BMP) or a PDF in a tab beside the agent |
+| `show_file` | opens an image (PNG, JPEG, GIF, WebP, BMP), a PDF or Markdown in a tab beside the agent; Markdown is selectable, for drafts the user is to answer |
 | `get_review`, `review_*`, `reply_to_thread`, `resolve_thread` | read your review of its changes and answer in its threads |
 
 **Messaging** in the task form and the agent dialog lets an agent message
@@ -67,27 +69,41 @@ chosen projects, groups or agents without asking (`→`), or both ways (`⇄`),
 for a time (a project's: Settings → Collaboration → *Ask again after*,
 unless changed).
 
+claude gets messages and review comments over a development channel.
+opencode and pi show no channel: opencode's `messages` plugin and pi's
+`harmonium.js` extension hand each one to the session and confirm it, and
+`harmonium-mcp` runs `--tools-only` there.
+
 Messages and review threads render Markdown, including LaTeX math (`$…$`,
 `$$…$$`), typeset in a separate, resource-limited `harmonium-math` process.
 
 Safety: `show_file` contents are read inside the agent's sandbox and sent as
-bytes, checked by content; harmonium never opens a path an agent names. PDFs
-are rendered in a separate, resource-limited `harmonium-pdf` process per tab.
+bytes, checked by content, which must match the file name; harmonium never
+opens a path an agent names. PDFs are rendered in a separate, resource-limited
+`harmonium-pdf` process per tab.
 
-Nothing is added to a command behind your back: the shipped presets name the
-flags in their commands, and your own presets do the same:
+Nothing is added to a command behind your back: the presets name what they
+use in their commands, and your own presets do the same. Each agent adds
+what it needs to the `harmonium` and `agent state` environments: claude its
+flags as arrays and a setup that adds its hooks, opencode a setup that adds
+to its config (both setups need `jq`). Ticking an environment turns that
+feature on. claude's presets make a new settings file for the hooks at each
+start; opencode's preset points at its plugins, installed with harmonium
+under `share/harmonium/opencode`. pi's preset loads its extensions with
+`-e` from `share/harmonium/pi`; each acts only when its environment is
+ticked.
 
 ```
-claude "${HARMONIUM_MCP_CLAUDE_FLAGS[@]}"
-claude-isol … "${HARMONIUM_CLAUDE_ISOL_FLAGS[@]}" -- "${HARMONIUM_MCP_CLAUDE_FLAGS[@]}"
+claude "${HARMONIUM_MCP_CLAUDE_FLAGS[@]}" ${HARMONIUM_CLAUDE_SETTINGS:+--settings="$HARMONIUM_CLAUDE_SETTINGS"}
+claude-isol … "${HARMONIUM_MCP_CLAUDE_ISOL_FLAGS[@]}" "${HARMONIUM_AGENT_STATE_CLAUDE_ISOL_FLAGS[@]}" -- …
 ```
 
 Under claude-isol each agent gets only its own files: a read-only share of
 the control directory holding its config, `harmonium-mcp` and the socket
 (brought in with `--socket`, so it works under `--vm` too), and a writable
 directory for its state file. To add claude-isol flags of your own, extend
-the array in the environment's additions with **Expand** ticked:
-`("${HARMONIUM_CLAUDE_ISOL_FLAGS[@]}" --tmpfs-on-disk)`. Unticked, that is
+an array in that environment's additions with **Expand** ticked:
+`("${HARMONIUM_MCP_CLAUDE_ISOL_FLAGS[@]}" --tmpfs-on-disk)`. Unticked, that is
 one argument of text, not two.
 
 claude-isol's notification daemon can stay quiet while harmonium, which
@@ -101,8 +117,8 @@ The **Review** tab of an agent shows its diff against its base (split or
 unified, files collapsible); the arrows on a fold show more lines around a
 change, **Expand** in a file's title all of it. **From** picks what it is
 compared from: the PR base, the default branch, the upstream, `HEAD`, a
-past review, or any branch or typed ref. Select lines to comment, optionally with a
-suggested change; `ctrl-enter` adds a comment to the review,
+past review, or any branch or typed ref. Select lines to comment,
+optionally with a suggested change; `ctrl-enter` adds a comment to the review,
 `ctrl-shift-enter` sends it now. `ctrl-f` (or **Find**) searches the whole
 diff, the field in a file's title just that file. Send the review as
 *approve*, *request changes* or *comment*. Threads, past reviews and
@@ -116,7 +132,8 @@ flag, or one-shot flags plus a model when planning; how the CLI spells these
 is set per preset (Prompt / Resume / One-shot / Model Arg, Planner Model), so
 non-Claude CLIs work. Shipped presets: `claude-code`, the sandboxed
 [claude-isol](https://github.com/tehrengruber/claude-container-isolation)
-variants, and `opencode` (each when installed).
+variants, `opencode` and `pi` (each when installed). Settings → **Add default
+presets** adds the ones missing from your list.
 
 - A preset can **extend** one other; the parent's command is
   `$HARMONIUM_PARENT_PRESET_CMD`, its Env comes first. A **Template** only
@@ -195,8 +212,10 @@ cargo test --no-default-features   # without the extensions
 
 Needs Rust 1.100+ and GPUI's Linux dependencies (list in
 `.github/actions/linux-build-deps/action.yml`). Default features:
-`collab`, `review`, `file-view` (all on `mcp`), `agent-state` and `math`;
-they reach the core only through `src/extension.rs`. Headless UI testing:
+`collab`, `review`, `file-view` (all on `mcp`), `agent-state`, `math`,
+and the agents `claude` (also what an empty command runs), `opencode` and
+`pi` (`src/agents/`); they reach the core only through `src/extension.rs`
+and, for the agents, `state::Agent`. Headless UI testing:
 `.claude/skills/headless-gui-testing/SKILL.md`. `harmonium plan <repo>
 <task…>` prints a plan without the UI.
 
@@ -204,7 +223,8 @@ CI (`ci.yml`) builds, tests with and without extensions, checks dependency
 licenses against `deny.toml` (`cargo deny check licenses sources`), and runs
 clippy (advisory). `packages.yml` builds the packages below, attaches them to `v*`
 releases and, on every push to `main`, replaces the `nightly` release.
-`smoke.yml` starts the app under headless sway weekly.
+`smoke.yml` starts the app under headless sway weekly, and `cache-prune.yml`
+deletes build caches a newer one on `main` has replaced.
 
 ## Packaging
 

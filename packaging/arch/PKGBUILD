@@ -112,6 +112,15 @@ package() {
   # Typesets the LaTeX math in threads, in a process of its own; looked for
   # beside the app.
   install -Dm755 "$CARGO_TARGET_DIR/release/$pkgname-math" "$pkgdir/usr/bin/$pkgname-math"
+  # opencode's plugins, which its preset names (src/agents/opencode).
+  for _file in "$_repo"/src/agents/opencode/plugins/*/*; do
+    _plugin=$(basename "$(dirname "$_file")")
+    install -Dm644 "$_file" "$pkgdir/usr/share/$pkgname/opencode/$_plugin/$(basename "$_file")"
+  done
+  # pi's extensions, which its preset names (src/agents/pi).
+  for _file in "$_repo"/src/agents/pi/extensions/*; do
+    install -Dm644 "$_file" "$pkgdir/usr/share/$pkgname/pi/$(basename "$_file")"
+  done
   install -Dm644 "$_repo/packaging/harmonium.desktop" \
     "$pkgdir/usr/share/applications/$pkgname.desktop"
   install -Dm644 "$_repo/packaging/linux/harmonium.svg" \

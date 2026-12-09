@@ -462,6 +462,9 @@ struct DialogBody {
     id: &'static str,
     /// The width the dialog asked for, which caps the rows' minimum.
     width: DialogWidth,
+    /// The scroller's handle when the dialog needs it too; kept by the
+    /// body itself otherwise.
+    scroll: Option<ScrollHandle>,
     children: Vec<AnyElement>,
 }
 
@@ -469,7 +472,15 @@ fn dialog_body(id: &'static str, width: DialogWidth) -> DialogBody {
     DialogBody {
         id,
         width,
+        scroll: None,
         children: Vec::new(),
+    }
+}
+
+impl DialogBody {
+    fn track_scroll(mut self, scroll: &ScrollHandle) -> Self {
+        self.scroll = Some(scroll.clone());
+        self
     }
 }
 
@@ -483,10 +494,12 @@ impl RenderOnce for DialogBody {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         // Keyed on the body's own id, so the offset survives a re-render and
         // each dialog scrolls separately.
-        let scroll = window
-            .use_keyed_state(ElementId::from(self.id), cx, |_, _| ScrollHandle::default())
-            .read(cx)
-            .clone();
+        let scroll = self.scroll.unwrap_or_else(|| {
+            window
+                .use_keyed_state(ElementId::from(self.id), cx, |_, _| ScrollHandle::default())
+                .read(cx)
+                .clone()
+        });
         // A focused field's ring is painted outside its border, where the
         // scrolling clips: the content gets room for it on every side, taken
         // back from the frame so the fields stay where they were.
@@ -777,6 +790,9 @@ pub struct SpawnForm {
     /// The remote fetched, and the one the base branch is measured against;
     /// `None` when the repository has none.
     pub remote: Option<String>,
+    pub fast_forward: bool,
+    /// Go on from a base behind the remote: the user pressed Ignore.
+    pub allow_behind: bool,
     pub runs: Runs,
     pub env_presets: Vec<String>,
     /// What extensions' sections save, once the agent is spawned.
@@ -816,7 +832,7 @@ pub struct NewAgentForm {
     pub planning: bool,
     /// Index into the settings' preset list, not into the chips: templates
     /// are left out of the row, so the two do not line up. `None` when there
-    /// is nothing to pick, which spawns the built-in `claude`.
+    /// is nothing to pick, which spawns the default agent.
     pub preset: Option<usize>,
     pub workspace_mode: WorkspaceMode,
     /// Branch the new worktree forks from; empty leaves it to the planner.
@@ -826,6 +842,14 @@ pub struct NewAgentForm {
     /// fetched. On every time the dialog opens, like the workspace mode: it
     /// is about the task being spawned, not a preference.
     pub fetch: bool,
+    /// Fast-forward a base branch behind [`Self::remote`] before cutting
+    /// the worktree from it. Off every time the dialog opens: it moves a
+    /// branch, and a checkout with it, that may not be this task's.
+    pub fast_forward: bool,
+    /// The last error was a base behind the remote, which Ignore gets past.
+    ignorable: bool,
+    /// Set by Ignore for the spawn it starts, and spent by it.
+    allow_behind: bool,
     /// The project's remotes, read when the form opens.
     remotes: Vec<String>,
     /// Which of them is fetched and measured against: `origin` by default,
@@ -925,7 +949,7 @@ impl NewAgentForm {
         });
         let command = shell_area(
             "Command — the task is appended",
-            picked.map_or(state::DEFAULT_AGENT_COMMAND, |preset| {
+            picked.map_or(state::default_agent().command, |preset| {
                 preset.command.as_str()
             }),
             window,
@@ -977,6 +1001,9 @@ impl NewAgentForm {
             input,
             planning: false,
             fetch: true,
+            fast_forward: false,
+            ignorable: false,
+            allow_behind: false,
             selectable_presets,
             // With nothing to pick there is nothing to follow, and the
             // command field is the only way to say what runs.
@@ -1148,6 +1175,22 @@ impl NewAgentForm {
                     .child(Select::new(&self.remote_select).small().cleanable(false)),
             );
         }
+        row = row.child(
+            Checkbox::new("new-agent-fast-forward")
+                .small()
+                .checked(self.fast_forward && self.remote.is_some())
+                .disabled(self.remote.is_none())
+                .label("Fast-forward base branch")
+                .tooltip(
+                    "If the base branch is behind the remote, fast-forward it before \
+                     the new branch is created from it. Where the base branch is \
+                     checked out, its files are updated too.",
+                )
+                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                    this.fast_forward = *checked;
+                    cx.notify();
+                })),
+        );
         row.into_any_element()
     }
 
@@ -1162,13 +1205,17 @@ impl NewAgentForm {
     pub fn set_planning(&mut self, cx: &mut Context<Self>) {
         self.planning = true;
         self.error = None;
+        self.ignorable = false;
+        self.allow_behind = false;
         cx.notify();
     }
 
-    /// Planning failed: the form is back for another try, saying why.
-    pub fn fail(&mut self, message: String, cx: &mut Context<Self>) {
+    /// Planning failed: the form is back for another try, saying why, and
+    /// offering to go on anyway where that is the user's call.
+    pub fn fail(&mut self, message: String, ignorable: bool, cx: &mut Context<Self>) {
         self.planning = false;
         self.error = Some(message);
+        self.ignorable = ignorable;
         cx.notify();
     }
 
@@ -1224,6 +1271,8 @@ impl NewAgentForm {
             base_branch: self.base_branch(cx),
             fetch: self.fetch,
             remote: self.remote.clone(),
+            fast_forward: self.fast_forward,
+            allow_behind: self.allow_behind,
             runs,
             env_presets,
             section_saves: self
@@ -1372,7 +1421,8 @@ impl Render for NewAgentForm {
                     "new-agent-base-branch-label",
                     "Base branch",
                     "The branch a new worktree forks from. Empty leaves it to the planner. \
-                     Not used in the repository root, which has no branch of its own to fork.",
+                     A remote branch, like origin/main, forks from it as fetched, \
+                     with no check that a local branch is behind. Not used in the repository root, which has no branch of its own to fork.",
                 ))
                 .child(div().flex_1().min_w_0().child(
                     if self.workspace_mode == WorkspaceMode::RepoRoot {
@@ -1385,10 +1435,27 @@ impl Render for NewAgentForm {
         panel = panel.child(self.render_fetch(cx));
         if let Some(error) = &self.error {
             // Not closable: it says why the last try failed, until the next.
-            panel = panel.child(ui::note(
+            let note = ui::note(
                 theme::error(),
                 ui::selectable("new-agent-error", error.clone()),
-            ));
+            );
+            panel = panel.child(if self.ignorable {
+                note.child(
+                    ui::button("new-agent-ignore")
+                        .px_3()
+                        .tooltip(help(
+                            "Spawn anyway: the new branch starts from the local base \
+                             branch, without the commits it is missing.",
+                        ))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.allow_behind = true;
+                            cx.emit(NewAgentEvent::Spawn);
+                        }))
+                        .child("Ignore"),
+                )
+            } else {
+                note
+            });
         }
 
         // Title above, buttons below, the fields between them scrolling: the
@@ -2761,16 +2828,16 @@ enum SetupHolder {
 /// What each of a preset's [`state::AgentCli`] fields is for, shown on
 /// hovering its label: prompt, resume, one-shot, model flag, planner model.
 const CLI_HELP: [&str; 5] = [
-    "Put in front of the task when a new agent starts, e.g. --prompt for opencode. \
-     Empty: the task is passed as a plain argument, as claude takes it.",
+    "Put in front of the task when a new agent starts, e.g. --prompt. \
+     Empty: the default agent's; positional is none, the task a plain argument.",
     "Added to the command to continue the agent's last session instead of starting \
      a new one, e.g. --continue.",
     "Make the agent run once on a prompt and exit, printing its answer: what the \
-     planner runs it as. -p for claude, run for opencode.",
+     planner runs it as, e.g. -p, or a subcommand such as run.",
     "Comes before the planner's model in a one-shot run, e.g. --model. \
      Empty: no model is passed and the agent uses its own default.",
-    "The model the planner runs this agent with, as the agent names it: haiku for \
-     claude, anthropic/claude-haiku-4-5 for opencode. Empty: the planner's model \
+    "The model the planner runs this agent with, as the agent names it: one \
+     agent's haiku is another's anthropic/claude-haiku-4-5. Empty: the planner's model \
      from the Planner settings.",
 ];
 
@@ -2789,8 +2856,8 @@ fn preset_setup_help() -> String {
     )
 }
 
-/// A preset's [`state::AgentCli`], one field each. Empty is unset: claude's
-/// spelling, which the placeholders show. Only a preset extending nothing
+/// A preset's [`state::AgentCli`], one field each. Empty is unset: the
+/// default agent's spelling, which the placeholders show. Only a preset extending nothing
 /// sets them; one that extends takes its parent's.
 struct CliInputs {
     prompt_flag: Entity<InputState>,
@@ -2848,6 +2915,8 @@ struct ProvidedInputs {
     /// What the user adds to it.
     additions: Entity<EnvEditor>,
     default_additions: Env,
+    /// Its setup, read-only; `None` when it has none.
+    setup: Option<Entity<EditorState>>,
 }
 
 /// An environment card in the settings dialog, in the order they are shown:
@@ -2909,7 +2978,7 @@ pub struct SettingsValues {
     pub presets: Vec<PresetRecord>,
     pub env_presets: Vec<EnvPresetRecord>,
     /// Name of the preset the planner runs through, resolved from the picked
-    /// row after empty rows are dropped. `None` is the built-in `claude -p`.
+    /// row after empty rows are dropped. `None` is the default agent.
     pub planner_preset: Option<String>,
     pub planner_env_presets: Vec<String>,
     /// Name of the preset the spawn dialog opens on, resolved like
@@ -2943,9 +3012,11 @@ pub struct SettingsView {
     /// The preset rows in the order shown and saved. Rows themselves stay
     /// where they are, since what refers to one holds its index.
     preset_list: ReorderList<usize>,
+    /// The page's scroller, which the lists scroll while an item is held.
+    body_scroll: ScrollHandle,
     /// Which preset row the planner should run through, as an index into
     /// `preset_inputs` so a rename in the same visit still points at the
-    /// row the user picked. `None` is the built-in `claude -p`.
+    /// row the user picked. `None` is the default agent.
     planner_preset_row: Option<usize>,
     /// Which preset row the spawn dialog opens on, kept by row like
     /// `planner_preset_row`. `None` is the last one used.
@@ -3083,13 +3154,16 @@ impl SettingsView {
                 .iter()
                 .position(|preset| preset.name == name)
         });
+        let body_scroll = ScrollHandle::new();
         let mut this = Self {
             focus_handle: cx.focus_handle(),
             planner_command,
             planner_model,
             terminal_font,
             ui_font,
-            preset_list: ReorderList::new("preset-list", (0..preset_inputs.len()).collect()),
+            preset_list: ReorderList::new("preset-list", (0..preset_inputs.len()).collect())
+                .scrolling_in(body_scroll.clone()),
+            body_scroll: body_scroll.clone(),
             preset_inputs,
             planner_preset_row,
             default_preset_row,
@@ -3097,7 +3171,8 @@ impl SettingsView {
             env_list: ReorderList::new(
                 "env-list",
                 (0..env_preset_inputs.len()).map(EnvSlot::Own).collect(),
-            ),
+            )
+            .scrolling_in(body_scroll),
             env_preset_inputs,
             extra_sections: Vec::new(),
             page: SettingsPage::General,
@@ -3134,6 +3209,8 @@ impl SettingsView {
                     }),
                     additions: cx.new(|cx| EnvEditor::new("Added", added.vars(), window, cx)),
                     default_additions: environment.default_additions.clone(),
+                    setup: (!environment.setup.is_empty())
+                        .then(|| shell_area("", &environment.setup, window, cx)),
                 }
             })
             .collect();
@@ -3292,14 +3369,21 @@ impl SettingsView {
                 cx.notify();
             },
         ));
+        let default = state::default_agent();
         let mut flag = |placeholder: &'static str, value: &Option<String>| {
             text_field(placeholder, value.as_deref().unwrap_or(""), window, cx)
         };
         let cli = CliInputs {
-            prompt_flag: flag("positional", &preset.cli.prompt_flag),
-            resume_flag: flag(state::RESUME_FLAG, &preset.cli.resume_flag),
-            oneshot_flags: flag(state::ONESHOT_FLAGS, &preset.cli.oneshot_flags),
-            model_flag: flag(state::MODEL_FLAG, &preset.cli.model_flag),
+            prompt_flag: flag(
+                match default.prompt_flag {
+                    "" => "positional",
+                    flag => flag,
+                },
+                &preset.cli.prompt_flag,
+            ),
+            resume_flag: flag(default.resume_flag, &preset.cli.resume_flag),
+            oneshot_flags: flag(default.oneshot_flags, &preset.cli.oneshot_flags),
+            model_flag: flag(default.model_flag, &preset.cli.model_flag),
             planner_model: flag("the planner's model", &preset.cli.planner_model),
         };
         // Whether any is set decides whether Extends can be picked.
@@ -3654,6 +3738,90 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// Add `presets` as new rows, each but one listed exactly as it would
+    /// be: what a fresh install starts with, for a list saved before those
+    /// changed. One whose name another preset has is added under a name of
+    /// its own, which is all it may differ by to count as listed, so adding
+    /// them twice adds nothing; a preset extending it extends it under that
+    /// name.
+    fn add_presets(
+        &mut self,
+        presets: Vec<PresetRecord>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let listed = self.values(cx).presets;
+        let row_named = |this: &Self, name: &str, cx: &Context<Self>| {
+            this.preset_inputs
+                .iter()
+                .position(|inputs| ui::text(&inputs.name, cx) == name)
+        };
+        // The name each preset is listed under, by its own.
+        let mut listed_as: std::collections::HashMap<String, String> = Default::default();
+        let mut subscriptions = Vec::new();
+        for preset in presets {
+            let preset = PresetRecord {
+                parent: preset
+                    .parent
+                    .map(|parent| listed_as.get(&parent).cloned().unwrap_or(parent)),
+                ..preset
+            };
+            let unnamed = |p: &PresetRecord| PresetRecord {
+                name: String::new(),
+                ..p.clone()
+            };
+            let same = listed
+                .iter()
+                .filter(|candidate| unnamed(candidate) == unnamed(&preset))
+                .min_by_key(|candidate| candidate.name != preset.name);
+            if let Some(same) = same {
+                listed_as.insert(preset.name, same.name.clone());
+                continue;
+            }
+            let mut name = preset.name.clone();
+            for n in 1.. {
+                if row_named(self, &name, cx).is_none() {
+                    break;
+                }
+                name = match n {
+                    1 => format!("{} (default)", preset.name),
+                    n => format!("{} (default {n})", preset.name),
+                };
+            }
+            let named = PresetRecord {
+                name: name.clone(),
+                ..preset.clone()
+            };
+            let mut inputs = Self::make_preset_inputs(&named, &mut subscriptions, window, cx);
+            inputs.saved_as = None;
+            inputs.parent_row = preset
+                .parent
+                .as_deref()
+                .and_then(|parent| row_named(self, parent, cx));
+            inputs.environments = preset
+                .env_presets
+                .iter()
+                .map(|environment| {
+                    match self
+                        .env_preset_inputs
+                        .iter()
+                        .position(|inputs| ui::text(&inputs.name, cx) == *environment)
+                    {
+                        Some(row) => EnvChoice::Row(row),
+                        None => EnvChoice::Provided(environment.clone()),
+                    }
+                })
+                .collect();
+            self.preset_list.order.push(self.preset_inputs.len());
+            self.preset_inputs.push(inputs);
+            listed_as.insert(preset.name, name);
+        }
+        self.subscriptions.extend(subscriptions);
+        self.refresh_parent_options(window, cx);
+        self.refresh_valid_for_options(window, cx);
+        cx.notify();
+    }
+
     fn remove_preset_row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index < self.preset_inputs.len() {
             self.preset_inputs.remove(index);
@@ -3858,6 +4026,20 @@ impl SettingsView {
                     )
                     .child(provided.fixed.clone())
                     .child(provided.additions.clone())
+                    .when_some(provided.setup.as_ref(), |card, setup| {
+                        card.child(
+                            div()
+                                .flex()
+                                .items_start()
+                                .gap_2()
+                                .child(div().pt_0p5().child(setting_label("Setup")))
+                                .child(
+                                    div().flex_1().min_w_0().child(
+                                        ui::shell_field(setup, MAX_SETUP_ROWS).readonly(true),
+                                    ),
+                                ),
+                        )
+                    })
                     .into_any_element()
             }
         }
@@ -4246,7 +4428,8 @@ impl SettingsView {
     /// How the preset's CLI takes what harmonium appends to its command, all
     /// on one line: each is a word or two, and more rows of them would bury
     /// the command they belong to. Each label says on hover what its flag is
-    /// for; left empty, a flag is claude's, which the placeholder shows.
+    /// for; left empty, a flag is the default agent's, which the placeholder
+    /// shows.
     fn render_cli_row(row: usize, cli: &CliInputs) -> gpui::AnyElement {
         const LABELS: [&str; 5] = [
             "Prompt Arg",
@@ -4393,13 +4576,16 @@ impl SettingsView {
             PresetPick::Planner => (
                 "planner-preset",
                 "Preset",
-                "Default (claude)",
+                match state::default_agent().command {
+                    "" => "None".to_string(),
+                    agent => format!("Default ({agent})"),
+                },
                 self.planner_preset_row,
             ),
             PresetPick::Spawn => (
                 "default-preset",
                 "Spawn with",
-                "Last used",
+                "Last used".to_string(),
                 self.default_preset_row,
             ),
         };
@@ -4592,14 +4778,33 @@ impl SettingsView {
                             self.render_preset_card(position, lifted, cx)
                         })
                         .into_any_element(),
-                    ui::control("preset-add")
-                        .px_2()
-                        .text_color(theme::accent())
-                        .hover(|s| s.bg(theme::hover_bg()))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.add_preset_row(window, cx);
-                        }))
-                        .child("+ Add preset")
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            ui::control("preset-add")
+                                .px_2()
+                                .text_color(theme::accent())
+                                .hover(|s| s.bg(theme::hover_bg()))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.add_preset_row(window, cx);
+                                }))
+                                .child("+ Add preset"),
+                        )
+                        .child(
+                            ui::control("preset-add-defaults")
+                                .px_2()
+                                .text_color(theme::accent())
+                                .hover(|s| s.bg(theme::hover_bg()))
+                                .tooltip(help(
+                                    "Add the presets harmonium starts with, each \
+                                     unless it is listed exactly so already",
+                                ))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.add_presets(state::default_presets(), window, cx);
+                                }))
+                                .child("+ Add default presets"),
+                        )
                         .into_any_element(),
                     section(
                         "Environments",
@@ -4775,7 +4980,9 @@ impl Render for SettingsView {
                             .child(page.title(self)),
                     )
                     .child(
-                        dialog_body("settings-body", SETTINGS_WIDTH).children(self.render_page(cx)),
+                        dialog_body("settings-body", SETTINGS_WIDTH)
+                            .track_scroll(&self.body_scroll)
+                            .children(self.render_page(cx)),
                     )
                     .child(dialog_buttons(
                         "Save",
@@ -5070,6 +5277,62 @@ mod tests {
         );
     }
 
+    /// The default presets are added but for those listed exactly so; one
+    /// whose name is taken gets its own, and a preset extending it extends
+    /// the one added.
+    #[gpui::test]
+    fn default_presets_are_added_unless_listed_as_they_are(cx: &mut gpui::TestAppContext) {
+        let (dialog, cx) = settings_over(cx, state::Env::default());
+        let listed = dialog.read_with(cx, |dialog, cx| dialog.values(cx).presets);
+        let preset = |name: &str, command: &str, parent: Option<&str>| PresetRecord {
+            name: name.into(),
+            command: command.into(),
+            parent: parent.map(String::from),
+            env_presets: vec!["harmonium".into()],
+            ..PresetRecord::default()
+        };
+        let defaults = vec![
+            listed[0].clone(),
+            preset("preset", "claude --other", None),
+            preset("child", "$HARMONIUM_PARENT_PRESET_CMD --x", Some("preset")),
+        ];
+        let add = |defaults: &[PresetRecord], cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                dialog.update(cx, |dialog, cx| {
+                    dialog.add_presets(defaults.to_vec(), window, cx)
+                })
+            });
+            dialog.read_with(cx, |dialog, cx| dialog.values(cx))
+        };
+        // The first is listed as it is; the second's name is taken.
+        let values = add(&defaults, cx);
+        let summary: Vec<(&str, &str, Option<&str>)> = values
+            .presets
+            .iter()
+            .map(|p| (p.name.as_str(), p.command.as_str(), p.parent.as_deref()))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("preset", "claude", None),
+                ("preset (default)", "claude --other", None),
+                (
+                    "child",
+                    "$HARMONIUM_PARENT_PRESET_CMD --x",
+                    Some("preset (default)")
+                ),
+            ]
+        );
+        assert_eq!(values.presets[2].env_presets, ["harmonium"]);
+        assert!(
+            values.preset_renames.is_empty(),
+            "{:?}",
+            values.preset_renames
+        );
+        let added_again = add(&defaults, cx);
+        assert_eq!(added_again.presets, values.presets, "added twice");
+    }
+
     /// What is on screen is the variables, not the string they are stored
     /// as: two rows, and the quoting of a value with spaces undone.
     #[gpui::test]
@@ -5154,6 +5417,7 @@ mod tests {
             fixed: state::test_env("A=1 B=two"),
             default_additions: state::test_env("C=3"),
             agent_only: Vec::new(),
+            setup: String::new(),
         };
         cx.update(|window, cx| {
             dialog.update(cx, |dialog, cx| {
@@ -5221,6 +5485,7 @@ mod tests {
             fixed: state::Env::default(),
             default_additions: state::Env::default(),
             agent_only: Vec::new(),
+            setup: String::new(),
         };
         cx.update(|window, cx| {
             dialog.update(cx, |dialog, cx| {
@@ -5684,7 +5949,7 @@ mod tests {
         // With only presets never to be preselected, none is.
         assert!(matches!(
             opens_on(&["unsafe"], None, Some("unsafe"), cx),
-            Runs::Own { command, .. } if command == state::DEFAULT_AGENT_COMMAND
+            Runs::Own { command, .. } if command == state::default_agent().command
         ));
     }
 

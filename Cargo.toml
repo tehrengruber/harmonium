@@ -36,6 +36,11 @@ assets = [
     ["target/release/harmonium-mcp", "usr/bin/", "755"],
     ["target/release/harmonium-pdf", "usr/bin/", "755"],
     ["target/release/harmonium-math", "usr/bin/", "755"],
+    # opencode's plugins, which its preset names (src/agents/opencode).
+    ["src/agents/opencode/plugins/messages/*", "usr/share/harmonium/opencode/messages/", "644"],
+    ["src/agents/opencode/plugins/agent-state/*", "usr/share/harmonium/opencode/agent-state/", "644"],
+    # pi's extensions, which its preset names (src/agents/pi).
+    ["src/agents/pi/extensions/*", "usr/share/harmonium/pi/", "644"],
     ["packaging/harmonium.desktop", "usr/share/applications/harmonium.desktop", "644"],
     ["packaging/linux/harmonium.svg", "usr/share/icons/hicolor/scalable/apps/harmonium.svg", "644"],
     ["packaging/linux/icons/16x16/harmonium.png", "usr/share/icons/hicolor/16x16/apps/harmonium.png", "644"],
@@ -111,9 +116,9 @@ tokio = { version = "1", features = ["rt", "macros", "net", "io-util", "io-std",
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15", features = ["runtime_shaders"] }
 
 [features]
-default = ["collab", "agent-state", "review", "file-view", "math"]
-# harmonium-mcp, the channel through which harmonium reaches into an agent's
-# claude session: tools for it to call, messages put in front of it.
+default = ["collab", "agent-state", "review", "file-view", "math", "claude", "opencode", "pi"]
+# harmonium-mcp, the MCP server through which harmonium reaches into an
+# agent's session: tools for it to call, messages put in front of it.
 # Everything it needs from the rest of harmonium goes through
 # `src/extension.rs`, which is what building without it checks.
 mcp = ["dep:rmcp", "dep:tokio", "dep:base64"]
@@ -156,9 +161,19 @@ math = [
     "dep:typst-assets",
     "dep:image",
 ]
-# Each agent's row shows whether its claude is working, waiting for the user
-# or done, as its hooks report it.
+# Each agent's row shows whether it is working, waiting for the user or
+# done, as it reports it.
 agent-state = []
+# claude's presets, the claude-isol sandboxes, and the flags and hooks that
+# give it what the environments provide; the agent an empty command runs
+# (`src/agents/claude`).
+claude = []
+# opencode's preset, and the plugins that give it harmonium's messages and
+# report what it is doing (`src/agents/opencode`).
+opencode = []
+# pi's preset, and the extensions that give it harmonium's tools and
+# messages and report what it is doing (`src/agents/pi`).
+pi = []
 
 [[bin]]
 name = "harmonium-mcp"

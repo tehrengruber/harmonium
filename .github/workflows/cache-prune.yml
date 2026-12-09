@@ -1,0 +1,51 @@
+name: Prune caches
+
+# A changed Cargo.lock or toolchain saves every cache under a new key and
+# leaves the old one behind. Past the repository's 10 GB, GitHub evicts the
+# least recently used entry, and that is the macOS build's: it starts last,
+# waiting for a runner. So once main's caches are saved, drop every entry
+# a newer one of the same kind has replaced.
+on:
+  workflow_run:
+    workflows: [CI, Packages]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: cache-prune
+  cancel-in-progress: false
+
+permissions:
+  actions: write
+
+jobs:
+  prune:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Delete superseded caches on main
+        # The kind of an entry is its key without what changes on a new
+        # Cargo.lock or toolchain: rust-cache's last two segments (rustc and
+        # lockfile hashes), the arch job's toolchain and lockfile, the
+        # licenses' input hash. Keys of no known kind are left alone.
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/$GH_REPO/actions/caches?ref=refs/heads/main&per_page=100" \
+            | jq -rs '
+                def kind:
+                  if startswith("v0-rust-") then split("-")[:-2] | join("-")
+                  elif startswith("cargo-arch-") then "cargo-arch"
+                  elif startswith("licenses-") then split("-")[:2] | join("-")
+                  else . end;
+                [.[].actions_caches[] | . + {kind: (.key | kind)}]
+                | group_by(.kind)[]
+                | sort_by(.created_at)[:-1][]
+                | "\(.id)\t\(.key)"' \
+            | while IFS=$'\t' read -r id key; do
+                echo "deleting $key"
+                gh api -X DELETE "repos/$GH_REPO/actions/caches/$id"
+              done

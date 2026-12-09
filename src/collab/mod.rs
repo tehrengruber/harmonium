@@ -1122,7 +1122,7 @@ mod tests {
     /// preset would then leave behind.
     #[gpui::test]
     fn a_spawn_request_follows_the_callers_preset(cx: &mut TestAppContext) {
-        // A fresh state is seeded with this one whatever is installed.
+        // The fixture's state has this one.
         let mut caller = record("a");
         caller.preset = Some("claude-code".into());
         caller.command = None;

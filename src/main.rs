@@ -12,6 +12,7 @@
 mod about;
 #[cfg(feature = "agent-state")]
 mod agent_state;
+mod agents;
 mod assets;
 #[cfg(feature = "collab")]
 mod collab;
@@ -99,15 +100,23 @@ fn main() {
     // Before anything reads the environment, and before any thread exists.
     platform::inherit_login_environment();
     env_logger::init();
-    // Before any state is read: the presets a fresh install starts with, and
-    // those brought up on load, name the environments compiled in.
+    // Before any state is read: the agents compiled in, and the environments
+    // they add to.
     #[allow(unused_mut)]
-    let mut seeded: Vec<state::SeededEnvironment> = Vec::new();
+    let mut environments: Vec<&'static str> = Vec::new();
     #[cfg(feature = "mcp")]
-    seeded.push(mcp::SEEDED);
+    environments.push(mcp::ENVIRONMENT);
     #[cfg(feature = "agent-state")]
-    seeded.push(agent_state::SEEDED);
-    state::set_seeded_environments(seeded);
+    environments.push(agent_state::ENVIRONMENT);
+    #[allow(unused_mut)]
+    let mut compiled: Vec<state::Agent> = Vec::new();
+    #[cfg(feature = "claude")]
+    compiled.push(agents::claude::AGENT);
+    #[cfg(feature = "opencode")]
+    compiled.push(agents::opencode::AGENT);
+    #[cfg(feature = "pi")]
+    compiled.push(agents::pi::AGENT);
+    state::set_agents(environments, compiled);
     // Debug helper: `harmonium plan <repo> <task…>` prints the derived plan and
     // exits, without starting the UI.
     let args: Vec<String> = std::env::args().collect();
@@ -231,7 +240,7 @@ fn main() {
                     cx.new(|cx| workspace::Workspace::new(state, state_file, window, cx));
                 // Everything an extension does goes through this handle.
                 #[cfg_attr(
-                    not(any(feature = "mcp", feature = "agent-state")),
+                    not(any(feature = "mcp", feature = "agent-state", feature = "claude")),
                     allow(unused_variables)
                 )]
                 let host = extension::Host::new(workspace.downgrade());
@@ -255,6 +264,8 @@ fn main() {
                 }
                 #[cfg(feature = "agent-state")]
                 agent_state::install(&host, window, cx);
+                #[cfg(feature = "claude")]
+                agents::claude::install(&host, cx);
                 // A window-manager close (e.g. i3 `kill` sending
                 // WM_DELETE_WINDOW) only reaches us through this hook; gpui
                 // removes the window — and drops the workspace — before any

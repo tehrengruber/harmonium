@@ -1,8 +1,9 @@
 //! Turns a free-form task description into a concrete workspace for an agent:
 //! which branch to check out in a worktree, whether to create a new branch
 //! (and from which base), or whether to work directly on the project's base
-//! checkout. The decision is delegated to an LLM (the `claude` CLI in print
-//! mode); if that fails we fall back to a new branch derived from the task.
+//! checkout. The decision is delegated to an LLM (an agent CLI run one-shot,
+//! the default agent's unless a preset or command says otherwise); if that
+//! fails we fall back to a new branch derived from the task.
 
 use anyhow::{anyhow, bail, Context as _, Result};
 use serde::Deserialize;
@@ -11,8 +12,8 @@ use std::process::Command;
 
 use crate::git::{
     base_start_point, branch_exists_locally, commits_behind_remote, default_branch,
-    existing_worktree_for_branch, git, local_branches, remote_branches, remote_ref_for_branch,
-    sanitize_for_path, worktrees_dir,
+    existing_worktree_for_branch, fast_forward_branch, git, local_branches, remote_branches,
+    remote_ref_for_branch, sanitize_for_path, worktrees_dir,
 };
 use crate::shell;
 use crate::state::WorkspaceMode;
@@ -130,7 +131,7 @@ fn open_prs(repo: &Path) -> Option<String> {
 }
 
 /// Model used by the default planner command. Planning is a tiny
-/// classification job, so a small model is the sane default: a `claude -p`
+/// classification job, so a small model is the sane default: a one-shot
 /// call carries a fixed session overhead that a full-priced model would spend
 /// ~50x more on.
 pub const DEFAULT_MODEL: &str = "haiku";
@@ -152,12 +153,12 @@ pub struct PlannerSettings {
     /// runs with the same settings as the work, and a sandbox preset plans
     /// inside the sandbox.
     pub env: Vec<(String, String)>,
-    /// Model for the default `claude -p --model <model>` command.
+    /// Model for the default agent's one-shot command.
     pub model: String,
 }
 
-/// Ask the LLM to derive a plan from the task description, using the `claude`
-/// CLI in non-interactive print mode. The prompt is appended to the resolved
+/// Ask the LLM to derive a plan from the task description, using an agent
+/// CLI in non-interactive one-shot mode. The prompt is appended to the resolved
 /// command as its final argument.
 ///
 /// The command is resolved in this order, highest first:
@@ -364,13 +365,18 @@ fn derived_branch(plan: &TaskPlan, task: &str) -> String {
     format!("harmonium/{}", slugify(source, 4))
 }
 
-/// The default planner command for a model name. A multi-word name would
-/// inject extra CLI flags, so it is rejected.
+/// The default planner command for a model name: the default agent run
+/// one-shot. A multi-word name would inject extra CLI flags, so it is
+/// rejected.
 fn planner_command_for(model: &str) -> Result<String> {
     if model.chars().any(char::is_whitespace) {
         bail!("planner model must be a single word, got `{model}`");
     }
-    Ok(format!("claude -p --model {model}"))
+    let agent = crate::state::default_agent();
+    if agent.command.is_empty() {
+        bail!("no agent to plan with: pick a preset or a command in the planner's settings");
+    }
+    Ok(crate::state::AgentCli::default().oneshot(agent.command, model))
 }
 
 /// What a planner said, for a log line or an error.
@@ -448,14 +454,74 @@ pub fn fallback_plan(repo: &Path, task: &str) -> TaskPlan {
     }
 }
 
+/// How a new branch's base is held against the same branch on a remote.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BaseCheck<'a> {
+    /// The remote measured against; `None`, for a repository without
+    /// remotes, checks nothing.
+    pub remote: Option<&'a str>,
+    /// Fast-forward a base that is behind before cutting from it.
+    pub fast_forward: bool,
+    /// Cut from a base that is behind anyway: the user saw [`BaseBehind`]
+    /// and chose to go on.
+    pub allow_behind: bool,
+}
+
+#[cfg(test)]
+impl<'a> BaseCheck<'a> {
+    /// Refuse a base behind `remote`, changing nothing.
+    pub fn against(remote: &'a str) -> Self {
+        Self {
+            remote: Some(remote),
+            ..Self::default()
+        }
+    }
+}
+
+/// A new branch's base is behind the same branch on the remote — an error
+/// the user may choose to ignore, unlike the others.
+#[derive(Debug)]
+pub struct BaseBehind {
+    pub base: String,
+    pub remote: String,
+    pub behind: usize,
+    /// Why fast-forwarding it, when asked for, failed.
+    pub fast_forward_failed: Option<String>,
+}
+
+impl std::fmt::Display for BaseBehind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            base,
+            remote,
+            behind,
+            ..
+        } = self;
+        let s = if *behind == 1 { "" } else { "s" };
+        write!(f, "`{base}` is {behind} commit{s} behind `{remote}/{base}`")?;
+        if let Some(why) = &self.fast_forward_failed {
+            write!(f, " and could not be fast-forwarded: {why}.")?;
+        } else {
+            write!(f, ".")?;
+        }
+        write!(
+            f,
+            " Update it first — a worktree cut from it now would start without \
+             those commits."
+        )
+    }
+}
+
+impl std::error::Error for BaseBehind {}
+
 /// Resolve a plan into an actual directory, creating a worktree if necessary.
-/// A new branch is refused if its base is behind the same branch on
-/// `remote`; `None`, for a repository without remotes, checks nothing.
+/// A new branch whose base is behind the remote `check` names is refused
+/// with [`BaseBehind`], unless `check` says to fast-forward it or to go on.
 pub fn resolve_workspace(
     repo: &Path,
     plan: &TaskPlan,
     task: &str,
-    remote: Option<&str>,
+    check: BaseCheck,
 ) -> Result<Workspace> {
     let agent_name = plan
         .agent_name
@@ -518,20 +584,27 @@ pub fn resolve_workspace(
                     let start = base_start_point(repo, &base)?;
                     // Refused rather than silently started behind: a worktree
                     // cut from a stale base is an agent working on code that
-                    // was replaced, and it finds out at review time. Updating
-                    // the base is not done here — it may be checked out, and
-                    // it may carry commits of its own.
-                    let behind = remote.and_then(|remote| {
+                    // was replaced, and it finds out at review time. Updated
+                    // only when asked — it may be checked out, and it may
+                    // carry commits of its own.
+                    let behind = check.remote.and_then(|remote| {
                         Some((remote, commits_behind_remote(repo, remote, &base)?))
                     });
-                    if let Some((remote, behind)) = behind {
-                        if behind > 0 {
-                            bail!(
-                                "`{base}` is {behind} commit{} behind `{remote}/{base}`. \
-                                 Update it first — a worktree cut from it now would \
-                                 start without those commits.",
-                                if behind == 1 { "" } else { "s" }
-                            );
+                    if let Some((remote, behind)) = behind.filter(|(_, behind)| *behind > 0) {
+                        let fast_forward_failed = check
+                            .fast_forward
+                            .then(|| fast_forward_branch(repo, remote, &base).err())
+                            .flatten()
+                            .map(|error| format!("{error:#}"));
+                        let level = check.fast_forward && fast_forward_failed.is_none();
+                        if !level && !check.allow_behind {
+                            return Err(BaseBehind {
+                                base: base.clone(),
+                                remote: remote.to_string(),
+                                behind,
+                                fast_forward_failed,
+                            }
+                            .into());
                         }
                     }
                     git(repo, &["worktree", "add", "-b", &branch, &dir_str, &start])?;
@@ -745,7 +818,7 @@ mod tests {
             base_branch: Some("master".into()),
             agent_name: Some("off master".into()),
         };
-        resolve_workspace(&repo, &plan, "off master", Some("origin"))
+        resolve_workspace(&repo, &plan, "off master", BaseCheck::against("origin"))
             .expect("a base that only the remote has is still a base");
         assert!(branch_exists_locally(&repo, "harmonium/off-master"));
         let at = |rev: &str| {
@@ -774,7 +847,7 @@ mod tests {
             base_branch: Some("no-such-branch".into()),
             agent_name: Some("nowhere".into()),
         };
-        let error = resolve_workspace(&repo, &nowhere, "nowhere", Some("origin"))
+        let error = resolve_workspace(&repo, &nowhere, "nowhere", BaseCheck::against("origin"))
             .expect_err("a base that does not exist cannot be forked from")
             .to_string();
         assert!(
@@ -878,9 +951,13 @@ mod tests {
         // sets it, these tests share a process, and two of them writing one
         // global would be a race. Under `cfg(test)` `data_dir()` already
         // refuses to resolve to a real session, which is all this needs.
-        let error = resolve_workspace(&repo, &plan, "stale base", Some("origin"))
-            .expect_err("a base behind origin must not be branched from")
-            .to_string();
+        let error = resolve_workspace(&repo, &plan, "stale base", BaseCheck::against("origin"))
+            .expect_err("a base behind origin must not be branched from");
+        assert!(
+            error.downcast_ref::<BaseBehind>().is_some(),
+            "it has to be told apart, to be offered to ignore: {error:#}"
+        );
+        let error = error.to_string();
         assert!(
             error.contains("1 commit behind `origin/main`"),
             "the message has to say what is behind and by how much: {error}"
@@ -888,11 +965,33 @@ mod tests {
         // And nothing was created on the way out.
         assert!(!branch_exists_locally(&repo, "harmonium/stale-base"));
 
-        // Up to date, and the same plan goes through.
-        git_in(&repo, &["merge", "--ff-only", "--quiet", "origin/main"]);
+        // Named as the remote branch, it is cut from that, with nothing to
+        // check and the local branch left alone.
+        let remote_base = TaskPlan {
+            branch: Some("harmonium/remote-base".into()),
+            base_branch: Some("origin/main".into()),
+            ..plan.clone()
+        };
+        let workspace = resolve_workspace(
+            &repo,
+            &remote_base,
+            "remote base",
+            BaseCheck::against("origin"),
+        )
+        .expect("a remote base is current by definition");
+        assert!(workspace.workdir.join("b").exists(), "cut from origin/main");
+        assert_eq!(commits_behind_remote(&repo, "origin", "main"), Some(1));
+
+        // Fast-forwarded when asked, here where `main` is checked out nowhere.
+        git_in(&repo, &["checkout", "--quiet", "--detach"]);
+        let fast_forward = BaseCheck {
+            fast_forward: true,
+            ..BaseCheck::against("origin")
+        };
+        resolve_workspace(&repo, &plan, "stale base", fast_forward)
+            .expect("a base fast-forwarded first is fine");
         assert_eq!(commits_behind_remote(&repo, "origin", "main"), Some(0));
-        resolve_workspace(&repo, &plan, "stale base", Some("origin"))
-            .expect("a level base is fine");
+        git_in(&repo, &["checkout", "--quiet", "main"]);
 
         // Measured against the remote picked, not always `origin`: a fork
         // level with its own origin can still be behind `upstream`.
@@ -909,10 +1008,58 @@ mod tests {
             branch: Some("harmonium/behind-upstream".into()),
             ..plan
         };
-        let error = resolve_workspace(&repo, &plan, "behind upstream", Some("upstream"))
-            .expect_err("a base behind the picked remote must not be branched from")
-            .to_string();
+        let error = resolve_workspace(
+            &repo,
+            &plan,
+            "behind upstream",
+            BaseCheck::against("upstream"),
+        )
+        .expect_err("a base behind the picked remote must not be branched from")
+        .to_string();
         assert!(error.contains("1 commit behind `upstream/main`"), "{error}");
+
+        // Ignored, it is cut from as it is, and left as it is.
+        let ignored = TaskPlan {
+            branch: Some("harmonium/ignored".into()),
+            ..plan.clone()
+        };
+        let allow = BaseCheck {
+            allow_behind: true,
+            ..BaseCheck::against("upstream")
+        };
+        resolve_workspace(&repo, &ignored, "ignored", allow).expect("the user said to go on");
+        assert_eq!(commits_behind_remote(&repo, "upstream", "main"), Some(1));
+
+        // Fast-forwarded where it is checked out, its worktree with it.
+        let fast_forward = BaseCheck {
+            fast_forward: true,
+            ..BaseCheck::against("upstream")
+        };
+        resolve_workspace(&repo, &plan, "behind upstream", fast_forward)
+            .expect("the checked-out base is fast-forwarded");
+        assert_eq!(commits_behind_remote(&repo, "upstream", "main"), Some(0));
+        assert!(repo.join("c").exists(), "the checkout has to move along");
+
+        // One that has diverged cannot be, and that is said.
+        git_in(&repo, &["config", "user.email", "t@t"]);
+        git_in(&repo, &["config", "user.name", "t"]);
+        std::fs::write(repo.join("d"), "d").unwrap();
+        git_in(&repo, &["add", "."]);
+        git_in(&repo, &["commit", "--quiet", "-m", "local"]);
+        std::fs::write(other.join("e"), "e").unwrap();
+        git_in(&other, &["add", "."]);
+        git_in(&other, &["commit", "-m", "remote"]);
+        fetch_remote(&repo, "upstream").expect("fetching the second remote");
+        let diverged = TaskPlan {
+            branch: Some("harmonium/diverged".into()),
+            ..plan
+        };
+        let error = resolve_workspace(&repo, &diverged, "diverged", fast_forward)
+            .expect_err("a diverged base cannot be fast-forwarded");
+        let behind = error
+            .downcast_ref::<BaseBehind>()
+            .expect("still a base behind, to be ignored");
+        assert!(behind.fast_forward_failed.is_some(), "{error:#}");
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -959,12 +1106,14 @@ mod tests {
             base_branch: Some("main".into()),
             agent_name: Some("test task".into()),
         };
-        let ws = resolve_workspace(&repo, &plan, "test task", Some("origin")).unwrap();
+        let ws =
+            resolve_workspace(&repo, &plan, "test task", BaseCheck::against("origin")).unwrap();
         assert!(ws.workdir.join("a.txt").exists());
         assert_eq!(ws.branch.as_deref(), Some("harmonium/test-task"));
 
         // Same branch again: must reuse the same worktree (one per branch).
-        let ws2 = resolve_workspace(&repo, &plan, "test task", Some("origin")).unwrap();
+        let ws2 =
+            resolve_workspace(&repo, &plan, "test task", BaseCheck::against("origin")).unwrap();
         assert_eq!(ws.workdir, ws2.workdir);
 
         // Existing branch.
@@ -974,7 +1123,13 @@ mod tests {
             base_branch: None,
             agent_name: None,
         };
-        let ws3 = resolve_workspace(&repo, &plan, "continue feature", Some("origin")).unwrap();
+        let ws3 = resolve_workspace(
+            &repo,
+            &plan,
+            "continue feature",
+            BaseCheck::against("origin"),
+        )
+        .unwrap();
         assert!(ws3.workdir.join("a.txt").exists());
         assert_ne!(ws3.workdir, ws.workdir);
 
@@ -985,7 +1140,13 @@ mod tests {
         git_out(&ws3.workdir, &["commit", "-m", "feature work"]);
         let reply = r#"{"mode":"existing_branch","branch":"on-feature","base_branch":"main","agent_name":"on feature"}"#;
         let plan = parse_reply(reply, Some("feature/existing"), "build on the feature").unwrap();
-        let ws5 = resolve_workspace(&repo, &plan, "build on the feature", Some("origin")).unwrap();
+        let ws5 = resolve_workspace(
+            &repo,
+            &plan,
+            "build on the feature",
+            BaseCheck::against("origin"),
+        )
+        .unwrap();
         assert_eq!(ws5.branch.as_deref(), Some("on-feature"));
         assert_eq!(
             git_out(&ws5.workdir, &["rev-parse", "HEAD"]),
@@ -1003,7 +1164,7 @@ mod tests {
             "x",
         )
         .unwrap();
-        assert!(resolve_workspace(&repo, &plan, "x", Some("origin")).is_err());
+        assert!(resolve_workspace(&repo, &plan, "x", BaseCheck::against("origin")).is_err());
         assert!(!branch_exists_locally(&repo, "orphan"));
 
         // Base mode: work directly in the repo.
@@ -1013,7 +1174,7 @@ mod tests {
             base_branch: None,
             agent_name: Some("quick".into()),
         };
-        let ws4 = resolve_workspace(&repo, &plan, "quick", Some("origin")).unwrap();
+        let ws4 = resolve_workspace(&repo, &plan, "quick", BaseCheck::against("origin")).unwrap();
         assert_eq!(ws4.workdir, repo);
         assert!(ws4.branch.is_none());
 

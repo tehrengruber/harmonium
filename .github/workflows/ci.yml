@@ -44,15 +44,9 @@ jobs:
         # this is what notices when something else creeps in.
         run: cargo test --locked --no-default-features
 
-      - name: Build (release)
-        run: cargo build --locked --release
-
-      - name: Upload binary
-        uses: actions/upload-artifact@v4
-        with:
-          name: harmonium-x86_64-unknown-linux-gnu
-          path: target/release/harmonium
-          if-no-files-found: error
+      # No release build here: Packages builds and ships those, and a release
+      # target/ beside the debug one doubled this job's cache. Past the
+      # repository's 10 GB, GitHub evicts the macOS packaging cache first.
 
   licenses:
     name: licenses (cargo-deny)

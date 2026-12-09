@@ -433,18 +433,19 @@ impl Element for TerminalElement {
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble && scroll_hitbox.should_handle_scroll(window) {
                 let delta_y = event.delta.pixel_delta(line_height).y / line_height;
-                let delta = delta_y.round() as i32;
-                if delta != 0 {
-                    let (row, column) = cell_at(event.position);
-                    let shift = event.modifiers.shift;
-                    terminal.update(cx, |terminal, cx| {
-                        if shift {
-                            terminal.scroll_lines(delta, cx);
-                        } else {
-                            terminal.scroll_wheel(delta, row, column, cx);
-                        }
-                    });
-                }
+                let (row, column) = cell_at(event.position);
+                let shift = event.modifiers.shift;
+                terminal.update(cx, |terminal, cx| {
+                    let delta = terminal.accumulate_scroll(delta_y, event.touch_phase);
+                    if delta == 0 {
+                        return;
+                    }
+                    if shift {
+                        terminal.scroll_lines(delta, cx);
+                    } else {
+                        terminal.scroll_wheel(delta, row, column, cx);
+                    }
+                });
             }
         });
 

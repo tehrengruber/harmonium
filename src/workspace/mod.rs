@@ -1855,6 +1855,7 @@ impl Workspace {
             let base = form.base_branch.clone();
             let (fetch, remote, workspace_mode) =
                 (form.fetch, form.remote.clone(), form.workspace_mode);
+            let (fast_forward, allow_behind) = (form.fast_forward, form.allow_behind);
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -1884,7 +1885,12 @@ impl Workspace {
                         &planner_settings,
                     )?;
                     planner::apply_workspace_mode(&mut plan, workspace_mode, &task_for_bg);
-                    planner::resolve_workspace(&repo_for_bg, &plan, &task_for_bg, remote.as_deref())
+                    let check = planner::BaseCheck {
+                        remote: remote.as_deref(),
+                        fast_forward,
+                        allow_behind,
+                    };
+                    planner::resolve_workspace(&repo_for_bg, &plan, &task_for_bg, check)
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {
@@ -1914,14 +1920,20 @@ impl Workspace {
                                     "spawn this one with New worktree instead of Repository root",
                                 ),
                             };
-                            Err(format!(
-                                "`{}` is already working {place} — resume that task, or {advice}",
-                                existing.name
+                            Err((
+                                format!(
+                                    "`{}` is already working {place} — resume that task, or {advice}",
+                                    existing.name
+                                ),
+                                false,
                             ))
                         }
                         None => Ok(workspace),
                     },
-                    Err(spawn_error) => Err(format!("{spawn_error:#}")),
+                    Err(spawn_error) => Err((
+                        format!("{spawn_error:#}"),
+                        spawn_error.downcast_ref::<planner::BaseBehind>().is_some(),
+                    )),
                 };
                 match outcome {
                     Ok(workspace) => {
@@ -1934,13 +1946,15 @@ impl Workspace {
                             done(spawned, cx);
                         }
                     }
-                    Err(message) => {
+                    Err((message, ignorable)) => {
                         // Keep the dialog open so the task text isn't lost;
                         // show the error inline for a retry.
                         match dialog.upgrade() {
                             Some(dialog) => {
                                 log::error(message.clone());
-                                dialog.update(cx, |dialog, cx| dialog.fail(message, cx));
+                                dialog.update(cx, |dialog, cx| {
+                                    dialog.fail(message, ignorable, cx)
+                                });
                             }
                             None => this.show_error(message, cx),
                         }
@@ -5397,6 +5411,7 @@ mod tests {
                     "\"-v $EXT_DIR:$EXT_DIR\"",
                 )]),
                 agent_only: Vec::new(),
+                setup: String::new(),
             }]
         }
     }

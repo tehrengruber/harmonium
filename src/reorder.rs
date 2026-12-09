@@ -8,22 +8,35 @@
 //!
 //! Only the grip starts a drag, not the whole item: items here are mostly
 //! fields, where pressing and moving selects text.
+//!
+//! Held near an edge of the area the list scrolls in, the item scrolls it,
+//! faster the closer it is: an item taller than what is left of the area
+//! could otherwise never be moved past its neighbour.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, AnyElement, App, AppContext as _, Bounds, Context, Div, DragMoveEvent,
-    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Point, Render, Size,
-    Stateful, StatefulInteractiveElement as _, Styled as _, Window,
+    div, point, px, AnyElement, App, AppContext as _, Bounds, Context, Div, DragMoveEvent,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Point, Render, ScrollHandle,
+    Size, Stateful, StatefulInteractiveElement as _, Styled as _, Task, Window,
 };
 
 use crate::theme;
 
 const GRIP: &str = "⠿";
+
+/// How near an edge of the scrolling area a held item starts scrolling it.
+const SCROLL_ZONE: f32 = 48.;
+/// How far one step scrolls with the pointer at the edge or past it.
+const SCROLL_STEP: f32 = 16.;
+const SCROLL_TICK: Duration = Duration::from_millis(16);
+/// How far inside the list scrolling keeps the pointer.
+const SCROLL_MARGIN: f32 = 8.;
 
 /// Where a view keeps one of its lists, for the handlers the list installs.
 pub type Access<V, K> = fn(&mut V) -> &mut ReorderList<K>;
@@ -38,6 +51,14 @@ pub struct ReorderList<K> {
     /// Where each item was last drawn, for the size of its gap and where
     /// it is held from when picked up.
     bounds: Rc<RefCell<HashMap<K, Bounds<Pixels>>>>,
+    /// Where the whole list was last drawn, and the area's scroll offset
+    /// then: scrolling stops short of its ends, so it stays under the
+    /// pointer to be let go on.
+    list_bounds: Rc<Cell<(Bounds<Pixels>, Pixels)>>,
+    /// The area the list scrolls in, scrolled by an item held at its edge.
+    scroll: Option<ScrollHandle>,
+    /// Scrolls while an item is held, and ends with the drag.
+    autoscroll: Option<Task<()>>,
 }
 
 struct Lifted<K> {
@@ -73,7 +94,16 @@ impl<K: Copy + Eq + Hash + 'static> ReorderList<K> {
             id,
             lifted: None,
             bounds: Default::default(),
+            list_bounds: Default::default(),
+            scroll: None,
+            autoscroll: None,
         }
+    }
+
+    /// Scroll `scroll` when an item is held at its edge.
+    pub fn scrolling_in(mut self, scroll: ScrollHandle) -> Self {
+        self.scroll = Some(scroll);
+        self
     }
 
     /// Move the item at `from` to `to`, the others closing up behind it.
@@ -130,6 +160,26 @@ impl<K: Copy + Eq + Hash + 'static> ReorderList<K> {
                         shift: item.origin - pointer,
                         pointer,
                     });
+                    if this.scroll.is_some() {
+                        this.autoscroll = Some(cx.spawn(async move |view, cx| loop {
+                            cx.background_executor().timer(SCROLL_TICK).await;
+                            let held = view
+                                .update(cx, |view, cx| {
+                                    let this = access(view);
+                                    if !cx.has_active_drag() {
+                                        return false;
+                                    }
+                                    if this.autoscroll_step() {
+                                        cx.notify();
+                                    }
+                                    this.lifted.is_some()
+                                })
+                                .unwrap_or(false);
+                            if !held {
+                                break;
+                            }
+                        }));
+                    }
                     cx.notify();
                 })
                 .ok();
@@ -163,8 +213,21 @@ impl<K: Copy + Eq + Hash + 'static> ReorderList<K> {
                 .with_priority(gpui_base::POPUP_PRIORITY),
             )
         });
+        let list_bounds = self.list_bounds.clone();
+        let scroll = self.scroll.clone();
+        let measure = gpui::canvas(
+            move |drawn, _, _| {
+                let offset = scroll.as_ref().map_or(px(0.), |scroll| scroll.offset().y);
+                list_bounds.set((drawn, offset));
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
         div()
             .id(list)
+            .relative()
+            .child(measure)
             .flex()
             .flex_col()
             .gap_2()
@@ -233,6 +296,48 @@ impl<K: Copy + Eq + Hash + 'static> ReorderList<K> {
             .into_any_element()
     }
 
+    /// Scroll the area the list is in towards the edge the lifted item is
+    /// held at, if near one, and move the item among those the scrolling
+    /// brought under the pointer: the pointer standing still, nothing else
+    /// would. Whether anything changed.
+    fn autoscroll_step(&mut self) -> bool {
+        let (Some(lifted), Some(scroll)) = (&self.lifted, &self.scroll) else {
+            return false;
+        };
+        let y = lifted.pointer.y;
+        let mut changed = false;
+        // What was drawn last has moved by whatever was scrolled since: a
+        // step can come before the frame showing the one before it.
+        let (list, drawn_at) = self.list_bounds.get();
+        let since = |offset: Pixels| offset - drawn_at;
+        let margin = px(SCROLL_MARGIN);
+        let step = scroll_step(scroll.bounds(), y).map(|step| {
+            let moved = since(scroll.offset().y);
+            step.clamp(
+                (list.top() + moved + margin - y).min(px(0.)),
+                (list.bottom() + moved - margin - y).max(px(0.)),
+            )
+        });
+        if let Some(step) = step {
+            let offset = scroll.offset();
+            let new = (offset.y - step).clamp(-scroll.max_offset().y, px(0.));
+            if new != offset.y {
+                scroll.set_offset(point(offset.x, new));
+                changed = true;
+            }
+        }
+        let moved = since(scroll.offset().y);
+        let under = self.order.iter().enumerate().find_map(|(position, key)| {
+            let mut bounds = *self.bounds.borrow().get(key)?;
+            bounds.origin.y += moved;
+            (y >= bounds.top() && y < bounds.bottom()).then_some((position, bounds))
+        });
+        if let Some((position, bounds)) = under {
+            changed |= self.drag_over(position, bounds, y);
+        }
+        changed
+    }
+
     /// Move the lifted item to `position` once the pointer is past the
     /// middle of the item drawn there, `bounds`, coming from the lifted
     /// one's side — so a tall item it swaps with does not swap straight
@@ -258,10 +363,28 @@ impl<K: Copy + Eq + Hash + 'static> ReorderList<K> {
     }
 }
 
+/// How far to scroll `area` down (negative: up) for an item held at `y`,
+/// if near enough an edge to scroll at all.
+fn scroll_step(area: Bounds<Pixels>, y: Pixels) -> Option<Pixels> {
+    // Half the area at most, so a short one does not scroll both ways.
+    let zone = px(SCROLL_ZONE).min(area.size.height / 2.);
+    if zone <= px(0.) {
+        return None;
+    }
+    let speed = |depth: Pixels| px(SCROLL_STEP) * (depth / zone).min(1.);
+    if y < area.top() + zone {
+        Some(-speed(area.top() + zone - y))
+    } else if y > area.bottom() - zone {
+        Some(speed(y - (area.bottom() - zone)))
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{point, px, size};
+    use gpui::size;
 
     fn list_lifting(key: char) -> ReorderList<char> {
         let mut list = ReorderList::new("test", vec!['a', 'b', 'c']);
@@ -294,6 +417,21 @@ mod tests {
         assert_eq!(list.order, ['b', 'a', 'c']);
         // An item the pointer is not over does nothing.
         assert!(!list.drag_over(2, item_at(400., 50.), px(210.)));
+    }
+
+    #[test]
+    fn an_item_held_near_an_edge_scrolls_towards_it() {
+        let area = item_at(100., 400.);
+        assert_eq!(scroll_step(area, px(300.)), None, "in the middle");
+        assert_eq!(scroll_step(area, px(100.)), Some(px(-SCROLL_STEP)));
+        assert_eq!(
+            scroll_step(area, px(20.)),
+            Some(px(-SCROLL_STEP)),
+            "past the edge"
+        );
+        assert_eq!(scroll_step(area, px(500.)), Some(px(SCROLL_STEP)));
+        let slow = scroll_step(area, px(480.)).unwrap();
+        assert!(px(0.) < slow && slow < px(SCROLL_STEP), "slower further in");
     }
 
     #[test]

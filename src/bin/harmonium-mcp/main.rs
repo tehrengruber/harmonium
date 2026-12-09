@@ -31,15 +31,19 @@ use rmcp::ServiceExt;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: harmonium-mcp [--agent <id>] [--token <token>] [--socket <path>]
-Each left out is taken from $HARMONIUM_TASK_AGENT_ID, the file at
-$HARMONIUM_MCP_TOKEN_FILE and $HARMONIUM_MCP_SOCKET.";
+const USAGE: &str =
+    "usage: harmonium-mcp [--agent <id>] [--token <token>] [--socket <path>] [--tools-only]
+Each of the first three left out is taken from $HARMONIUM_TASK_AGENT_ID, the
+file at $HARMONIUM_MCP_TOKEN_FILE and $HARMONIUM_MCP_SOCKET.
+--tools-only: serve the tools, but take no messages for the agent, for a
+client that does not show channel messages; something else takes them.";
 
 #[derive(Debug, PartialEq)]
 struct Args {
     agent: String,
     token: String,
     socket: PathBuf,
+    tools_only: bool,
 }
 
 /// The flags, and for each one left out what `var` holds.
@@ -48,8 +52,13 @@ fn parse_args(
     var: impl Fn(&str) -> Option<String>,
 ) -> Result<Args, String> {
     let (mut agent, mut token, mut socket) = (None, None, None);
+    let mut tools_only = false;
     while let Some(flag) = args.next() {
         let slot = match flag.as_str() {
+            "--tools-only" => {
+                tools_only = true;
+                continue;
+            }
             "--agent" => &mut agent,
             "--token" => &mut token,
             "--socket" => &mut socket,
@@ -82,6 +91,7 @@ fn parse_args(
             .or_else(|| var("HARMONIUM_MCP_SOCKET"))
             .ok_or_else(|| missing("socket"))?
             .into(),
+        tools_only,
     })
 }
 
@@ -114,7 +124,7 @@ fn main() -> ExitCode {
 
 async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let (bridge, mut inbox) = bridge::Bridge::start(args.socket, args.agent, args.token);
-    let handler = server::HarmoniumServer::new(bridge);
+    let handler = server::HarmoniumServer::new(bridge, !args.tools_only);
     let service = handler.clone().serve(rmcp::transport::stdio()).await?;
 
     let peer = service.peer().clone();
@@ -158,9 +168,20 @@ mod tests {
             Args {
                 agent: "a1".into(),
                 token: "t".into(),
-                socket: "/s".into()
+                socket: "/s".into(),
+                tools_only: false,
             }
         );
+        let tools_only = parse(&[
+            "--tools-only",
+            "--agent",
+            "a1",
+            "--token",
+            "t",
+            "--socket",
+            "/s",
+        ]);
+        assert!(tools_only.unwrap().tools_only);
     }
 
     #[test]
@@ -193,7 +214,8 @@ mod tests {
             Args {
                 agent: "a1".into(),
                 token: "t".into(),
-                socket: "/s".into()
+                socket: "/s".into(),
+                tools_only: false,
             }
         );
         let flagged = ["--agent", "a2"].map(String::from).into_iter();

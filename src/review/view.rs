@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, point, px, AnyElement, App, AppContext as _, ClickEvent, Context, Div, Entity,
+    div, point, px, rems, AnyElement, App, AppContext as _, ClickEvent, Context, Div, Entity,
     FocusHandle, Focusable as _, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent,
     MouseDownEvent, ParentElement as _, Render, ScrollHandle, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window,
@@ -2504,9 +2504,11 @@ impl Render for ReviewTab {
                         let emptied = input.clone();
                         let tab = on_find.clone();
                         let searched = path.clone();
+                        // In a narrow pane the field gives way, so the
+                        // search never runs out of the header.
                         div()
                             .flex()
-                            .flex_none()
+                            .min_w_0()
                             .items_center()
                             .gap_1()
                             .text_xs()
@@ -2521,28 +2523,16 @@ impl Render for ReviewTab {
                                     cx.stop_propagation();
                                 }
                             })
-                            .child(div().w_48().child(ui::field(input)))
+                            .child(div().w_48().min_w_24().child(ui::field(input)))
                             .child(step(false))
                             .child(step(true))
                             .child(found_count(count.clone(), typed && *none).min_w_16())
                     });
-                    div()
+                    let about = div()
                         .flex()
+                        .flex_none()
                         .items_center()
-                        .w_full()
-                        .min_w_0()
                         .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(ui::selectable(
-                                    SharedString::from(format!("name-{path}")),
-                                    name,
-                                )),
-                        )
-                        .children(find)
                         .when_some(threads, |row, threads| row.child(quiet(threads.into())))
                         .when(counted, |row| row.child(quiet(counts.into())))
                         .when_some(status, |row, status| row.child(quiet(status.into())))
@@ -2579,7 +2569,43 @@ impl Render for ReviewTab {
                                         .ok();
                                 },
                             ))
-                        })
+                        });
+                    // The name gives way first, down to an ellipsis after a
+                    // few words; past that the controls take a line of their
+                    // own rather than squeezing it into a column of letters.
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .w_full()
+                        .min_w_0()
+                        .gap_x_2()
+                        .gap_y_1()
+                        .whitespace_nowrap()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(rems(10.))
+                                .truncate()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(ui::selectable(
+                                    SharedString::from(format!("name-{path}")),
+                                    name,
+                                )),
+                        )
+                        .child(
+                            // The search and the rest each wrap as a whole.
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_end()
+                                .ml_auto()
+                                .min_w_0()
+                                .gap_2()
+                                .children(find)
+                                .child(about),
+                        )
                 });
                 diff.into_any_element()
             }

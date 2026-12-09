@@ -1,8 +1,9 @@
 //! Turns a free-form task description into a concrete workspace for an agent:
 //! which branch to check out in a worktree, whether to create a new branch
 //! (and from which base), or whether to work directly on the project's base
-//! checkout. The decision is delegated to an LLM (the `claude` CLI in print
-//! mode); if that fails we fall back to a new branch derived from the task.
+//! checkout. The decision is delegated to an LLM (an agent CLI run one-shot,
+//! the default agent's unless a preset or command says otherwise); if that
+//! fails we fall back to a new branch derived from the task.
 
 use anyhow::{anyhow, bail, Context as _, Result};
 use serde::Deserialize;
@@ -130,7 +131,7 @@ fn open_prs(repo: &Path) -> Option<String> {
 }
 
 /// Model used by the default planner command. Planning is a tiny
-/// classification job, so a small model is the sane default: a `claude -p`
+/// classification job, so a small model is the sane default: a one-shot
 /// call carries a fixed session overhead that a full-priced model would spend
 /// ~50x more on.
 pub const DEFAULT_MODEL: &str = "haiku";
@@ -152,12 +153,12 @@ pub struct PlannerSettings {
     /// runs with the same settings as the work, and a sandbox preset plans
     /// inside the sandbox.
     pub env: Vec<(String, String)>,
-    /// Model for the default `claude -p --model <model>` command.
+    /// Model for the default agent's one-shot command.
     pub model: String,
 }
 
-/// Ask the LLM to derive a plan from the task description, using the `claude`
-/// CLI in non-interactive print mode. The prompt is appended to the resolved
+/// Ask the LLM to derive a plan from the task description, using an agent
+/// CLI in non-interactive one-shot mode. The prompt is appended to the resolved
 /// command as its final argument.
 ///
 /// The command is resolved in this order, highest first:
@@ -364,13 +365,18 @@ fn derived_branch(plan: &TaskPlan, task: &str) -> String {
     format!("harmonium/{}", slugify(source, 4))
 }
 
-/// The default planner command for a model name. A multi-word name would
-/// inject extra CLI flags, so it is rejected.
+/// The default planner command for a model name: the default agent run
+/// one-shot. A multi-word name would inject extra CLI flags, so it is
+/// rejected.
 fn planner_command_for(model: &str) -> Result<String> {
     if model.chars().any(char::is_whitespace) {
         bail!("planner model must be a single word, got `{model}`");
     }
-    Ok(format!("claude -p --model {model}"))
+    let agent = crate::state::default_agent();
+    if agent.command.is_empty() {
+        bail!("no agent to plan with: pick a preset or a command in the planner's settings");
+    }
+    Ok(crate::state::AgentCli::default().oneshot(agent.command, model))
 }
 
 /// What a planner said, for a log line or an error.

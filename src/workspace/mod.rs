@@ -5374,6 +5374,7 @@ mod tests {
                     "\"-v $EXT_DIR:$EXT_DIR\"",
                 )]),
                 agent_only: Vec::new(),
+                setup: String::new(),
             }]
         }
     }

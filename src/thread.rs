@@ -162,7 +162,7 @@ pub fn markdown(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Text
 }
 
 /// [`markdown`]'s settings, on `view` showing `text`.
-fn inert(view: TextView, text: &str) -> TextView {
+pub fn inert(view: TextView, text: &str) -> TextView {
     let labelled = has_labelled_fence(text);
     #[cfg(feature = "math")]
     let view = view

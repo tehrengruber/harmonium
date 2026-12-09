@@ -14,15 +14,23 @@
 //!   contents, so only what the agent could read anyway arrives here. See
 //!   [`FileArg`].
 //! - **The contents are untrusted.** An agent can send any bytes it likes,
-//!   so they are checked by what they are, never by name or claim, and
-//!   anything not known to be inert is refused.
-//! - **Only what is nothing but pixels is shown**: the plain image formats
-//!   in [`check`], and PDFs, which [`pdf`] has rendered to pixels in a
-//!   process of their own, so that nothing of the document but its look
-//!   reaches the app, and nothing it does to the renderer reaches it either. Nothing that
-//!   can run, load other files or reach the network — no SVG, HTML — and no
-//!   text, which may be a secret the user ends up pasting somewhere. A new
-//!   kind needs the same argument.
+//!   so they are checked by what they are, and anything not known to be
+//!   inert is refused. The name must agree with them ([`Kind`]), but only
+//!   ever refuses: it never makes bytes pass for something they are not.
+//! - **Only what is inert is shown**: the plain image formats in [`check`];
+//!   PDFs, which [`pdf`] has rendered to pixels in a process of their own,
+//!   so that nothing of the document but its look reaches the app, and
+//!   nothing it does to the renderer reaches it either; and text, as
+//!   Markdown. Nothing that can run, load other files or reach the network —
+//!   no SVG, HTML.
+//! - **Markdown is parsed in the app**, as every message an agent sends
+//!   already is: by the same renderer, kept as inert ([`crate::thread::markdown`]:
+//!   no image loaded, only web and mail links clickable), raw HTML shown as
+//!   its text, and bounded by [`MAX_TEXT_BYTES`]. Unlike pixels it can be
+//!   selected and copied: an agent can put a secret the user then pastes
+//!   somewhere, which it can do in a message just the same. It is shown for
+//!   that: a draft the user takes from. A new kind of file needs an argument
+//!   like these.
 //! - **Bounded**: an image's size and dimensions are capped before it is
 //!   decoded. A PDF's renderer runs under limits on its memory and CPU time,
 //!   and the pixels it sends back are capped a page.
@@ -51,16 +59,25 @@ use crate::mcp::{self, Call, Mcp};
 use crate::state::AgentId;
 
 mod image_view;
+mod markdown_view;
 mod pdf;
 mod pdf_protocol;
 
 use image_view::ImageView;
+use markdown_view::MarkdownView;
 use pdf::PdfView;
 
 const INSTRUCTIONS: &str = "\
-show_file opens an image (PNG, JPEG, GIF, WebP, BMP) or a PDF in a harmonium tab beside your \
-session, for what is better seen than described: a screenshot, a plot. \
-Pass the tab id it answers with as tab to update that tab instead of opening another.";
+show_file opens an image (PNG, JPEG, GIF, WebP, BMP), a PDF or a Markdown file in a harmonium \
+tab beside your session, for what is better seen than described: a screenshot, a plot. \
+Pass the tab id it answers with as tab to update that tab instead of opening another.\n\n\
+Draft text that needs the user's input in a Markdown file and show it, rather than in your \
+reply: a commit message, a pull request or issue, an email, a plan, a document. The user reads \
+it rendered, selects and copies from it, and answers you; revise the file and show it again \
+in the same tab.";
+
+/// Larger text is refused: it is parsed and laid out in the app.
+const MAX_TEXT_BYTES: usize = 1024 * 1024;
 
 /// Larger images are refused: decoded, they would take a lot of memory, and
 /// may exceed what the GPU takes as one texture.
@@ -118,14 +135,25 @@ struct ShowFileResult {
     /// The file shown, as the agent's sandbox names it.
     shown: String,
     format: &'static str,
+    #[serde(flatten)]
+    extent: Extent,
+}
+
+/// How much of it there is, in what its format counts.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Extent {
     /// An image's, in pixels.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    width: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    height: Option<u32>,
-    /// A PDF's.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pages: Option<usize>,
+    Image {
+        width: u32,
+        height: u32,
+    },
+    Pdf {
+        pages: usize,
+    },
+    Markdown {
+        lines: usize,
+    },
 }
 
 impl mcp::Tools for FileTools {
@@ -179,7 +207,7 @@ impl mcp::Tools for FileTools {
                                 .unwrap_or(&shown.path)
                                 .to_string();
                             let path = shown.path.clone();
-                            let (format, width, height, pages, view) = match shown.content {
+                            let (format, extent, view) = match shown.content {
                                 Content::Image {
                                     image,
                                     width,
@@ -188,13 +216,18 @@ impl mcp::Tools for FileTools {
                                     let format = image.format.extension();
                                     let size = (width, height);
                                     let view = cx.new(|_| ImageView::new(path, image, size));
-                                    (format, Some(width), Some(height), None, view.into())
+                                    (format, Extent::Image { width, height }, view.into())
                                 }
                                 Content::Pdf(document) => {
-                                    let count = document.pages();
+                                    let pages = document.pages();
                                     let view =
                                         cx.new(|cx| PdfView::new(path, document, window, cx));
-                                    ("pdf", None, None, Some(count), view.into())
+                                    ("pdf", Extent::Pdf { pages }, view.into())
+                                }
+                                Content::Markdown(text) => {
+                                    let lines = text.lines().count();
+                                    let view = cx.new(|cx| MarkdownView::new(path, text, cx));
+                                    ("markdown", Extent::Markdown { lines }, view.into())
                                 }
                             };
                             let shown_in = match tab {
@@ -229,9 +262,7 @@ impl mcp::Tools for FileTools {
                                 tab,
                                 shown: shown.path,
                                 format,
-                                width,
-                                height,
-                                pages,
+                                extent,
                             })
                         })
                         .unwrap_or_else(|_| Err("harmonium is closing".into())),
@@ -249,12 +280,17 @@ fn tools() -> Vec<Tool> {
         name: "show_file".into(),
         description: format!(
             "Show the user a file in a new tab of yours in harmonium, or in place of what \
-             a tab it opened before shows, and switch your session's view to it. Only images \
-             (PNG, JPEG, GIF, WebP or BMP) and PDFs are allowed, told by their content, not \
-             their name; at most {} MiB, images at most {MAX_SIDE} pixels a side, PDFs at most \
-             {} pages, not password-protected. Anything else is refused, and the answer says why.",
+             a tab it opened before shows, and switch your session's view to it. Images \
+             (PNG, JPEG, GIF, WebP or BMP), PDFs and Markdown are allowed, named {SHOWN}, \
+             and refused unless the content is what the name says; at most {} MiB, images \
+             at most {MAX_SIDE} pixels a side, PDFs at most {} pages, not \
+             password-protected, Markdown UTF-8 and at most {} KiB. Markdown is rendered, \
+             selectable and copied as its source, without images, raw HTML shown as \
+             written: use it for drafts the user is to read, choose from or correct. \
+             Anything else is refused, and the answer says why.",
             MAX_FILE_BYTES / 1024 / 1024,
             pdf::MAX_PAGES,
+            MAX_TEXT_BYTES / 1024,
         ),
         input_schema: json!({
             "type": "object",
@@ -288,12 +324,68 @@ enum Content {
         height: u32,
     },
     Pdf(pdf::Document),
+    Markdown(String),
 }
 
-/// What `file` holds, ready to show, if it is an image [`check`] lets
-/// through or a PDF [`pdf::open`] can read.
+/// What a file is shown as. Its name says which, and its content must
+/// agree: the name alone decides nothing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    Image(ImageFormat),
+    Pdf,
+    Markdown,
+}
+
+impl Kind {
+    /// What a file named `path` must hold.
+    fn named(path: &str) -> Result<Self, String> {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let extension = name
+            .rsplit_once('.')
+            .map(|(_, extension)| extension.to_ascii_lowercase())
+            .unwrap_or_default();
+        Ok(match extension.as_str() {
+            "png" => Self::Image(ImageFormat::Png),
+            "jpg" | "jpeg" => Self::Image(ImageFormat::Jpeg),
+            "gif" => Self::Image(ImageFormat::Gif),
+            "webp" => Self::Image(ImageFormat::Webp),
+            "bmp" => Self::Image(ImageFormat::Bmp),
+            "pdf" => Self::Pdf,
+            "md" | "markdown" => Self::Markdown,
+            _ => return Err(format!("only {SHOWN} files are shown")),
+        })
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Image(format) => format.extension(),
+            Self::Pdf => "pdf",
+            Self::Markdown => "markdown",
+        }
+    }
+}
+
+/// The names [`Kind::named`] takes.
+const SHOWN: &str = ".png, .jpg, .jpeg, .gif, .webp, .bmp, .pdf, .md and .markdown";
+
+/// What `bytes` are by their first bytes, before anything reads further:
+/// an image format [`check`] knows, a PDF, or otherwise only possibly text,
+/// which [`text`] decides.
+fn kind(bytes: &[u8]) -> Result<Kind, String> {
+    if pdf::is_pdf(bytes) {
+        return Ok(Kind::Pdf);
+    }
+    match image::guess_format(bytes) {
+        Ok(guessed) => shown_format(guessed).map(Kind::Image),
+        Err(_) => Ok(Kind::Markdown),
+    }
+}
+
+/// What `file` holds, ready to show, if its name and content agree on an
+/// image [`check`] lets through, a PDF [`pdf::open`] can read, or [`text`].
 fn load(file: FileArg) -> Result<Loaded, String> {
     let FileArg { path, content } = file;
+    let named = Kind::named(&path).map_err(|error| format!("{path}: {error}"))?;
     // Checked here too: the sender is the agent's, and need not have.
     if content.len() as u64 > MAX_FILE_BYTES.div_ceil(3) * 4 {
         return Err(format!(
@@ -304,11 +396,26 @@ fn load(file: FileArg) -> Result<Loaded, String> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(content)
         .map_err(|error| format!("{path}: the content is not base64: {error}"))?;
-    if pdf::is_pdf(&bytes) {
+    let found = kind(&bytes).map_err(|error| format!("{path}: {error}"))?;
+    if found != named {
+        return Err(format!(
+            "{path}: the name says {}, the content is {}",
+            named.label(),
+            found.label()
+        ));
+    }
+    if found == Kind::Pdf {
         let document = pdf::open(bytes).map_err(|error| format!("{path}: {error}"))?;
         return Ok(Loaded {
             path,
             content: Content::Pdf(document),
+        });
+    }
+    if found == Kind::Markdown {
+        let text = text(bytes).map_err(|error| format!("{path}: {error}"))?;
+        return Ok(Loaded {
+            path,
+            content: Content::Markdown(text),
         });
     }
     let (format, width, height) = check(&bytes).map_err(|error| format!("{path}: {error}"))?;
@@ -323,10 +430,29 @@ fn load(file: FileArg) -> Result<Loaded, String> {
     })
 }
 
-/// What `bytes` are, if they are an image safe to show: its format and size.
-fn check(bytes: &[u8]) -> Result<(ImageFormat, u32, u32), String> {
-    let guessed = image::guess_format(bytes).map_err(|_| "not an image or a PDF".to_string())?;
-    let format = match guessed {
+/// `bytes` as text, if they are: UTF-8, without control characters but
+/// whitespace, and not too long.
+fn text(bytes: Vec<u8>) -> Result<String, String> {
+    let not_text = || "the content is not text".to_string();
+    let mut text = String::from_utf8(bytes).map_err(|_| not_text())?;
+    if text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r' | '\x0c'))
+    {
+        return Err(not_text());
+    }
+    if text.len() > MAX_TEXT_BYTES {
+        return Err(format!("text is larger than {} KiB", MAX_TEXT_BYTES / 1024));
+    }
+    if text.starts_with('\u{feff}') {
+        text.drain(..'\u{feff}'.len_utf8());
+    }
+    Ok(text)
+}
+
+/// `guessed` as gpui takes it, if it is a format that is shown.
+fn shown_format(guessed: image::ImageFormat) -> Result<ImageFormat, String> {
+    Ok(match guessed {
         image::ImageFormat::Png => ImageFormat::Png,
         image::ImageFormat::Jpeg => ImageFormat::Jpeg,
         image::ImageFormat::Gif => ImageFormat::Gif,
@@ -338,7 +464,13 @@ fn check(bytes: &[u8]) -> Result<(ImageFormat, u32, u32), String> {
                 other.extensions_str().first().unwrap_or(&"these")
             ))
         }
-    };
+    })
+}
+
+/// What `bytes` are, if they are an image safe to show: its format and size.
+fn check(bytes: &[u8]) -> Result<(ImageFormat, u32, u32), String> {
+    let guessed = image::guess_format(bytes).map_err(|_| "not an image".to_string())?;
+    let format = shown_format(guessed)?;
     let (width, height) = image::ImageReader::with_format(Cursor::new(bytes), guessed)
         .into_dimensions()
         .map_err(|error| format!("not a readable {}: {error}", format.extension()))?;
@@ -391,9 +523,8 @@ mod tests {
     }
 
     #[test]
-    fn an_image_is_told_by_its_content() {
-        // Named like text, still an image.
-        let loaded = load(file("/work/notes.txt", PNG)).unwrap();
+    fn a_file_is_shown_only_as_what_both_name_and_content_say() {
+        let loaded = load(file("/work/plot.PNG", PNG)).unwrap();
         let Content::Image {
             image,
             width,
@@ -403,15 +534,52 @@ mod tests {
             panic!("not an image")
         };
         assert_eq!((image.format, width, height), (ImageFormat::Png, 1, 1));
-        // Named like an image, still not one.
+        let loaded = load(file("/work/draft.md", b"\xef\xbb\xbf# Draft\n")).unwrap();
+        let Content::Markdown(text) = loaded.content else {
+            panic!("not text")
+        };
+        assert_eq!(text, "# Draft\n", "the byte order mark is left out");
+        // Named like an image, but text: refused, without showing it.
         let error = load(file("/work/secret.png", b"password=hunter2\n"))
             .err()
             .unwrap();
-        assert!(error.contains("not an image"), "{error}");
+        assert!(error.contains("the content is markdown"), "{error}");
         assert!(
             !error.contains("hunter2"),
             "the answer leaked the file: {error}"
         );
+        // Named like text, but an image, or a JPEG named like a PNG.
+        let error = load(file("/work/notes.md", PNG)).err().unwrap();
+        assert!(error.contains("the name says markdown"), "{error}");
+        let jpeg = [0xff, 0xd8, 0xff, 0xe0, 0, 0x10, b'J', b'F', b'I', b'F', 0];
+        let error = load(file("/work/plot.png", &jpeg)).err().unwrap();
+        assert!(error.contains("the content is jpg"), "{error}");
+        // Named like text, but binary.
+        let error = load(file("/work/notes.md", b"a\0b")).err().unwrap();
+        assert!(error.contains("not text"), "{error}");
+    }
+
+    #[test]
+    fn other_names_are_refused_before_the_content_is_looked_at() {
+        for path in [
+            "/work/notes.txt",
+            "/work/Makefile",
+            "/work/a.svg",
+            "/work/.md/x",
+        ] {
+            let error = load(file(path, PNG)).err().unwrap();
+            assert!(error.contains("only .png"), "{path}: {error}");
+        }
+    }
+
+    #[test]
+    fn only_text_short_enough_is_shown() {
+        assert!(text(b"tabs\tand\r\nnew lines".to_vec()).is_ok());
+        assert!(text(vec![0xff, 0xfe, b'a', 0]).is_err(), "not UTF-8");
+        assert!(text(b"\x1b[31mred".to_vec()).is_err(), "an escape");
+        let long = "a".repeat(MAX_TEXT_BYTES + 1);
+        let error = text(long.into_bytes()).unwrap_err();
+        assert!(error.contains("larger than"), "{error}");
     }
 
     #[test]
@@ -443,6 +611,35 @@ mod tests {
         assert!(error.contains("too large"), "{error}");
         assert!(check(&png_header(MAX_SIDE, MAX_SIDE)).is_ok());
         assert!(check(&png_header(0, 1)).is_err());
+    }
+
+    #[test]
+    fn the_answer_gives_only_its_formats_extent() {
+        let answer = |format, extent| {
+            serde_json::to_value(ShowFileResult {
+                tab: "t1".into(),
+                shown: "/work/a".into(),
+                format,
+                extent,
+            })
+            .unwrap()
+        };
+        let image = answer(
+            "png",
+            Extent::Image {
+                width: 3,
+                height: 2,
+            },
+        );
+        assert_eq!(
+            image,
+            json!({"tab": "t1", "shown": "/work/a", "format": "png", "width": 3, "height": 2})
+        );
+        let text = answer("markdown", Extent::Markdown { lines: 7 });
+        assert_eq!(
+            text,
+            json!({"tab": "t1", "shown": "/work/a", "format": "markdown", "lines": 7})
+        );
     }
 
     #[test]

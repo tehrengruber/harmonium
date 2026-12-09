@@ -63,15 +63,19 @@ file**, and keep to them:
   reads the file and sends its bytes (`FileArg` in `src/mcp/protocol.rs`).
   Opening it in the app would read past the sandbox with the user's access.
 - **The bytes are untrusted** — an agent can send anything over the socket —
-  and are checked by content, never by name.
-- **Only inert content is shown**: plain images, and PDFs rendered to pixels
-  by hayro. Nothing that can run code, load other files or reach the network
-  (no SVG, HTML).
+  and are checked by content. The name must agree (`.png`, `.pdf`, `.md`, …)
+  but can only refuse, never let bytes pass for something they are not.
+- **Only inert content is shown**: plain images, PDFs rendered to pixels
+  by hayro, and UTF-8 text as Markdown. Nothing that can run code, load other
+  files or reach the network (no SVG, HTML; Markdown loads no images, links
+  only http(s)/mailto, raw HTML stays text).
 - **Nothing that parses a document runs in the app.** A PDF is rendered in a
   `harmonium-pdf` process per tab, under memory and CPU limits
   (`src/file_view/pdf/renderer.rs`): a hostile document must end that
   process, never harmonium and every agent with it. A new kind of file
-  needing a parser gets the same treatment.
+  needing a parser gets the same treatment. The one exception is Markdown,
+  capped at 1 MiB and parsed by the same renderer as every message an agent
+  sends (`thread::inert`), so it adds no parser the app did not already run.
 - **Size and dimensions are capped** before decoding — per frame only, so
   animated images remain a memory risk (see the module docs).
 

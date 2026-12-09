@@ -63,7 +63,8 @@ and these tools:
 
 **Messaging** in the task form and the agent dialog lets an agent message
 chosen projects, groups or agents without asking (`→`), or both ways (`⇄`),
-for a time (a project's: 24 h unless changed).
+for a time (a project's: Settings → Collaboration → *Ask again after*,
+unless changed).
 
 Messages and review threads render Markdown, including LaTeX math (`$…$`,
 `$$…$$`), typeset in a separate, resource-limited `harmonium-math` process.

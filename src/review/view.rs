@@ -880,12 +880,7 @@ impl ReviewTab {
         let agent = self.review.read(cx);
         let sending = agent.sending;
         let error = agent.error.clone();
-        let summary = ui::text(&self.summary, cx);
-        let empty = !review.has_drafts() && summary.is_empty();
-        let blocked = agent.cannot_send(cx).or_else(|| {
-            (self.verdict != Verdict::Approve && empty)
-                .then_some("say what this review is about: a message or a comment")
-        });
+        let blocked = self.cannot_submit(review, cx);
         let this = cx.entity().downgrade();
         let pick = |verdict: Verdict| {
             let this = this.clone();
@@ -984,6 +979,15 @@ impl ReviewTab {
             page = page.child(thread_card(drawn, &id, &card, false));
         }
         page.into_any_element()
+    }
+
+    /// Why the review cannot be submitted now, if it cannot.
+    fn cannot_submit(&self, review: &Review, cx: &App) -> Option<&'static str> {
+        let empty = !review.has_drafts() && ui::text(&self.summary, cx).is_empty();
+        self.review.read(cx).cannot_send(cx).or_else(|| {
+            (self.verdict != Verdict::Approve && empty)
+                .then_some("say what this review is about: a message or a comment")
+        })
     }
 
     fn submit(&mut self, cx: &mut Context<Self>) {
@@ -2308,7 +2312,18 @@ impl Render for ReviewTab {
         }
         if self.page == Page::Submit {
             let list = self.submit_page(&review, &listed_quotes, &drawn, window, cx);
-            let content = column.child(self.scroller(list, &self.submit_scroll.clone(), cx));
+            // Ctrl-enter submits, from the message or anywhere on the page,
+            // as in the other forms.
+            let content = column
+                .key_context(crate::extension::FORM_CONTEXT)
+                .on_action(cx.listener(|this, _: &crate::extension::Submit, _, cx| {
+                    let ready = (this.review.read(cx).review.as_ref())
+                        .is_some_and(|review| this.cannot_submit(review, cx).is_none());
+                    if ready {
+                        this.submit(cx);
+                    }
+                }))
+                .child(self.scroller(list, &self.submit_scroll.clone(), cx));
             return page(tabs, content);
         }
         column = column
@@ -4791,5 +4806,70 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(in_file(cx), (0, None), "emptied");
         assert_eq!(found(cx), (false, 0, None), "the bar stays closed");
+    }
+
+    /// Ctrl-enter submits the review, from its message as from anywhere on
+    /// the page, an approval with nothing said included.
+    #[gpui::test]
+    fn ctrl_enter_submits_the_review(cx: &mut gpui::TestAppContext) {
+        use crate::mcp::protocol::AppMessage;
+        use crate::review::repo::tests::write;
+
+        let (fixture, cx) = super::super::tests::fixture(cx);
+        write(&fixture.repos.clone, "lib.rs", "one\nTWO\nthree\n");
+        let review = super::super::tests::open(&fixture, "a", cx);
+        let agent = fixture.server.connect(1, "a", "t-a", cx);
+        let mcp = cx.update(|_, cx| fixture.reviews.read(cx).shared.mcp.clone());
+        let holder = Rc::new(std::cell::RefCell::new(None));
+        let keep = holder.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let tab = cx.new(|cx| ReviewTab::new(review, mcp, window, cx));
+            *keep.borrow_mut() = Some(tab.clone());
+            gpui_component::Root::new(tab, window, cx)
+        });
+        let tab = holder.borrow_mut().take().unwrap();
+        cx.update(|_, cx| {
+            cx.bind_keys([gpui::KeyBinding::new(
+                crate::platform::keys::SUBMIT,
+                crate::extension::Submit,
+                Some(crate::extension::FORM_CONTEXT),
+            )])
+        });
+        let submit = |verdict: Verdict, in_summary: bool, cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                tab.update(cx, |tab, cx| {
+                    tab.page = Page::Submit;
+                    tab.verdict = verdict;
+                    let focus = if in_summary {
+                        tab.summary.focus_handle(cx)
+                    } else {
+                        tab.page_focus.clone()
+                    };
+                    window.focus(&focus, cx);
+                    cx.notify();
+                })
+            });
+            cx.run_until_parked();
+            cx.simulate_keystrokes("ctrl-enter");
+            cx.run_until_parked();
+        };
+
+        submit(Verdict::Approve, true, cx);
+        let Ok(AppMessage::Message(message)) = agent.try_recv() else {
+            panic!("no approval sent from the message");
+        };
+        assert!(message.text.contains("**Approved.**"), "{}", message.text);
+        assert_eq!(tab.read_with(cx, |tab, _| tab.page), Page::Compare);
+
+        submit(Verdict::Approve, false, cx);
+        assert!(
+            matches!(agent.try_recv(), Ok(AppMessage::Message(_))),
+            "approved from the page"
+        );
+
+        // Nothing said and not approving: not sent, as the button says.
+        submit(Verdict::RequestChanges, true, cx);
+        assert!(agent.try_recv().is_err(), "nothing to send");
+        assert_eq!(tab.read_with(cx, |tab, _| tab.page), Page::Submit);
     }
 }

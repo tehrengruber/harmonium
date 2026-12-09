@@ -206,7 +206,7 @@ mod tests {
     use serde_json::json;
 
     pub(super) struct Fixture {
-        server: Server,
+        pub(super) server: Server,
         pub(super) reviews: Entity<Reviews>,
         pub(super) repos: Repos,
         dir: PathBuf,

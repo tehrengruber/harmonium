@@ -32,6 +32,11 @@ use crate::workspace::Workspace;
 #[cfg_attr(not(feature = "collab"), allow(unused_imports))]
 pub use crate::dialogs::{ConfirmDialog, ConfirmEvent};
 
+/// A form's key context and the action ctrl-enter dispatches in it, for an
+/// extension's own form to submit on it as harmonium's do.
+#[cfg_attr(not(feature = "review"), allow(unused_imports))]
+pub use crate::dialogs::{Submit, FORM_CONTEXT};
+
 /// The sidebar's list of projects, groups and agents, for an extension to
 /// put beside what it asks — see [`Host::agent_picker`].
 #[cfg_attr(not(feature = "collab"), allow(unused_imports))]

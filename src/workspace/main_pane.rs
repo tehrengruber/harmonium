@@ -117,7 +117,7 @@ impl Workspace {
             .small()
             // Off the sidebar's edge, as the terminal under it is.
             .pl_2()
-            .max_width(px(140.))
+            .max_width(theme::rem_size(cx) * 8.75)
             // The overflow menu also makes the bar draw `last_empty_space`,
             // which is where "+" goes: right after the last tab.
             .menu(true)
@@ -275,7 +275,7 @@ impl Workspace {
     /// longer one.
     pub(super) fn render_tab_edit(edit: &InlineEdit, cx: &Context<Self>) -> gpui::AnyElement {
         div()
-            .w(px(140.))
+            .w(gpui::rems(8.75))
             // Escape abandons the rename. A dialog gets this from its
             // overlay; an inline edit has no overlay, so the field owns the key.
             .on_key_down(

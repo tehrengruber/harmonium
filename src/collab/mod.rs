@@ -10,6 +10,7 @@ mod store;
 mod tools;
 mod view;
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -38,13 +39,7 @@ const MESSAGES_TAB: &str = "messages";
 
 pub fn install(host: &Host, mcp: &Mcp, cx: &mut App) {
     let collab = new(host, mcp, Paths::new(&state::data_dir()), cx);
-    host.register_extension(
-        CollabExtension {
-            collab,
-            host: host.clone(),
-        },
-        cx,
-    );
+    host.register_extension(CollabExtension::new(collab, host.clone(), cx), cx);
 }
 
 fn new(host: &Host, mcp: &Mcp, paths: Paths, cx: &mut App) -> Entity<Collab> {
@@ -108,6 +103,20 @@ impl mcp::Tools for CollabTools {
 struct CollabExtension {
     collab: Entity<Collab>,
     host: Host,
+    /// [`store::Settings::project_lasts`], kept apart from `collab` for
+    /// the agent form: a spawn request opens it while `collab` is busy.
+    project_lasts: Rc<Cell<store::Lasts>>,
+}
+
+impl CollabExtension {
+    fn new(collab: Entity<Collab>, host: Host, cx: &App) -> Self {
+        let project_lasts = collab.read(cx).store.settings.project_lasts();
+        Self {
+            collab,
+            host,
+            project_lasts: Rc::new(Cell::new(project_lasts)),
+        }
+    }
 }
 
 impl Extension for CollabExtension {
@@ -160,9 +169,10 @@ impl Extension for CollabExtension {
             .as_ref()
             .and_then(|agent| self.collab.read(cx).store.permissions.get(agent).cloned())
             .unwrap_or_default();
+        let default = self.project_lasts.get();
         let (agent, project) = (form.agent.clone(), form.project_path.clone());
         let host = &self.host;
-        let view = cx.new(|cx| view::PermissionsView::new(host, agent, project, held, cx));
+        let view = cx.new(|cx| view::PermissionsView::new(host, agent, project, held, default, cx));
         let collab = self.collab.clone();
         Some(extension::FormSection {
             title: "Messaging".into(),
@@ -181,12 +191,13 @@ impl Extension for CollabExtension {
     ) -> Option<extension::SettingsSection> {
         let current = self.collab.read(cx).store.settings.clone();
         let section = cx.new(|cx| view::SettingsSection::new(&current, window, cx));
-        let collab = self.collab.clone();
+        let (collab, project_lasts) = (self.collab.clone(), self.project_lasts.clone());
         Some(extension::SettingsSection {
             title: "Collaboration".into(),
             view: section.clone().into(),
             save: Box::new(move |cx| {
                 let settings = section.read(cx).values(&current, cx);
+                project_lasts.set(settings.project_lasts());
                 collab.update(cx, |collab, _| {
                     collab.store.settings = settings;
                     collab.save();
@@ -783,13 +794,7 @@ mod tests {
         let collab = cx.update(|_, cx| {
             let host = Host::new(server.workspace.downgrade());
             let collab = new(&host, &server.mcp, Paths::new(&dir), cx);
-            host.register_extension(
-                CollabExtension {
-                    collab: collab.clone(),
-                    host: host.clone(),
-                },
-                cx,
-            );
+            host.register_extension(CollabExtension::new(collab.clone(), host.clone(), cx), cx);
             collab
         });
         (Fixture { server, collab }, cx)
@@ -892,10 +897,8 @@ mod tests {
         let host = fixture
             .collab
             .read_with(cx, |collab, _| collab.host.clone());
-        let extension = CollabExtension {
-            collab: fixture.collab.clone(),
-            host: host.clone(),
-        };
+        let extension =
+            cx.update(|_, cx| CollabExtension::new(fixture.collab.clone(), host.clone(), cx));
         let project_path =
             cx.update(|_, cx| host.agent(&"b".to_string(), cx).unwrap().project_path);
         let section = cx.update(|window, cx| {
@@ -941,11 +944,9 @@ mod tests {
         let host = fixture
             .collab
             .read_with(cx, |collab, _| collab.host.clone());
-        let kinds = CollabExtension {
-            collab: fixture.collab.clone(),
-            host,
-        }
-        .agent_tab_kinds();
+        let kinds = cx
+            .update(|_, cx| CollabExtension::new(fixture.collab.clone(), host, cx))
+            .agent_tab_kinds();
         assert_eq!(kinds.len(), 1);
         cx.update(|_, cx| (kinds[0].label)(&agent.to_string(), cx))
     }
@@ -1221,13 +1222,7 @@ mod tests {
         let collab = cx.update(|_, cx| {
             let host = Host::new(server.workspace.downgrade());
             let collab = new(&host, &server.mcp, Paths::new(&dir), cx);
-            host.register_extension(
-                CollabExtension {
-                    collab: collab.clone(),
-                    host: host.clone(),
-                },
-                cx,
-            );
+            host.register_extension(CollabExtension::new(collab.clone(), host.clone(), cx), cx);
             collab
         });
         (Fixture { server, collab }, root, cx)

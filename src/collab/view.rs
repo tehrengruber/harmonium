@@ -14,7 +14,6 @@ use gpui_component::ActiveTheme as _;
 
 use super::store::{
     self, Direction, EntryKind, Lasts, LoggedMessage, Permission, Permissions, Settings, Target,
-    PROJECT_LASTS,
 };
 use crate::extension::{AgentPicker, Host, PickerHooks, PickerRow};
 use crate::state::AgentId;
@@ -441,7 +440,7 @@ impl Render for SettingsSection {
                 div()
                     .text_color(theme::fg_dim())
                     .text_xs()
-                    .child("Agents with the harmonium environment can message each other and ask for new agents. The environment (listed under Environments) adds nothing to a command by itself: the command names what it provides — \"${HARMONIUM_MCP_CLAUDE_FLAGS[@]}\" among claude's arguments, and for claude-isol \"${HARMONIUM_CLAUDE_ISOL_FLAGS[@]}\" in front of its --, which mounts the agent's own share of the control directory and can be changed there. The shipped presets already do, and extend the environment; a command of your own needs both. The first message from one agent to another asks you, and asks again once the allowance is this many hours old (0: every time)."),
+                    .child("Agents with the harmonium environment can message each other and ask for new agents. The environment (listed under Environments) adds nothing to a command by itself: the command names what it provides — \"${HARMONIUM_MCP_CLAUDE_FLAGS[@]}\" among claude's arguments, and for claude-isol \"${HARMONIUM_CLAUDE_ISOL_FLAGS[@]}\" in front of its --, which mounts the agent's own share of the control directory and can be changed there. The shipped presets already do, and extend the environment; a command of your own needs both. The first message from one agent to another asks you, and asks again once the allowance is this many hours old (0: every time). It is also how long what an agent may message under Messaging in its form lasts, unless picked otherwise there."),
             )
             .child(row("Ask again after (hours)", &self.ask_again_hours))
             .child(readonly_row("Claude flags", &self.agent_flags))
@@ -589,6 +588,9 @@ pub struct PermissionsView {
     /// The agent they are for; `None` for a task not spawned yet.
     agent: Option<AgentId>,
     pub held: Permissions,
+    /// How long a project's permissions last unless picked otherwise:
+    /// [`Settings::project_lasts`].
+    default: Lasts,
     picker: Entity<AgentPicker>,
 }
 
@@ -604,6 +606,7 @@ const LASTING: [Lasts; 5] = [
 fn lasting(lasts: Lasts) -> String {
     match lasts {
         Lasts::Hours(hours) if hours % 24 == 0 && hours > 24 => format!("{} days", hours / 24),
+        Lasts::Hours(0) => "ask each time".into(),
         Lasts::Hours(hours) => format!("{hours} h"),
         Lasts::Always => "always".into(),
         Lasts::Project => "project's".into(),
@@ -618,13 +621,14 @@ impl PermissionsView {
         agent: Option<AgentId>,
         project: PathBuf,
         mut held: Permissions,
+        default: Lasts,
         cx: &mut Context<Self>,
     ) -> Self {
         let now = store::now();
         let live: Vec<bool> = held
             .picked
             .iter()
-            .map(|picked| held.live(picked, now))
+            .map(|picked| held.live(picked, default, now))
             .collect();
         let mut live = live.into_iter();
         held.picked.retain(|_| live.next().unwrap_or(false));
@@ -651,6 +655,7 @@ impl PermissionsView {
             picker: host.agent_picker(Some(project), hooks, cx),
             agent,
             held,
+            default,
         }
     }
 
@@ -746,7 +751,7 @@ impl PermissionsView {
         let now = store::now();
         match &target {
             Target::Project { path } => {
-                if lasts == PROJECT_LASTS {
+                if lasts == self.default {
                     self.held.projects.remove(path);
                 } else {
                     self.held.projects.insert(path.clone(), lasts);
@@ -783,13 +788,25 @@ impl PermissionsView {
         view: &Entity<Self>,
     ) -> Option<gpui::AnyElement> {
         let target = self.target(row)?;
-        let project = self.held.project_lasts(target.project());
+        let project = self.held.project_lasts(target.project(), self.default);
+        // The default is offered wherever it falls, to go back to.
+        let mut choices = LASTING.to_vec();
+        if !choices.contains(&self.default) {
+            let at = choices
+                .iter()
+                .position(|lasts| match (lasts, self.default) {
+                    (Lasts::Hours(hours), Lasts::Hours(default)) => *hours > default,
+                    _ => true,
+                })
+                .unwrap_or(choices.len());
+            choices.insert(at, self.default);
+        }
         let (current, options) = match row {
-            PickerRow::Project { .. } => (project, LASTING.to_vec()),
+            PickerRow::Project { .. } => (project, choices),
             _ => {
                 let picked = self.picked(row)?;
                 let mut options = vec![Lasts::Project];
-                options.extend(LASTING);
+                options.extend(choices);
                 (picked.lasts, options)
             }
         };

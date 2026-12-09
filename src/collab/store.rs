@@ -18,6 +18,14 @@ pub struct Settings {
     pub ask_again_hours: u64,
 }
 
+impl Settings {
+    /// How long a project's permissions last until the user picks
+    /// otherwise for it: as long as allowing a message does.
+    pub fn project_lasts(&self) -> Lasts {
+        Lasts::Hours(self.ask_again_hours)
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -75,9 +83,6 @@ pub enum Lasts {
     Always,
 }
 
-/// What a project's permissions last until the user says otherwise.
-pub const PROJECT_LASTS: Lasts = Lasts::Hours(24);
-
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Permission {
     pub target: Target,
@@ -97,35 +102,36 @@ pub struct Permission {
 pub struct Permissions {
     pub picked: Vec<Permission>,
     /// How long a project's permissions last — the project's own, and
-    /// those in it that take the project's — where it is not
-    /// [`PROJECT_LASTS`].
+    /// those in it that take the project's — where it is not the default,
+    /// [`Settings::project_lasts`].
     pub projects: HashMap<PathBuf, Lasts>,
 }
 
 impl Permissions {
-    pub fn project_lasts(&self, project: &Path) -> Lasts {
-        self.projects.get(project).copied().unwrap_or(PROJECT_LASTS)
+    /// `default` is [`Settings::project_lasts`].
+    pub fn project_lasts(&self, project: &Path, default: Lasts) -> Lasts {
+        self.projects.get(project).copied().unwrap_or(default)
     }
 
     /// How long `permission` lasts, the project's taken where it says so:
     /// never [`Lasts::Project`].
-    pub fn lasts(&self, permission: &Permission) -> Lasts {
+    pub fn lasts(&self, permission: &Permission, default: Lasts) -> Lasts {
         let own = match permission.target {
             Target::Project { .. } => Lasts::Project,
             _ => permission.lasts,
         };
         match own {
-            Lasts::Project => match self.project_lasts(permission.target.project()) {
+            Lasts::Project => match self.project_lasts(permission.target.project(), default) {
                 // Not saved, but read as the default should it be.
-                Lasts::Project => PROJECT_LASTS,
+                Lasts::Project => default,
                 lasts => lasts,
             },
             lasts => lasts,
         }
     }
 
-    pub fn live(&self, permission: &Permission, now: u64) -> bool {
-        match self.lasts(permission) {
+    pub fn live(&self, permission: &Permission, default: Lasts, now: u64) -> bool {
+        match self.lasts(permission, default) {
             Lasts::Hours(hours) => now < permission.since + hours * 3600,
             Lasts::Always | Lasts::Project => true,
         }
@@ -246,6 +252,7 @@ impl Store {
     /// Whether `from` may message `to` by a standing permission: one of
     /// `from`'s covering `to`, or one of `to`'s both ways covering `from`.
     pub fn permitted(&self, from: &Member<'_>, to: &Member<'_>, now: u64) -> bool {
+        let default = self.settings.project_lasts();
         let held = |agent: &str| {
             self.permissions
                 .get(agent)
@@ -253,7 +260,7 @@ impl Store {
                 .flat_map(move |held| {
                     held.picked
                         .iter()
-                        .filter(move |permission| held.live(permission, now))
+                        .filter(move |permission| held.live(permission, default, now))
                 })
         };
         held(from.id).any(|permission| permission.target.covers(to))
@@ -487,6 +494,24 @@ mod tests {
             .projects
             .insert("/q".into(), Lasts::Always);
         assert!(store.permitted(&a, &b, day * 10), "the project's now lasts");
+    }
+
+    /// The setting that says how long allowing a message lasts is what a
+    /// project's permissions last too, unless picked otherwise.
+    #[test]
+    fn a_projects_permissions_last_as_the_setting_says() {
+        let mut store = Store::default();
+        store.settings.ask_again_hours = 2;
+        let (a, b) = (member("a", "/p", None), member("b", "/q", None));
+        let project = Target::Project { path: "/q".into() };
+        store.permissions.insert(
+            "a".into(),
+            held(vec![pick(project, Direction::To, Lasts::Project)]),
+        );
+        assert!(store.permitted(&a, &b, 1000 + 2 * 3600 - 1));
+        assert!(!store.permitted(&a, &b, 1000 + 2 * 3600));
+        store.settings.ask_again_hours = 0;
+        assert!(!store.permitted(&a, &b, 1000), "0 asks every time");
     }
 
     #[test]

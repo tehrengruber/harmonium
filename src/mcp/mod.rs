@@ -511,6 +511,8 @@ impl Hub {
 
     fn welcome(&self) -> Welcome {
         let mut instructions = INSTRUCTIONS.to_string();
+        instructions.push_str("\n\n");
+        instructions.push_str(&crate::thread::format_instructions());
         for provider in &self.providers {
             instructions.push_str("\n\n");
             instructions.push_str(&provider.instructions());

@@ -59,7 +59,7 @@ and these tools:
 | --- | --- |
 | `list_agents`, `list_projects`, `send_message`, `spawn_agent` | message other agents and ask for new ones; the first message between two agents, and every spawn, waits for you to allow it in the **Messages** tab |
 | `close_after_merge` | an agent closes itself once git shows its branch merged into another agent's checkout (and no PR is open) |
-| `show_file` | opens an image (PNG, JPEG, GIF, WebP, BMP) or a PDF in a tab beside the agent |
+| `show_file` | opens an image (PNG, JPEG, GIF, WebP, BMP), a PDF or Markdown in a tab beside the agent; Markdown is selectable, for drafts the user is to answer |
 | `get_review`, `review_*`, `reply_to_thread`, `resolve_thread` | read your review of its changes and answer in its threads |
 
 **Messaging** in the task form and the agent dialog lets an agent message
@@ -71,8 +71,9 @@ Messages and review threads render Markdown, including LaTeX math (`$…$`,
 `$$…$$`), typeset in a separate, resource-limited `harmonium-math` process.
 
 Safety: `show_file` contents are read inside the agent's sandbox and sent as
-bytes, checked by content; harmonium never opens a path an agent names. PDFs
-are rendered in a separate, resource-limited `harmonium-pdf` process per tab.
+bytes, checked by content, which must match the file name; harmonium never
+opens a path an agent names. PDFs are rendered in a separate, resource-limited
+`harmonium-pdf` process per tab.
 
 Nothing is added to a command behind your back: the shipped presets name the
 flags in their commands, and your own presets do the same:

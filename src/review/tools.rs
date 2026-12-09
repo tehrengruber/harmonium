@@ -424,15 +424,12 @@ fn list(review: &Review, states: &Path) -> Value {
                 roles.push(format!("review {} to", sent.id.0));
             }
         }
-        let commented = review
-            .threads
-            .iter()
-            .any(|thread| match &thread.target {
-                Target::Lines { state, removed, .. } => {
-                    *state == id || removed.as_ref().is_some_and(|removed| removed.state == id)
-                }
-                _ => false,
-            });
+        let commented = review.threads.iter().any(|thread| match &thread.target {
+            Target::Lines { state, removed, .. } => {
+                *state == id || removed.as_ref().is_some_and(|removed| removed.state == id)
+            }
+            _ => false,
+        });
         if commented {
             roles.push("commented on".into());
         }

@@ -178,7 +178,11 @@ fn install_opencode_plugin(dir: &Path) -> anyhow::Result<()> {
         "type": "module",
         "main": "index.js",
     });
-    crate::fsutil::write_atomic(&dir.join("package.json"), package.to_string().as_bytes(), None)?;
+    crate::fsutil::write_atomic(
+        &dir.join("package.json"),
+        package.to_string().as_bytes(),
+        None,
+    )?;
     crate::fsutil::write_atomic(
         &dir.join("index.js"),
         include_str!("agent_state/opencode.js").as_bytes(),
@@ -194,12 +198,17 @@ fn environment(dir: &Path, plugin: &Path) -> ProvidedEnvironment {
             // A path: used as it is, whatever characters it holds.
             state::EnvVar::literal(
                 "HARMONIUM_AGENT_STATE_DIR",
-                dir.to_string_lossy().into_owned()),
+                dir.to_string_lossy().into_owned(),
+            ),
             // Where `launch` writes it.
             var(
                 FLAGS_VAR,
-                "(--settings=\"$HARMONIUM_AGENT_STATE_DIR/$HARMONIUM_TASK_AGENT_ID.json\")".into()),
-            var(FILE_VAR, "$HARMONIUM_AGENT_STATE_DIR/$HARMONIUM_TASK_AGENT_ID/state".into()),
+                "(--settings=\"$HARMONIUM_AGENT_STATE_DIR/$HARMONIUM_TASK_AGENT_ID.json\")".into(),
+            ),
+            var(
+                FILE_VAR,
+                "$HARMONIUM_AGENT_STATE_DIR/$HARMONIUM_TASK_AGENT_ID/state".into(),
+            ),
             state::EnvVar::literal(OPENCODE_PLUGIN_VAR, plugin.to_string_lossy().into_owned()),
         ]),
         // claude-isol's, so up to the user, as collaboration's mount is.
@@ -209,7 +218,8 @@ fn environment(dir: &Path, plugin: &Path) -> ProvidedEnvironment {
             SANDBOX_VAR,
             "(-v \"$HARMONIUM_AGENT_STATE_DIR/$HARMONIUM_TASK_AGENT_ID:\
              $HARMONIUM_AGENT_STATE_DIR/$HARMONIUM_TASK_AGENT_ID\")"
-                .into())]),
+                .into(),
+        )]),
         // Both name files written per agent; the planner has none.
         agent_only: vec![FLAGS_VAR.into(), FILE_VAR.into(), SANDBOX_VAR.into()],
     }
@@ -313,7 +323,6 @@ impl Extension for AgentStateExtension {
         }
         LaunchAdditions::default()
     }
-
 }
 
 /// The agent is gone for good: forget what it said and its files.
@@ -353,13 +362,17 @@ mod tests {
         let resolved: std::collections::HashMap<_, _> = vars.env().into_iter().collect();
         assert_eq!(Path::new(&resolved[FILE_VAR]), state_path(&dir, "a1"));
         assert_eq!(Path::new(&resolved[OPENCODE_PLUGIN_VAR]), plugin);
-        assert!(SEEDED.opencode_setup.contains(&format!("${{{OPENCODE_PLUGIN_VAR}:-}}")));
+        assert!(SEEDED
+            .opencode_setup
+            .contains(&format!("${{{OPENCODE_PLUGIN_VAR}:-}}")));
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
     fn a_sandbox_mounts_the_agents_own_directory_which_holds_its_state() {
         let dir = Path::new("/data dir/agent-state");
-        let env = environment(dir, &dir.join("opencode")).with_additions(None).env;
+        let env = environment(dir, &dir.join("opencode"))
+            .with_additions(None)
+            .env;
         let vars = crate::launch::resolve_env(
             std::slice::from_ref(&env),
             &[("HARMONIUM_TASK_AGENT_ID".to_string(), "a1".to_string())],
@@ -376,7 +389,10 @@ mod tests {
         };
         assert_eq!(elements, &["-v".to_string(), format!("{own}:{own}")]);
         assert!(state_path(dir, "a1").starts_with(&own));
-        assert!(!settings_path(dir, "a1").starts_with(&own), "the hooks would be writable");
+        assert!(
+            !settings_path(dir, "a1").starts_with(&own),
+            "the hooks would be writable"
+        );
     }
 
     #[test]

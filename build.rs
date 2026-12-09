@@ -71,7 +71,11 @@ fn third_party_licenses(root: &Path, out: &Path) {
             let path = PathBuf::from(path);
             println!("cargo::rerun-if-changed={}", path.display());
             // Named on purpose, so a missing file is a mistake to stop at.
-            assert!(path.is_file(), "HARMONIUM_THIRD_PARTY_LICENSES: no file {}", path.display());
+            assert!(
+                path.is_file(),
+                "HARMONIUM_THIRD_PARTY_LICENSES: no file {}",
+                path.display()
+            );
             Some(path)
         }
         None => {

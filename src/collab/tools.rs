@@ -331,7 +331,10 @@ mod tests {
     #[test]
     fn list_agents_says_what_every_status_and_activity_means() {
         let tools = tools();
-        let list = tools.iter().find(|tool| tool.name == "list_agents").unwrap();
+        let list = tools
+            .iter()
+            .find(|tool| tool.name == "list_agents")
+            .unwrap();
         let description = &list.description;
         let activities = [Activity::Working, Activity::Waiting, Activity::Done]
             .map(|activity| serde_json::to_value(activity).unwrap());
@@ -367,7 +370,10 @@ mod tests {
             Ok(Request::ListAgents(ListAgentsParams { scope: None }))
         );
         assert_eq!(
-            Request::parse("send_message", json!({"to": "a", "text": "b", "reply_to": null})),
+            Request::parse(
+                "send_message",
+                json!({"to": "a", "text": "b", "reply_to": null})
+            ),
             Ok(Request::SendMessage(SendMessageParams {
                 to: "a".into(),
                 text: "b".into(),
@@ -379,7 +385,10 @@ mod tests {
             json!({"project": "p", "task": "t", "workspace": "elsewhere"}),
         )
         .unwrap_err();
-        assert!(error.starts_with("invalid arguments for spawn_agent"), "{error}");
+        assert!(
+            error.starts_with("invalid arguments for spawn_agent"),
+            "{error}"
+        );
     }
 
     #[test]

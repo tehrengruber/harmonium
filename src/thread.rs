@@ -149,13 +149,17 @@ pub fn markdown(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Text
 fn inert(view: TextView, text: &str) -> TextView {
     let labelled = has_labelled_fence(text);
     #[cfg(feature = "math")]
-    let view = view.plugin(crate::math::InlineMath).plugin(crate::math::DisplayMath);
+    let view = view
+        .plugin(crate::math::InlineMath)
+        .plugin(crate::math::DisplayMath);
     let code_block = StyleRefinement::default()
         .text_size(rems(theme::MONO_REMS))
         .py(rems(CODE_PAD_REMS));
     let view = if labelled {
         // Clipped, so the bar ends at the block's border.
-        let code_block = code_block.overflow_hidden().pt(rems(BAR_REMS + CODE_PAD_REMS));
+        let code_block = code_block
+            .overflow_hidden()
+            .pt(rems(BAR_REMS + CODE_PAD_REMS));
         view.style(TextViewStyle::default().code_block(code_block))
             .code_block_actions(|block, _, cx| code_block_header(block, cx))
     } else {

@@ -31,7 +31,9 @@ pub enum PlanMode {
 
 /// A plan's mode as the planner wrote it: missing and empty alike are
 /// `None`, an unknown one is an error.
-fn plan_mode<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<PlanMode>, D::Error> {
+fn plan_mode<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<PlanMode>, D::Error> {
     use serde::de::IntoDeserializer as _;
     let Some(text) = Option::<String>::deserialize(deserializer)? else {
         return Ok(None);
@@ -70,10 +72,11 @@ impl TaskPlan {
     /// With no branch named there is nothing to check out, which is the
     /// repository's own checkout.
     pub fn mode(&self) -> PlanMode {
-        self.mode.unwrap_or(match self.branch.as_deref().map(str::trim) {
-            Some(branch) if !branch.is_empty() => PlanMode::NewBranch,
-            _ => PlanMode::Base,
-        })
+        self.mode
+            .unwrap_or(match self.branch.as_deref().map(str::trim) {
+                Some(branch) if !branch.is_empty() => PlanMode::NewBranch,
+                _ => PlanMode::Base,
+            })
     }
 }
 
@@ -108,7 +111,14 @@ fn slugify(text: &str, max_words: usize) -> String {
 /// there is no GitHub remote, or the call fails).
 fn open_prs(repo: &Path) -> Option<String> {
     let out = Command::new("gh")
-        .args(["pr", "list", "--json", "number,title,headRefName", "--limit", "50"])
+        .args([
+            "pr",
+            "list",
+            "--json",
+            "number,title,headRefName",
+            "--limit",
+            "50",
+        ])
         .current_dir(repo)
         .output()
         .ok()?;
@@ -177,9 +187,7 @@ pub fn plan_task(
     let cmd_override = override_var("HARMONIUM_PLANNER_CMD");
     let model_override = override_var("HARMONIUM_PLANNER_MODEL");
     if cmd_override.is_some() && model_override.is_some() {
-        bail!(
-            "only one of HARMONIUM_PLANNER_CMD and HARMONIUM_PLANNER_MODEL may be set"
-        );
+        bail!("only one of HARMONIUM_PLANNER_CMD and HARMONIUM_PLANNER_MODEL may be set");
     }
     let non_empty = |value: &str| {
         let value = value.trim().to_string();
@@ -226,7 +234,11 @@ pub fn plan_task(
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let stdout = String::from_utf8_lossy(&out.stdout);
-        let message = if stderr.trim().is_empty() { stdout } else { stderr };
+        let message = if stderr.trim().is_empty() {
+            stdout
+        } else {
+            stderr
+        };
         bail!("planner failed: {}", snippet(message.trim()));
     }
     let text = String::from_utf8_lossy(&out.stdout);
@@ -269,7 +281,11 @@ Reply with ONLY a JSON object (no prose, no code fences) of this shape:
 Rules:
 - "branch": a new kebab-case branch name derived from the task.
 {NAME_RULE}"##,
-            locals = if locals.is_empty() { "(none)".into() } else { locals.join("\n") },
+            locals = if locals.is_empty() {
+                "(none)".into()
+            } else {
+                locals.join("\n")
+            },
         );
     }
     let remotes = remote_branches(repo);
@@ -308,8 +324,16 @@ task says otherwise).
 - "base": only if the task explicitly asks to work directly on the current checkout \
 without a worktree.
 {NAME_RULE}"##,
-        locals = if locals.is_empty() { "(none)".into() } else { locals.join("\n") },
-        remotes = if remotes.is_empty() { "(none)".into() } else { remotes.join("\n") },
+        locals = if locals.is_empty() {
+            "(none)".into()
+        } else {
+            locals.join("\n")
+        },
+        remotes = if remotes.is_empty() {
+            "(none)".into()
+        } else {
+            remotes.join("\n")
+        },
     )
 }
 
@@ -497,8 +521,9 @@ pub fn resolve_workspace(
                     // was replaced, and it finds out at review time. Updating
                     // the base is not done here — it may be checked out, and
                     // it may carry commits of its own.
-                    let behind = remote
-                        .and_then(|remote| Some((remote, commits_behind_remote(repo, remote, &base)?)));
+                    let behind = remote.and_then(|remote| {
+                        Some((remote, commits_behind_remote(repo, remote, &base)?))
+                    });
                     if let Some((remote, behind)) = behind {
                         if behind > 0 {
                             bail!(
@@ -559,7 +584,12 @@ mod tests {
         assert!(prompt.contains("`release-2`"));
         assert!(prompt.contains(r#""branch": string"#));
         assert!(prompt.contains(r#""agent_name": string"#));
-        for offered in ["existing_branch", "new_branch", r#""base_branch""#, r#""mode""#] {
+        for offered in [
+            "existing_branch",
+            "new_branch",
+            r#""base_branch""#,
+            r#""mode""#,
+        ] {
             assert!(!prompt.contains(offered), "{offered} offered in:\n{prompt}");
         }
     }
@@ -623,12 +653,18 @@ mod tests {
         let chosen = parse_reply(reply, Some("main"), "agents only flag").unwrap();
         assert_eq!(chosen.mode, Some(PlanMode::NewBranch));
         assert_eq!(chosen.base_branch.as_deref(), Some("main"));
-        assert_eq!(chosen.branch.as_deref(), Some("agents-only-environment-flag"));
+        assert_eq!(
+            chosen.branch.as_deref(),
+            Some("agents-only-environment-flag")
+        );
 
         // Without one, the named branch is what says the mode.
         let inferred = parse_reply(reply, None, "agents only flag").unwrap();
         assert_eq!(inferred.mode, Some(PlanMode::NewBranch));
-        assert_eq!(inferred.branch.as_deref(), Some("agents-only-environment-flag"));
+        assert_eq!(
+            inferred.branch.as_deref(),
+            Some("agents-only-environment-flag")
+        );
 
         // And a reply naming no branch at all is the checkout itself, not a
         // mode `resolve_workspace` would refuse as unknown.
@@ -651,7 +687,12 @@ mod tests {
         std::fs::create_dir_all(&base_dir).unwrap();
 
         let git_in = |dir: &Path, args: &[&str]| {
-            let out = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
             assert!(
                 out.status.success(),
                 "git {args:?}: {}",
@@ -674,14 +715,22 @@ mod tests {
             .arg(&origin)
             .output()
             .unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let out = Command::new("git")
             .args(["clone", "--quiet"])
             .arg(&origin)
             .arg(&repo)
             .output()
             .unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
 
         // The clone checked out `main` only: `master` is a remote ref here.
         assert!(!branch_exists_locally(&repo, "master"));
@@ -755,7 +804,12 @@ mod tests {
         std::fs::create_dir_all(&base).unwrap();
 
         let git_in = |dir: &Path, args: &[&str]| {
-            let out = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
             assert!(
                 out.status.success(),
                 "git {args:?}: {}",
@@ -776,7 +830,11 @@ mod tests {
             .arg(&origin)
             .output()
             .unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         for target in [&repo, &base.join("other")] {
             let out = Command::new("git")
                 .args(["clone", "--quiet"])
@@ -784,7 +842,11 @@ mod tests {
                 .arg(target)
                 .output()
                 .unwrap();
-            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
         }
 
         // No remote branch to compare with is unknowable, not fine.
@@ -829,14 +891,18 @@ mod tests {
         // Up to date, and the same plan goes through.
         git_in(&repo, &["merge", "--ff-only", "--quiet", "origin/main"]);
         assert_eq!(commits_behind_remote(&repo, "origin", "main"), Some(0));
-        resolve_workspace(&repo, &plan, "stale base", Some("origin")).expect("a level base is fine");
+        resolve_workspace(&repo, &plan, "stale base", Some("origin"))
+            .expect("a level base is fine");
 
         // Measured against the remote picked, not always `origin`: a fork
         // level with its own origin can still be behind `upstream`.
         std::fs::write(other.join("c"), "c").unwrap();
         git_in(&other, &["add", "."]);
         git_in(&other, &["commit", "-m", "third"]);
-        git_in(&repo, &["remote", "add", "upstream", &other.to_string_lossy()]);
+        git_in(
+            &repo,
+            &["remote", "add", "upstream", &other.to_string_lossy()],
+        );
         fetch_remote(&repo, "upstream").expect("fetching the second remote");
         assert_eq!(commits_behind_remote(&repo, "upstream", "main"), Some(1));
         let plan = TaskPlan {
@@ -866,8 +932,17 @@ mod tests {
         std::env::set_var("HARMONIUM_DATA_DIR", base.join("data"));
 
         let run = |args: &[&str]| {
-            let out = Command::new("git").arg("-C").arg(&repo).args(args).output().unwrap();
-            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
         };
         run(&["init", "-b", "main"]);
         run(&["config", "user.email", "t@t"]);
@@ -918,10 +993,16 @@ mod tests {
         );
 
         // An unknown base is refused by name, and creates nothing.
-        let error = base_start_point(&repo, "no-such-base").unwrap_err().to_string();
+        let error = base_start_point(&repo, "no-such-base")
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("`no-such-base`"), "{error}");
-        let plan = parse_reply(reply.replace("on-feature", "orphan").as_str(), Some("no-such-base"), "x")
-            .unwrap();
+        let plan = parse_reply(
+            reply.replace("on-feature", "orphan").as_str(),
+            Some("no-such-base"),
+            "x",
+        )
+        .unwrap();
         assert!(resolve_workspace(&repo, &plan, "x", Some("origin")).is_err());
         assert!(!branch_exists_locally(&repo, "orphan"));
 
@@ -1009,7 +1090,11 @@ mod tests {
 
         // A branch the planner chose is kept, existing ones included.
         let mut p = plan(PlanMode::ExistingBranch, Some("feature/login"));
-        apply_workspace_mode(&mut p, WorkspaceMode::NewWorktree, "continue the login work");
+        apply_workspace_mode(
+            &mut p,
+            WorkspaceMode::NewWorktree,
+            "continue the login work",
+        );
         assert_eq!(p.mode, Some(PlanMode::ExistingBranch));
         assert_eq!(p.branch.as_deref(), Some("feature/login"));
 

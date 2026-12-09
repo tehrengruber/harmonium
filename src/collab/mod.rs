@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use gpui::{AppContext as _, App, Context, Entity, SharedString, Subscription, Window};
+use gpui::{App, AppContext as _, Context, Entity, SharedString, Subscription, Window};
 
 use crate::extension::{
     self, AgentInfo, AgentTabKind, ConfirmDialog, ConfirmEvent, Extension, Host, RowDecoration,
@@ -94,7 +94,8 @@ impl mcp::Tools for CollabTools {
     }
 
     fn hung_up(&self, conn: ConnId, cx: &mut App) {
-        self.collab.update(cx, |collab, cx| collab.hung_up(conn, cx));
+        self.collab
+            .update(cx, |collab, cx| collab.hung_up(conn, cx));
     }
 }
 
@@ -225,8 +226,7 @@ impl Collab {
             .into_iter()
             .map(|agent| {
                 let messages = log.read(&agent);
-                let view =
-                    cx.new(|_| MessagesView::new(agent.clone(), host.clone(), messages));
+                let view = cx.new(|_| MessagesView::new(agent.clone(), host.clone(), messages));
                 (agent, view)
             })
             .collect();
@@ -279,8 +279,12 @@ impl Collab {
 
     /// Take every request `which` picks off the screen, unanswered.
     fn settle_where(&mut self, which: impl Fn(&Pending) -> bool, cx: &mut Context<Self>) {
-        let keys: Vec<u64> =
-            self.pending.iter().filter(|(_, pending)| which(pending)).map(|(key, _)| *key).collect();
+        let keys: Vec<u64> = self
+            .pending
+            .iter()
+            .filter(|(_, pending)| which(pending))
+            .map(|(key, _)| *key)
+            .collect();
         for key in keys {
             self.settle(key, cx);
         }
@@ -361,9 +365,11 @@ impl Collab {
                 if !base_branch.is_empty() && workspace == state::WorkspaceMode::RepoRoot {
                     return self.answer::<()>(
                         reply,
-                        Err("base_branch needs a new worktree; it cannot be combined with \
+                        Err(
+                            "base_branch needs a new worktree; it cannot be combined with \
                              workspace \"repo_root\""
-                            .into()),
+                                .into(),
+                        ),
                         cx,
                     );
                 }
@@ -424,7 +430,11 @@ impl Collab {
         &mut self,
         requester: &AgentId,
         reply: Reply,
-        build: impl FnOnce(u64, &mut Self, &mut Context<Self>) -> Option<(gpui::AnyView, Option<Subscription>)>,
+        build: impl FnOnce(
+            u64,
+            &mut Self,
+            &mut Context<Self>,
+        ) -> Option<(gpui::AnyView, Option<Subscription>)>,
         cx: &mut Context<Self>,
     ) {
         let key = self.next_key;
@@ -472,7 +482,10 @@ impl Collab {
         let detail = if hours == 0 {
             "You are asked for every message.".to_string()
         } else {
-            format!("Allowing it lets {} message {} for {hours} hours.", message.from_name, recipient.name)
+            format!(
+                "Allowing it lets {} message {} for {hours} hours.",
+                message.from_name, recipient.name
+            )
         };
         let dialog = cx.new(|cx| {
             ConfirmDialog::new(
@@ -491,29 +504,36 @@ impl Collab {
             &requester,
             reply,
             move |key, _, cx| {
-                let subscription = cx.subscribe(&dialog, move |this, _, event: &ConfirmEvent, cx| {
-                    let Some(reply) = this.settle(key, cx) else {
-                        return;
-                    };
-                    match event {
-                        ConfirmEvent::Confirm => {
-                            this.store.allow(&message.from, &recipient.id, store::now());
-                            this.save();
-                            this.deliver(message.clone(), from_project.clone(), &recipient, reply, cx);
+                let subscription =
+                    cx.subscribe(&dialog, move |this, _, event: &ConfirmEvent, cx| {
+                        let Some(reply) = this.settle(key, cx) else {
+                            return;
+                        };
+                        match event {
+                            ConfirmEvent::Confirm => {
+                                this.store.allow(&message.from, &recipient.id, store::now());
+                                this.save();
+                                this.deliver(
+                                    message.clone(),
+                                    from_project.clone(),
+                                    &recipient,
+                                    reply,
+                                    cx,
+                                );
+                            }
+                            ConfirmEvent::Cancel => {
+                                this.answer::<()>(reply, Err(DECLINED.into()), cx);
+                                // Kept where the sender's messages are, marked, so
+                                // it does not look as if it had never been written.
+                                let logged = LoggedMessage {
+                                    rejected: true,
+                                    ..LoggedMessage::new(&message, from_project.clone(), &recipient)
+                                };
+                                let sender = logged.from.clone();
+                                this.record(logged, &[sender], cx);
+                            }
                         }
-                        ConfirmEvent::Cancel => {
-                            this.answer::<()>(reply, Err(DECLINED.into()), cx);
-                            // Kept where the sender's messages are, marked, so
-                            // it does not look as if it had never been written.
-                            let logged = LoggedMessage {
-                                rejected: true,
-                                ..LoggedMessage::new(&message, from_project.clone(), &recipient)
-                            };
-                            let sender = logged.from.clone();
-                            this.record(logged, &[sender], cx);
-                        }
-                    }
-                });
+                    });
                 Some((dialog.into(), Some(subscription)))
             },
             cx,
@@ -535,9 +555,14 @@ impl Collab {
             reply,
             move |key, this, cx| {
                 let entity = cx.entity().downgrade();
-                let parent = Parent { id: caller.id.clone(), name: caller.name.clone() };
+                let parent = Parent {
+                    id: caller.id.clone(),
+                    name: caller.name.clone(),
+                };
                 let done = Box::new(move |outcome: SpawnOutcome, cx: &mut App| {
-                    let _ = entity.update(cx, |this, cx| this.spawned(key, parent, declined, outcome, cx));
+                    let _ = entity.update(cx, |this, cx| {
+                        this.spawned(key, parent, declined, outcome, cx)
+                    });
                 });
                 match this.host.spawn_form(request, done, window, cx) {
                     Some(form) => Some((form, None)),
@@ -566,7 +591,14 @@ impl Collab {
             SpawnOutcome::Spawned { agent, name } => {
                 self.store.parents.insert(agent.clone(), parent);
                 self.save();
-                self.answer(reply, Ok(SpawnAgentResult { agent_id: agent, name }), cx);
+                self.answer(
+                    reply,
+                    Ok(SpawnAgentResult {
+                        agent_id: agent,
+                        name,
+                    }),
+                    cx,
+                );
             }
             SpawnOutcome::Cancelled => {
                 self.answer::<()>(reply, Err(DECLINED.into()), cx);
@@ -668,7 +700,7 @@ fn find_agent<'a>(agents: &'a [AgentInfo], wanted: &str) -> Result<&'a AgentInfo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dialogs::{NewAgentForm, NewAgentEvent};
+    use crate::dialogs::{NewAgentEvent, NewAgentForm};
     use crate::extension::Activity;
     use crate::mcp::protocol::AppMessage;
     use crate::mcp::tests::{record, response, Fixture as Server};
@@ -694,7 +726,12 @@ mod tests {
         let collab = cx.update(|_, cx| {
             let host = Host::new(server.workspace.downgrade());
             let collab = new(&host, &server.mcp, Paths::new(&dir), cx);
-            host.register_extension(CollabExtension { collab: collab.clone() }, cx);
+            host.register_extension(
+                CollabExtension {
+                    collab: collab.clone(),
+                },
+                cx,
+            );
             collab
         });
         (Fixture { server, collab }, cx)
@@ -705,10 +742,17 @@ mod tests {
     }
 
     /// The approval waiting in `agent`'s Messages tab.
-    fn waiting(fixture: &Fixture, agent: &str, cx: &mut VisualTestContext) -> Option<gpui::AnyView> {
+    fn waiting(
+        fixture: &Fixture,
+        agent: &str,
+        cx: &mut VisualTestContext,
+    ) -> Option<gpui::AnyView> {
         fixture.collab.read_with(cx, |collab, cx| {
             let view = collab.views.get(agent)?;
-            view.read(cx).requests.first().map(|request| request.view.clone())
+            view.read(cx)
+                .requests
+                .first()
+                .map(|request| request.view.clone())
         })
     }
 
@@ -737,23 +781,32 @@ mod tests {
         server.call(1, 7, "send_message", say("b", "hello"), cx);
         assert!(a.try_recv().is_err(), "answered before the user was asked");
         assert!(b.try_recv().is_err(), "delivered before the user was asked");
-        let row = server
-            .workspace
-            .read_with(cx, |workspace, cx| workspace.extension_row(&"a".to_string(), cx));
+        let row = server.workspace.read_with(cx, |workspace, cx| {
+            workspace.extension_row(&"a".to_string(), cx)
+        });
         assert!(row.attention, "the asking agent's row does not say so");
 
         answer(&fixture, "a", true, cx);
         let (id, result) = response(&a);
         assert_eq!(id, 7);
-        let msg_id = result.expect("delivered")["msg_id"].as_str().unwrap().to_string();
+        let msg_id = result.expect("delivered")["msg_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
         match b.try_recv().expect("the message") {
             AppMessage::Message(message) => {
-                assert_eq!((message.from.as_str(), message.text.as_str()), ("a", "hello"));
+                assert_eq!(
+                    (message.from.as_str(), message.text.as_str()),
+                    ("a", "hello")
+                );
                 assert_eq!(message.msg_id, msg_id);
             }
             other => panic!("expected a message, got {other:?}"),
         }
-        assert!(waiting(&fixture, "a", cx).is_none(), "the approval stayed up");
+        assert!(
+            waiting(&fixture, "a", cx).is_none(),
+            "the approval stayed up"
+        );
 
         server.call(1, 8, "send_message", say("agent-b", "again"), cx);
         assert_eq!(response(&a).0, 8, "a second message asked again");
@@ -762,13 +815,24 @@ mod tests {
         server.call(2, 9, "send_message", say("a", "back"), cx);
         assert!(waiting(&fixture, "b", cx).is_some());
         fixture.collab.read_with(cx, |collab, cx| {
-            assert_eq!(collab.views["b"].read(cx).log.len(), 2, "b's log has both of a's");
+            assert_eq!(
+                collab.views["b"].read(cx).log.len(),
+                2,
+                "b's log has both of a's"
+            );
         });
     }
 
     /// The Messages tab of `agent`, as the tab row would label it.
-    fn messages_tab(fixture: &Fixture, agent: &str, cx: &mut VisualTestContext) -> Option<TabLabel> {
-        let kinds = CollabExtension { collab: fixture.collab.clone() }.agent_tab_kinds();
+    fn messages_tab(
+        fixture: &Fixture,
+        agent: &str,
+        cx: &mut VisualTestContext,
+    ) -> Option<TabLabel> {
+        let kinds = CollabExtension {
+            collab: fixture.collab.clone(),
+        }
+        .agent_tab_kinds();
         assert_eq!(kinds.len(), 1);
         cx.update(|_, cx| (kinds[0].label)(&agent.to_string(), cx))
     }
@@ -779,16 +843,32 @@ mod tests {
         let server = &fixture.server;
         let _a = server.connect(1, "a", "t-a", cx);
         let _b = server.connect(2, "b", "t-b", cx);
-        assert_eq!(messages_tab(&fixture, "a", cx), None, "a tab before anything was sent");
+        assert_eq!(
+            messages_tab(&fixture, "a", cx),
+            None,
+            "a tab before anything was sent"
+        );
 
         server.call(1, 7, "send_message", say("b", "hello"), cx);
-        let waiting_label = TabLabel { title: "Messages".into(), badge: Some(1), attention: true };
+        let waiting_label = TabLabel {
+            title: "Messages".into(),
+            badge: Some(1),
+            attention: true,
+        };
         assert_eq!(messages_tab(&fixture, "a", cx), Some(waiting_label));
 
         answer(&fixture, "a", true, cx);
-        let quiet = TabLabel { title: "Messages".into(), badge: None, attention: false };
+        let quiet = TabLabel {
+            title: "Messages".into(),
+            badge: None,
+            attention: false,
+        };
         assert_eq!(messages_tab(&fixture, "a", cx), Some(quiet.clone()));
-        assert_eq!(messages_tab(&fixture, "b", cx), Some(quiet), "the recipient has a log now");
+        assert_eq!(
+            messages_tab(&fixture, "b", cx),
+            Some(quiet),
+            "the recipient has a log now"
+        );
     }
 
     #[gpui::test]
@@ -806,9 +886,15 @@ mod tests {
             assert_eq!(log.len(), 1, "the sender's tab keeps it");
             assert!(log[0].rejected);
             assert_eq!(log[0].text, "hello");
-            assert_eq!(log[0].to_project, "p", "the project it was meant for is kept");
+            assert_eq!(
+                log[0].to_project, "p",
+                "the project it was meant for is kept"
+            );
             assert!(
-                collab.views.get("b").is_none_or(|view| view.read(cx).log.is_empty()),
+                collab
+                    .views
+                    .get("b")
+                    .is_none_or(|view| view.read(cx).log.is_empty()),
                 "it never reached b"
             );
             assert_eq!(collab.log.read("a"), log.clone(), "and it outlasts the run");
@@ -822,7 +908,9 @@ mod tests {
     fn an_answer_nobody_waits_for_any_more_is_taken_down(cx: &mut TestAppContext) {
         let (fixture, cx) = fixture(cx);
         let _a = fixture.server.connect(1, "a", "t-a", cx);
-        fixture.server.call(1, 1, "send_message", say("b", "hello"), cx);
+        fixture
+            .server
+            .call(1, 1, "send_message", say("b", "hello"), cx);
         assert!(waiting(&fixture, "a", cx).is_some());
         fixture.server.close(1, cx);
         assert!(waiting(&fixture, "a", cx).is_none());
@@ -832,9 +920,13 @@ mod tests {
     fn wrong_arguments_are_an_error_without_asking_anybody(cx: &mut TestAppContext) {
         let (fixture, cx) = fixture(cx);
         let a = fixture.server.connect(1, "a", "t-a", cx);
-        fixture.server.call(1, 1, "send_message", json!({"text": "to nobody"}), cx);
+        fixture
+            .server
+            .call(1, 1, "send_message", json!({"text": "to nobody"}), cx);
         let (_, result) = response(&a);
-        assert!(result.unwrap_err().starts_with("invalid arguments for send_message"));
+        assert!(result
+            .unwrap_err()
+            .starts_with("invalid arguments for send_message"));
         assert!(waiting(&fixture, "a", cx).is_none());
     }
 
@@ -851,7 +943,10 @@ mod tests {
             .expect("the spawn form");
         form.read_with(cx, |form, cx| {
             assert!(form.task(cx).starts_with("write the tests"));
-            assert!(form.task(cx).contains("agent-a"), "the task does not say who asked");
+            assert!(
+                form.task(cx).contains("agent-a"),
+                "the task does not say who asked"
+            );
             assert_eq!(
                 form.overrides(cx).0,
                 crate::state::Runs::Own {
@@ -862,7 +957,10 @@ mod tests {
                 }
             );
             assert_eq!(form.workspace_mode, state::WorkspaceMode::NewWorktree);
-            assert_eq!(form.base_branch(cx).as_deref(), Some("session-collaboration"));
+            assert_eq!(
+                form.base_branch(cx).as_deref(),
+                Some("session-collaboration")
+            );
             assert_eq!(form.preset, None);
         });
         assert!(a.try_recv().is_err());
@@ -892,13 +990,22 @@ mod tests {
         caller.command = None;
         let (fixture, cx) = fixture_with(vec![caller, record("b")], cx);
         let a = fixture.server.connect(1, "a", "t-a", cx);
-        fixture.server.call(1, 3, "spawn_agent", json!({"project": "p", "task": "t"}), cx);
+        fixture.server.call(
+            1,
+            3,
+            "spawn_agent",
+            json!({"project": "p", "task": "t"}),
+            cx,
+        );
         let form = waiting(&fixture, "a", cx)
             .expect("the form in a's tab")
             .downcast::<NewAgentForm>()
             .expect("the spawn form");
         form.read_with(cx, |form, cx| {
-            assert_eq!(form.overrides(cx).0, crate::state::Runs::Preset("claude-code".into()));
+            assert_eq!(
+                form.overrides(cx).0,
+                crate::state::Runs::Preset("claude-code".into())
+            );
         });
         form.update(cx, |_, cx| cx.emit(NewAgentEvent::Cancel));
         cx.run_until_parked();
@@ -915,7 +1022,10 @@ mod tests {
         let (id, result) = response(&a);
         assert_eq!(id, 3);
         assert!(result.unwrap_err().contains("repo_root"));
-        assert!(waiting(&fixture, "a", cx).is_none(), "no form for a refused request");
+        assert!(
+            waiting(&fixture, "a", cx).is_none(),
+            "no form for a refused request"
+        );
     }
 
     #[gpui::test]
@@ -938,11 +1048,22 @@ mod tests {
         let out = std::process::Command::new("git")
             .arg("-C")
             .arg(dir)
-            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
             .args(args)
             .output()
             .unwrap();
-        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     /// A repository with agent `a` on `feature`, which has a commit of its
@@ -957,7 +1078,17 @@ mod tests {
         let mut agents = Vec::new();
         for (id, branch) in [("a", "feature"), ("b", "lead"), ("c", "other")] {
             let workdir = root.join(branch);
-            git(&repo, &["worktree", "add", "-q", "-b", branch, &workdir.to_string_lossy()]);
+            git(
+                &repo,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    branch,
+                    &workdir.to_string_lossy(),
+                ],
+            );
             agents.push(state::AgentRecord {
                 branch: Some(branch.into()),
                 workdir,
@@ -968,13 +1099,21 @@ mod tests {
             workdir: repo.clone(),
             ..record("m")
         });
-        git(&root.join("feature"), &["commit", "-q", "--allow-empty", "-m", "the work"]);
+        git(
+            &root.join("feature"),
+            &["commit", "-q", "--allow-empty", "-m", "the work"],
+        );
         let (server, cx) = Server::new_at(repo, agents, cx);
         let dir = state::data_dir().join(format!("collab-{}", uuid::Uuid::new_v4().simple()));
         let collab = cx.update(|_, cx| {
             let host = Host::new(server.workspace.downgrade());
             let collab = new(&host, &server.mcp, Paths::new(&dir), cx);
-            host.register_extension(CollabExtension { collab: collab.clone() }, cx);
+            host.register_extension(
+                CollabExtension {
+                    collab: collab.clone(),
+                },
+                cx,
+            );
             collab
         });
         (Fixture { server, collab }, root, cx)
@@ -1023,8 +1162,14 @@ mod tests {
             serde_json::from_value(close(&fixture, &a, "b", cx).unwrap()).unwrap();
         assert_eq!(closed.merged_into_name, "agent-b");
         assert!(!has(&fixture, "a", cx), "the agent is still there");
-        assert!(!root.join("feature").exists(), "its worktree is still there");
-        git(&root.join("repo"), &["rev-parse", "--verify", "refs/heads/feature"]);
+        assert!(
+            !root.join("feature").exists(),
+            "its worktree is still there"
+        );
+        git(
+            &root.join("repo"),
+            &["rev-parse", "--verify", "refs/heads/feature"],
+        );
     }
 
     #[gpui::test]

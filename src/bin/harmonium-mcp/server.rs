@@ -212,7 +212,9 @@ impl ServerHandler for HarmoniumServer {
         }
         let timeout = offered.map_or(REQUEST_TIMEOUT, |tool| tool.timeout());
         let mut arguments = request.arguments.unwrap_or_default();
-        let file_params = offered.map(|tool| tool.file_params.clone()).unwrap_or_default();
+        let file_params = offered
+            .map(|tool| tool.file_params.clone())
+            .unwrap_or_default();
         if !file_params.is_empty() {
             // Claude starts this server in the agent's working directory.
             let attached = tokio::task::spawn_blocking(move || {

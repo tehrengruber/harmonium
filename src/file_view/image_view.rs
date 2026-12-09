@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use gpui::{
     canvas, div, img, point, px, size, Bounds, ClickEvent, Context, CursorStyle, Image,
-    InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
-    ObjectFit, ParentElement as _, Pixels, Point, Render, ScrollEvent, SharedString, Size,
+    InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
+    ParentElement as _, Pixels, Point, Render, ScrollEvent, SharedString, Size,
     StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window,
 };
 
@@ -54,13 +54,19 @@ impl Placement {
         let kept = to / scale;
         Self::Free {
             scale: to,
-            pan: point(anchor.x - (anchor.x - pan.x) * kept, anchor.y - (anchor.y - pan.y) * kept),
+            pan: point(
+                anchor.x - (anchor.x - pan.x) * kept,
+                anchor.y - (anchor.y - pan.y) * kept,
+            ),
         }
     }
 
     fn moved(self, by: Point<f32>, image: Size<f32>, viewport: Size<f32>) -> Self {
         let (scale, pan) = self.resolve(image, viewport);
-        Self::Free { scale, pan: point(pan.x + by.x, pan.y + by.y) }
+        Self::Free {
+            scale,
+            pan: point(pan.x + by.x, pan.y + by.y),
+        }
     }
 }
 
@@ -69,7 +75,9 @@ fn fit_scale(image: Size<f32>, viewport: Size<f32>) -> f32 {
     if image.width <= 0. || image.height <= 0. || viewport.width <= 0. || viewport.height <= 0. {
         return 1.;
     }
-    (viewport.width / image.width).min(viewport.height / image.height).min(1.)
+    (viewport.width / image.width)
+        .min(viewport.height / image.height)
+        .min(1.)
 }
 
 pub struct ImageView {
@@ -104,11 +112,16 @@ impl ImageView {
     /// `position`, a window point, relative to the viewport's centre.
     fn from_centre(&self, position: Point<Pixels>) -> Point<f32> {
         let centre = self.viewport.get().center();
-        point((position.x - centre.x).as_f32(), (position.y - centre.y).as_f32())
+        point(
+            (position.x - centre.x).as_f32(),
+            (position.y - centre.y).as_f32(),
+        )
     }
 
     fn zoom(&mut self, factor: f32, anchor: Point<f32>, cx: &mut Context<Self>) {
-        self.placement = self.placement.zoom(factor, anchor, self.natural, self.viewport_size());
+        self.placement = self
+            .placement
+            .zoom(factor, anchor, self.natural, self.viewport_size());
         cx.notify();
     }
 
@@ -125,7 +138,11 @@ impl ImageView {
         let dy = event.delta.pixel_delta(px(16.)).y.as_f32();
         if dy != 0. {
             // Scrolling up (positive) zooms in.
-            self.zoom((dy * WHEEL_RATE).exp(), self.from_centre(event.position), cx);
+            self.zoom(
+                (dy * WHEEL_RATE).exp(),
+                self.from_centre(event.position),
+                cx,
+            );
         }
     }
 
@@ -152,7 +169,10 @@ impl ImageView {
             self.dragging = None;
             return cx.notify();
         }
-        let by = point((event.position.x - last.x).as_f32(), (event.position.y - last.y).as_f32());
+        let by = point(
+            (event.position.x - last.x).as_f32(),
+            (event.position.y - last.y).as_f32(),
+        );
         self.dragging = Some(event.position);
         self.placement = self.placement.moved(by, self.natural, self.viewport_size());
         cx.notify();
@@ -204,8 +224,12 @@ impl Render for ImageView {
             .child(Self::button("zoom-out", "−", cx, |this, cx| {
                 this.zoom(1. / STEP, point(0., 0.), cx)
             }))
-            .child(Self::button("zoom-in", "+", cx, |this, cx| this.zoom(STEP, point(0., 0.), cx)))
-            .child(Self::button("zoom-fit", "Fit", cx, |this, cx| this.set(Placement::Fit, cx)))
+            .child(Self::button("zoom-in", "+", cx, |this, cx| {
+                this.zoom(STEP, point(0., 0.), cx)
+            }))
+            .child(Self::button("zoom-fit", "Fit", cx, |this, cx| {
+                this.set(Placement::Fit, cx)
+            }))
             .child(Self::button("zoom-actual", "1:1", cx, |this, cx| {
                 let factor = 1. / this.scale();
                 this.zoom(factor, point(0., 0.), cx)
@@ -239,7 +263,11 @@ impl Render for ImageView {
         };
 
         let viewport = self.viewport.clone();
-        let cursor = if self.dragging.is_some() { CursorStyle::ClosedHand } else { CursorStyle::OpenHand };
+        let cursor = if self.dragging.is_some() {
+            CursorStyle::ClosedHand
+        } else {
+            CursorStyle::OpenHand
+        };
         let stage = div()
             .id("image-stage")
             .flex_1()
@@ -253,8 +281,14 @@ impl Render for ImageView {
             .on_scroll(cx.listener(Self::on_scroll))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_down))
             .on_mouse_move(cx.listener(Self::on_move))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.on_up(cx)))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.on_up(cx)))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.on_up(cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.on_up(cx)),
+            )
             .child(
                 canvas(move |bounds, _, _| viewport.set(bounds), |_, _, _, _| {})
                     .absolute()
@@ -276,8 +310,14 @@ impl Render for ImageView {
 mod tests {
     use super::*;
 
-    const IMAGE: Size<f32> = Size { width: 400., height: 200. };
-    const VIEWPORT: Size<f32> = Size { width: 200., height: 200. };
+    const IMAGE: Size<f32> = Size {
+        width: 400.,
+        height: 200.,
+    };
+    const VIEWPORT: Size<f32> = Size {
+        width: 200.,
+        height: 200.,
+    };
 
     fn parts(placement: Placement) -> (f32, Point<f32>) {
         placement.resolve(IMAGE, VIEWPORT)
@@ -313,7 +353,13 @@ mod tests {
     #[test]
     fn moving_from_fit_keeps_its_scale() {
         let moved = Placement::Fit.moved(point(10., -5.), IMAGE, VIEWPORT);
-        assert_eq!(moved, Placement::Free { scale: 0.5, pan: point(10., -5.) });
+        assert_eq!(
+            moved,
+            Placement::Free {
+                scale: 0.5,
+                pan: point(10., -5.)
+            }
+        );
         let again = moved.moved(point(1., 1.), IMAGE, VIEWPORT);
         assert_eq!(parts(again).1, point(11., -4.));
     }

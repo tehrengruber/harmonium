@@ -60,9 +60,15 @@ pub enum LoadError {
 
 impl LoadError {
     fn from_code(code: u8) -> Option<Self> {
-        [Self::NotPdf, Self::Encrypted, Self::NoPages, Self::TooManyPages, Self::BadPageSize]
-            .into_iter()
-            .find(|error| *error as u8 == code)
+        [
+            Self::NotPdf,
+            Self::Encrypted,
+            Self::NoPages,
+            Self::TooManyPages,
+            Self::BadPageSize,
+        ]
+        .into_iter()
+        .find(|error| *error as u8 == code)
     }
 
     pub fn message(self) -> String {
@@ -136,7 +142,10 @@ pub fn read_document(input: &mut impl Read) -> io::Result<Vec<u8>> {
 }
 
 /// The pages' sizes in points, or why there are none to show.
-pub fn write_loaded(output: &mut impl Write, loaded: Result<&[(f32, f32)], LoadError>) -> io::Result<()> {
+pub fn write_loaded(
+    output: &mut impl Write,
+    loaded: Result<&[(f32, f32)], LoadError>,
+) -> io::Result<()> {
     match loaded {
         Ok(sizes) => {
             output.write_all(&[0])?;
@@ -158,7 +167,9 @@ pub type Loaded = Result<Vec<(f32, f32)>, LoadError>;
 pub fn read_loaded(input: &mut impl Read) -> io::Result<Loaded> {
     let code = read_u8(input)?;
     if code != 0 {
-        return LoadError::from_code(code).map(Err).ok_or_else(|| invalid("an unknown error"));
+        return LoadError::from_code(code)
+            .map(Err)
+            .ok_or_else(|| invalid("an unknown error"));
     }
     let count = read_u32(input)? as usize;
     if count == 0 || count > MAX_PAGES {
@@ -189,7 +200,11 @@ pub fn read_request(input: &mut impl Read) -> io::Result<Option<Request>> {
         Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
         Err(error) => return Err(error),
     };
-    let request = Request { page, width: read_u32(input)?, height: read_u32(input)? };
+    let request = Request {
+        page,
+        width: read_u32(input)?,
+        height: read_u32(input)?,
+    };
     if !request.fits() {
         return Err(invalid("a page size out of range"));
     }
@@ -219,14 +234,24 @@ mod tests {
     fn what_the_renderer_says_is_checked() {
         let mut out = Vec::new();
         write_loaded(&mut out, Ok(&[(612., 792.), (100., 50.)])).unwrap();
-        assert_eq!(read_loaded(&mut out.as_slice()).unwrap(), Ok(vec![(612., 792.), (100., 50.)]));
+        assert_eq!(
+            read_loaded(&mut out.as_slice()).unwrap(),
+            Ok(vec![(612., 792.), (100., 50.)])
+        );
 
         let mut out = Vec::new();
         write_loaded(&mut out, Err(LoadError::Encrypted)).unwrap();
-        assert_eq!(read_loaded(&mut out.as_slice()).unwrap(), Err(LoadError::Encrypted));
+        assert_eq!(
+            read_loaded(&mut out.as_slice()).unwrap(),
+            Err(LoadError::Encrypted)
+        );
 
         // Sizes no document has, more pages than allowed, unknown codes.
-        for sizes in [vec![(f32::NAN, 1.)], vec![(1e9, 10.)], vec![(10., 10.); MAX_PAGES + 1]] {
+        for sizes in [
+            vec![(f32::NAN, 1.)],
+            vec![(1e9, 10.)],
+            vec![(10., 10.); MAX_PAGES + 1],
+        ] {
             let mut out = Vec::new();
             write_loaded(&mut out, Ok(&sizes)).unwrap();
             assert!(read_loaded(&mut out.as_slice()).is_err(), "{sizes:?}");
@@ -237,13 +262,33 @@ mod tests {
 
     #[test]
     fn requests_fit_the_shared_memory() {
-        let request = Request { page: 0, width: 4096, height: 4096 };
+        let request = Request {
+            page: 0,
+            width: 4096,
+            height: 4096,
+        };
         assert!(request.fits());
         assert!(request.bytes() <= SHM_BYTES);
-        assert!(!Request { width: 8192, height: 8192, ..request }.fits());
-        assert!(!Request { width: 0, ..request }.fits());
+        assert!(!Request {
+            width: 8192,
+            height: 8192,
+            ..request
+        }
+        .fits());
+        assert!(!Request {
+            width: 0,
+            ..request
+        }
+        .fits());
         let mut out = Vec::new();
-        write_request(&mut out, Request { width: 9000, ..request }).unwrap();
+        write_request(
+            &mut out,
+            Request {
+                width: 9000,
+                ..request
+            },
+        )
+        .unwrap();
         assert!(read_request(&mut out.as_slice()).is_err());
         assert_eq!(read_request(&mut [].as_slice()).unwrap(), None);
     }

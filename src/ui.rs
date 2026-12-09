@@ -10,14 +10,15 @@
 //! font-size setting — so [`field`] restates the metric on top of it rather
 //! than choosing whichever `Size` comes closest.
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     div, px, transparent_black, AnyElement, App, Context, Div, ElementId, Entity,
-    InteractiveElement as _, IntoElement, RenderOnce, SharedString, Stateful,
-    Styled as _, Window,
+    InteractiveElement as _, IntoElement, RenderOnce, SharedString, Stateful, Styled as _, Window,
 };
-use gpui::prelude::FluentBuilder as _;
 use gpui_base::SelectableText;
-use gpui_component::input::{Editor, EditorState, GutterStyle, Input, InputState, Textarea, TextareaState};
+use gpui_component::input::{
+    Editor, EditorState, GutterStyle, Input, InputState, Textarea, TextareaState,
+};
 use gpui_component::Sizable as _;
 
 use crate::theme;
@@ -81,7 +82,11 @@ pub fn text<S: TextState>(state: &Entity<S>, cx: &App) -> String {
 
 impl TextState for InputState {
     fn field(state: &Entity<Self>) -> AnyElement {
-        Input::new(state).px_1p5().py_0p5().h_auto().into_any_element()
+        Input::new(state)
+            .px_1p5()
+            .py_0p5()
+            .h_auto()
+            .into_any_element()
     }
     fn text(state: &Entity<Self>, cx: &App) -> SharedString {
         state.read(cx).value()
@@ -228,7 +233,9 @@ impl TextState for EditorState {
         state.read(cx).value()
     }
     fn readonly_field(state: &Entity<Self>) -> AnyElement {
-        shell_field(state, usize::MAX).readonly(true).into_any_element()
+        shell_field(state, usize::MAX)
+            .readonly(true)
+            .into_any_element()
     }
 }
 

@@ -73,7 +73,8 @@ impl Store {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Self::default(),
             Err(error) => return Self::set_aside(path, &error.to_string()),
         };
-        serde_json::from_str(&text).unwrap_or_else(|error| Self::set_aside(path, &error.to_string()))
+        serde_json::from_str(&text)
+            .unwrap_or_else(|error| Self::set_aside(path, &error.to_string()))
     }
 
     fn set_aside(path: &Path, why: &str) -> Self {
@@ -107,7 +108,8 @@ impl Store {
     }
 
     pub fn allow(&mut self, from: &str, to: &str, now: u64) {
-        self.grants.retain(|grant| !(grant.from == from && grant.to == to));
+        self.grants
+            .retain(|grant| !(grant.from == from && grant.to == to));
         if self.settings.ask_again_hours > 0 {
             self.grants.push(Grant {
                 from: from.into(),
@@ -118,7 +120,8 @@ impl Store {
     }
 
     pub fn forget(&mut self, agent: &str) {
-        self.grants.retain(|grant| grant.from != agent && grant.to != agent);
+        self.grants
+            .retain(|grant| grant.from != agent && grant.to != agent);
         self.parents.remove(agent);
     }
 }

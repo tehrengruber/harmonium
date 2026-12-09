@@ -116,7 +116,11 @@ impl LaunchPlan {
             return run(&preset.from, &preset.script(&self.setups), env);
         }
         for setup in &self.setups {
-            run(&format!("environment `{}`", setup.environment), &setup.script, env)?;
+            run(
+                &format!("environment `{}`", setup.environment),
+                &setup.script,
+                env,
+            )?;
         }
         Ok(())
     }
@@ -599,9 +603,7 @@ pub fn run_setup(
     workdir: &Path,
 ) -> Result<Vec<(String, String)>, String> {
     log::info(format!("{from}: running its setup"));
-    let script = format!(
-        "trap 'printf \"\\0%s\\0\" {EXPORTS_MARKER}; env -0' EXIT\n{script}"
-    );
+    let script = format!("trap 'printf \"\\0%s\\0\" {EXPORTS_MARKER}; env -0' EXIT\n{script}");
     let out = shell::run_bash("-e", &script, vars, Some(workdir))
         .map_err(|error| format!("{from}: its setup {error}"))?;
     let marker = format!("\0{EXPORTS_MARKER}\0");
@@ -667,12 +669,17 @@ mod tests {
                  LOCAL=not-exported\n\
                  cd /",
             ),
-            setup("second", "export SEEN=\"$CHANGED\"; exit 0; export LATE=never"),
+            setup(
+                "second",
+                "export SEEN=\"$CHANGED\"; exit 0; export LATE=never",
+            ),
         ])
         .run_setups(&mut env)
         .unwrap();
-        let mut got: Vec<(&str, &str)> =
-            env.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
+        let mut got: Vec<(&str, &str)> = env
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
         got.sort();
         assert_eq!(
             got,

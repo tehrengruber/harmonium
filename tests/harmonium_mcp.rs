@@ -316,7 +316,10 @@ fn tools_listed_before_the_app_is_up_are_updated_once_it_is() {
     let dir = ShortDir::new();
     let mut mcp = Mcp::spawn(&dir.socket());
     let init = mcp.handshake();
-    assert!(init["instructions"].as_str().unwrap().contains("not reachable"));
+    assert!(init["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("not reachable"));
     let tools = mcp.request("tools/list", json!({}))["result"]["tools"].clone();
     assert_eq!(tools, json!([]));
 
@@ -402,7 +405,10 @@ fn a_file_argument_is_read_by_the_server_and_sent_as_its_contents() {
     // A file that cannot be read is the agent's error; the app is not asked.
     let missing = mcp.call("show", json!({"path": "missing.png"}));
     assert!(is_error(&missing));
-    assert!(text(&missing).contains("cannot open missing.png"), "{missing}");
+    assert!(
+        text(&missing).contains("cannot open missing.png"),
+        "{missing}"
+    );
     assert!(app.lines.recv_timeout(Duration::from_millis(300)).is_err());
 }
 

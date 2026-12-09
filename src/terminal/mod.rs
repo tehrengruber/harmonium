@@ -4,6 +4,7 @@
 pub mod element;
 pub mod view;
 
+use crate::state;
 use alacritty_terminal::event::{Event as AlacEvent, EventListener, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
 use alacritty_terminal::grid::{Dimensions, Scroll};
@@ -17,7 +18,6 @@ use alacritty_terminal::tty::{self, Options as PtyOptions, Shell};
 use alacritty_terminal::vte::ansi::{Color as AnsiColor, NamedColor, Rgb as AnsiRgb};
 use anyhow::{Context as _, Result};
 use futures::channel::mpsc::UnboundedSender;
-use crate::state;
 use futures::StreamExt as _;
 use gpui::{
     px, App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, Keystroke, Pixels,
@@ -376,9 +376,7 @@ impl Terminal {
                 cx.emit(TerminalEvent::Exited);
                 cx.notify();
             }
-            AlacEvent::MouseCursorDirty
-            | AlacEvent::Bell
-            | AlacEvent::CursorBlinkingChange => {}
+            AlacEvent::MouseCursorDirty | AlacEvent::Bell | AlacEvent::CursorBlinkingChange => {}
         }
     }
 
@@ -905,21 +903,23 @@ impl Terminal {
             return;
         };
         let already_running = self.autoscroll.is_some();
-        self.autoscroll = Some(DragAutoscroll { lines, column, side });
+        self.autoscroll = Some(DragAutoscroll {
+            lines,
+            column,
+            side,
+        });
         if already_running {
             return;
         }
-        self.autoscroll_task = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(40))
-                    .await;
-                let keep_scrolling = this
-                    .update(cx, |terminal, cx| terminal.autoscroll_tick(cx))
-                    .unwrap_or(false);
-                if !keep_scrolling {
-                    break;
-                }
+        self.autoscroll_task = Some(cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(40))
+                .await;
+            let keep_scrolling = this
+                .update(cx, |terminal, cx| terminal.autoscroll_tick(cx))
+                .unwrap_or(false);
+            if !keep_scrolling {
+                break;
             }
         }));
     }
@@ -984,7 +984,11 @@ fn mouse_report(
     } else if row < 223 && column < 223 {
         // The legacy encoding has no release button: 3 means "let go", and
         // which button it was is lost.
-        let button = if pressed { button } else { 3 | (button & !0b11) };
+        let button = if pressed {
+            button
+        } else {
+            3 | (button & !0b11)
+        };
         Some(vec![
             0x1b,
             b'[',
@@ -1187,12 +1191,20 @@ fn keystroke_to_bytes(keystroke: &Keystroke, mode: TermMode) -> Option<Vec<u8>> 
             } else {
                 let meta_key =
                     (mods.alt && crate::platform::keys::ALT_COMPOSES && key.chars().count() == 1)
-                        .then(|| if mods.shift { key.to_uppercase() } else { key.to_string() });
-                let text = meta_key.or_else(|| keystroke.key_char.clone()).or_else(|| {
-                    // Fall back to the raw key for simple printable keys when
-                    // key_char is absent (e.g. alt-<letter> on some platforms).
-                    (key.chars().count() == 1 && mods.alt).then(|| key.to_string())
-                })?;
+                        .then(|| {
+                            if mods.shift {
+                                key.to_uppercase()
+                            } else {
+                                key.to_string()
+                            }
+                        });
+                let text = meta_key
+                    .or_else(|| keystroke.key_char.clone())
+                    .or_else(|| {
+                        // Fall back to the raw key for simple printable keys when
+                        // key_char is absent (e.g. alt-<letter> on some platforms).
+                        (key.chars().count() == 1 && mods.alt).then(|| key.to_string())
+                    })?;
                 let mut bytes = Vec::new();
                 if mods.alt {
                     bytes.push(0x1b);
@@ -1366,10 +1378,12 @@ pub fn resolve_color(
 ) -> AnsiRgb {
     match color {
         AnsiColor::Spec(rgb) => rgb,
-        AnsiColor::Indexed(index) => runtime_colors[index as usize]
-            .unwrap_or_else(|| palette_rgb(index as usize)),
-        AnsiColor::Named(named) => runtime_colors[named as usize]
-            .unwrap_or_else(|| named_color_rgb(named)),
+        AnsiColor::Indexed(index) => {
+            runtime_colors[index as usize].unwrap_or_else(|| palette_rgb(index as usize))
+        }
+        AnsiColor::Named(named) => {
+            runtime_colors[named as usize].unwrap_or_else(|| named_color_rgb(named))
+        }
     }
 }
 
@@ -1382,7 +1396,6 @@ pub fn rgb_to_hsla(rgb: AnsiRgb) -> gpui::Hsla {
     }
     .into()
 }
-
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -1428,7 +1441,10 @@ pub(crate) mod tests {
 
         pub(super) fn adopt(sender: EventLoopSender, reader: Reader) {
             READERS.with_borrow_mut(|readers| {
-                readers.as_mut().expect("checked before spawning").push((sender, reader));
+                readers
+                    .as_mut()
+                    .expect("checked before spawning")
+                    .push((sender, reader));
             });
         }
     }
@@ -1564,7 +1580,10 @@ pub(crate) mod tests {
     fn search_queries_are_literal() {
         // A search box is not a regex console: metacharacters match themselves.
         assert_eq!(escape_regex("a.b"), r"a\.b");
-        assert_eq!(escape_regex("cargo build --release"), r"cargo build \-\-release");
+        assert_eq!(
+            escape_regex("cargo build --release"),
+            r"cargo build \-\-release"
+        );
         assert_eq!(escape_regex("fn main()"), r"fn main\(\)");
         assert_eq!(escape_regex(r"C:\tmp"), r"C:\\tmp");
         assert_eq!(escape_regex("plain"), "plain");

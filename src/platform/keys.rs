@@ -76,6 +76,10 @@ pub const ALT_COMPOSES: bool = cfg!(target_os = "macos");
 /// A chord as it is shown to the user: gpui's `secondary` (ctrl, cmd on
 /// macOS) spelled out.
 pub fn label(chord: &str) -> String {
-    let secondary = if cfg!(target_os = "macos") { "cmd" } else { "ctrl" };
+    let secondary = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
     chord.replace("secondary", secondary)
 }

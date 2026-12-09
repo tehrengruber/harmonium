@@ -453,7 +453,10 @@ pub fn suggestion_hunk(start: u32, code: &[String], suggestion: &str) -> String 
     let new: String = suggestion.lines().map(|line| format!("{line}\n")).collect();
     let lines = changed(&old, &new).unwrap_or_else(|_| {
         // Not diffed: all of it out, all of it in.
-        let mut lines: Vec<Line> = old.lines().map(|text| ('-', None, None, text.into())).collect();
+        let mut lines: Vec<Line> = old
+            .lines()
+            .map(|text| ('-', None, None, text.into()))
+            .collect();
         lines.extend(new.lines().map(|text| ('+', None, None, text.into())));
         lines
     });
@@ -479,7 +482,13 @@ fn changed(old: &str, new: &str) -> Result<Vec<Line>> {
     let mut options = DiffOptions::new();
     let whole = u32::try_from(old.lines().count() + new.lines().count()).unwrap_or(u32::MAX);
     options.context_lines(whole).indent_heuristic(true);
-    let patch = Patch::from_buffers(old.as_bytes(), None, new.as_bytes(), None, Some(&mut options))?;
+    let patch = Patch::from_buffers(
+        old.as_bytes(),
+        None,
+        new.as_bytes(),
+        None,
+        Some(&mut options),
+    )?;
     let mut lines = Vec::new();
     for index in 0..patch.num_hunks() {
         for at in 0..patch.num_lines_in_hunk(index)? {

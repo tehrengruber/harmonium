@@ -352,7 +352,11 @@ pub fn warn() -> Hsla {
 
 pub fn ui_font() -> Font {
     let configured = FONTS.read().ok().and_then(|fonts| fonts.ui.clone());
-    font(font_family("HARMONIUM_UI_FONT", configured, DEFAULT_UI_FONT))
+    font(font_family(
+        "HARMONIUM_UI_FONT",
+        configured,
+        DEFAULT_UI_FONT,
+    ))
 }
 
 pub fn terminal_font() -> Font {
@@ -363,8 +367,6 @@ pub fn terminal_font() -> Font {
         DEFAULT_TERMINAL_FONT,
     ))
 }
-
-
 
 #[cfg(test)]
 mod tests {
@@ -379,7 +381,12 @@ mod tests {
         cx.update(|cx| {
             let sizes = |base: f32, cx: &mut App| {
                 cx.set_global(FontSettings { base });
-                [rem_size(cx), ui_font_size(cx), terminal_font_size(cx), label_font_size(cx)]
+                [
+                    rem_size(cx),
+                    ui_font_size(cx),
+                    terminal_font_size(cx),
+                    label_font_size(cx),
+                ]
             };
 
             // At the default setting the app draws what it has always drawn,

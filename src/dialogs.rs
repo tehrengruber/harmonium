@@ -3960,57 +3960,67 @@ impl SettingsView {
         let folded = long && !open;
         let rem = theme::rem_size(cx);
         let preview = theme::CONTROL_LINE_HEIGHT.to_pixels(rem) * SETUP_PREVIEW_LINES as f32;
+        let label = match holder {
+            SetupHolder::Env(_) => setting_label("Setup").into_any_element(),
+            SetupHolder::Preset(row) => setting_label("Setup")
+                .id(("preset-setup-help", row))
+                .tooltip(|window, cx| {
+                    // Wider than a line fits: wrapped, not run off the window.
+                    gpui_component::tooltip::Tooltip::new(preset_setup_help())
+                        .max_w(px(560.))
+                        .build(window, cx)
+                })
+                .into_any_element(),
+        };
+        // In the label column like the command, the fold beside the field's
+        // first line, so a script takes the field column and nothing more.
         div()
             .flex()
-            .flex_col()
-            .gap_1()
+            .items_start()
+            .gap_2()
+            .child(div().pt_0p5().child(label))
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(match holder {
-                        SetupHolder::Env(_) => setting_label("Setup").into_any_element(),
-                        SetupHolder::Preset(row) => setting_label("Setup")
-                            .id(("preset-setup-help", row))
-                            .tooltip(|window, cx| {
-                                // Wider than a line fits: wrapped, not run off the window.
-                                gpui_component::tooltip::Tooltip::new(preset_setup_help())
-                                    .max_w(px(560.))
-                                    .build(window, cx)
-                            })
-                            .into_any_element(),
-                    })
-                    .child(div().flex_1().min_w_0())
-                    .when(long, |header| {
-                        header
-                            .child(div().text_color(theme::fg_dim()).child(if folded {
-                                format!("… {lines} lines")
-                            } else {
-                                format!("{lines} lines")
-                            }))
-                            .child(
-                                row_button(fold_id, if folded { "▸" } else { "▾" }, false)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let open = match holder {
-                                            SetupHolder::Env(row) => {
-                                                &mut this.env_preset_inputs[row].setup_open
-                                            }
-                                            SetupHolder::Preset(row) => {
-                                                &mut this.preset_inputs[row].setup_open
-                                            }
-                                        };
-                                        *open = !*open;
-                                        cx.notify();
-                                    })),
-                            )
-                    }),
-            )
-            .child(
-                div()
+                    .flex_1()
+                    .min_w_0()
                     .when(folded, |field| field.max_h(preview).overflow_hidden())
                     .child(ui::shell_field(setup, MAX_SETUP_ROWS)),
             )
+            .when(long, |row| {
+                row.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::fg_dim())
+                                .child(if folded {
+                                    format!("… {lines} lines")
+                                } else {
+                                    format!("{lines} lines")
+                                }),
+                        )
+                        .child(
+                            row_button(fold_id, if folded { "▾" } else { "▴" }, false).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    let open = match holder {
+                                        SetupHolder::Env(row) => {
+                                            &mut this.env_preset_inputs[row].setup_open
+                                        }
+                                        SetupHolder::Preset(row) => {
+                                            &mut this.preset_inputs[row].setup_open
+                                        }
+                                    };
+                                    *open = !*open;
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
+                )
+            })
             .into_any_element()
     }
 

@@ -61,6 +61,13 @@ and these tools:
 | `show_file` | opens an image (PNG, JPEG, GIF, WebP, BMP) or a PDF in a tab beside the agent |
 | `get_review`, `review_*`, `reply_to_thread`, `resolve_thread` | read your review of its changes and answer in its threads |
 
+**Messaging** in the task form and the agent dialog lets an agent message
+chosen projects, groups or agents without asking (`→`), or both ways (`⇄`),
+for a time (a project's: 24 h unless changed).
+
+Messages and review threads render Markdown, including LaTeX math (`$…$`,
+`$$…$$`), typeset in a separate, resource-limited `harmonium-math` process.
+
 Safety: `show_file` contents are read inside the agent's sandbox and sent as
 bytes, checked by content; harmonium never opens a path an agent names. PDFs
 are rendered in a separate, resource-limited `harmonium-pdf` process per tab.
@@ -91,9 +98,10 @@ already shows every session, has focus: harmonium's window is
 The **Review** tab of an agent shows its diff against its base (split or
 unified, files collapsible). Select lines to comment, optionally with a
 suggested change; `ctrl-enter` adds a comment to the review,
-`ctrl-shift-enter` sends it now. Send the review as *approve*, *request
-changes* or *comment*. Threads, past reviews and outdated comments are
-listed under Conversation.
+`ctrl-shift-enter` sends it now. `ctrl-f` (or **Find**) searches the whole
+diff, the field in a file's title just that file. Send the review as
+*approve*, *request changes* or *comment*. Threads, past reviews and
+outdated comments are listed under Conversation.
 
 ## Presets and environments
 
@@ -149,9 +157,9 @@ On macOS, `cmd` replaces `ctrl-shift` and `ctrl`.
 | `ctrl-shift-c` / `ctrl-shift-v` | copy / paste in a terminal |
 | `ctrl-shift-n` | new task in the current project |
 | `ctrl-shift-t` | new shell tab |
-| `ctrl-shift-f` | search the terminal's scrollback |
+| `ctrl-shift-f` | search the terminal's scrollback, or the review diff |
 | `ctrl-shift-p` | sidebar filter |
-| `ctrl-enter` | spawn, in the task dialog |
+| `ctrl-enter` | submit a form (spawn, save); `enter` never does |
 | `shift` + mouse | select or scroll in a terminal whose program grabs the mouse |
 | `ctrl-q` | quit |
 
@@ -172,15 +180,15 @@ run:
 ## Building and testing
 
 ```bash
-cargo build --release --bins   # harmonium, harmonium-mcp, harmonium-pdf
+cargo build --release --bins   # harmonium and its harmonium-{mcp,pdf,math}
 cargo test
 cargo test --no-default-features   # without the extensions
 ```
 
 Needs Rust 1.100+ and GPUI's Linux dependencies (list in
-`.github/actions/linux-build-deps/action.yml`). Features `collab`, `review`,
-`file-view`, `agent-state` (default) build on `mcp`; they reach the core only
-through `src/extension.rs`. Headless UI testing:
+`.github/actions/linux-build-deps/action.yml`). Default features:
+`collab`, `review`, `file-view` (all on `mcp`), `agent-state` and `math`;
+they reach the core only through `src/extension.rs`. Headless UI testing:
 `.claude/skills/headless-gui-testing/SKILL.md`. `harmonium plan <repo>
 <task…>` prints a plan without the UI.
 
@@ -225,6 +233,7 @@ src/
   collab/         messaging and spawning (on mcp)
   review/         diff review (on mcp)
   file_view/      show_file: images, PDFs (on mcp)
+  math/           LaTeX math in Markdown
   agent_state.rs  what each agent is doing, from its hooks
-  bin/            harmonium-mcp, harmonium-pdf
+  bin/            harmonium-mcp, harmonium-pdf, harmonium-math
 ```

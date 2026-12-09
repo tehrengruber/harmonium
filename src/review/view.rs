@@ -12,7 +12,8 @@ use gpui::{
 };
 use gpui_component::diff::{
     Diff, DiffAnnotation, DiffChangeIndicator, DiffEvent, DiffFile, DiffFileStatus,
-    DiffHunkSeparator, DiffLinePosition, DiffLineRange, DiffMode, DiffSide, DiffState,
+    DiffHunkSeparator, DiffLinePosition, DiffLineRange, DiffMode, DiffSide, DiffSpanHighlight,
+    DiffState,
 };
 use gpui_component::input::{
     Editor as CodeEditor, EditorState, InputEvent, InputState, TextareaState,
@@ -35,12 +36,18 @@ use super::file_tree;
 use super::message::{compared_from, language, suggestion_hunk, utc};
 use super::repo::Base;
 use super::store::{
-    Asking, By, Message, Point, Removed, Review, ReviewId, Side, Target, Thread, ThreadId, Verdict, View,
+    Asking, By, Message, Point, Removed, Review, ReviewId, Side, Target, Thread, ThreadId, Verdict,
+    View,
 };
 use crate::extension::TabLabel;
 use crate::mcp::Mcp;
 use crate::ui::button;
 use crate::{theme, thread, ui};
+
+gpui::actions!(review, [FindInDiff]);
+
+/// The comparison page, where [`FindInDiff`] is bound.
+pub const COMPARE_CONTEXT: &str = "ReviewCompare";
 
 pub struct ReviewTab {
     review: Entity<AgentReview>,
@@ -95,6 +102,17 @@ pub struct ReviewTab {
     filter: Entity<InputState>,
     /// Every file the diff has, before the filter.
     files: Vec<DiffFile>,
+    /// Finding text in the diff, from a bar over it while it is open.
+    search: Entity<InputState>,
+    searching: bool,
+    match_case: bool,
+    /// What the bar found in the files the diff shows.
+    matches: Matches,
+    /// The searches in the files' titles, each of its own file, by path.
+    in_file: HashMap<SharedString, FileSearch>,
+    /// The old line each unchanged line of the new code is, by file: split,
+    /// such a line is drawn on both sides, and so is what is found in it.
+    twins: HashMap<SharedString, HashMap<usize, usize>>,
     /// The files the filter lets through, by directory, beside the diff.
     file_tree: Entity<TreeState>,
     /// The tree's files by directory, and what it was made from: the
@@ -264,6 +282,15 @@ impl ReviewTab {
                 cx.notify();
             }
         }));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Find in diff…"));
+        subscriptions.push(cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
+            match event {
+                InputEvent::Change => this.find(true, cx),
+                InputEvent::PressEnter { shift, .. } => this.go_to_found(!shift, cx),
+                _ => return,
+            }
+            cx.notify();
+        }));
         let file_tree = cx.new(|cx| TreeState::new(cx));
         subscriptions.push(cx.subscribe(&file_tree, |this, _, event: &TreeEvent, cx| {
             match event {
@@ -328,6 +355,12 @@ impl ReviewTab {
             offered: (Vec::new(), Vec::new(), None),
             filter,
             files: Vec::new(),
+            search,
+            searching: false,
+            match_case: false,
+            matches: Matches::default(),
+            in_file: HashMap::new(),
+            twins: HashMap::new(),
             file_tree,
             tree_index: file_tree::Index::default(),
             tree_source: (Vec::new(), None),
@@ -401,6 +434,7 @@ impl ReviewTab {
                 .iter()
                 .map(|(path, text)| DiffFile::unchanged(path.clone(), text)),
         );
+        self.twins = twins(&patch.0, &files);
         self.files = files;
         self.patch = Some(patch);
         self.show_files(cx);
@@ -443,6 +477,11 @@ impl ReviewTab {
             .cloned()
             .collect();
         self.diff.update(cx, |diff, cx| diff.set_files(files, cx));
+        self.find(false, cx);
+        let paths: Vec<SharedString> = self.in_file.keys().cloned().collect();
+        for path in paths {
+            self.find_in_file(&path, false, cx);
+        }
         self.show_tree_files(cx);
         match self.go_to.clone() {
             Some(path) if self.diff.read(cx).files().iter().any(|f| *f.path() == path) => {
@@ -452,6 +491,185 @@ impl ReviewTab {
             }
             _ => self.return_to_reading(cx),
         }
+    }
+
+    /// Open the search bar, or with it open take the keyboard back to it,
+    /// with what it holds selected so typing replaces it.
+    fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page != Page::Compare {
+            return;
+        }
+        if !self.searching {
+            self.searching = true;
+            self.find(false, cx);
+        }
+        window.focus(&self.search.focus_handle(cx), cx);
+        window.dispatch_action(Box::new(gpui_component::input::SelectAll), cx);
+        cx.notify();
+    }
+
+    /// Close the search bar, taking its highlights with it, and give the
+    /// keyboard to the diff.
+    fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.searching = false;
+        self.find(false, cx);
+        window.focus(&self.diff.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    /// Find what the bar holds in the files the diff shows now. With `go`,
+    /// what it holds changed, and the diff goes to what it finds.
+    fn find(&mut self, go: bool, cx: &mut Context<Self>) {
+        let query = if self.searching {
+            ui::text(&self.search, cx)
+        } else {
+            String::new()
+        };
+        let found = find_in(self.diff.read(cx).files(), &query, self.match_case);
+        let line = self.matches.set(found, go);
+        self.go_to_line(line, cx);
+    }
+
+    /// Go to the bar's next match, or with `forward` false the one before.
+    fn go_to_found(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let line = self.matches.step(forward);
+        self.go_to_line(line, cx);
+    }
+
+    /// Find what the title of the file at `path` holds, in that file alone,
+    /// as [`Self::find`] does in them all.
+    fn find_in_file(&mut self, path: &SharedString, go: bool, cx: &mut Context<Self>) {
+        let Some(search) = self.in_file.get(path) else {
+            return;
+        };
+        let query = ui::text(&search.input, cx);
+        let diff = self.diff.read(cx);
+        let found = match diff.files().iter().find(|file| file.path() == path) {
+            Some(file) => find_in(std::slice::from_ref(file), &query, false),
+            None => Vec::new(),
+        };
+        let line = self
+            .in_file
+            .get_mut(path)
+            .and_then(|search| search.matches.set(found, go));
+        self.go_to_line(line, cx);
+    }
+
+    fn step_in_file(&mut self, path: &SharedString, forward: bool, cx: &mut Context<Self>) {
+        let line = self
+            .in_file
+            .get_mut(path)
+            .and_then(|search| search.matches.step(forward));
+        self.go_to_line(line, cx);
+    }
+
+    /// A search for each file the diff shows that has none yet; those of
+    /// files no longer compared are dropped.
+    fn file_searches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let all = &self.files;
+        self.in_file
+            .retain(|path, _| all.iter().any(|file| file.path() == path));
+        let shown: Vec<SharedString> = self
+            .diff
+            .read(cx)
+            .files()
+            .iter()
+            .map(|file| file.path().clone())
+            .filter(|path| !self.in_file.contains_key(path))
+            .collect();
+        for path in shown {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in file…"));
+            let searched = path.clone();
+            let subscription = cx.subscribe(&input, move |this, _, event: &InputEvent, cx| {
+                match event {
+                    InputEvent::Change => this.find_in_file(&searched, true, cx),
+                    InputEvent::PressEnter { shift, .. } => {
+                        this.step_in_file(&searched, !shift, cx)
+                    }
+                    _ => return,
+                }
+                cx.notify();
+            });
+            self.in_file.insert(
+                path,
+                FileSearch {
+                    input,
+                    matches: Matches::default(),
+                    _subscription: subscription,
+                },
+            );
+        }
+    }
+
+    fn go_to_line(&mut self, line: Option<DiffLinePosition>, cx: &mut Context<Self>) {
+        if let Some(line) = line {
+            self.diff
+                .update(cx, |diff, cx| diff.scroll_to_line(line, cx));
+        }
+    }
+
+    /// The bar over the diff that searches it.
+    fn search_bar(&self, cx: &mut Context<Self>) -> Div {
+        let typed = !ui::text(&self.search, cx).is_empty();
+        let count = self.matches.count(typed);
+        let none = self.matches.found.is_empty();
+        let step = |id: &'static str, glyph: &'static str, what: &'static str, forward: bool| {
+            step_button(id.into(), glyph, what, none).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.go_to_found(forward, cx);
+                    cx.notify();
+                },
+            ))
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    this.close_search(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(label("Find"))
+            .child(div().w_64().child(ui::field(&self.search)))
+            .child(
+                chip("find-match-case", self.match_case)
+                    .child("Aa")
+                    .tooltip(|window, cx| {
+                        gpui_component::tooltip::Tooltip::new("Match case").build(window, cx)
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.match_case = !this.match_case;
+                        this.find(true, cx);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .child(step(
+                        "find-previous",
+                        "↑",
+                        "Previous match (shift-enter)",
+                        false,
+                    ))
+                    .child(step("find-next", "↓", "Next match (enter)", true)),
+            )
+            .child(found_count(count, typed && none).text_sm())
+            .child(div().flex_1())
+            .child(
+                icon_button(
+                    "find-close".into(),
+                    "Close (escape)",
+                    theme::fg_dim(),
+                    theme::fg(),
+                )
+                .size_6()
+                .child("×")
+                .on_click(cx.listener(|this, _, window, cx| this.close_search(window, cx))),
+            )
     }
 
     /// Give the tree the diff's files, and with all files on every other
@@ -953,8 +1171,10 @@ impl ReviewTab {
         let text = text.to_string();
         let code = self.code_for(&what, cx);
         let placeholder = match what {
-            Writing::Reply(_) => "Reply: add to the review (secondary-enter), or comment now \
-                                  (secondary-shift-enter)…",
+            Writing::Reply(_) => {
+                "Reply: add to the review (secondary-enter), or comment now \
+                                  (secondary-shift-enter)…"
+            }
             _ => "Add to the review (secondary-enter), or comment now (secondary-shift-enter)…",
         };
         let input = cx.new(|cx| {
@@ -1393,6 +1613,23 @@ impl ReviewTab {
                     cx.notify();
                 })),
         );
+        let searching = self.searching;
+        row = row.child(
+            chip("review-find", searching)
+                .child("Find")
+                .tooltip(|window, cx| {
+                    let keys = crate::platform::keys::label(crate::platform::keys::FIND);
+                    gpui_component::tooltip::Tooltip::new(format!("Find in the diff ({keys})"))
+                        .build(window, cx)
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if searching {
+                        this.close_search(window, cx);
+                    } else {
+                        this.open_search(window, cx);
+                    }
+                })),
+        );
         let title = match review.drafts().count() {
             0 => "Submit review…".to_string(),
             n => format!("Submit review ({n})…"),
@@ -1720,6 +1957,7 @@ struct Drawn {
 impl Render for ReviewTab {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.offer_points(window, cx);
+        self.file_searches(window, cx);
         let agent = self.review.read(cx);
         let (review, busy, shown, unreadable) = (
             agent.review.clone(),
@@ -2091,7 +2329,13 @@ impl Render for ReviewTab {
             let content = column.child(self.scroller(list, &self.submit_scroll.clone(), cx));
             return page(tabs, content);
         }
-        column = column.child(div().px_2().child(self.toolbar(&review, busy, cx)));
+        column = column
+            .key_context(COMPARE_CONTEXT)
+            .on_action(cx.listener(|this, _: &FindInDiff, window, cx| this.open_search(window, cx)))
+            .on_action(cx.listener(|this, _: &crate::SearchTerminal, window, cx| {
+                this.open_search(window, cx)
+            }))
+            .child(div().px_2().child(self.toolbar(&review, busy, cx)));
         column = column.children(
             self.note_rows(cx)
                 .into_iter()
@@ -2153,6 +2397,17 @@ impl Render for ReviewTab {
                         }
                     })
                     .annotations(annotations)
+                    .span_highlights({
+                        let twins = self.split.then_some(&self.twins);
+                        let in_file = self
+                            .in_file
+                            .values()
+                            .flat_map(|search| search.matches.highlights(twins));
+                        self.matches
+                            .highlights(twins)
+                            .chain(in_file)
+                            .collect::<Vec<_>>()
+                    })
                     .render_annotation(move |annotation, _, _| {
                         draw(&annotate, annotation.id_string(), true)
                     });
@@ -2166,9 +2421,21 @@ impl Render for ReviewTab {
                 }
                 let added = review.added_files.clone();
                 let whole = review.whole_files.clone();
+                // Each file's own search, as its title shows it.
+                let in_file: HashMap<SharedString, (Entity<InputState>, String, bool)> = self
+                    .in_file
+                    .iter()
+                    .map(|(path, search)| {
+                        let typed = !ui::text(&search.input, cx).is_empty();
+                        let count = search.matches.count(typed);
+                        let none = search.matches.found.is_empty();
+                        (path.clone(), (search.input.clone(), count, none))
+                    })
+                    .collect();
+                let on_find = tab.clone();
                 // The library's header, but with a name that can be selected
                 // and copied; its own title is plain text.
-                diff = diff.render_header(move |file, _, _| {
+                diff = diff.render_header(move |file, _, cx| {
                     let path = file.path().clone();
                     let name: SharedString = match (file.original_path(), file.modified_path()) {
                         (Some(old), Some(new)) if old != new => format!("{old} → {new}").into(),
@@ -2218,6 +2485,52 @@ impl Render for ReviewTab {
                     let quiet = |text: SharedString| {
                         div().text_xs().text_color(theme::fg_dim()).child(text)
                     };
+                    // The search in the title: a field, its two steps and
+                    // where it is. Escape empties it.
+                    let find = in_file.get(&path).map(|(input, count, none)| {
+                        let typed = !ui::text(input, cx).is_empty();
+                        let step = |forward: bool| {
+                            let (glyph, what, id) = if forward {
+                                ("↓", "Next match in the file (enter)", "next")
+                            } else {
+                                ("↑", "Previous match in the file (shift-enter)", "previous")
+                            };
+                            let tab = on_find.clone();
+                            let searched = path.clone();
+                            step_button(format!("find-{id}-{path}").into(), glyph, what, *none)
+                                .on_click(move |_, _, cx| {
+                                    tab.update(cx, |this, cx| {
+                                        this.step_in_file(&searched, forward, cx);
+                                        cx.notify();
+                                    })
+                                    .ok();
+                                })
+                        };
+                        let emptied = input.clone();
+                        let tab = on_find.clone();
+                        let searched = path.clone();
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_1()
+                            .text_xs()
+                            .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                                if event.keystroke.key == "escape" {
+                                    emptied.update(cx, |input, cx| input.set_value("", window, cx));
+                                    tab.update(cx, |this, cx| {
+                                        this.find_in_file(&searched, false, cx);
+                                        cx.notify();
+                                    })
+                                    .ok();
+                                    cx.stop_propagation();
+                                }
+                            })
+                            .child(div().w_48().child(ui::field(input)))
+                            .child(step(false))
+                            .child(step(true))
+                            .child(found_count(count.clone(), typed && *none).min_w_16())
+                    });
                     div()
                         .flex()
                         .items_center()
@@ -2234,6 +2547,7 @@ impl Render for ReviewTab {
                                     name,
                                 )),
                         )
+                        .children(find)
                         .when_some(threads, |row, threads| row.child(quiet(threads.into())))
                         .when(counted, |row| row.child(quiet(counts.into())))
                         .when_some(status, |row, status| row.child(quiet(status.into())))
@@ -2276,6 +2590,18 @@ impl Render for ReviewTab {
             }
         };
         let diff = div().flex_1().min_h_0().overflow_hidden().child(body);
+        let diff = div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .when(self.searching, |column| {
+                column.child(
+                    // Level with the file filter beside it.
+                    div().px_2().pb_1().child(self.search_bar(cx)),
+                )
+            })
+            .child(diff);
         if !self.show_tree {
             return page(tabs, column.child(diff));
         }
@@ -3145,6 +3471,250 @@ fn names(file: &DiffFile, path: &str) -> bool {
     .any(|name| name.as_ref() == path)
 }
 
+/// Where a search found its text: a span of a line, and that line's place
+/// in the order the diff shows its lines.
+#[derive(Clone, Debug, PartialEq)]
+struct Found {
+    position: DiffLinePosition,
+    span: std::ops::Range<usize>,
+    /// The file's place, the line's in it and the span's start.
+    order: (usize, usize, usize),
+}
+
+/// What a search found, and which of it was gone to last.
+#[derive(Default)]
+struct Matches {
+    /// In the order the diff shows them.
+    found: Vec<Found>,
+    ix: Option<usize>,
+}
+
+impl Matches {
+    /// Take in what the search finds now, and the line to go to. With `go`,
+    /// the text searched for changed: its first match from the one gone to
+    /// before, so a search narrowed by typing stays where it is. Else the
+    /// files did, and it keeps to the same match if that is still there.
+    fn set(&mut self, found: Vec<Found>, go: bool) -> Option<DiffLinePosition> {
+        let was = self.ix.and_then(|ix| self.found.get(ix)).cloned();
+        self.ix = match was {
+            _ if found.is_empty() => None,
+            Some(was) if go => Some(
+                found
+                    .partition_point(|f| f.order < was.order)
+                    .min(found.len() - 1),
+            ),
+            None if go => Some(0),
+            Some(was) => found
+                .iter()
+                .position(|f| f.position == was.position && f.span == was.span),
+            None => None,
+        };
+        self.found = found;
+        go.then(|| self.current()).flatten()
+    }
+
+    /// The next match, or with `forward` false the one before, round from
+    /// the last to the first; the line to go to.
+    fn step(&mut self, forward: bool) -> Option<DiffLinePosition> {
+        let count = self.found.len();
+        if count == 0 {
+            return None;
+        }
+        self.ix = Some(match (self.ix, forward) {
+            (None, true) => 0,
+            (None, false) => count - 1,
+            (Some(ix), true) => (ix + 1) % count,
+            (Some(ix), false) => (ix + count - 1) % count,
+        });
+        self.current()
+    }
+
+    fn current(&self) -> Option<DiffLinePosition> {
+        Some(self.found.get(self.ix?)?.position.clone())
+    }
+
+    /// Where it is among what was found; nothing while nothing is typed.
+    fn count(&self, typed: bool) -> String {
+        match (self.found.len(), self.ix) {
+            _ if !typed => String::new(),
+            (0, _) => "No matches".into(),
+            (n, Some(ix)) => format!("{} of {n}", ix + 1),
+            (n, None) => format!("{n} found"),
+        }
+    }
+
+    /// Each match marked, the one gone to more strongly; split, on both
+    /// sides of an unchanged line, by its `twins`.
+    fn highlights<'a>(
+        &'a self,
+        twins: Option<&'a HashMap<SharedString, HashMap<usize, usize>>>,
+    ) -> impl Iterator<Item = DiffSpanHighlight> + 'a {
+        self.found.iter().enumerate().flat_map(move |(ix, found)| {
+            let fill = if Some(ix) == self.ix {
+                theme::accent().alpha(0.55)
+            } else {
+                theme::warn().alpha(0.3)
+            };
+            let position = &found.position;
+            let twin = twins
+                .and_then(|twins| twins.get(position.path())?.get(&position.line()))
+                .filter(|_| position.side() == DiffSide::Modified)
+                .map(|line| {
+                    DiffLinePosition::new(position.path().clone(), DiffSide::Original, *line)
+                });
+            std::iter::once(position.clone())
+                .chain(twin)
+                .map(move |position| {
+                    DiffSpanHighlight::new(position, found.span.clone()).with_background(fill)
+                })
+        })
+    }
+}
+
+/// The search in a file's title.
+struct FileSearch {
+    input: Entity<InputState>,
+    matches: Matches,
+    _subscription: Subscription,
+}
+
+/// A button that goes to a match, greyed out while there is none.
+fn step_button(
+    id: SharedString,
+    glyph: &'static str,
+    what: &'static str,
+    none: bool,
+) -> Stateful<Div> {
+    let button = ui::control(id).px_2().child(glyph);
+    if none {
+        return unavailable(button, what);
+    }
+    button
+        .border_color(theme::border())
+        .bg(theme::raised())
+        .text_color(theme::fg())
+        .hover(|s| s.bg(theme::hover_bg()))
+        .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(what).build(window, cx))
+}
+
+/// "2 of 5", in red when nothing was found.
+fn found_count(count: String, nothing: bool) -> Div {
+    div()
+        .min_w_20()
+        .text_color(if nothing {
+            theme::error()
+        } else {
+            theme::fg_dim()
+        })
+        .child(count)
+}
+
+/// At most this many are found: past it, a search would only be slow.
+const MOST_FOUND: usize = 10_000;
+
+/// Every place `query` is in the lines of `files`, in the order they are
+/// shown: an unchanged line once, where the new code has it.
+fn find_in(files: &[DiffFile], query: &str, match_case: bool) -> Vec<Found> {
+    let mut found = Vec::new();
+    if query.is_empty() {
+        return found;
+    }
+    for (file_ix, file) in files.iter().enumerate() {
+        for (line_ix, (position, text)) in file.source_lines().enumerate() {
+            for span in occurrences(text, query, match_case) {
+                if found.len() == MOST_FOUND {
+                    return found;
+                }
+                found.push(Found {
+                    order: (file_ix, line_ix, span.start),
+                    position: position.clone(),
+                    span,
+                });
+            }
+        }
+    }
+    found
+}
+
+/// The byte ranges of `text` where `query` is, not overlapping. Without
+/// `match_case` both are compared in lower case, which can change a
+/// character's length: each range is of the characters in `text` itself.
+fn occurrences(text: &str, query: &str, match_case: bool) -> Vec<std::ops::Range<usize>> {
+    if match_case {
+        return text
+            .match_indices(query)
+            .map(|(at, hit)| at..at + hit.len())
+            .collect();
+    }
+    let query = query.to_lowercase();
+    // `text` in lower case, and for each of its bytes the character of
+    // `text` it came from, by where that starts and ends.
+    let mut lower = String::with_capacity(text.len());
+    let mut from = Vec::with_capacity(text.len());
+    for (at, c) in text.char_indices() {
+        let before = lower.len();
+        lower.extend(c.to_lowercase());
+        from.resize(lower.len(), (at, at + c.len_utf8()));
+        debug_assert!(lower.len() > before);
+    }
+    lower
+        .match_indices(&query)
+        .map(|(at, hit)| from[at].0..from[at + hit.len() - 1].1)
+        .collect()
+}
+
+/// For each file of `patch`, by its path among `files` parsed from it, the
+/// old line each unchanged line of the new code is. Nothing for a patch
+/// whose files cannot be told apart by their `diff --git` lines.
+fn twins(patch: &str, files: &[DiffFile]) -> HashMap<SharedString, HashMap<usize, usize>> {
+    let mut by_file: Vec<HashMap<usize, usize>> = Vec::new();
+    // The next line on each side, inside a hunk.
+    let mut at: Option<(usize, usize)> = None;
+    for line in patch.lines() {
+        if line.starts_with("diff --git ") {
+            by_file.push(HashMap::new());
+            at = None;
+            continue;
+        }
+        if let Some(header) = line.strip_prefix("@@ -") {
+            let start = |range: &str| range.split(',').next()?.parse::<usize>().ok();
+            let mut ranges = header.split(' ');
+            let old = ranges.next().and_then(start);
+            let new = ranges
+                .next()
+                .and_then(|r| r.strip_prefix('+'))
+                .and_then(start);
+            at = old.zip(new);
+            continue;
+        }
+        let (Some((old, new)), Some(lines)) = (at.as_mut(), by_file.last_mut()) else {
+            continue;
+        };
+        match line.as_bytes().first() {
+            Some(b'-') => *old += 1,
+            Some(b'+') => *new += 1,
+            Some(b'\\') => {}
+            _ => {
+                lines.insert(*new, *old);
+                *old += 1;
+                *new += 1;
+            }
+        }
+    }
+    let patched: Vec<_> = files
+        .iter()
+        .filter(|file| file.status() != DiffFileStatus::Unchanged)
+        .collect();
+    if patched.len() != by_file.len() {
+        return HashMap::new();
+    }
+    patched
+        .into_iter()
+        .map(|file| file.path().clone())
+        .zip(by_file)
+        .collect()
+}
+
 /// Whether `file` is one the filter `lower`, in lower case, lets through:
 /// its path, or the one it had before a rename, has it in it.
 pub fn passes(file: &DiffFile, lower: &str) -> bool {
@@ -3273,7 +3843,10 @@ pub fn target_of(
 /// The new lines and the lines taken out of a pick across the sides of
 /// `file`, in patch order between its ends, either of which may come first.
 fn picked_across(range: &DiffLineRange, file: &DiffFile) -> (Vec<usize>, Vec<usize>) {
-    let ends = [(range.side(), range.start()), (range.end_side(), range.end())];
+    let ends = [
+        (range.side(), range.start()),
+        (range.end_side(), range.end()),
+    ];
     let (mut new, mut old) = (Vec::new(), Vec::new());
     let mut inside = false;
     for (position, _) in file.source_lines() {
@@ -3320,6 +3893,53 @@ mod tests {
             paths: Vec::new().into(),
             in_full: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_search_finds_each_line_once_in_the_order_shown() {
+        let found = find_in(&files(), "two", false);
+        let at: Vec<_> = found
+            .iter()
+            .map(|f| {
+                (
+                    f.position.path().to_string(),
+                    f.position.side(),
+                    f.position.line(),
+                )
+            })
+            .collect();
+        // The line taken out, then the one put in.
+        assert_eq!(
+            at,
+            [
+                ("new.rs".to_string(), DiffSide::Original, 2),
+                ("new.rs".to_string(), DiffSide::Modified, 2),
+            ]
+        );
+        assert_eq!(find_in(&files(), "two", true).len(), 1);
+        // An unchanged line, once.
+        assert_eq!(find_in(&files(), "three", false).len(), 1);
+        assert!(find_in(&files(), "", false).is_empty());
+    }
+
+    #[test]
+    fn an_unchanged_line_is_paired_with_its_old_line() {
+        let patch = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1,4 +1,3 @@\n one\n-two\n-three\n+2\n four\n@@ -10,2 +9,3 @@\n ten\n+new\n eleven\n";
+        let files = DiffFile::parse(patch).unwrap();
+        let twins = twins(patch, &files);
+        let mut pairs: Vec<_> = twins["a.rs"].iter().map(|(n, o)| (*n, *o)).collect();
+        pairs.sort();
+        assert_eq!(pairs, [(1, 1), (3, 4), (9, 10), (11, 11)]);
+    }
+
+    #[test]
+    fn a_search_without_case_spans_the_characters_of_the_line_itself() {
+        assert_eq!(occurrences("aXbx", "x", false), [1..2, 3..4]);
+        assert_eq!(occurrences("aXbx", "x", true), [3..4]);
+        // `İ` is two bytes, and three in lower case.
+        assert_eq!(occurrences("İi x", "x", false), [4..5]);
+        assert_eq!(occurrences("aİb", "i̇b", false), [1..4]);
+        assert_eq!(occurrences("ÄÖ", "äö", false), [0..4]);
     }
 
     fn on(path: &str) -> Target {
@@ -3734,5 +4354,101 @@ mod tests {
         }
         cx.run_until_parked();
         assert_eq!(at(cx).0, max, "no further than the end");
+    }
+
+    /// The search bar opens on the app's find chord, finds as it is typed
+    /// into, steps through what it found and closes on Escape.
+    #[gpui::test]
+    fn the_diff_is_searched_from_a_bar_over_it(cx: &mut gpui::TestAppContext) {
+        use crate::review::repo::tests::write;
+
+        let (fixture, cx) = super::super::tests::fixture(cx);
+        let lines: String = (1..=60).map(|n| format!("line {n}\n")).collect();
+        write(&fixture.repos.clone, "lib.rs", &lines);
+        let review = super::super::tests::open(&fixture, "a", cx);
+        let mcp = cx.update(|_, cx| fixture.reviews.read(cx).shared.mcp.clone());
+        let holder = Rc::new(std::cell::RefCell::new(None));
+        let keep = holder.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let tab = cx.new(|cx| ReviewTab::new(review, mcp, window, cx));
+            *keep.borrow_mut() = Some(tab.clone());
+            gpui_component::Root::new(tab, window, cx)
+        });
+        let tab = holder.borrow_mut().take().unwrap();
+        cx.run_until_parked();
+        cx.update(|window, cx| window.focus(&tab.read(cx).diff.focus_handle(cx), cx));
+        cx.run_until_parked();
+        let found = |cx: &mut gpui::VisualTestContext| {
+            tab.read_with(cx, |tab, _| {
+                (tab.searching, tab.matches.found.len(), tab.matches.ix)
+            })
+        };
+
+        cx.update(|_, cx| {
+            cx.bind_keys([gpui::KeyBinding::new(
+                crate::platform::keys::FIND,
+                FindInDiff,
+                Some(COMPARE_CONTEXT),
+            )])
+        });
+        cx.simulate_keystrokes(crate::platform::keys::FIND);
+        cx.run_until_parked();
+        assert_eq!(found(cx), (true, 0, None), "open, nothing typed");
+
+        // Line 5 and lines 50 to 59, whatever their case.
+        cx.simulate_input("LINE 5");
+        cx.run_until_parked();
+        assert_eq!(found(cx), (true, 11, Some(0)));
+        cx.simulate_keystrokes("enter enter");
+        cx.run_until_parked();
+        assert_eq!(found(cx).2, Some(2));
+        cx.simulate_keystrokes("shift-enter shift-enter shift-enter");
+        cx.run_until_parked();
+        assert_eq!(found(cx).2, Some(10), "round from the first to the last");
+
+        cx.update(|_, cx| {
+            tab.update(cx, |tab, cx| {
+                tab.match_case = true;
+                tab.find(true, cx);
+            })
+        });
+        assert_eq!(found(cx), (true, 0, None), "no LINE in upper case");
+        cx.update(|_, cx| {
+            tab.update(cx, |tab, cx| {
+                tab.match_case = false;
+                tab.find(true, cx);
+            })
+        });
+        assert_eq!(found(cx).1, 11);
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert_eq!(found(cx), (false, 0, None), "closed, and nothing marked");
+        // Open again, it searches for what it held.
+        cx.dispatch_action(crate::SearchTerminal);
+        cx.run_until_parked();
+        assert_eq!(found(cx).1, 11);
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+
+        // The file's own search, in its title.
+        let input = tab.read_with(cx, |tab, _| tab.in_file["lib.rs"].input.clone());
+        cx.update(|window, cx| window.focus(&input.focus_handle(cx), cx));
+        cx.simulate_input("line 1");
+        cx.run_until_parked();
+        let in_file = |cx: &mut gpui::VisualTestContext| {
+            tab.read_with(cx, |tab, _| {
+                let matches = &tab.in_file["lib.rs"].matches;
+                (matches.found.len(), matches.ix)
+            })
+        };
+        assert_eq!(in_file(cx), (11, Some(0)), "line 1 and 10 to 19");
+        cx.simulate_keystrokes("shift-enter");
+        cx.run_until_parked();
+        assert_eq!(in_file(cx), (11, Some(10)));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert_eq!(in_file(cx), (0, None), "emptied");
+        assert_eq!(found(cx), (false, 0, None), "the bar stays closed");
     }
 }

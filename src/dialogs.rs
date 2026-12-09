@@ -460,6 +460,9 @@ struct DialogBody {
     id: &'static str,
     /// The width the dialog asked for, which caps the rows' minimum.
     width: DialogWidth,
+    /// The scroller's handle when the dialog needs it too; kept by the
+    /// body itself otherwise.
+    scroll: Option<ScrollHandle>,
     children: Vec<AnyElement>,
 }
 
@@ -467,7 +470,15 @@ fn dialog_body(id: &'static str, width: DialogWidth) -> DialogBody {
     DialogBody {
         id,
         width,
+        scroll: None,
         children: Vec::new(),
+    }
+}
+
+impl DialogBody {
+    fn track_scroll(mut self, scroll: &ScrollHandle) -> Self {
+        self.scroll = Some(scroll.clone());
+        self
     }
 }
 
@@ -481,10 +492,12 @@ impl RenderOnce for DialogBody {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         // Keyed on the body's own id, so the offset survives a re-render and
         // each dialog scrolls separately.
-        let scroll = window
-            .use_keyed_state(ElementId::from(self.id), cx, |_, _| ScrollHandle::default())
-            .read(cx)
-            .clone();
+        let scroll = self.scroll.unwrap_or_else(|| {
+            window
+                .use_keyed_state(ElementId::from(self.id), cx, |_, _| ScrollHandle::default())
+                .read(cx)
+                .clone()
+        });
         // A focused field's ring is painted outside its border, where the
         // scrolling clips: the content gets room for it on every side, taken
         // back from the frame so the fields stay where they were.
@@ -2990,6 +3003,8 @@ pub struct SettingsView {
     /// The preset rows in the order shown and saved. Rows themselves stay
     /// where they are, since what refers to one holds its index.
     preset_list: ReorderList<usize>,
+    /// The page's scroller, which the lists scroll while an item is held.
+    body_scroll: ScrollHandle,
     /// Which preset row the planner should run through, as an index into
     /// `preset_inputs` so a rename in the same visit still points at the
     /// row the user picked. `None` is the default agent.
@@ -3130,13 +3145,16 @@ impl SettingsView {
                 .iter()
                 .position(|preset| preset.name == name)
         });
+        let body_scroll = ScrollHandle::new();
         let mut this = Self {
             focus_handle: cx.focus_handle(),
             planner_command,
             planner_model,
             terminal_font,
             ui_font,
-            preset_list: ReorderList::new("preset-list", (0..preset_inputs.len()).collect()),
+            preset_list: ReorderList::new("preset-list", (0..preset_inputs.len()).collect())
+                .scrolling_in(body_scroll.clone()),
+            body_scroll: body_scroll.clone(),
             preset_inputs,
             planner_preset_row,
             default_preset_row,
@@ -3144,7 +3162,8 @@ impl SettingsView {
             env_list: ReorderList::new(
                 "env-list",
                 (0..env_preset_inputs.len()).map(EnvSlot::Own).collect(),
-            ),
+            )
+            .scrolling_in(body_scroll),
             env_preset_inputs,
             extra_sections: Vec::new(),
             page: SettingsPage::General,
@@ -4952,7 +4971,9 @@ impl Render for SettingsView {
                             .child(page.title(self)),
                     )
                     .child(
-                        dialog_body("settings-body", SETTINGS_WIDTH).children(self.render_page(cx)),
+                        dialog_body("settings-body", SETTINGS_WIDTH)
+                            .track_scroll(&self.body_scroll)
+                            .children(self.render_page(cx)),
                     )
                     .child(dialog_buttons(
                         "Save",

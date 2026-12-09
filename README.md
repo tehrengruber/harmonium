@@ -105,7 +105,8 @@ suggested change; `ctrl-enter` adds a comment to the review,
 `ctrl-shift-enter` sends it now. `ctrl-f` (or **Find**) searches the whole
 diff, the field in a file's title just that file. Send the review as
 *approve*, *request changes* or *comment*. Threads, past reviews and
-outdated comments are listed under Conversation.
+outdated comments are listed under Conversation, whose field (`ctrl-f`)
+finds text in its messages, unfolding a thread to show a match.
 
 ## Presets and environments
 
@@ -161,7 +162,7 @@ On macOS, `cmd` replaces `ctrl-shift` and `ctrl`.
 | `ctrl-shift-c` / `ctrl-shift-v` | copy / paste in a terminal |
 | `ctrl-shift-n` | new task in the current project |
 | `ctrl-shift-t` | new shell tab |
-| `ctrl-shift-f` | search the terminal's scrollback, or the review diff |
+| `ctrl-shift-f` | search the terminal's scrollback, or the review diff or conversation |
 | `ctrl-shift-p` | sidebar filter |
 | `ctrl-enter` | submit a form (spawn, save); `enter` never does |
 | `tab` / `enter`, `space` | move between / press buttons; a confirmation opens on its confirm button |

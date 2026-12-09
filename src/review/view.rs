@@ -1,5 +1,6 @@
 //! The Review tab: what the agent changed, the comments on it, and Send.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -46,10 +47,12 @@ use crate::mcp::Mcp;
 use crate::ui::button;
 use crate::{theme, thread, ui};
 
-gpui::actions!(review, [FindInDiff]);
+gpui::actions!(review, [FindInDiff, FindInConversation]);
 
 /// The comparison page, where [`FindInDiff`] is bound.
 pub const COMPARE_CONTEXT: &str = "ReviewCompare";
+/// The Conversation page, where [`FindInConversation`] is bound.
+pub const CONVERSATION_CONTEXT: &str = "ReviewConversation";
 
 pub struct ReviewTab {
     review: Entity<AgentReview>,
@@ -150,7 +153,25 @@ pub struct ReviewTab {
     /// Messages folded to the line naming who said them, by thread and
     /// where in it.
     message_folds: HashSet<(ThreadId, usize)>,
+    /// Finding text in the messages under Conversation.
+    in_conversation: ConversationFind,
     _subscriptions: Vec<Subscription>,
+}
+
+/// The search over the Conversation page, in a field always at its top.
+struct ConversationFind {
+    input: Entity<InputState>,
+    match_case: bool,
+    matches: Matches<InMessage>,
+    /// What going to a match unfolded, folded again when a later one is
+    /// elsewhere: a thread's card, with how it was folded by hand before,
+    /// and a message. What is folded or unfolded by hand meanwhile is the
+    /// user's, and left be.
+    unfolded_thread: Option<(SharedString, Option<bool>)>,
+    unfolded_message: Option<(ThreadId, usize)>,
+    /// Set while the page is to scroll to the match gone to, once it is
+    /// laid out with it.
+    scroll: Rc<Cell<bool>>,
 }
 
 /// The tab's pages: the comparison, with the drafts written on it, and
@@ -260,6 +281,7 @@ impl ReviewTab {
         });
         let mut subscriptions = vec![cx.observe(&review, |this, review, cx| {
             this.sync(cx);
+            this.find_in_conversation(false, cx);
             // A submitted review recorded: back to the comparison, with a
             // fresh message for the next one.
             let recorded = review
@@ -293,6 +315,18 @@ impl ReviewTab {
             }
             cx.notify();
         }));
+        let in_conversation =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Find in conversation…"));
+        subscriptions.push(
+            cx.subscribe(&in_conversation, |this, _, event: &InputEvent, cx| {
+                match event {
+                    InputEvent::Change => this.find_in_conversation(true, cx),
+                    InputEvent::PressEnter { shift, .. } => this.step_in_conversation(!shift, cx),
+                    _ => return,
+                }
+                cx.notify();
+            }),
+        );
         let file_tree = cx.new(|cx| TreeState::new(cx));
         subscriptions.push(cx.subscribe(&file_tree, |this, _, event: &TreeEvent, cx| {
             match event {
@@ -408,6 +442,14 @@ impl ReviewTab {
             deleting: None,
             thread_folds: HashMap::new(),
             message_folds: HashSet::new(),
+            in_conversation: ConversationFind {
+                input: in_conversation,
+                match_case: false,
+                matches: Matches::default(),
+                unfolded_thread: None,
+                unfolded_message: None,
+                scroll: Rc::new(Cell::new(false)),
+            },
             closed_notes: HashSet::new(),
             _subscriptions: subscriptions,
         };
@@ -542,13 +584,13 @@ impl ReviewTab {
             String::new()
         };
         let found = find_in(self.diff.read(cx).files(), &query, self.match_case);
-        let line = self.matches.set(found, go);
+        let line = self.matches.set(found, go).map(|found| found.position);
         self.go_to_line(line, cx);
     }
 
     /// Go to the bar's next match, or with `forward` false the one before.
     fn go_to_found(&mut self, forward: bool, cx: &mut Context<Self>) {
-        let line = self.matches.step(forward);
+        let line = self.matches.step(forward).map(|found| found.position);
         self.go_to_line(line, cx);
     }
 
@@ -567,7 +609,8 @@ impl ReviewTab {
         let line = self
             .in_file
             .get_mut(path)
-            .and_then(|search| search.matches.set(found, go));
+            .and_then(|search| search.matches.set(found, go))
+            .map(|found| found.position);
         self.go_to_line(line, cx);
     }
 
@@ -575,7 +618,8 @@ impl ReviewTab {
         let line = self
             .in_file
             .get_mut(path)
-            .and_then(|search| search.matches.step(forward));
+            .and_then(|search| search.matches.step(forward))
+            .map(|found| found.position);
         self.go_to_line(line, cx);
     }
 
@@ -624,19 +668,116 @@ impl ReviewTab {
         }
     }
 
+    /// Find what the Conversation page's field holds in its messages. With
+    /// `go`, what it holds changed, and the page goes to what it finds.
+    fn find_in_conversation(&mut self, go: bool, cx: &mut Context<Self>) {
+        let query = ui::text(&self.in_conversation.input, cx);
+        let found = self
+            .review
+            .read(cx)
+            .review
+            .as_ref()
+            .map(|review| in_messages(review, &query, self.in_conversation.match_case))
+            .unwrap_or_default();
+        let at = self.in_conversation.matches.set(found, go);
+        self.go_to_message(at, cx);
+    }
+
+    fn step_in_conversation(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let at = self.in_conversation.matches.step(forward);
+        self.go_to_message(at, cx);
+    }
+
+    /// Scroll the Conversation page to `found`, unfolding its thread and
+    /// the message if they are folded. What the match gone to before
+    /// unfolded is folded again, unless `found` is in it too.
+    fn go_to_message(&mut self, found: Option<InMessage>, cx: &mut Context<Self>) {
+        let Some(InMessage {
+            at: (thread, index),
+            ..
+        }) = found
+        else {
+            return;
+        };
+        let card = conversation_card(thread);
+        let find = &mut self.in_conversation;
+        if let Some((was, fold)) = find.unfolded_thread.take_if(|(was, _)| *was != card) {
+            match fold {
+                Some(folded) => self.thread_folds.insert(was, folded),
+                None => self.thread_folds.remove(&was),
+            };
+        }
+        if let Some(was) = find.unfolded_message.take_if(|was| *was != (thread, index)) {
+            self.message_folds.insert(was);
+        }
+        let folded = self
+            .review
+            .read(cx)
+            .review
+            .as_ref()
+            .and_then(|review| review.thread(thread))
+            .is_some_and(|thread| self.folded_thread(&card, thread));
+        if folded {
+            let before = self.thread_folds.insert(card.clone(), false);
+            self.in_conversation.unfolded_thread = Some((card, before));
+        }
+        if self.message_folds.remove(&(thread, index)) {
+            self.in_conversation.unfolded_message = Some((thread, index));
+        }
+        self.in_conversation.scroll.set(true);
+        cx.notify();
+    }
+
+    /// The keyboard to the Conversation page's field, with what it holds
+    /// selected so typing replaces it.
+    fn focus_conversation_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.in_conversation.input.focus_handle(cx), cx);
+        window.dispatch_action(Box::new(gpui_component::input::SelectAll), cx);
+    }
+
+    /// The field over the Conversation page that searches its messages.
+    fn conversation_find_bar(&self, cx: &mut Context<Self>) -> Div {
+        let find = &self.in_conversation;
+        let typed = !ui::text(&find.input, cx).is_empty();
+        let count = find.matches.count(typed);
+        let none = find.matches.found.is_empty();
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    window.focus(&this.page_focus, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(div().w_64().child(ui::field(&find.input)))
+            .child(match_case_chip(
+                "conversation-find-match-case",
+                find.match_case,
+                cx.listener(|this, _, _, cx| {
+                    this.in_conversation.match_case = !this.in_conversation.match_case;
+                    this.find_in_conversation(true, cx);
+                    cx.notify();
+                }),
+            ))
+            .child(find_steps(
+                "conversation-find",
+                STEP_TIPS,
+                none,
+                cx.listener(|this, forward: &bool, _, cx| {
+                    this.step_in_conversation(*forward, cx);
+                    cx.notify();
+                }),
+            ))
+            .child(found_count(count, typed && none).text_sm())
+    }
+
     /// The bar over the diff that searches it.
     fn search_bar(&self, cx: &mut Context<Self>) -> Div {
         let typed = !ui::text(&self.search, cx).is_empty();
         let count = self.matches.count(typed);
         let none = self.matches.found.is_empty();
-        let step = |id: &'static str, glyph: &'static str, what: &'static str, forward: bool| {
-            step_button(id.into(), glyph, what, none).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    this.go_to_found(forward, cx);
-                    cx.notify();
-                },
-            ))
-        };
         div()
             .flex()
             .items_center()
@@ -649,30 +790,24 @@ impl ReviewTab {
             }))
             .child(label("Find"))
             .child(div().w_64().child(ui::field(&self.search)))
-            .child(
-                chip("find-match-case", self.match_case)
-                    .child("Aa")
-                    .tooltip(|window, cx| {
-                        gpui_component::tooltip::Tooltip::new("Match case").build(window, cx)
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.match_case = !this.match_case;
-                        this.find(true, cx);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap_1()
-                    .child(step(
-                        "find-previous",
-                        "↑",
-                        "Previous match (shift-enter)",
-                        false,
-                    ))
-                    .child(step("find-next", "↓", "Next match (enter)", true)),
-            )
+            .child(match_case_chip(
+                "find-match-case",
+                self.match_case,
+                cx.listener(|this, _, _, cx| {
+                    this.match_case = !this.match_case;
+                    this.find(true, cx);
+                    cx.notify();
+                }),
+            ))
+            .child(find_steps(
+                "find",
+                STEP_TIPS,
+                none,
+                cx.listener(|this, forward: &bool, _, cx| {
+                    this.go_to_found(*forward, cx);
+                    cx.notify();
+                }),
+            ))
             .child(found_count(count, typed && none).text_sm())
             .child(div().flex_1())
             .child(
@@ -755,6 +890,15 @@ impl ReviewTab {
             .get(card)
             .copied()
             .unwrap_or(thread.resolved)
+    }
+
+    /// Fold the thread drawn as `card`, or unfold it, as the user does:
+    /// then it is theirs, and a search no longer folds it again.
+    fn fold_by_hand(&mut self, card: SharedString, folded: bool) {
+        self.in_conversation
+            .unfolded_thread
+            .take_if(|(was, _)| *was == card);
+        self.thread_folds.insert(card, folded);
     }
 
     /// Hold the text of `card`'s messages parsed, see [`Self::texts`].
@@ -1929,6 +2073,18 @@ struct Drawn {
     /// Threads commented in at once, waiting for the agent.
     asked: HashMap<ThreadId, Asked>,
     texts: thread::Texts,
+    /// Under Conversation, the messages its search finds.
+    found: Option<FoundMarks>,
+}
+
+/// The messages a search under Conversation finds, by thread and where
+/// in it, and the one gone to; with the page's scroll, and whether it is
+/// to be scrolled to that one.
+struct FoundMarks {
+    found: HashSet<(ThreadId, usize)>,
+    current: Option<(ThreadId, usize)>,
+    scroll: ScrollHandle,
+    go: Rc<Cell<bool>>,
 }
 
 impl Render for ReviewTab {
@@ -2058,10 +2214,8 @@ impl Render for ReviewTab {
                 .iter()
                 .flat_map(|shown| shown.anchors.iter().map(|(id, anchor)| (*id, anchor)))
                 .collect();
-            let mut threads: Vec<&Thread> = review.threads.iter().collect();
-            threads.sort_by_key(|thread| thread.resolved);
-            for thread in threads {
-                let card_id = SharedString::from(format!("conversation-{}", thread.id.0));
+            for thread in conversation_order(&review) {
+                let card_id = conversation_card(thread.id);
                 let messages = thread
                     .messages
                     .iter()
@@ -2228,6 +2382,15 @@ impl Render for ReviewTab {
             ground: cx.theme().background,
             asked,
             texts: self.texts.clone(),
+            found: (self.page == Page::Conversation).then(|| {
+                let matches = &self.in_conversation.matches;
+                FoundMarks {
+                    found: matches.found.iter().map(|found| found.at).collect(),
+                    current: matches.current().map(|found| found.at),
+                    scroll: self.conversation_scroll.clone(),
+                    go: self.in_conversation.scroll.clone(),
+                }
+            }),
         });
 
         let open_threads = review.threads.iter().filter(|t| !t.resolved).count();
@@ -2298,7 +2461,16 @@ impl Render for ReviewTab {
             let list = conversation_page(&drawn, &conversation)
                 .track_scroll(&self.conversation_scroll)
                 .into_any_element();
-            let content = column.child(self.scroller(list, &self.conversation_scroll, cx));
+            let content = column
+                .key_context(CONVERSATION_CONTEXT)
+                .on_action(cx.listener(|this, _: &FindInConversation, window, cx| {
+                    this.focus_conversation_find(window, cx)
+                }))
+                .on_action(cx.listener(|this, _: &crate::SearchTerminal, window, cx| {
+                    this.focus_conversation_find(window, cx)
+                }))
+                .child(div().px_2().child(self.conversation_find_bar(cx)))
+                .child(self.scroller(list, &self.conversation_scroll, cx));
             return page(tabs, content);
         }
         if self.page == Page::Past {
@@ -2471,22 +2643,24 @@ impl Render for ReviewTab {
                     // where it is. Escape empties it.
                     let find = in_file.get(&path).map(|(input, count, none)| {
                         let typed = !ui::text(input, cx).is_empty();
-                        let step = |forward: bool| {
-                            let (glyph, what, id) = if forward {
-                                ("↓", "Next match in the file (enter)", "next")
-                            } else {
-                                ("↑", "Previous match in the file (shift-enter)", "previous")
-                            };
+                        let steps = {
                             let tab = on_find.clone();
                             let searched = path.clone();
-                            step_button(format!("find-{id}-{path}").into(), glyph, what, *none)
-                                .on_click(move |_, _, cx| {
+                            find_steps(
+                                &format!("find-{path}"),
+                                [
+                                    "Previous match in the file (shift-enter)",
+                                    "Next match in the file (enter)",
+                                ],
+                                *none,
+                                move |forward, _, cx| {
                                     tab.update(cx, |this, cx| {
-                                        this.step_in_file(&searched, forward, cx);
+                                        this.step_in_file(&searched, *forward, cx);
                                         cx.notify();
                                     })
                                     .ok();
-                                })
+                                },
+                            )
                         };
                         let emptied = input.clone();
                         let tab = on_find.clone();
@@ -2511,8 +2685,7 @@ impl Render for ReviewTab {
                                 }
                             })
                             .child(div().w_48().min_w_24().child(ui::field(input)))
-                            .child(step(false))
-                            .child(step(true))
+                            .child(steps)
                             .child(found_count(count.clone(), typed && *none).min_w_16())
                     });
                     let about = div()
@@ -2703,6 +2876,109 @@ impl Render for ReviewTab {
         );
         page(tabs, content)
     }
+}
+
+/// The threads in the order the Conversation page lists them: the open
+/// ones, then those resolved.
+fn conversation_order(review: &Review) -> Vec<&Thread> {
+    let mut threads: Vec<&Thread> = review.threads.iter().collect();
+    threads.sort_by_key(|thread| thread.resolved);
+    threads
+}
+
+/// The card `thread` is drawn as under Conversation.
+fn conversation_card(thread: ThreadId) -> SharedString {
+    SharedString::from(format!("conversation-{}", thread.0))
+}
+
+/// A message holding what is searched for under Conversation: its thread
+/// and where in it, and its place on the page.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct InMessage {
+    at: (ThreadId, usize),
+    order: (usize, usize),
+}
+
+impl Hit for InMessage {
+    type Order = (usize, usize);
+    fn order(&self) -> Self::Order {
+        self.order
+    }
+    fn same(&self, other: &Self) -> bool {
+        self.at == other.at
+    }
+}
+
+/// The messages of `review` that have `query` in them, or in the code
+/// they suggest, in the order the Conversation page shows them.
+fn in_messages(review: &Review, query: &str, match_case: bool) -> Vec<InMessage> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let has = |text: &str| !occurrences(text, query, match_case).is_empty();
+    conversation_order(review)
+        .into_iter()
+        .enumerate()
+        .flat_map(|(place, thread)| {
+            thread
+                .messages
+                .iter()
+                .enumerate()
+                .filter(|(_, message)| {
+                    has(&message.body) || message.suggestion.as_deref().is_some_and(has)
+                })
+                .map(move |(index, _)| InMessage {
+                    at: (thread.id, index),
+                    order: (place, index),
+                })
+                .collect::<Vec<_>>()
+        })
+        .take(MOST_FOUND)
+        .collect()
+}
+
+/// `row`, the message `at`, marked if the search found it: the one gone to
+/// more strongly, and scrolled to once laid out when that is asked for.
+fn mark_found(row: Div, at: (ThreadId, usize), marks: &FoundMarks) -> Div {
+    if !marks.found.contains(&at) {
+        return row;
+    }
+    let current = marks.current == Some(at);
+    let row = row.relative().rounded(theme::CORNER_RADIUS).bg(if current {
+        theme::accent().alpha(0.25)
+    } else {
+        theme::warn().alpha(0.15)
+    });
+    if !current {
+        return row;
+    }
+    let (scroll, go) = (marks.scroll.clone(), marks.go.clone());
+    // Where the message is is known only once laid out: then the page is
+    // moved, if it does not show the message whole, to its top.
+    let measure = gpui::canvas(
+        move |bounds, window, _| {
+            if !go.replace(false) {
+                return;
+            }
+            let view = scroll.bounds();
+            if bounds.top() >= view.top() && bounds.bottom() <= view.bottom() {
+                return;
+            }
+            let offset = scroll.offset();
+            let room = window.line_height();
+            let y = (offset.y - (bounds.top() - view.top()) + room)
+                .min(px(0.))
+                .max(-scroll.max_offset().y);
+            scroll.set_offset(point(offset.x, y));
+            window.refresh();
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full();
+    row.child(measure)
 }
 
 /// Every thread, as `conversation` lists them by card: the open ones,
@@ -3380,7 +3656,7 @@ fn thread_card(drawn: &Rc<Drawn>, id: &str, card: &Card, in_diff: bool) -> AnyEl
         folded,
         move |_, _, cx| {
             fold.update(cx, |this, cx| {
-                this.thread_folds.insert(key.clone(), !folded);
+                this.fold_by_hand(key.clone(), !folded);
                 cx.notify();
             })
             .ok();
@@ -3502,6 +3778,9 @@ fn thread_card(drawn: &Rc<Drawn>, id: &str, card: &Card, in_diff: bool) -> AnyEl
                     if !this.message_folds.remove(&(thread, index)) {
                         this.message_folds.insert((thread, index));
                     }
+                    this.in_conversation
+                        .unfolded_message
+                        .take_if(|at| *at == (thread, index));
                     cx.notify();
                 })
                 .ok();
@@ -3591,16 +3870,20 @@ fn thread_card(drawn: &Rc<Drawn>, id: &str, card: &Card, in_diff: bool) -> AnyEl
                     }),
                 );
         }
+        let row = thread::message(
+            by,
+            (!message_folded).then(|| {
+                drawn
+                    .texts
+                    .markdown(body_id(id, index), message.body.clone())
+            }),
+            dim,
+        );
         card_box = card_box
-            .child(thread::message(
-                by,
-                (!message_folded).then(|| {
-                    drawn
-                        .texts
-                        .markdown(body_id(id, index), message.body.clone())
-                }),
-                dim,
-            ))
+            .child(match &drawn.found {
+                Some(marks) => mark_found(row, (thread, index), marks),
+                None => row,
+            })
             .when_some(
                 drawn
                     .suggested
@@ -3761,32 +4044,58 @@ struct Found {
     order: (usize, usize, usize),
 }
 
+/// Something a search found, as [`Matches`] keeps it.
+trait Hit: Clone {
+    type Order: Ord;
+    /// Its place in the order what is searched is shown in.
+    fn order(&self) -> Self::Order;
+    /// Whether it is what `other` was found as, wherever that is now.
+    fn same(&self, other: &Self) -> bool;
+}
+
+impl Hit for Found {
+    type Order = (usize, usize, usize);
+    fn order(&self) -> Self::Order {
+        self.order
+    }
+    fn same(&self, other: &Self) -> bool {
+        self.position == other.position && self.span == other.span
+    }
+}
+
 /// What a search found, and which of it was gone to last.
-#[derive(Default)]
-struct Matches {
-    /// In the order the diff shows them.
-    found: Vec<Found>,
+struct Matches<F = Found> {
+    /// In the order they are shown in.
+    found: Vec<F>,
     ix: Option<usize>,
 }
 
-impl Matches {
-    /// Take in what the search finds now, and the line to go to. With `go`,
-    /// the text searched for changed: its first match from the one gone to
-    /// before, so a search narrowed by typing stays where it is. Else the
-    /// files did, and it keeps to the same match if that is still there.
-    fn set(&mut self, found: Vec<Found>, go: bool) -> Option<DiffLinePosition> {
+impl<F> Default for Matches<F> {
+    fn default() -> Self {
+        Self {
+            found: Vec::new(),
+            ix: None,
+        }
+    }
+}
+
+impl<F: Hit> Matches<F> {
+    /// Take in what the search finds now, and the match to go to. With
+    /// `go`, the text searched for changed: its first match from the one
+    /// gone to before, so a search narrowed by typing stays where it is.
+    /// Else what is searched did, and it keeps to the same match if that is
+    /// still there.
+    fn set(&mut self, found: Vec<F>, go: bool) -> Option<F> {
         let was = self.ix.and_then(|ix| self.found.get(ix)).cloned();
         self.ix = match was {
             _ if found.is_empty() => None,
             Some(was) if go => Some(
                 found
-                    .partition_point(|f| f.order < was.order)
+                    .partition_point(|f| f.order() < was.order())
                     .min(found.len() - 1),
             ),
             None if go => Some(0),
-            Some(was) => found
-                .iter()
-                .position(|f| f.position == was.position && f.span == was.span),
+            Some(was) => found.iter().position(|f| f.same(&was)),
             None => None,
         };
         self.found = found;
@@ -3794,8 +4103,8 @@ impl Matches {
     }
 
     /// The next match, or with `forward` false the one before, round from
-    /// the last to the first; the line to go to.
-    fn step(&mut self, forward: bool) -> Option<DiffLinePosition> {
+    /// the last to the first.
+    fn step(&mut self, forward: bool) -> Option<F> {
         let count = self.found.len();
         if count == 0 {
             return None;
@@ -3809,8 +4118,8 @@ impl Matches {
         self.current()
     }
 
-    fn current(&self) -> Option<DiffLinePosition> {
-        Some(self.found.get(self.ix?)?.position.clone())
+    fn current(&self) -> Option<F> {
+        self.found.get(self.ix?).cloned()
     }
 
     /// Where it is among what was found; nothing while nothing is typed.
@@ -3822,7 +4131,9 @@ impl Matches {
             (n, None) => format!("{n} found"),
         }
     }
+}
 
+impl Matches {
     /// Each match marked, the one gone to more strongly; split, on both
     /// sides of an unchanged line, by its `twins`.
     fn highlights<'a>(
@@ -3875,6 +4186,47 @@ fn step_button(
         .text_color(theme::fg())
         .hover(|s| s.bg(theme::hover_bg()))
         .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(what).build(window, cx))
+}
+
+/// A search's steps to the match before and the next, greyed out while
+/// there is none, `tips` saying what each does. A click tells `step`
+/// whether it goes forward.
+fn find_steps(
+    id: &str,
+    tips: [&'static str; 2],
+    none: bool,
+    step: impl Fn(&bool, &mut Window, &mut App) + 'static,
+) -> Div {
+    let step = Rc::new(step);
+    let button = |forward: bool| {
+        let (glyph, name, tip) = match forward {
+            false => ("↑", "previous", tips[0]),
+            true => ("↓", "next", tips[1]),
+        };
+        let step = step.clone();
+        step_button(format!("{id}-{name}").into(), glyph, tip, none)
+            .on_click(move |_, window, cx| step(&forward, window, cx))
+    };
+    div()
+        .flex()
+        .gap_1()
+        .child(button(false))
+        .child(button(true))
+}
+
+/// The steps' tooltips of a search over all that is shown.
+const STEP_TIPS: [&str; 2] = ["Previous match (shift-enter)", "Next match (enter)"];
+
+/// The chip that turns a search's match case on and off.
+fn match_case_chip(
+    id: &str,
+    picked: bool,
+    toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    chip(SharedString::from(id.to_string()), picked)
+        .child("Aa")
+        .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Match case").build(window, cx))
+        .on_click(toggle)
 }
 
 /// "2 of 5", in red when nothing was found.
@@ -4695,6 +5047,146 @@ mod tests {
         show(Page::Compare, cx);
         show(Page::Conversation, cx);
         assert_eq!(at(cx).0, max, "still at the end");
+    }
+
+    /// Finding in the conversation goes to each message that has the text,
+    /// unfolding a resolved thread to show it and folding it again when the
+    /// next match is in another; a thread that was open stays open.
+    #[gpui::test]
+    fn the_conversation_is_searched_unfolding_what_it_goes_to(cx: &mut gpui::TestAppContext) {
+        use crate::review::repo::tests::write;
+        use crate::review::store::{Side, Target};
+
+        let (fixture, cx) = super::super::tests::fixture(cx);
+        let lines: String = (1..=4).map(|n| format!("line {n}\n")).collect();
+        write(&fixture.repos.clone, "lib.rs", &lines);
+        let review = super::super::tests::open(&fixture, "a", cx);
+        let to = review.read_with(cx, |review, _| review.shown.as_ref().unwrap().to);
+        // Long, so the last thread is well below the first screen.
+        let long = "paragraph\n\n".repeat(100);
+        let texts = [
+            format!("An apple, open. {long}"),
+            "An apple, resolved.".to_string(),
+            format!("A banana, resolved. {long}"),
+            "Another APPLE, resolved.".to_string(),
+        ];
+        cx.update(|_, cx| {
+            review.update(cx, |review, cx| {
+                for (line, text) in texts.iter().enumerate() {
+                    let target = Target::Lines {
+                        state: to,
+                        side: Side::New,
+                        path: "lib.rs".into(),
+                        start: line as u32 + 1,
+                        end: line as u32 + 1,
+                        removed: None,
+                    };
+                    review.comment(target, text.clone(), None, cx);
+                }
+            })
+        });
+        cx.run_until_parked();
+        let ids: Vec<ThreadId> = review.read_with(cx, |review, _| {
+            let threads = &review.review.as_ref().unwrap().threads;
+            threads.iter().map(|thread| thread.id).collect()
+        });
+        cx.update(|_, cx| {
+            review.update(cx, |review, cx| {
+                for id in &ids[1..] {
+                    review.resolve(*id, cx);
+                }
+            })
+        });
+        cx.run_until_parked();
+
+        let mcp = cx.update(|_, cx| fixture.reviews.read(cx).shared.mcp.clone());
+        let holder = Rc::new(std::cell::RefCell::new(None));
+        let keep = holder.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let tab = cx.new(|cx| ReviewTab::new(review, mcp, window, cx));
+            *keep.borrow_mut() = Some(tab.clone());
+            gpui_component::Root::new(tab, window, cx)
+        });
+        let tab = holder.borrow_mut().take().unwrap();
+        cx.update(|window, cx| {
+            tab.update(cx, |tab, cx| {
+                tab.page = Page::Conversation;
+                window.focus(&tab.page_focus, cx);
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            cx.bind_keys([gpui::KeyBinding::new(
+                crate::platform::keys::FIND,
+                FindInConversation,
+                Some(CONVERSATION_CONTEXT),
+            )])
+        });
+
+        // Which match is gone to, which threads are unfolded, and how far
+        // down the page is.
+        let state = |cx: &mut gpui::VisualTestContext| {
+            tab.read_with(cx, |tab, cx| {
+                let review = tab.review.read(cx).review.clone().unwrap();
+                let unfolded: Vec<usize> = conversation_order(&review)
+                    .iter()
+                    .filter(|thread| !tab.folded_thread(&conversation_card(thread.id), thread))
+                    .map(|thread| ids.iter().position(|id| *id == thread.id).unwrap())
+                    .collect();
+                let at = tab
+                    .in_conversation
+                    .matches
+                    .current()
+                    .map(|found| ids.iter().position(|id| *id == found.at.0).unwrap());
+                (at, unfolded, -tab.conversation_scroll.offset().y)
+            })
+        };
+        assert_eq!(state(cx), (None, vec![0], px(0.)), "the open thread open");
+
+        cx.simulate_keystrokes(crate::platform::keys::FIND);
+        cx.simulate_input("apple");
+        cx.run_until_parked();
+        let (at, unfolded, _) = state(cx);
+        assert_eq!(
+            (at, unfolded),
+            (Some(0), vec![0]),
+            "found where it was open"
+        );
+
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let (at, unfolded, _) = state(cx);
+        assert_eq!((at, unfolded), (Some(1), vec![0, 1]), "resolved, unfolded");
+
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let (at, unfolded, down) = state(cx);
+        assert_eq!(
+            (at, unfolded),
+            (Some(3), vec![0, 3]),
+            "the one before folded again, the open one left open"
+        );
+        assert!(down > px(0.), "scrolled down to it");
+
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let (at, unfolded, _) = state(cx);
+        assert_eq!((at, unfolded), (Some(0), vec![0]), "round to the first");
+
+        // Folded by hand while gone to, a thread is the user's: going on
+        // does not unfold it again behind their back, nor fold it.
+        cx.simulate_keystrokes("shift-enter");
+        cx.run_until_parked();
+        assert_eq!(state(cx).1, vec![0, 3]);
+        cx.update(|_, cx| {
+            tab.update(cx, |tab, _| {
+                tab.fold_by_hand(conversation_card(ids[3]), false)
+            })
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(state(cx).1, vec![0, 3], "kept open, as the user left it");
     }
 
     /// The search bar opens on the app's find chord, finds as it is typed

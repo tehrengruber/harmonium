@@ -110,12 +110,17 @@ pub fn install(host: &Host, mcp: &Mcp, cx: &mut App) {
         },
         Some("Input"),
     )]);
-    // Search the whole diff. Outside a text field only: those search
-    // themselves on it.
+    // Search the whole diff, or the conversation. Outside a text field
+    // only: those search themselves on it.
     cx.bind_keys([gpui::KeyBinding::new(
         crate::platform::keys::FIND,
         view::FindInDiff,
         Some(view::COMPARE_CONTEXT),
+    )]);
+    cx.bind_keys([gpui::KeyBinding::new(
+        crate::platform::keys::FIND,
+        view::FindInConversation,
+        Some(view::CONVERSATION_CONTEXT),
     )]);
     host.register_extension(ReviewExtension { reviews }, cx);
 }

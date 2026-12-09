@@ -3,9 +3,9 @@
 use std::collections::HashMap;
 
 use gpui::{
-    div, prelude::FluentBuilder as _, AnyView, App, AppContext as _, Context, Entity,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window,
+    div, list, prelude::FluentBuilder as _, px, AnyElement, AnyView, App, AppContext as _, Context,
+    Entity, InteractiveElement as _, IntoElement, ListAlignment, ListOffset, ListState,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
 };
 use gpui_component::input::InputState;
 use gpui_component::scroll::{Scrollbar, ScrollbarAxis, ScrollbarMode};
@@ -29,10 +29,25 @@ pub struct MessagesView {
     host: Host,
     pub requests: Vec<Request>,
     pub log: Vec<LoggedMessage>,
-    /// Threads folded by hand, by the `msg_id` they start with, and how
+    /// Threads folded by hand, by the log index they start at, and how
     /// many messages each had then: one that has more since is open again.
-    folds: HashMap<String, usize>,
-    scroll: ScrollHandle,
+    folds: HashMap<usize, usize>,
+    texts: thread::Texts,
+    /// The threads as the list was last told of them.
+    threads: Vec<Vec<usize>>,
+    shown: Vec<Shown>,
+    /// Where the reader is, as a thread and how far into it rather than in
+    /// pixels: a message moves its thread to the top, and everything
+    /// between there and where it was moves with it.
+    list: ListState,
+}
+
+/// What a thread's drawing depends on, by the log index it starts at.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Shown {
+    id: usize,
+    count: usize,
+    folded: bool,
 }
 
 impl MessagesView {
@@ -43,23 +58,58 @@ impl MessagesView {
             requests: Vec::new(),
             log,
             folds: HashMap::new(),
-            scroll: ScrollHandle::default(),
+            texts: thread::Texts::default(),
+            threads: Vec::new(),
+            shown: Vec::new(),
+            list: ListState::new(0, ListAlignment::Top, px(200.)).measure_all(),
+        }
+    }
+
+    /// Bring the list up to the log and folds, keeping the reader where
+    /// they were: on the newest thread when at the top, else on the thread
+    /// they were in, wherever it has moved to.
+    fn sync(&mut self) {
+        let threads = threads(&self.log, &self.agent);
+        let shown: Vec<Shown> = threads
+            .iter()
+            .map(|indices| Shown {
+                id: indices[0],
+                count: indices.len(),
+                folded: self.folds.get(&indices[0]) == Some(&indices.len()),
+            })
+            .collect();
+        self.threads = threads;
+        if shown == self.shown {
+            return;
+        }
+        let top = self.list.logical_scroll_top();
+        let at_top = top == ListOffset::default();
+        let anchor = self.shown.get(top.item_ix).copied();
+        let (removed, inserted) = splices(&self.shown, &shown);
+        for &ix in removed.iter().rev() {
+            self.list.splice(ix..ix + 1, 0);
+        }
+        for &ix in &inserted {
+            self.list.splice(ix..ix, 1);
+        }
+        self.shown = shown;
+        if at_top {
+            self.list.scroll_to(ListOffset::default());
+        } else if let Some(anchor) = anchor.filter(|anchor| !self.shown.contains(anchor)) {
+            // The thread read in changed, so the list let go of it.
+            if let Some(item_ix) = self.shown.iter().position(|s| s.id == anchor.id) {
+                self.list.scroll_to(ListOffset {
+                    item_ix,
+                    offset_in_item: top.offset_in_item,
+                });
+            }
         }
     }
 }
 
 impl Render for MessagesView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut column = div()
-            .id("collab-messages")
-            .size_full()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .px_2()
-            .py_1()
-            .track_scroll(&self.scroll)
-            .overflow_y_scroll();
+        self.sync();
         // What waits on the user is held above the threads rather than
         // scrolled with them: each card may shrink to what the tab has room
         // for, and the request inside scrolls its own body, so its buttons
@@ -84,132 +134,31 @@ impl Render for MessagesView {
                     .bg(theme::raised())
                     .child(request.view.clone())
             }));
-        if self.log.is_empty() && self.requests.is_empty() {
-            column = column.child(
-                div()
-                    .text_color(theme::fg_dim())
-                    .text_sm()
-                    .child("No messages yet."),
-            );
-        }
-        let ground = cx.theme().background;
-        for indices in threads(&self.log, &self.agent) {
-            let first = &self.log[indices[0]];
-            let (peer, peer_name, peer_project) = if first.from == self.agent {
-                (&first.to, &first.to_name, &first.to_project)
-            } else {
-                (&first.from, &first.from_name, &first.from_project)
-            };
-            // The peer's name leads to it while there is an agent to go to;
-            // a removed one is only a name, and a request for a new agent
-            // has none yet.
-            let reachable = first.kind != EntryKind::SpawnRequest && self.host.has_agent(peer, cx);
-            let key = first.msg_id.clone();
-            let count = indices.len();
-            let folded = self.folds.get(&key) == Some(&count);
-            let id = indices[0];
-            let heading = thread::heading(
-                format!("thread-{id}-fold"),
-                "",
-                folded,
-                cx.listener(move |this, _, _, cx| {
-                    if folded {
-                        this.folds.remove(&key);
-                    } else {
-                        this.folds.insert(key.clone(), count);
-                    }
-                    cx.notify();
-                }),
-            );
-            let who = if first.kind == EntryKind::SpawnRequest {
-                div().text_color(theme::fg()).child("A new agent")
-            } else {
-                div()
-                    .text_color(if reachable {
-                        theme::accent()
-                    } else {
-                        theme::fg()
-                    })
-                    .child(self.peer_name(
-                        format!("thread-{id}-peer"),
-                        peer,
-                        peer_name,
-                        reachable,
-                        cx,
-                    ))
-            };
-            let heading = heading.child(
-                div()
-                    .flex()
-                    .gap_1()
-                    .child(who)
-                    .when(!peer_project.is_empty(), |who| {
-                        who.child(format!("· {peer_project}"))
-                    }),
-            );
-            let mut card = thread::frame(theme::border(), Some(ground)).child(heading);
-            if !folded {
-                for index in indices {
-                    let message = &self.log[index];
-                    // Who wrote it is in the arrow alone: a thread is only
-                    // ever between this agent and the one its heading names.
-                    let (arrow, arrow_color) = if message.from == self.agent {
-                        ("→", theme::fg_dim())
-                    } else {
-                        ("←", theme::accent())
-                    };
-                    card = card.child(
-                        div()
-                            .flex()
-                            .items_start()
-                            .gap_2()
-                            .px_1()
-                            .text_sm()
-                            .child(div().text_color(arrow_color).child(arrow))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_color(if message.rejected {
-                                        theme::fg_dim()
-                                    } else {
-                                        theme::fg()
-                                    })
-                                    .child(thread::markdown(
-                                        ("message-text", index),
-                                        message.text.clone(),
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_none()
-                                    .gap_2()
-                                    .text_xs()
-                                    .text_color(theme::fg_dim())
-                                    .when(message.rejected, |meta| {
-                                        meta.child(
-                                            div().text_color(theme::error()).child("rejected"),
-                                        )
-                                    })
-                                    .child(clock(message.at)),
-                            ),
-                    );
-                }
-            }
-            column = column.child(card);
-        }
-        // The bar sits in a still box over the scroller: inside it, it would
-        // be laid out in content space and slide away with the threads.
-        // Left out with no threads to scroll, where it would draw over the
-        // empty space under a request.
-        let threads = div()
-            .relative()
-            .flex_1()
-            .min_h_0()
-            .child(column)
-            .when(!self.log.is_empty(), |threads| {
-                threads.child(
+        let threads = if self.log.is_empty() {
+            div().when(self.requests.is_empty(), |empty| {
+                empty.px_2().py_1().child(
+                    div()
+                        .text_color(theme::fg_dim())
+                        .text_sm()
+                        .child("No messages yet."),
+                )
+            })
+        } else {
+            // The bar sits in a still box over the list: it is drawn only
+            // while the threads overflow.
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .child(
+                    list(
+                        self.list.clone(),
+                        cx.processor(|this, ix, _window, cx| this.thread(ix, cx)),
+                    )
+                    .size_full()
+                    .pb_1(),
+                )
+                .child(
                     div()
                         .absolute()
                         .top_0()
@@ -217,20 +166,124 @@ impl Render for MessagesView {
                         .right_0()
                         .bottom_0()
                         .child(
-                            Scrollbar::new(&self.scroll)
+                            Scrollbar::new(&self.list)
                                 .id("collab-messages-scrollbar")
                                 .axis(ScrollbarAxis::Vertical)
-                                // Drawn only while the threads overflow.
                                 .mode(ScrollbarMode::Always),
                         ),
                 )
-            });
+        };
         div()
             .size_full()
             .flex()
             .flex_col()
             .child(requests)
             .child(threads)
+    }
+}
+
+impl MessagesView {
+    /// The card of the `ix`th thread, newest first.
+    fn thread(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let Some(indices) = self.threads.get(ix) else {
+            return div().into_any_element();
+        };
+        let first = &self.log[indices[0]];
+        let (peer, peer_name, peer_project) = if first.from == self.agent {
+            (&first.to, &first.to_name, &first.to_project)
+        } else {
+            (&first.from, &first.from_name, &first.from_project)
+        };
+        // The peer's name leads to it while there is an agent to go to;
+        // a removed one is only a name, and a request for a new agent
+        // has none yet.
+        let reachable = first.kind != EntryKind::SpawnRequest && self.host.has_agent(peer, cx);
+        let id = indices[0];
+        let count = indices.len();
+        let folded = self.folds.get(&id) == Some(&count);
+        let heading = thread::heading(
+            format!("thread-{id}-fold"),
+            "",
+            folded,
+            cx.listener(move |this, _, _, cx| {
+                if folded {
+                    this.folds.remove(&id);
+                } else {
+                    this.folds.insert(id, count);
+                }
+                cx.notify();
+            }),
+        );
+        let who = if first.kind == EntryKind::SpawnRequest {
+            div().text_color(theme::fg()).child("A new agent")
+        } else {
+            div()
+                .text_color(if reachable {
+                    theme::accent()
+                } else {
+                    theme::fg()
+                })
+                .child(self.peer_name(format!("thread-{id}-peer"), peer, peer_name, reachable, cx))
+        };
+        let heading = heading.child(
+            div()
+                .flex()
+                .gap_1()
+                .child(who)
+                .when(!peer_project.is_empty(), |who| {
+                    who.child(format!("· {peer_project}"))
+                }),
+        );
+        let ground = cx.theme().background;
+        let mut card = thread::frame(theme::border(), Some(ground)).child(heading);
+        if !folded {
+            for &index in indices {
+                let message = &self.log[index];
+                let text = SharedString::from(format!("message-text-{index}"));
+                self.texts.keep(text.clone(), &message.text, cx);
+                // Who wrote it is in the arrow alone: a thread is only
+                // ever between this agent and the one its heading names.
+                let (arrow, arrow_color) = if message.from == self.agent {
+                    ("→", theme::fg_dim())
+                } else {
+                    ("←", theme::accent())
+                };
+                card = card.child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap_2()
+                        .px_1()
+                        .text_sm()
+                        .child(div().text_color(arrow_color).child(arrow))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(if message.rejected {
+                                    theme::fg_dim()
+                                } else {
+                                    theme::fg()
+                                })
+                                .child(self.texts.markdown(text, message.text.clone())),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .gap_2()
+                                .text_xs()
+                                .text_color(theme::fg_dim())
+                                .when(message.rejected, |meta| {
+                                    meta.child(div().text_color(theme::error()).child("rejected"))
+                                })
+                                .child(clock(message.at)),
+                        ),
+                );
+            }
+        }
+        // Spaced by the gap above each card; the list pads below the last.
+        div().px_2().pt_1().child(card).into_any_element()
     }
 }
 
@@ -290,6 +343,21 @@ fn threads(log: &[LoggedMessage], agent: &str) -> Vec<Vec<usize>> {
     }
     threads.sort_by_key(|thread| std::cmp::Reverse(thread.last().copied()));
     threads
+}
+
+/// How to turn a list of `old` items into `new`: the old positions to
+/// remove and then the new positions to insert, each ascending. An item
+/// kept as it was is left in place, so the list keeps its measure, and the
+/// reader's place if it is there; the kept ones are in the same order in
+/// both, as threads sorted by their last message are.
+fn splices(old: &[Shown], new: &[Shown]) -> (Vec<usize>, Vec<usize>) {
+    let removed = (0..old.len())
+        .filter(|&ix| !new.contains(&old[ix]))
+        .collect();
+    let inserted = (0..new.len())
+        .filter(|&ix| !old.contains(&new[ix]))
+        .collect();
+    (removed, inserted)
 }
 
 /// `HH:MM` of epoch seconds, UTC like harmonium's log.
@@ -409,6 +477,93 @@ mod tests {
             message("5", Some("not in this log")),
         ];
         assert_eq!(threads(&log, "a"), vec![vec![4], vec![0, 2, 3], vec![1]]);
+    }
+
+    fn shown(id: usize, count: usize) -> Shown {
+        Shown {
+            id,
+            count,
+            folded: false,
+        }
+    }
+
+    /// Applies `splices` the way `sync` hands them to the list.
+    fn apply(old: &[Shown], new: &[Shown]) -> Vec<Shown> {
+        let (removed, inserted) = splices(old, new);
+        let mut list = old.to_vec();
+        for &ix in removed.iter().rev() {
+            list.remove(ix);
+        }
+        for &ix in &inserted {
+            list.insert(ix, new[ix]);
+        }
+        list
+    }
+
+    /// A message to a thread further down takes that one thread out and
+    /// puts it on top; the threads between stay as they were measured.
+    #[test]
+    fn an_answer_moves_only_its_thread() {
+        let old = [shown(5, 1), shown(2, 2), shown(0, 1)];
+        let new = [shown(2, 3), shown(5, 1), shown(0, 1)];
+        assert_eq!(splices(&old, &new), (vec![1], vec![0]));
+        assert_eq!(apply(&old, &new), new);
+        let new = [shown(6, 1), shown(5, 1), shown(2, 2), shown(0, 1)];
+        assert_eq!(splices(&old, &new), (vec![], vec![0]));
+        let mut folded = old;
+        folded[2].folded = true;
+        assert_eq!(splices(&old, &folded), (vec![2], vec![2]));
+    }
+
+    /// Reading a thread down the tab, an answer to another one, and then
+    /// to the one being read, leave the reader where they were.
+    #[gpui::test]
+    fn the_reader_stays_with_their_thread(cx: &mut gpui::TestAppContext) {
+        let host = Host::new(gpui::WeakEntity::new_invalid());
+        let log = vec![message("1", None), message("2", None), message("3", None)];
+        let view = cx.new(|_| MessagesView::new("a".into(), host, log));
+        view.update(cx, |view, _| {
+            view.sync();
+            // Threads 3, 2, 1; reading 10px into 1.
+            view.list.scroll_to(ListOffset {
+                item_ix: 2,
+                offset_in_item: px(10.),
+            });
+            view.log.push(message("4", Some("2")));
+            view.sync();
+            assert_eq!(
+                view.list.logical_scroll_top(),
+                ListOffset {
+                    item_ix: 2,
+                    offset_in_item: px(10.)
+                },
+                "2 moved past from above: 1 is still third"
+            );
+            view.log.push(message("5", Some("1")));
+            view.sync();
+            assert_eq!(
+                view.list.logical_scroll_top(),
+                ListOffset {
+                    item_ix: 0,
+                    offset_in_item: px(10.)
+                },
+                "1 is answered: it is on top, and still being read"
+            );
+        });
+    }
+
+    /// At the top, the newest thread is what is read: one that starts
+    /// shows up there rather than pushing the reader down.
+    #[gpui::test]
+    fn the_top_follows_new_threads(cx: &mut gpui::TestAppContext) {
+        let host = Host::new(gpui::WeakEntity::new_invalid());
+        let view = cx.new(|_| MessagesView::new("a".into(), host, vec![message("1", None)]));
+        view.update(cx, |view, _| {
+            view.sync();
+            view.log.push(message("2", None));
+            view.sync();
+            assert_eq!(view.list.logical_scroll_top(), ListOffset::default());
+        });
     }
 
     /// A reply to one peer's message sent to another is a conversation

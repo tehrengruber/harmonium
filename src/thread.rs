@@ -2,17 +2,20 @@
 //! down its left side, a headline that folds it and carries what acts on
 //! it, then each message, who said it above what was said.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, px, rems, App, ClickEvent, Div, ElementId, Hsla, ImageCacheError, ImageSource,
-    InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    div, px, rems, App, AppContext as _, ClickEvent, Div, ElementId, Entity, Hsla, ImageCacheError,
+    ImageSource, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, StyleRefinement, Styled as _, Window,
 };
 use gpui_base::text::CodeBlock;
 use gpui_component::spinner::Spinner;
-use gpui_component::text::{SelectionFormat, TextView, TextViewStyle};
+use gpui_component::text::{SelectionFormat, TextView, TextViewState, TextViewStyle};
 use gpui_component::{ActiveTheme as _, Icon, Sizable as _};
 
 use crate::theme;
@@ -139,8 +142,12 @@ fn in_line_with_field(text: impl IntoElement) -> Div {
 /// keeps the library's plain blocks.
 pub fn markdown(id: impl Into<ElementId>, text: impl Into<SharedString>) -> TextView {
     let text = text.into();
-    let labelled = has_labelled_fence(&text);
-    let view = TextView::markdown(id, text);
+    inert(TextView::markdown(id, text.clone()), &text)
+}
+
+/// [`markdown`]'s settings, on `view` showing `text`.
+fn inert(view: TextView, text: &str) -> TextView {
+    let labelled = has_labelled_fence(text);
     #[cfg(feature = "math")]
     let view = view.plugin(crate::math::InlineMath).plugin(crate::math::DisplayMath);
     let code_block = StyleRefinement::default()
@@ -236,6 +243,37 @@ fn has_labelled_fence(text: &str) -> bool {
         }
     }
     false
+}
+
+/// The parsed messages of a view, held by the view. A [`markdown`] keeps
+/// its parse only while it is drawn: back on a tab that was hidden, every
+/// message is parsed again, a long one in the background, laid out short
+/// until it is done, and the page scrolled within that shorter height
+/// loses its place.
+#[derive(Clone, Default)]
+pub struct Texts(Rc<RefCell<HashMap<SharedString, Entity<TextViewState>>>>);
+
+impl Texts {
+    /// Hold `text` parsed under `id`.
+    pub fn keep(&self, id: SharedString, text: &str, cx: &mut App) {
+        let state = self.0.borrow().get(&id).cloned();
+        match state {
+            Some(state) => state.update(cx, |state, cx| state.set_text(text, cx)),
+            None => {
+                let state = cx.new(|cx| TextViewState::markdown(text, cx));
+                self.0.borrow_mut().insert(id, state);
+            }
+        }
+    }
+
+    /// [`markdown`], from what is held under `id` if anything is.
+    pub fn markdown(&self, id: SharedString, text: impl Into<SharedString>) -> TextView {
+        let text = text.into();
+        match self.0.borrow().get(&id) {
+            Some(state) => inert(TextView::new(state), &text),
+            None => markdown(id, text),
+        }
+    }
 }
 
 #[cfg(test)]

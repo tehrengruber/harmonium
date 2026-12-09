@@ -67,6 +67,9 @@ pub struct ReviewTab {
     conversation_scroll: ScrollHandle,
     past_scroll: ScrollHandle,
     submit_scroll: ScrollHandle,
+    /// The messages' text, parsed, so a page is as tall as it was when
+    /// its tab is shown again, and stays where it was scrolled to.
+    texts: thread::Texts,
     /// Held by those pages, rather than by anything on them, while they
     /// take Page Up and Page Down.
     page_focus: FocusHandle,
@@ -346,6 +349,7 @@ impl ReviewTab {
             conversation_scroll: ScrollHandle::default(),
             past_scroll: ScrollHandle::default(),
             submit_scroll: ScrollHandle::default(),
+            texts: thread::Texts::default(),
             page_focus: cx.focus_handle(),
             focus_at_press: None,
             summary,
@@ -521,6 +525,13 @@ impl ReviewTab {
             .get(card)
             .copied()
             .unwrap_or(thread.resolved)
+    }
+
+    /// Hold the text of `card`'s messages parsed, see [`Self::texts`].
+    fn keep_texts(&self, id: &str, card: &Card, cx: &mut App) {
+        for (index, message, _) in &card.messages {
+            self.texts.keep(body_id(id, *index), &message.body, cx);
+        }
     }
 
     /// `thread` drawn as `card`, showing `messages` of it: as a list shows
@@ -739,6 +750,7 @@ impl ReviewTab {
                 })
                 .collect();
             let card = self.card(&id, thread, messages, quotes.get(&thread.id));
+            self.keep_texts(&id, &card, cx);
             page = page.child(thread_card(drawn, &id, &card, false));
         }
         page.into_any_element()
@@ -858,14 +870,18 @@ impl ReviewTab {
             body = body.child(div().text_sm().text_color(theme::fg_dim()).child(line));
         }
         if !header.summary.is_empty() {
-            body = body.child(div().text_sm().child(thread::markdown(
-                SharedString::from(format!("past-summary-{}", id.0)),
-                header.summary,
-            )));
+            let summary = SharedString::from(format!("past-summary-{}", id.0));
+            self.texts.keep(summary.clone(), &header.summary, cx);
+            body = body.child(
+                div()
+                    .text_sm()
+                    .child(self.texts.markdown(summary, header.summary)),
+            );
         }
         for (thread, shown) in threads {
             let card_id = SharedString::from(format!("past-{}-{}", id.0, thread.id.0));
             let card = self.card(&card_id, thread, shown, quotes.get(&thread.id));
+            self.keep_texts(&card_id, &card, cx);
             body = body.child(thread_card(drawn, &card_id, &card, false));
         }
         list = list.child(body);
@@ -1715,6 +1731,7 @@ struct Drawn {
     deleting: Option<(ThreadId, usize)>,
     /// Threads commented in at once, waiting for the agent.
     asked: HashMap<ThreadId, Asked>,
+    texts: thread::Texts,
 }
 
 impl Render for ReviewTab {
@@ -1995,6 +2012,9 @@ impl Render for ReviewTab {
             .iter()
             .filter_map(|id| Some((*id, self.replies.get(id)?.parts(cx))))
             .collect();
+        for (id, card) in &cards {
+            self.keep_texts(id, card, cx);
+        }
         let cannot_ask = self.review.read(cx).cannot_ask(cx);
         let asked = self.review.read(cx).asked.clone();
         let drawn = Rc::new(Drawn {
@@ -2008,6 +2028,7 @@ impl Render for ReviewTab {
             deleting: self.deleting,
             ground: cx.theme().background,
             asked,
+            texts: self.texts.clone(),
         });
 
         let open_threads = review.threads.iter().filter(|t| !t.resolved).count();
@@ -2777,6 +2798,11 @@ fn editor_of(drawn: &Rc<Drawn>, parts: &EditorParts, trailing: Option<AnyElement
         .into_any_element()
 }
 
+/// What a message of card `card` is held under in [`ReviewTab::texts`].
+fn body_id(card: &str, index: usize) -> SharedString {
+    SharedString::from(format!("{card}-{index}-body"))
+}
+
 /// A thread or the editor, as the diff or the panel shows it.
 fn draw(drawn: &Rc<Drawn>, id: impl AsRef<str>, in_diff: bool) -> AnyElement {
     let id = id.as_ref();
@@ -2993,10 +3019,9 @@ fn thread_card(drawn: &Rc<Drawn>, id: &str, card: &Card, in_diff: bool) -> AnyEl
         card_box = card_box
             .child(thread::message(
                 by,
-                thread::markdown(
-                    SharedString::from(format!("{id}-{index}-body")),
-                    message.body.clone(),
-                ),
+                drawn
+                    .texts
+                    .markdown(body_id(id, index), message.body.clone()),
                 dim,
             ))
             .when_some(drawn.suggested.get(&(thread, index)), |card, snippet| {
@@ -3655,7 +3680,8 @@ mod tests {
     }
 
     /// The Conversation page keeps where it is scrolled to while another
-    /// page is shown, and moves a screen at a time on Page Up and Down.
+    /// page is shown, long messages and all, and moves a screen at a time
+    /// on Page Up and Down.
     #[gpui::test]
     fn the_conversation_scrolls_by_page_and_stays_where_it_was(cx: &mut gpui::TestAppContext) {
         use crate::review::repo::tests::write;
@@ -3677,7 +3703,9 @@ mod tests {
                         end: line,
                         removed: None,
                     };
-                    review.comment(target, format!("Comment {line}"), None, cx);
+                    // Longer than TextView parses while it is drawn.
+                    let text = format!("Comment {line}: {}", "word ".repeat(1000));
+                    review.comment(target, text, None, cx);
                 }
             })
         });
@@ -3734,5 +3762,11 @@ mod tests {
         }
         cx.run_until_parked();
         assert_eq!(at(cx).0, max, "no further than the end");
+
+        // Shown again, the messages are as tall as they were: read anew,
+        // they would be laid out short, and the page cut back to that.
+        show(Page::Compare, cx);
+        show(Page::Conversation, cx);
+        assert_eq!(at(cx).0, max, "still at the end");
     }
 }

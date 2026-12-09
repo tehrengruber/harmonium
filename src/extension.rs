@@ -23,7 +23,7 @@ use gpui_component::tab::Tab;
 
 use crate::theme;
 
-use crate::state::{AgentId, Env, EnvPresetRecord, WorkspaceMode};
+use crate::state::{AgentId, Env, EnvPresetRecord, GroupId, WorkspaceMode};
 use crate::workspace::Workspace;
 
 /// A yes/no an extension can put in front of the user, in a tab of its own
@@ -103,8 +103,11 @@ pub trait Extension: 'static {
 pub struct AgentForm {
     /// The project the agent is in, or is to be spawned in.
     pub project_path: PathBuf,
-    /// The agent edited; `None` for a task not spawned yet.
-    pub agent: Option<AgentId>,
+    /// The agent edited, or for a task not spawned yet the id it will be
+    /// spawned with: [`Host::agent`] knows it only once it is.
+    pub agent: AgentId,
+    /// The sidebar group it is in, or is to be spawned in, by id.
+    pub group: Option<GroupId>,
 }
 
 pub struct FormSection {
@@ -305,6 +308,11 @@ pub enum WorkspaceEvent {
     AgentChanged { agent: AgentId },
     /// The agent is gone for good: forget whatever is kept about it.
     AgentRemoved { agent: AgentId },
+    /// The project at `path` is gone, its agents removed before it: forget
+    /// whatever is kept about it.
+    ProjectRemoved { path: PathBuf },
+    /// The sidebar group is gone; its agents are ungrouped, not removed.
+    GroupRemoved { group: GroupId },
     /// What the agent's session is doing changed, as [`AgentInfo::activity`]
     /// reports it: set through [`Host::set_activity`], or cleared because
     /// the session started, exited or was torn down. Only real changes.
@@ -338,8 +346,9 @@ pub struct AgentInfo {
     pub name: String,
     pub project: String,
     pub project_path: PathBuf,
-    /// The sidebar group it sits under in its project, by name.
-    pub group: Option<String>,
+    /// The sidebar group it sits under in its project, by id: see
+    /// [`crate::state::AgentGroup`].
+    pub group: Option<GroupId>,
     pub branch: Option<String>,
     /// Where it works: its worktree, or the project's checkout.
     pub workdir: PathBuf,
@@ -376,6 +385,8 @@ pub struct ProjectInfo {
     /// What new worktrees branch off.
     pub default_branch: String,
     pub agent_count: usize,
+    /// Its sidebar groups, by id, in sidebar order.
+    pub groups: Vec<GroupId>,
 }
 
 /// What the spawn form opens with.

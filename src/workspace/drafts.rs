@@ -48,7 +48,7 @@ impl Workspace {
             project.expanded = true;
             if let Some(record) = group
                 .as_ref()
-                .and_then(|name| project.groups.iter_mut().find(|g| &g.name == name))
+                .and_then(|id| project.groups.iter_mut().find(|g| &g.id == id))
             {
                 record.expanded = true;
             }
@@ -56,10 +56,12 @@ impl Workspace {
         }
         let environments = self.offered_environments(cx);
         let last_used = self.last_spawned_preset(&project_path);
+        let agent = crate::state::new_agent_id();
         let sections = self.form_sections(
             &extension::AgentForm {
                 project_path: project_path.clone(),
-                agent: None,
+                agent: agent.clone(),
+                group: group.clone(),
             },
             window,
             cx,
@@ -77,6 +79,7 @@ impl Workspace {
                 cx,
             );
             form.in_pane = true;
+            form.agent = agent;
             form.sections = sections;
             form
         });
@@ -125,8 +128,8 @@ impl Workspace {
             return;
         };
         let group = group
-            .filter(|name| project.groups.iter().any(|g| &g.name == name))
-            .or_else(|| project.groups.first().map(|g| g.name.clone()));
+            .filter(|id| project.groups.iter().any(|g| &g.id == id))
+            .or_else(|| project.groups.first().map(|g| g.id.clone()));
         let path = project.path.clone();
         self.open_draft(path, group, window, cx);
     }
@@ -209,7 +212,7 @@ impl Workspace {
                             .projects
                             .iter()
                             .find(|p| p.path == project)
-                            .is_some_and(|p| p.groups.iter().any(|g| g.name == own))
+                            .is_some_and(|p| p.groups.iter().any(|g| g.id == own))
                     }),
                 }
             })

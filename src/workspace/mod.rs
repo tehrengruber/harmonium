@@ -889,6 +889,11 @@ impl Workspace {
                 path: project.path.clone(),
                 default_branch: git::default_branch(&project.path),
                 agent_count: project.agents.len(),
+                groups: project
+                    .groups
+                    .iter()
+                    .map(|group| group.id.clone())
+                    .collect(),
             })
             .collect()
     }
@@ -916,9 +921,11 @@ impl Workspace {
     ) -> gpui::AnyView {
         let environments = self.offered_environments(cx);
         let last_used = self.last_spawned_preset(&request.project_path);
+        let agent = state::new_agent_id();
         let form = extension::AgentForm {
             project_path: request.project_path.clone(),
-            agent: None,
+            agent: agent.clone(),
+            group: None,
         };
         let sections = self.form_sections(&form, window, cx);
         let dialog = cx.new(|cx| {
@@ -932,6 +939,7 @@ impl Workspace {
                 cx,
             );
             dialog.prefill(&request, window, cx);
+            dialog.agent = agent;
             dialog.sections = sections;
             dialog
         });
@@ -1589,6 +1597,7 @@ impl Workspace {
             self.teardown_agent(agent, cx);
         }
         self.persist(cx);
+        cx.emit(WorkspaceEvent::ProjectRemoved { path: project.path });
         cx.notify();
     }
 
@@ -2081,6 +2090,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<SpawnOutcome> {
         let dialogs::SpawnForm {
+            agent: id,
             project_path,
             task,
             group,
@@ -2089,7 +2099,13 @@ impl Workspace {
             section_saves,
             ..
         } = form;
-        let id = uuid::Uuid::new_v4().to_string();
+        // The form's sections were given this id; one already taken would
+        // be a form spawned twice, which then gets a fresh one.
+        let id = if self.state.agent(&id).is_some() {
+            state::new_agent_id()
+        } else {
+            id
+        };
         let record = new_agent_record(id.clone(), &task, &workspace, runs, env_presets);
         // Resolved the way every later start resolves it, so the first one
         // is not the odd one out.
@@ -2114,7 +2130,7 @@ impl Workspace {
         cx.emit(WorkspaceEvent::AgentAdded { agent: id.clone() });
         // Spawned from a group header: land in that group, unless it was
         // renamed or deleted while the planner was running.
-        if let Some(group) = group.filter(|name| project.group_index(name).is_some()) {
+        if let Some(group) = group.filter(|id| project.group_index(id).is_some()) {
             if let Some(agent) = project.agents.last_mut() {
                 agent.group = Some(group);
             }
@@ -2737,10 +2753,7 @@ impl Workspace {
             let Some(agent) = project.agents.iter().find(|agent| &agent.id == id) else {
                 continue;
             };
-            let group = agent
-                .group
-                .clone()
-                .and_then(|name| project.group_index(&name));
+            let group = agent.group.clone().and_then(|id| project.group_index(&id));
             let mut changed = !project.expanded;
             project.expanded = true;
             if let Some(group) = group.map(|index| &mut project.groups[index]) {
@@ -2860,9 +2873,11 @@ impl Workspace {
         // preset edited later must not change what this dialog offers.
         let presets = self.state.settings.presets.clone();
         let env_presets = self.offered_environments(cx);
+        let project = self.state.project_for_agent(&id)?;
         let form = extension::AgentForm {
-            project_path: self.state.project_for_agent(&id)?.path.clone(),
-            agent: Some(id.clone()),
+            project_path: project.path.clone(),
+            agent: id.clone(),
+            group: project.group_of(record).map(str::to_string),
         };
         let sections = self.form_sections(&form, window, cx);
         let dialog = cx.new(|cx| AgentDialog::new(&presets, &env_presets, window, cx));
@@ -3011,7 +3026,9 @@ impl Workspace {
                     // keeps the one it had rather than losing its rows.
                     Some(existing) if text.is_empty() => {
                         if existing.name.is_empty() {
-                            project.remove_group(*group);
+                            if let Some(group) = project.remove_group(*group) {
+                                cx.emit(WorkspaceEvent::GroupRemoved { group: group.id });
+                            }
                         }
                     }
                     Some(_) => project.rename_group(*group, text),
@@ -3049,7 +3066,9 @@ impl Workspace {
             let (project, group) = (*project, *group);
             if let Some(record) = self.state.projects.get_mut(project) {
                 if record.groups.get(group).is_some_and(|g| g.name.is_empty()) {
-                    record.remove_group(group);
+                    if let Some(group) = record.remove_group(group) {
+                        cx.emit(WorkspaceEvent::GroupRemoved { group: group.id });
+                    }
                 }
             }
         }
@@ -3089,11 +3108,14 @@ impl Workspace {
         let Some(project) = self.state.projects.get_mut(project_index) else {
             return;
         };
-        project.remove_group(group);
+        let removed = project.remove_group(group);
         // Indices behind it have shifted; an edit still pointing at one would
         // rename the wrong group.
         self.inline_edit = None;
         self.persist(cx);
+        if let Some(group) = removed {
+            cx.emit(WorkspaceEvent::GroupRemoved { group: group.id });
+        }
         cx.notify();
     }
 }
@@ -4196,12 +4218,13 @@ mod tests {
             this.unspawned_terminals = Some(Vec::new());
             let mut first = ProjectRecord::new(PathBuf::from("/repos/first"));
             first.name = "first".into();
-            first.groups = vec![AgentGroup::new("g")];
+            let group = AgentGroup::new("g");
             first.agents = vec![
-                agent("grouped-hit", Some("g")),
+                agent("grouped-hit", Some(&group.id)),
                 agent("loose-hit", None),
                 agent("miss", None),
             ];
+            first.groups = vec![group];
             let mut second = ProjectRecord::new(PathBuf::from("/repos/second"));
             second.name = "second".into();
             second.agents = vec![agent("other-hit", None)];
@@ -5576,6 +5599,7 @@ mod tests {
             this.state.projects = vec![occupied, empty];
             cx.notify();
         });
+        let (heard, _subscription) = listen(&workspace, cx);
 
         workspace.update(cx, |this, cx| this.remove_project(0, cx));
         workspace.read_with(cx, |this, _| {
@@ -5610,6 +5634,13 @@ mod tests {
                 .collect();
             assert_eq!(names, ["occupied"]);
         });
+        assert_eq!(
+            *heard.borrow(),
+            [WorkspaceEvent::ProjectRemoved {
+                path: PathBuf::from("/repos/empty")
+            }],
+            "extensions hear only the project that went"
+        );
     }
 
     /// A run is dragged by its header, and the agents in it come along —
@@ -7045,8 +7076,8 @@ mod tests {
             project.groups = vec![
                 AgentGroup::new("review"),
                 AgentGroup {
-                    name: "later".into(),
                     expanded: false,
+                    ..AgentGroup::new("later")
                 },
                 AgentGroup::new("empty"),
             ];
@@ -7058,7 +7089,8 @@ mod tests {
                 // ungrouped run, never a row that isn't drawn at all.
                 agent("orphan", Some("gone")),
             ];
-            project.normalize_agent_order();
+            // Membership by name, moved over to the groups' ids.
+            project.normalize();
             this.state.projects = vec![project];
             cx.notify();
         });

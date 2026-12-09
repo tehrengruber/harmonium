@@ -69,11 +69,11 @@ pub struct AgentRecord {
     /// list merged with the preset's at every start would not let it do.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env_presets: Vec<String>,
-    /// Name of the [`AgentGroup`] this agent sits under in the sidebar.
-    /// `None` — or a name the project has no group for — is the ungrouped
+    /// The [`AgentGroup`] this agent sits under in the sidebar, by id.
+    /// `None` — or an id the project has no group for — is the ungrouped
     /// run rendered above the first header.
     #[serde(default)]
-    pub group: Option<String>,
+    pub group: Option<GroupId>,
 }
 
 /// The tabs `present`, in their default order, arranged by `saved`, the
@@ -118,20 +118,38 @@ pub struct TerminalTabRecord {
     pub cwd: Option<PathBuf>,
 }
 
+/// What identifies an [`AgentGroup`]: it stays when the group is renamed.
+pub type GroupId = String;
+
 /// A named run of agents inside a project — "review", "on hold", whatever
-/// the split is. All a group holds is a name and whether it is folded;
-/// membership lives on the agent, so an agent has exactly one home and
-/// removing it is still a single write.
+/// the split is. All a group holds is its id, a name and whether it is
+/// folded; membership lives on the agent, by id, so an agent has exactly one
+/// home and removing it is still a single write.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct AgentGroup {
+    /// Files from before groups had ids have none: each group is given one
+    /// as it is read, and its agents moved over to it by
+    /// [`ProjectRecord::normalize`].
+    #[serde(default = "new_group_id")]
+    pub id: GroupId,
     pub name: String,
     #[serde(default = "default_true")]
     pub expanded: bool,
 }
 
+/// A fresh id for an agent about to be spawned.
+pub fn new_agent_id() -> AgentId {
+    uuid::Uuid::new_v4().to_string()
+}
+
+fn new_group_id() -> GroupId {
+    uuid::Uuid::new_v4().to_string()
+}
+
 impl AgentGroup {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
+            id: new_group_id(),
             name: name.into(),
             expanded: true,
         }
@@ -146,8 +164,8 @@ pub struct PendingAgentMove<'a> {
     /// header, which drops at the top of that group — the only way to fill a
     /// group that has no rows to aim at.
     pub to: Option<&'a AgentId>,
-    /// The group the dragged row lands in: the one owning `to`, or the
-    /// hovered header's.
+    /// The group the dragged row lands in, by id: the one owning `to`, or
+    /// the hovered header's.
     pub group: Option<&'a str>,
 }
 
@@ -462,22 +480,22 @@ impl ProjectRecord {
         }
     }
 
-    pub fn group_index(&self, name: &str) -> Option<usize> {
-        self.groups.iter().position(|group| group.name == name)
+    pub fn group_index(&self, id: &str) -> Option<usize> {
+        self.groups.iter().position(|group| group.id == id)
     }
 
-    /// The group an agent actually renders under. A name no group has counts
-    /// as ungrouped: a hand-edited state file should cost the grouping, not
-    /// the row.
+    /// The group an agent actually renders under, by id. An id no group has
+    /// counts as ungrouped: a hand-edited state file should cost the
+    /// grouping, not the row.
     pub fn group_of<'a>(&self, agent: &'a AgentRecord) -> Option<&'a str> {
         agent
             .group
             .as_deref()
-            .filter(|name| self.group_index(name).is_some())
+            .filter(|id| self.group_index(id).is_some())
     }
 
-    /// A name no other group is using. Membership is by name, so two groups
-    /// sharing one would each claim the other's agents.
+    /// A name no other group is using, so the sidebar never shows two
+    /// groups that look the same.
     pub fn unique_group_name(&self, wanted: &str, except: Option<usize>) -> String {
         let taken = |name: &str| {
             self.groups
@@ -494,33 +512,29 @@ impl ProjectRecord {
             .unwrap_or_else(|| wanted.to_string())
     }
 
-    /// Rename a group, carrying its agents with it.
+    /// Rename a group; its agents stay in it, by id.
     pub fn rename_group(&mut self, index: usize, name: &str) {
         if self.groups.get(index).is_none() {
             return;
         }
-        let name = self.unique_group_name(name, Some(index));
-        let old = std::mem::replace(&mut self.groups[index].name, name.clone());
-        for agent in &mut self.agents {
-            if agent.group.as_deref() == Some(old.as_str()) {
-                agent.group = Some(name.clone());
-            }
-        }
+        self.groups[index].name = self.unique_group_name(name, Some(index));
     }
 
     /// Delete a group, leaving its agents in the project as ungrouped rows.
-    /// Dissolving a group must never remove work.
-    pub fn remove_group(&mut self, index: usize) {
+    /// Dissolving a group must never remove work. The group removed, if
+    /// there was one at `index`.
+    pub fn remove_group(&mut self, index: usize) -> Option<AgentGroup> {
         if index >= self.groups.len() {
-            return;
+            return None;
         }
         let group = self.groups.remove(index);
         for agent in &mut self.agents {
-            if agent.group.as_deref() == Some(group.name.as_str()) {
+            if agent.group.as_ref() == Some(&group.id) {
                 agent.group = None;
             }
         }
         self.normalize_agent_order();
+        Some(group)
     }
 
     /// Where an agent sorts in the sidebar: the ungrouped run first, then
@@ -545,23 +559,28 @@ impl ProjectRecord {
 
     /// Repair what a state file should never contain: unnamed groups (an
     /// inline rename the app died in the middle of), two groups with one
-    /// name, and membership pointing at neither.
+    /// name or one id, and membership pointing at none. Membership by name,
+    /// from files before groups had ids, is moved over to the group's id.
     pub fn normalize(&mut self) {
-        let mut kept: Vec<String> = Vec::new();
-        self.groups.retain(|group| {
-            let keep = !group.name.trim().is_empty() && !kept.contains(&group.name);
-            if keep {
-                kept.push(group.name.clone());
-            }
-            keep
-        });
-        for agent in &mut self.agents {
-            if let Some(name) = agent.group.as_deref() {
-                if !kept.iter().any(|kept| kept == name) {
-                    agent.group = None;
-                }
+        let mut kept: Vec<&AgentGroup> = Vec::new();
+        let groups = std::mem::take(&mut self.groups);
+        for group in &groups {
+            let taken = kept
+                .iter()
+                .any(|other| other.name == group.name || other.id == group.id);
+            if !group.name.trim().is_empty() && !taken {
+                kept.push(group);
             }
         }
+        for agent in &mut self.agents {
+            let Some(old) = agent.group.as_deref() else {
+                continue;
+            };
+            let by_id = kept.iter().find(|group| group.id == old);
+            let by_name = || kept.iter().find(|group| group.name == old);
+            agent.group = by_id.or_else(by_name).map(|group| group.id.clone());
+        }
+        self.groups = kept.into_iter().cloned().collect();
         self.normalize_agent_order();
     }
 
@@ -611,8 +630,8 @@ impl ProjectRecord {
 pub struct AgentRow {
     /// Index into the project's `agents`.
     pub index: usize,
-    /// The group it renders under.
-    pub group: Option<String>,
+    /// The group it renders under, by id.
+    pub group: Option<GroupId>,
 }
 
 impl PresetRecord {
@@ -2260,15 +2279,21 @@ mod tests {
     };
     const RESUME_FLAG: &str = "--continue";
 
-    /// A project holding `agents`, each written as `name` or `name@group`.
+    /// A project holding `agents`, each written as `name` or `name@group`,
+    /// the group by name: in the agent by the id of the first group of that
+    /// name, or as written if there is none.
     fn project(groups: &[&str], agents: &[&str]) -> ProjectRecord {
         let mut project = ProjectRecord::new(PathBuf::from("/repo"));
         project.groups = groups.iter().map(|name| AgentGroup::new(*name)).collect();
+        let id = |group: &str| {
+            let named = project.groups.iter().find(|g| g.name == group);
+            named.map_or(group.to_string(), |g| g.id.clone())
+        };
         project.agents = agents
             .iter()
             .map(|spec| {
                 let (name, group) = match spec.split_once('@') {
-                    Some((name, group)) => (name, Some(group.to_string())),
+                    Some((name, group)) => (name, Some(id(group))),
                     None => (*spec, None),
                 };
                 AgentRecord {
@@ -2293,17 +2318,26 @@ mod tests {
         project
     }
 
-    /// The agents as the sidebar would draw them: `name@group`, ungrouped
-    /// first, then each group's run.
+    /// The agents as the sidebar would draw them: `name@group`, the group
+    /// by name, ungrouped first, then each group's run.
     fn shown(project: &ProjectRecord, pending: Option<PendingAgentMove<'_>>) -> Vec<String> {
         project
             .previewed_agents(pending)
             .into_iter()
-            .map(|AgentRow { index, group }| match group {
-                Some(group) => format!("{}@{group}", project.agents[index].name),
-                None => project.agents[index].name.clone(),
+            .map(|AgentRow { index, group }| {
+                let name = &project.agents[index].name;
+                match group.and_then(|id| project.group_index(&id)) {
+                    Some(group) => format!("{name}@{}", project.groups[group].name),
+                    None => name.clone(),
+                }
             })
             .collect()
+    }
+
+    /// The id of the group named `name`.
+    fn group_id<'a>(project: &'a ProjectRecord, name: &str) -> &'a str {
+        let group = project.groups.iter().find(|group| group.name == name);
+        &group.expect("a group of that name").id
     }
 
     #[test]
@@ -2349,7 +2383,7 @@ mod tests {
             Some(PendingAgentMove {
                 from: &"a".to_string(),
                 to: Some(&"c".to_string()),
-                group: Some("review"),
+                group: Some(group_id(&project, "review")),
             }),
         );
         assert_eq!(moved, ["b", "a@review", "c@review"]);
@@ -2360,7 +2394,7 @@ mod tests {
             Some(PendingAgentMove {
                 from: &"b".to_string(),
                 to: None,
-                group: Some("review"),
+                group: Some(group_id(&project, "review")),
             }),
         );
         assert_eq!(onto_header, ["a", "b@review", "c@review"]);
@@ -2374,7 +2408,7 @@ mod tests {
             Some(PendingAgentMove {
                 from: &"a".to_string(),
                 to: None,
-                group: Some("review"),
+                group: Some(group_id(&project, "review")),
             }),
         );
         assert_eq!(moved, ["b", "a@review"]);
@@ -2400,6 +2434,19 @@ mod tests {
         project.groups.push(AgentGroup::new("later"));
         project.rename_group(1, "to review");
         assert_eq!(project.groups[1].name, "to review 2");
+    }
+
+    /// A file from before groups had ids names an agent's group: the agent
+    /// is moved over to the group's id as the file is read.
+    #[test]
+    fn membership_by_name_moves_over_to_the_id() {
+        let mut project = project(&["review"], &["a"]);
+        project.agents[0].group = Some("review".into());
+        project.normalize();
+        assert_eq!(
+            project.agents[0].group.as_deref(),
+            Some(group_id(&project, "review"))
+        );
     }
 
     #[test]

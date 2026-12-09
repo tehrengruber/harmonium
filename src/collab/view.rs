@@ -6,14 +6,15 @@ use std::path::PathBuf;
 use gpui::{
     div, list, prelude::FluentBuilder as _, px, AnyElement, AnyView, App, AppContext as _, Context,
     Entity, InteractiveElement as _, IntoElement, ListAlignment, ListOffset, ListState,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window,
 };
 use gpui_component::input::InputState;
 use gpui_component::scroll::{Scrollbar, ScrollbarAxis, ScrollbarMode};
 use gpui_component::ActiveTheme as _;
 
 use super::store::{
-    self, Direction, EntryKind, Lasts, LoggedMessage, Permission, Permissions, Settings, Target,
+    self, Direction, Edits, EntryKind, Lasts, LoggedMessage, Period, Settings, Target,
 };
 use crate::extension::{AgentPicker, Host, PickerHooks, PickerRow};
 use crate::state::AgentId;
@@ -565,68 +566,58 @@ mod tests {
     }
 }
 
-/// Who an agent may message without the user being asked, picked from the
-/// sidebar's list in the form that spawns or edits it, and for how long.
+/// Who an agent may message, and be messaged by, without the user being
+/// asked, picked from the sidebar's list in the form that spawns or edits
+/// it, and for how long. It reads the store through its [`Edits`], the
+/// picks not saved yet. A link between two agents is stored once, so both
+/// agents' forms show it.
 pub struct PermissionsView {
     host: Host,
-    /// The agent they are for; `None` for a task not spawned yet.
-    agent: Option<AgentId>,
-    pub held: Permissions,
-    /// How long a project's permissions last unless picked otherwise:
-    /// [`Settings::project_lasts`].
-    default: Lasts,
+    collab: Entity<super::Collab>,
+    /// The agent the form is for: for a task not spawned yet, as it will be.
+    me: store::Member,
+    pub(super) edits: Edits,
     picker: Entity<AgentPicker>,
+    /// Redraws the form when the store changes under it.
+    _observe: Subscription,
 }
 
-/// What a permission can be picked to last, the project's aside.
-const LASTING: [Lasts; 5] = [
-    Lasts::Hours(1),
-    Lasts::Hours(8),
-    Lasts::Hours(24),
-    Lasts::Hours(7 * 24),
-    Lasts::Always,
+/// What a link can be picked to last, the project's aside.
+const PERIODS: [Period; 5] = [
+    Period::Hours(1),
+    Period::Hours(8),
+    Period::Hours(24),
+    Period::Hours(7 * 24),
+    Period::Always,
 ];
 
-fn lasting(lasts: Lasts) -> String {
-    match lasts {
-        Lasts::Hours(hours) if hours % 24 == 0 && hours > 24 => format!("{} days", hours / 24),
-        Lasts::Hours(0) => "ask each time".into(),
-        Lasts::Hours(hours) => format!("{hours} h"),
-        Lasts::Always => "always".into(),
-        Lasts::Project => "project's".into(),
+fn period_text(period: Period) -> String {
+    match period {
+        Period::Hours(hours) if hours % 24 == 0 && hours > 24 => format!("{} days", hours / 24),
+        Period::Hours(0) => "ask each time".into(),
+        Period::Hours(hours) => format!("{hours} h"),
+        Period::Always => "always".into(),
     }
 }
 
 impl PermissionsView {
-    /// Unfolded at `project`, the one the agent is in. What has run out is
-    /// not shown as picked: it no longer permits anything.
+    /// For `me`, with the list unfolded at `project`, the one it is in.
     pub fn new(
         host: &Host,
-        agent: Option<AgentId>,
+        collab: Entity<super::Collab>,
+        me: store::Member,
         project: PathBuf,
-        mut held: Permissions,
-        default: Lasts,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let now = store::now();
-        let live: Vec<bool> = held
-            .picked
-            .iter()
-            .map(|picked| held.live(picked, default, now))
-            .collect();
-        let mut live = live.into_iter();
-        held.picked.retain(|_| live.next().unwrap_or(false));
         let this = cx.entity().downgrade();
         let (picked, clicked, trailing) = (this.clone(), this.clone(), this);
         let hooks = PickerHooks {
             picked: Box::new(move |row, cx| {
                 picked
                     .upgrade()
-                    .is_some_and(|view| view.read(cx).picked(row).is_some())
+                    .is_some_and(|view| view.read(cx).picked(row, cx).is_some())
             }),
-            // The row is the arrow's shorthand: messaging one way is the
-            // usual thing to allow, and both ways the deliberate one.
             click: Box::new(move |row, _, cx| {
                 let _ = clicked.update(cx, |view, cx| view.click(row, cx));
             }),
@@ -637,23 +628,24 @@ impl PermissionsView {
         };
         Self {
             host: host.clone(),
+            _observe: cx.observe(&collab, |_, _, cx| cx.notify()),
+            collab,
+            me,
+            edits: Edits::default(),
             picker: host.agent_picker(Some(project), hooks, window, cx),
-            agent,
-            held,
-            default,
         }
     }
 
-    /// What picking `row` permits, if it can be picked: an agent cannot be
-    /// given leave to message itself.
+    /// What `row` stands for, if it can be picked: an agent cannot be given
+    /// leave to message itself.
     fn target(&self, row: &PickerRow) -> Option<Target> {
         Some(match row {
             PickerRow::Project { path } => Target::Project { path: path.clone() },
-            PickerRow::Group { project, name } => Target::Group {
+            PickerRow::Group { project, id } => Target::Group {
                 project: project.clone(),
-                name: name.clone(),
+                id: id.clone(),
             },
-            PickerRow::Agent { id, .. } if self.agent.as_ref() == Some(id) => return None,
+            PickerRow::Agent { id, .. } if self.me.agent.is_agent(id) => return None,
             PickerRow::Agent { id, project } => Target::Agent {
                 id: id.clone(),
                 project: project.clone(),
@@ -661,105 +653,84 @@ impl PermissionsView {
         })
     }
 
-    fn picked(&self, row: &PickerRow) -> Option<&Permission> {
+    fn picked(&self, row: &PickerRow, cx: &App) -> Option<Direction> {
         let target = self.target(row)?;
-        self.held
-            .picked
-            .iter()
-            .find(|permission| permission.target == target)
+        let store = &self.collab.read(cx).store;
+        self.edits
+            .over(store)
+            .picked(&self.me.agent, &target, store::now())
     }
 
-    /// The way the project or group around `row` is picked, which `row`
-    /// is then too, the widest first.
-    fn inherited(&self, row: &PickerRow, cx: &App) -> Option<Direction> {
-        let (project, group) = match row {
-            PickerRow::Project { .. } => return None,
-            PickerRow::Group { project, .. } => (project.clone(), None),
-            PickerRow::Agent { id, project } => (
-                project.clone(),
-                self.host.agent(id, cx).and_then(|agent| agent.group),
-            ),
+    /// How this agent and the agent `row` may message each other with
+    /// every link counted, those picked on groups and projects too: see
+    /// [`store::Links::between`]. `None` for a group or project row.
+    fn effective(&self, row: &PickerRow, cx: &App) -> Option<Direction> {
+        let PickerRow::Agent { id, .. } = row else {
+            return None;
         };
-        let mut around = vec![Target::Project {
-            path: project.clone(),
-        }];
-        around.extend(group.map(|name| Target::Group { project, name }));
-        let directions = self
-            .held
-            .picked
-            .iter()
-            .filter(|permission| around.contains(&permission.target))
-            .map(|permission| permission.direction);
-        directions.max_by_key(|direction| *direction == Direction::Both)
+        let other = super::member(&self.host.agent(id, cx)?);
+        let store = &self.collab.read(cx).store;
+        self.edits
+            .over(store)
+            .between(&self.me, &other, store::now())
     }
 
-    /// Pick `row` to be messaged `direction`, or unpick it if it already
-    /// is. Turning it the other way keeps how long it lasts.
+    /// Sets `row` to `direction`, or unsets it: see [`Edits::toggle`].
     pub(super) fn toggle(&mut self, row: &PickerRow, direction: Direction, cx: &mut Context<Self>) {
         let Some(target) = self.target(row) else {
             return;
         };
-        let held = &mut self.held.picked;
-        match held
-            .iter()
-            .position(|permission| permission.target == target)
-        {
-            Some(at) if held[at].direction == direction => {
-                held.remove(at);
-            }
-            Some(at) => held[at].direction = direction,
-            None => held.push(Permission {
-                target,
-                direction,
-                lasts: Lasts::Project,
-                since: store::now(),
-            }),
-        }
+        let store = &self.collab.read(cx).store;
+        self.edits
+            .toggle(store, &self.me.agent, &target, direction, store::now());
         cx.notify();
     }
 
-    /// A click on the row: picks it one way, or unpicks it whichever way
-    /// it was picked.
+    /// A click on the row: unsets it whichever way it is set, or sets it
+    /// one way, from this agent.
     fn click(&mut self, row: &PickerRow, cx: &mut Context<Self>) {
-        let direction = self
-            .picked(row)
-            .map_or(Direction::To, |picked| picked.direction);
+        let direction = self.picked(row, cx).unwrap_or(Direction::To);
         self.toggle(row, direction, cx);
     }
 
-    /// Have `row` last `lasts` from now — a project, and what in it takes
-    /// the project's, all of it.
+    /// Applies the edits to the store: see [`store::Store::apply`].
+    pub(super) fn save(&self, cx: &mut Context<Self>) {
+        // What is still there, for edits made while an agent, group or
+        // project was being removed.
+        let agents: Vec<AgentId> = self.host.agents(cx).into_iter().map(|a| a.id).collect();
+        let projects = self.host.projects(cx);
+        let exists = |end: &Target| match end {
+            Target::Agent { id, .. } => agents.contains(id),
+            Target::Group { project, id } => projects
+                .iter()
+                .any(|p| &p.path == project && p.groups.contains(id)),
+            Target::Project { path } => projects.iter().any(|p| &p.path == path),
+        };
+        self.collab.update(cx, |collab, _| {
+            collab.store.apply(&self.edits, exists);
+            collab.save();
+        });
+    }
+
+    /// Has `row` last `lasts`: a project row only ever as a [`Period`],
+    /// which is then how long this agent has the project last.
     fn set_lasts(&mut self, row: &PickerRow, lasts: Lasts, cx: &mut Context<Self>) {
         let Some(target) = self.target(row) else {
             return;
         };
+        let Target::Agent { id, .. } = &self.me.agent else {
+            return;
+        };
+        let store = &self.collab.read(cx).store;
         let now = store::now();
-        match &target {
-            Target::Project { path } => {
-                if lasts == self.default {
-                    self.held.projects.remove(path);
-                } else {
-                    self.held.projects.insert(path.clone(), lasts);
-                }
-                for picked in &mut self.held.picked {
-                    let takes_projects = matches!(picked.target, Target::Project { .. })
-                        || picked.lasts == Lasts::Project;
-                    if takes_projects && picked.target.project() == path.as_path() {
-                        picked.since = now;
-                    }
-                }
+        match (&target, lasts) {
+            (Target::Project { path }, Lasts::For(period)) => {
+                self.edits.set_project_period(store, id, path, period, now);
             }
-            _ => {
-                if let Some(picked) = self
-                    .held
-                    .picked
-                    .iter_mut()
-                    .find(|permission| permission.target == target)
-                {
-                    picked.lasts = lasts;
-                    picked.since = now;
-                }
-            }
+            (Target::Project { .. }, Lasts::Project) => return,
+            _ => self
+                .edits
+                .set_lasts(store, &self.me.agent, &target, lasts, now),
         }
         cx.notify();
     }
@@ -771,33 +742,42 @@ impl PermissionsView {
         row: &PickerRow,
         key: &str,
         view: &Entity<Self>,
+        cx: &App,
     ) -> Option<gpui::AnyElement> {
         let target = self.target(row)?;
-        let project = self.held.project_lasts(target.project(), self.default);
+        let Target::Agent { id, .. } = &self.me.agent else {
+            return None;
+        };
+        let store = &self.collab.read(cx).store;
+        let links = self.edits.over(store);
+        let project = links.project_period(id, target.project());
+        let default = links.default_period();
         // The default is offered wherever it falls, to go back to.
-        let mut choices = LASTING.to_vec();
-        if !choices.contains(&self.default) {
-            let at = choices
+        let mut periods = PERIODS.to_vec();
+        if !periods.contains(&default) {
+            let at = periods
                 .iter()
-                .position(|lasts| match (lasts, self.default) {
-                    (Lasts::Hours(hours), Lasts::Hours(default)) => *hours > default,
+                .position(|period| match (period, default) {
+                    (Period::Hours(hours), Period::Hours(default)) => *hours > default,
                     _ => true,
                 })
-                .unwrap_or(choices.len());
-            choices.insert(at, self.default);
+                .unwrap_or(periods.len());
+            periods.insert(at, default);
         }
-        let (current, options) = match row {
-            PickerRow::Project { .. } => (project, choices),
+        let periods = periods.into_iter().map(Lasts::For);
+        let (current, options): (Lasts, Vec<Lasts>) = match row {
+            PickerRow::Project { .. } => (Lasts::For(project), periods.collect()),
             _ => {
-                let picked = self.picked(row)?;
-                let mut options = vec![Lasts::Project];
-                options.extend(choices);
-                (picked.lasts, options)
+                let lasts = links.lasts(&self.me.agent, &target, store::now())?;
+                (
+                    lasts,
+                    std::iter::once(Lasts::Project).chain(periods).collect(),
+                )
             }
         };
         let label = match current {
-            Lasts::Project => format!("{} (project)", lasting(project)),
-            lasts => lasting(lasts),
+            Lasts::Project => format!("{} (project)", period_text(project)),
+            Lasts::For(period) => period_text(period),
         };
         let (view, row) = (view.clone(), row.clone());
         let button = Button::new(SharedString::from(format!("lasts{key}")))
@@ -806,11 +786,10 @@ impl PermissionsView {
             .label(label)
             .tooltip("How long this lasts from when it was picked")
             .dropdown_menu(move |mut menu, _, _| {
-                for lasts in &options {
-                    let lasts = *lasts;
+                for &lasts in &options {
                     let label = match lasts {
-                        Lasts::Project => format!("As the project: {}", lasting(project)),
-                        lasts => lasting(lasts),
+                        Lasts::Project => format!("As the project: {}", period_text(project)),
+                        Lasts::For(period) => period_text(period),
                     };
                     let (view, row) = (view.clone(), row.clone());
                     menu = menu.item(
@@ -837,20 +816,21 @@ impl PermissionsView {
         )
     }
 
-    /// How long it lasts, then the two arrows, at the end of a row that can
-    /// be picked.
+    /// How long it lasts, then the three arrows, at the end of a row that
+    /// can be picked.
     fn controls(&self, row: &PickerRow, view: &Entity<Self>, cx: &App) -> Option<gpui::AnyElement> {
-        let target = self.target(row)?;
-        let picked = self.picked(row).map(|picked| picked.direction);
-        let inherited = self.inherited(row, cx);
-        let key = match &target {
-            Target::Project { path } => format!("p:{}", path.display()),
-            Target::Group { project, name } => format!("g:{}:{name}", project.display()),
-            Target::Agent { id, .. } => format!("a:{id}"),
+        // Only a row that can be picked has them.
+        self.target(row)?;
+        let picked = self.picked(row, cx);
+        let effective = self.effective(row, cx);
+        let key = match row {
+            PickerRow::Project { path } => format!("p:{}", path.display()),
+            PickerRow::Group { id, .. } => format!("g:{id}"),
+            PickerRow::Agent { id, .. } => format!("a:{id}"),
         };
         let arrow = |direction: Direction, glyph: &'static str, help: &'static str| {
             let on = picked == Some(direction);
-            let implied = !on && inherited == Some(direction);
+            let implied = !on && effective == Some(direction);
             let (view, row) = (view.clone(), row.clone());
             let id = SharedString::from(format!("{glyph}{key}"));
             div()
@@ -889,13 +869,18 @@ impl PermissionsView {
                 .items_center()
                 .gap_0p5()
                 .child(
-                    self.lasts_menu(row, &key, view)
+                    self.lasts_menu(row, &key, view, cx)
                         .unwrap_or_else(|| div().w(gpui::px(LASTS_WIDTH)).into_any_element()),
                 )
                 .child(arrow(
                     Direction::To,
                     "→",
                     "May message it without asking you. Clicking the row does the same.",
+                ))
+                .child(arrow(
+                    Direction::From,
+                    "←",
+                    "May be messaged by it without asking you.",
                 ))
                 .child(arrow(
                     Direction::Both,
@@ -919,11 +904,12 @@ impl Render for PermissionsView {
             .gap_1()
             .child(self.picker.clone())
             .child(div().text_color(theme::fg_dim()).text_xs().child(
-                "Who this agent may message without asking you: click a project, group \
-                 or agent, or ⇄ to let it message this agent too, and pick how long it \
-                 lasts. A project's lasts 24 h unless changed, and what is picked inside \
-                 it lasts as the project's unless given its own. Anyone else is asked \
-                 for as before.",
+                "Who this agent may message, or be messaged by, without asking you: \
+                 click a project, group or agent for →, or pick ← or ⇄. The other \
+                 agent's form shows the same, and either can change it. Pick how long \
+                 each lasts: a project's as long as the Collaboration setting says \
+                 unless changed, and what is picked inside it as the project's unless \
+                 given its own. Anyone else is asked for as before.",
             ))
     }
 }

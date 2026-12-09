@@ -10,7 +10,6 @@ mod store;
 mod tools;
 mod view;
 
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -39,16 +38,25 @@ const MESSAGES_TAB: &str = "messages";
 
 pub fn install(host: &Host, mcp: &Mcp, cx: &mut App) {
     let collab = new(host, mcp, Paths::new(&state::data_dir()), cx);
-    host.register_extension(CollabExtension::new(collab, host.clone(), cx), cx);
+    host.register_extension(CollabExtension::new(collab, host.clone()), cx);
 }
 
 fn new(host: &Host, mcp: &Mcp, paths: Paths, cx: &mut App) -> Entity<Collab> {
     let collab = cx.new(|cx| Collab::new(host.clone(), mcp.clone(), paths, cx));
     let forgets = collab.clone();
-    host.subscribe(cx, move |event, cx| {
-        if let WorkspaceEvent::AgentRemoved { agent } = event {
+    host.subscribe(cx, move |event, cx| match event {
+        WorkspaceEvent::AgentRemoved { agent } => {
             forgets.update(cx, |collab, cx| collab.forget(agent, cx));
         }
+        WorkspaceEvent::ProjectRemoved { path } => forgets.update(cx, |collab, _| {
+            collab.store.forget_project(path);
+            collab.save();
+        }),
+        WorkspaceEvent::GroupRemoved { group } => forgets.update(cx, |collab, _| {
+            collab.store.forget_group(group);
+            collab.save();
+        }),
+        _ => {}
     })
     .detach();
     mcp.register(
@@ -103,19 +111,11 @@ impl mcp::Tools for CollabTools {
 struct CollabExtension {
     collab: Entity<Collab>,
     host: Host,
-    /// [`store::Settings::project_lasts`], kept apart from `collab` for
-    /// the agent form: a spawn request opens it while `collab` is busy.
-    project_lasts: Rc<Cell<store::Lasts>>,
 }
 
 impl CollabExtension {
-    fn new(collab: Entity<Collab>, host: Host, cx: &App) -> Self {
-        let project_lasts = collab.read(cx).store.settings.project_lasts();
-        Self {
-            collab,
-            host,
-            project_lasts: Rc::new(Cell::new(project_lasts)),
-        }
+    fn new(collab: Entity<Collab>, host: Host) -> Self {
+        Self { collab, host }
     }
 }
 
@@ -161,27 +161,22 @@ impl Extension for CollabExtension {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<extension::FormSection> {
-        // A new task has nothing held yet, and is not read for: an agent's
-        // spawn request opens its form while this extension is busy with
-        // the request.
-        let held = form
-            .agent
-            .as_ref()
-            .and_then(|agent| self.collab.read(cx).store.permissions.get(agent).cloned())
-            .unwrap_or_default();
-        let default = self.project_lasts.get();
-        let (agent, project) = (form.agent.clone(), form.project_path.clone());
-        let host = &self.host;
-        let view = cx
-            .new(|cx| view::PermissionsView::new(host, agent, project, held, default, window, cx));
-        let collab = self.collab.clone();
+        // Nothing of this extension is read here: an agent's spawn request
+        // opens its form while this extension is busy with the request.
+        let me = store::Member {
+            agent: store::Target::Agent {
+                id: form.agent.clone(),
+                project: form.project_path.clone(),
+            },
+            group: form.group.clone(),
+        };
+        let (host, collab) = (self.host.clone(), self.collab.clone());
+        let project = form.project_path.clone();
+        let view = cx.new(|cx| view::PermissionsView::new(&host, collab, me, project, window, cx));
         Some(extension::FormSection {
             title: "Messaging".into(),
             view: view.clone().into(),
-            save: Rc::new(move |agent, cx| {
-                let permissions = view.read(cx).held.clone();
-                collab.update(cx, |collab, _| collab.set_permissions(agent, permissions));
-            }),
+            save: Rc::new(move |_, cx| view.update(cx, |view, cx| view.save(cx))),
         })
     }
 
@@ -192,13 +187,12 @@ impl Extension for CollabExtension {
     ) -> Option<extension::SettingsSection> {
         let current = self.collab.read(cx).store.settings.clone();
         let section = cx.new(|cx| view::SettingsSection::new(&current, window, cx));
-        let (collab, project_lasts) = (self.collab.clone(), self.project_lasts.clone());
+        let collab = self.collab.clone();
         Some(extension::SettingsSection {
             title: "Collaboration".into(),
             view: section.clone().into(),
             save: Box::new(move |cx| {
                 let settings = section.read(cx).values(&current, cx);
-                project_lasts.set(settings.project_lasts());
                 collab.update(cx, |collab, _| {
                     collab.store.settings = settings;
                     collab.save();
@@ -386,9 +380,11 @@ impl Collab {
                     return self.deliver(message, caller.project, &recipient, reply, cx);
                 }
                 if self.store.allowed(&caller.id, &recipient.id, store::now())
-                    || self
-                        .store
-                        .permitted(&member(&caller), &member(&recipient), store::now())
+                    || self.store.links().permitted(
+                        &member(&caller),
+                        &member(&recipient),
+                        store::now(),
+                    )
                 {
                     self.deliver(message, caller.project, &recipient, reply, cx);
                 } else {
@@ -712,15 +708,6 @@ impl Collab {
         self.refresh(cx);
     }
 
-    fn set_permissions(&mut self, agent: &AgentId, permissions: store::Permissions) {
-        if permissions.is_empty() {
-            self.store.permissions.remove(agent);
-        } else {
-            self.store.permissions.insert(agent.clone(), permissions);
-        }
-        self.save();
-    }
-
     fn forget(&mut self, agent: &AgentId, cx: &mut Context<Self>) {
         self.settle_where(|pending| &pending.requester == agent, cx);
         self.views.remove(agent);
@@ -745,11 +732,13 @@ fn summary(info: &AgentInfo, caller: &AgentInfo) -> tools::AgentInfo {
 }
 
 /// An agent as a standing permission's target is matched against.
-fn member(info: &AgentInfo) -> store::Member<'_> {
+fn member(info: &AgentInfo) -> store::Member {
     store::Member {
-        id: &info.id,
-        project: &info.project_path,
-        group: info.group.as_deref(),
+        agent: store::Target::Agent {
+            id: info.id.clone(),
+            project: info.project_path.clone(),
+        },
+        group: info.group.clone(),
     }
 }
 
@@ -795,7 +784,7 @@ mod tests {
         let collab = cx.update(|_, cx| {
             let host = Host::new(server.workspace.downgrade());
             let collab = new(&host, &server.mcp, Paths::new(&dir), cx);
-            host.register_extension(CollabExtension::new(collab.clone(), host.clone(), cx), cx);
+            host.register_extension(CollabExtension::new(collab.clone(), host.clone()), cx);
             collab
         });
         (Fixture { server, collab }, cx)
@@ -898,14 +887,14 @@ mod tests {
         let host = fixture
             .collab
             .read_with(cx, |collab, _| collab.host.clone());
-        let extension =
-            cx.update(|_, cx| CollabExtension::new(fixture.collab.clone(), host.clone(), cx));
+        let extension = CollabExtension::new(fixture.collab.clone(), host.clone());
         let project_path =
             cx.update(|_, cx| host.agent(&"b".to_string(), cx).unwrap().project_path);
         let section = cx.update(|window, cx| {
             let form = extension::AgentForm {
                 project_path: project_path.clone(),
-                agent: Some("b".into()),
+                agent: "b".into(),
+                group: None,
             };
             extension
                 .agent_form_section(&form, window, cx)
@@ -920,7 +909,7 @@ mod tests {
             view.update(cx, |view, cx| {
                 let row = extension::PickerRow::Agent {
                     id: "a".into(),
-                    project: project_path,
+                    project: project_path.clone(),
                 };
                 view.toggle(&row, store::Direction::Both, cx);
             });
@@ -934,6 +923,42 @@ mod tests {
         assert_eq!(response(&b).0, 8, "the other way was asked to be allowed");
         assert!(matches!(a.try_recv(), Ok(AppMessage::Message(_))));
         assert!(waiting(&fixture, "a", cx).is_none() && waiting(&fixture, "b", cx).is_none());
+
+        // a's form shows the same permission, and saving it keeps it once.
+        let section = cx.update(|window, cx| {
+            let form = extension::AgentForm {
+                project_path: project_path.clone(),
+                agent: "a".into(),
+                group: None,
+            };
+            extension.agent_form_section(&form, window, cx).unwrap()
+        });
+        let view = section
+            .view
+            .clone()
+            .downcast::<view::PermissionsView>()
+            .unwrap();
+        let kept = |cx: &mut VisualTestContext| {
+            fixture
+                .collab
+                .read_with(cx, |collab, _| collab.store.permissions.clone())
+        };
+        let before = kept(cx);
+        assert_eq!(before.len(), 1, "one link for the pair");
+        let target = |id: &str| store::Target::Agent {
+            id: id.into(),
+            project: project_path.clone(),
+        };
+        let a_form = cx.update(|_, cx| {
+            let store = &fixture.collab.read(cx).store;
+            view.read(cx)
+                .edits
+                .over(store)
+                .picked(&target("a"), &target("b"), store::now())
+        });
+        assert_eq!(a_form, Some(store::Direction::Both));
+        cx.update(|_, cx| (section.save)(&"a".to_string(), cx));
+        assert_eq!(kept(cx), before, "saving without edits changes nothing");
     }
 
     /// The Messages tab of `agent`, as the tab row would label it.
@@ -945,9 +970,7 @@ mod tests {
         let host = fixture
             .collab
             .read_with(cx, |collab, _| collab.host.clone());
-        let kinds = cx
-            .update(|_, cx| CollabExtension::new(fixture.collab.clone(), host, cx))
-            .agent_tab_kinds();
+        let kinds = CollabExtension::new(fixture.collab.clone(), host).agent_tab_kinds();
         assert_eq!(kinds.len(), 1);
         cx.update(|_, cx| (kinds[0].label)(&agent.to_string(), cx))
     }
@@ -1223,7 +1246,7 @@ mod tests {
         let collab = cx.update(|_, cx| {
             let host = Host::new(server.workspace.downgrade());
             let collab = new(&host, &server.mcp, Paths::new(&dir), cx);
-            host.register_extension(CollabExtension::new(collab.clone(), host.clone(), cx), cx);
+            host.register_extension(CollabExtension::new(collab.clone(), host.clone()), cx);
             collab
         });
         (Fixture { server, collab }, root, cx)

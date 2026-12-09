@@ -65,9 +65,10 @@ and these tools:
 | `get_review`, `review_*`, `reply_to_thread`, `resolve_thread` | read your review of its changes and answer in its threads |
 
 **Messaging** in the task form and the agent dialog lets an agent message
-chosen projects, groups or agents without asking (`→`), or both ways (`⇄`),
-for a time (a project's: Settings → Collaboration → *Ask again after*,
-unless changed).
+chosen projects, groups or agents without asking (`→`), be messaged by them
+(`←`), or both (`⇄`), for a time (a project's: Settings → Collaboration →
+*Ask again after*, unless changed). Each link is kept once: both agents'
+forms show it, and either can change it.
 
 claude gets messages and review comments over a development channel.
 opencode and pi show no channel: opencode's `messages` plugin and pi's

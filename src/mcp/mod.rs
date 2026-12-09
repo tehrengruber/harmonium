@@ -1,6 +1,7 @@
-//! How harmonium reaches into an agent's claude session: `harmonium-mcp`,
-//! run as a Claude Code channel, connected to the app over a Unix socket
-//! (see [`protocol`]).
+//! How harmonium reaches into an agent's session: `harmonium-mcp`, an MCP
+//! server the agent runs, connected to the app over a Unix socket (see
+//! [`protocol`]). Each agent module (`agents/`) adds to the environment
+//! what its agent needs to run the server.
 //!
 //! This module owns the socket, the agents' tokens and the environment that
 //! gives an agent the server. What the server *does* belongs to whoever
@@ -24,8 +25,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::extension::{
-    AgentInfo, AutoAnswer, Extension, FormerNames, Host, LaunchAdditions, ProvidedEnvironment,
-    WorkspaceEvent,
+    AgentInfo, Extension, FormerNames, Host, LaunchAdditions, ProvidedEnvironment, WorkspaceEvent,
 };
 use crate::log;
 use crate::state::{self, AgentId};
@@ -38,30 +38,21 @@ pub use server::ConnId;
 /// The MCP server's name, which is also the channel's `source`.
 const SERVER_NAME: &str = "harmonium";
 
-/// Claude asks whether to load a development channel on every start; this is
-/// the option it preselects.
-const CHANNEL_PROMPT: &str = "I am using this for local development";
-
 /// The environment that gives an agent the server. Ticking it does nothing
 /// to the command: the user's command names the variables it provides.
 pub const ENVIRONMENT: &str = "harmonium";
 
-/// Every claude flag a session needs for the server, as one array that
-/// stands for all of them.
-const FLAGS_VAR: &str = "HARMONIUM_MCP_CLAUDE_FLAGS";
+/// The agent's MCP config, in the common `mcpServers` form.
+const CONFIG_VAR: &str = "HARMONIUM_MCP_CONFIG";
 
-/// claude-isol's flags that mount the agent's share of the control
-/// directory and bring the socket in, an array too.
-const SANDBOX_VAR: &str = "HARMONIUM_CLAUDE_ISOL_FLAGS";
+/// The control directory, where a sandbox mounts the agent's share.
+const CONTROL_VAR: &str = "HARMONIUM_CONTROL_DIR";
 
 /// The agent's share of the control directory; see [`Paths::share`].
 const SHARE_VAR: &str = "HARMONIUM_MCP_SHARE";
 
-/// What a command needs to say to have the server: claude's flags, and for
-/// claude-isol, its own in front of its `--` — each array named as
-/// `"${NAME[@]}"`, so every flag is one argument whatever path it holds.
-pub const AGENT_FLAGS: &str = "\"${HARMONIUM_MCP_CLAUDE_FLAGS[@]}\"";
-pub const SANDBOX_FLAGS: &str = "\"${HARMONIUM_CLAUDE_ISOL_FLAGS[@]}\"";
+/// The socket the server connects to the app over.
+const SOCKET_VAR: &str = "HARMONIUM_MCP_SOCKET";
 
 /// The server as a program to run, for any agent's MCP config: run without
 /// flags, it takes the agent, the token and the socket from the environment.
@@ -69,13 +60,6 @@ const SERVER_VAR: &str = "HARMONIUM_MCP_SERVER";
 
 /// The file holding the agent's token, which the server reads from there.
 const TOKEN_FILE_VAR: &str = "HARMONIUM_MCP_TOKEN_FILE";
-
-/// What the seeded presets extend and name for the server.
-pub const SEEDED: state::SeededEnvironment = state::SeededEnvironment {
-    name: ENVIRONMENT,
-    claude_flags: AGENT_FLAGS,
-    sandbox_flags: SANDBOX_FLAGS,
-};
 
 /// What the server tells every model, ahead of what each set of tools adds.
 const INSTRUCTIONS: &str = "\
@@ -267,8 +251,9 @@ impl Paths {
     /// What a sandbox mounts at [`Paths::control`] for `agent`: the control
     /// directory with only what that agent needs in it, at the same paths —
     /// the binary, its own config and token, and an empty file standing in for the
-    /// socket. claude-isol's `--socket` puts the socket on that file, and
-    /// refuses to make one inside a share where there is none.
+    /// socket. A sandbox brings the socket in onto that file: claude-isol's
+    /// `--socket` does, and refuses to make one inside a share where there
+    /// is none.
     fn share(&self, agent: &str) -> PathBuf {
         self.shares.join(agent)
     }
@@ -294,70 +279,48 @@ fn install_binary(to: &Path) -> anyhow::Result<()> {
 
 /// The environment, the same for every agent: what differs between them is
 /// filled in from their own `$HARMONIUM_TASK_AGENT_ID` when it is applied.
+/// After its own variables, what the agents add to it.
 fn environment(paths: &Paths) -> ProvidedEnvironment {
     let var = |name: &str, value: String| state::EnvVar::expanded(name, value);
+    let added = state::contributions(ENVIRONMENT);
+    let mut agent_only: Vec<String> = vec![
+        CONFIG_VAR.into(),
+        TOKEN_FILE_VAR.into(),
+        SERVER_VAR.into(),
+        SHARE_VAR.into(),
+    ];
+    agent_only.extend(added.agent_only);
     ProvidedEnvironment {
         name: ENVIRONMENT.into(),
-        fixed: state::Env::from_vars([
-            // A path: used as it is, whatever characters it holds.
-            state::EnvVar::literal(
-                "HARMONIUM_CONTROL_DIR",
-                paths.control.to_string_lossy().into_owned(),
-            ),
-            // Where `launch` writes it.
-            var(
-                "HARMONIUM_MCP_CONFIG",
-                "$HARMONIUM_CONTROL_DIR/agents/$HARMONIUM_TASK_AGENT_ID.json".into(),
-            ),
-            var(
-                TOKEN_FILE_VAR,
-                "$HARMONIUM_CONTROL_DIR/agents/$HARMONIUM_TASK_AGENT_ID.token".into(),
-            ),
-            state::EnvVar::literal(SERVER_VAR, paths.binary.to_string_lossy().into_owned()),
-            state::EnvVar::literal(
-                "HARMONIUM_MCP_SOCKET",
-                paths.socket.to_string_lossy().into_owned(),
-            ),
-            // Where `launch` stages it.
-            var(
-                SHARE_VAR,
-                "$HARMONIUM_CONTROL_DIR/shares/$HARMONIUM_TASK_AGENT_ID".into(),
-            ),
-            // Each flag in `--flag=value` form: claude's options take any
-            // number of values, and spaced out, the task after them would be
-            // read as one more. An array, so a path with a space in it
-            // stays inside its flag.
-            var(
-                FLAGS_VAR,
-                format!(
-                    "(--mcp-config=\"$HARMONIUM_MCP_CONFIG\" \
-                     --dangerously-load-development-channels=server:{SERVER_NAME} \
-                     --allowedTools=mcp__{SERVER_NAME})"
+        fixed: state::Env::from_vars(
+            [
+                // A path: used as it is, whatever characters it holds.
+                state::EnvVar::literal(CONTROL_VAR, paths.control.to_string_lossy().into_owned()),
+                // Where `launch` writes it.
+                var(
+                    CONFIG_VAR,
+                    "$HARMONIUM_CONTROL_DIR/agents/$HARMONIUM_TASK_AGENT_ID.json".into(),
                 ),
-            ),
-        ]),
-        // An addition rather than fixed: it is claude-isol's, and someone
-        // sandboxing another way says something else. The agent's share, not
-        // the control directory, read-only: nothing in it is the agent's to
-        // change. The socket is named apart from it: under `--vm` the share
-        // is a virtiofs one, which carries the socket's file but not a
-        // connection to it.
-        default_additions: state::Env::from_vars([var(
-            SANDBOX_VAR,
-            "(-v \"$HARMONIUM_MCP_SHARE:$HARMONIUM_CONTROL_DIR:ro\" \
-              --socket \"$HARMONIUM_MCP_SOCKET\")"
-                .into(),
-        )]),
+                var(
+                    TOKEN_FILE_VAR,
+                    "$HARMONIUM_CONTROL_DIR/agents/$HARMONIUM_TASK_AGENT_ID.token".into(),
+                ),
+                state::EnvVar::literal(SERVER_VAR, paths.binary.to_string_lossy().into_owned()),
+                state::EnvVar::literal(SOCKET_VAR, paths.socket.to_string_lossy().into_owned()),
+                // Where `launch` stages it.
+                var(
+                    SHARE_VAR,
+                    "$HARMONIUM_CONTROL_DIR/shares/$HARMONIUM_TASK_AGENT_ID".into(),
+                ),
+            ]
+            .into_iter()
+            .chain(added.fixed),
+        ),
+        default_additions: state::Env::from_vars(added.additions),
         // The config, the token, the share and what names them are one
         // agent's; the server, without them, would be refused.
-        agent_only: vec![
-            "HARMONIUM_MCP_CONFIG".into(),
-            FLAGS_VAR.into(),
-            TOKEN_FILE_VAR.into(),
-            SERVER_VAR.into(),
-            SHARE_VAR.into(),
-            SANDBOX_VAR.into(),
-        ],
+        agent_only,
+        setup: added.setup,
     }
 }
 
@@ -434,7 +397,7 @@ impl Extension for McpExtension {
     fn former_names(&self) -> FormerNames {
         FormerNames {
             environments: vec![("collaboration", ENVIRONMENT)],
-            variables: vec![("HARMONIUM_COLLAB_CLAUDE_FLAGS", FLAGS_VAR)],
+            variables: Vec::new(),
         }
     }
 
@@ -452,12 +415,7 @@ impl Extension for McpExtension {
             return LaunchAdditions::default();
         }
         self.tokens.borrow_mut().insert(agent.id.clone(), token);
-        LaunchAdditions {
-            auto_answers: vec![AutoAnswer {
-                screen_contains: CHANNEL_PROMPT.into(),
-                input: "\r".into(),
-            }],
-        }
+        LaunchAdditions::default()
     }
 }
 
@@ -800,6 +758,13 @@ pub(crate) mod tests {
             project.agents = agents;
             let ids: Vec<AgentId> = project.agents.iter().map(|a| a.id.clone()).collect();
             state.projects = vec![project];
+            // What a fresh state is seeded with depends on the agent modules
+            // compiled in: a preset of its own instead.
+            state.settings.presets = vec![state::PresetRecord {
+                name: "claude-code".into(),
+                command: "claude".into(),
+                ..Default::default()
+            }];
             let holder = Rc::new(RefCell::new(None));
             let keep = holder.clone();
             let (_root, cx) = cx.add_window_view(move |window, cx| {
@@ -1236,71 +1201,25 @@ pub(crate) mod tests {
                 SERVER_VAR,
                 "HARMONIUM_MCP_SOCKET",
                 SHARE_VAR,
-                FLAGS_VAR,
-                SANDBOX_VAR
             ]
         );
-        assert_eq!(AGENT_FLAGS, format!("\"${{{FLAGS_VAR}[@]}}\""));
-        assert_eq!(SANDBOX_FLAGS, format!("\"${{{SANDBOX_VAR}[@]}}\""));
-        // Run as harmonium runs it, with the program printing what it was
-        // given in its place: values filled in against the ones before them
-        // and the agent's own id, the flags written into the command, bash
-        // reading it.
-        let control = paths.control.to_string_lossy().into_owned();
-        let config_path = env.vars()[1]
-            .value
-            .replace("$HARMONIUM_CONTROL_DIR", &control)
-            .replace("$HARMONIUM_TASK_AGENT_ID", "1");
-        assert_eq!(
-            Path::new(&config_path),
-            config,
-            "the environment names another file"
-        );
-        let token_path = env.vars()[2]
-            .value
-            .replace("$HARMONIUM_CONTROL_DIR", &control)
-            .replace("$HARMONIUM_TASK_AGENT_ID", "1");
-        assert_eq!(
-            Path::new(&token_path),
-            token,
-            "the server is pointed at another token"
-        );
         // Resolved as a launch resolves them: each value evaluated with the
-        // ones before it, so the flags carry the config path rather than a
-        // reference to it.
+        // ones before it and the agent's own id.
         let vars = crate::launch::resolve_env(
             std::slice::from_ref(&env),
             &[("HARMONIUM_TASK_AGENT_ID".to_string(), "1".to_string())],
         );
-        let printed = |flags: &str| {
-            let argv =
-                crate::shell::bash_command(&vars.prelude(), &format!("printf '%s\\n' {flags}"));
-            let output = std::process::Command::new(&argv[0])
-                .args(&argv[1..])
-                .arg("--continue")
-                .envs(vars.env())
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            String::from_utf8(output.stdout)
-                .unwrap()
-                .lines()
-                .map(String::from)
-                .collect::<Vec<_>>()
-        };
+        let vars: HashMap<String, String> = vars.env().into_iter().collect();
+        let control = paths.control.to_string_lossy().into_owned();
+        assert_eq!(Path::new(&vars[CONFIG_VAR]), config, "another config");
         assert_eq!(
-            printed(AGENT_FLAGS),
-            [
-                format!("--mcp-config={}", config.display()),
-                "--dangerously-load-development-channels=server:harmonium".into(),
-                "--allowedTools=mcp__harmonium".into(),
-                "--continue".to_string(),
-            ]
+            Path::new(&vars[TOKEN_FILE_VAR]),
+            token,
+            "the server is pointed at another token"
         );
+        assert_eq!(vars[CONTROL_VAR], control);
+        assert_eq!(Path::new(&vars[SHARE_VAR]), paths.share("1"));
+        assert_eq!(vars[SOCKET_VAR], socket);
         // The share holds what the sandbox reads at the control
         // directory's paths, and nothing of any other agent's.
         let share = paths.share("1");
@@ -1315,20 +1234,6 @@ pub(crate) mod tests {
             std::fs::read(&config).unwrap()
         );
         assert_eq!(std::fs::read(share.join("sock")).unwrap(), b"");
-        // claude-isol's: the share mounted read-only where the control
-        // directory is, and the socket the config names brought in on its
-        // own.
-        let share = share.to_string_lossy().into_owned();
-        assert_eq!(
-            printed(SANDBOX_FLAGS),
-            [
-                "-v".to_string(),
-                format!("{share}:{control}:ro"),
-                "--socket".into(),
-                socket,
-                "--continue".into(),
-            ]
-        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

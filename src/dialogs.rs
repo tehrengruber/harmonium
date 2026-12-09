@@ -809,7 +809,7 @@ pub struct NewAgentForm {
     pub planning: bool,
     /// Index into the settings' preset list, not into the chips: templates
     /// are left out of the row, so the two do not line up. `None` when there
-    /// is nothing to pick, which spawns the built-in `claude`.
+    /// is nothing to pick, which spawns the default agent.
     pub preset: Option<usize>,
     pub workspace_mode: WorkspaceMode,
     /// Branch the new worktree forks from; empty leaves it to the planner.
@@ -918,7 +918,7 @@ impl NewAgentForm {
         });
         let command = shell_area(
             "Command — the task is appended",
-            picked.map_or(state::DEFAULT_AGENT_COMMAND, |preset| {
+            picked.map_or(state::default_agent().command, |preset| {
                 preset.command.as_str()
             }),
             window,
@@ -2752,16 +2752,16 @@ enum SetupHolder {
 /// What each of a preset's [`state::AgentCli`] fields is for, shown on
 /// hovering its label: prompt, resume, one-shot, model flag, planner model.
 const CLI_HELP: [&str; 5] = [
-    "Put in front of the task when a new agent starts, e.g. --prompt for opencode. \
-     Empty: the task is passed as a plain argument, as claude takes it.",
+    "Put in front of the task when a new agent starts, e.g. --prompt. \
+     Empty: the default agent's; positional is none, the task a plain argument.",
     "Added to the command to continue the agent's last session instead of starting \
      a new one, e.g. --continue.",
     "Make the agent run once on a prompt and exit, printing its answer: what the \
-     planner runs it as. -p for claude, run for opencode.",
+     planner runs it as, e.g. -p, or a subcommand such as run.",
     "Comes before the planner's model in a one-shot run, e.g. --model. \
      Empty: no model is passed and the agent uses its own default.",
-    "The model the planner runs this agent with, as the agent names it: haiku for \
-     claude, anthropic/claude-haiku-4-5 for opencode. Empty: the planner's model \
+    "The model the planner runs this agent with, as the agent names it: one \
+     agent's haiku is another's anthropic/claude-haiku-4-5. Empty: the planner's model \
      from the Planner settings.",
 ];
 
@@ -2780,8 +2780,8 @@ fn preset_setup_help() -> String {
     )
 }
 
-/// A preset's [`state::AgentCli`], one field each. Empty is unset: claude's
-/// spelling, which the placeholders show. Only a preset extending nothing
+/// A preset's [`state::AgentCli`], one field each. Empty is unset: the
+/// default agent's spelling, which the placeholders show. Only a preset extending nothing
 /// sets them; one that extends takes its parent's.
 struct CliInputs {
     prompt_flag: Entity<InputState>,
@@ -2839,6 +2839,8 @@ struct ProvidedInputs {
     /// What the user adds to it.
     additions: Entity<EnvEditor>,
     default_additions: Env,
+    /// Its setup, read-only; `None` when it has none.
+    setup: Option<Entity<EditorState>>,
 }
 
 /// An environment card in the settings dialog, in the order they are shown:
@@ -2900,7 +2902,7 @@ pub struct SettingsValues {
     pub presets: Vec<PresetRecord>,
     pub env_presets: Vec<EnvPresetRecord>,
     /// Name of the preset the planner runs through, resolved from the picked
-    /// row after empty rows are dropped. `None` is the built-in `claude -p`.
+    /// row after empty rows are dropped. `None` is the default agent.
     pub planner_preset: Option<String>,
     pub planner_env_presets: Vec<String>,
     /// Name of the preset the spawn dialog opens on, resolved like
@@ -2936,7 +2938,7 @@ pub struct SettingsView {
     preset_list: ReorderList<usize>,
     /// Which preset row the planner should run through, as an index into
     /// `preset_inputs` so a rename in the same visit still points at the
-    /// row the user picked. `None` is the built-in `claude -p`.
+    /// row the user picked. `None` is the default agent.
     planner_preset_row: Option<usize>,
     /// Which preset row the spawn dialog opens on, kept by row like
     /// `planner_preset_row`. `None` is the last one used.
@@ -3125,6 +3127,8 @@ impl SettingsView {
                     }),
                     additions: cx.new(|cx| EnvEditor::new("Added", added.vars(), window, cx)),
                     default_additions: environment.default_additions.clone(),
+                    setup: (!environment.setup.is_empty())
+                        .then(|| shell_area("", &environment.setup, window, cx)),
                 }
             })
             .collect();
@@ -3283,14 +3287,21 @@ impl SettingsView {
                 cx.notify();
             },
         ));
+        let default = state::default_agent();
         let mut flag = |placeholder: &'static str, value: &Option<String>| {
             text_field(placeholder, value.as_deref().unwrap_or(""), window, cx)
         };
         let cli = CliInputs {
-            prompt_flag: flag("positional", &preset.cli.prompt_flag),
-            resume_flag: flag(state::RESUME_FLAG, &preset.cli.resume_flag),
-            oneshot_flags: flag(state::ONESHOT_FLAGS, &preset.cli.oneshot_flags),
-            model_flag: flag(state::MODEL_FLAG, &preset.cli.model_flag),
+            prompt_flag: flag(
+                match default.prompt_flag {
+                    "" => "positional",
+                    flag => flag,
+                },
+                &preset.cli.prompt_flag,
+            ),
+            resume_flag: flag(default.resume_flag, &preset.cli.resume_flag),
+            oneshot_flags: flag(default.oneshot_flags, &preset.cli.oneshot_flags),
+            model_flag: flag(default.model_flag, &preset.cli.model_flag),
             planner_model: flag("the planner's model", &preset.cli.planner_model),
         };
         // Whether any is set decides whether Extends can be picked.
@@ -3933,6 +3944,20 @@ impl SettingsView {
                     )
                     .child(provided.fixed.clone())
                     .child(provided.additions.clone())
+                    .when_some(provided.setup.as_ref(), |card, setup| {
+                        card.child(
+                            div()
+                                .flex()
+                                .items_start()
+                                .gap_2()
+                                .child(div().pt_0p5().child(setting_label("Setup")))
+                                .child(
+                                    div().flex_1().min_w_0().child(
+                                        ui::shell_field(setup, MAX_SETUP_ROWS).readonly(true),
+                                    ),
+                                ),
+                        )
+                    })
                     .into_any_element()
             }
         }
@@ -4321,7 +4346,8 @@ impl SettingsView {
     /// How the preset's CLI takes what harmonium appends to its command, all
     /// on one line: each is a word or two, and more rows of them would bury
     /// the command they belong to. Each label says on hover what its flag is
-    /// for; left empty, a flag is claude's, which the placeholder shows.
+    /// for; left empty, a flag is the default agent's, which the placeholder
+    /// shows.
     fn render_cli_row(row: usize, cli: &CliInputs) -> gpui::AnyElement {
         const LABELS: [&str; 5] = [
             "Prompt Arg",
@@ -4468,13 +4494,16 @@ impl SettingsView {
             PresetPick::Planner => (
                 "planner-preset",
                 "Preset",
-                "Default (claude)",
+                match state::default_agent().command {
+                    "" => "None".to_string(),
+                    agent => format!("Default ({agent})"),
+                },
                 self.planner_preset_row,
             ),
             PresetPick::Spawn => (
                 "default-preset",
                 "Spawn with",
-                "Last used",
+                "Last used".to_string(),
                 self.default_preset_row,
             ),
         };
@@ -5304,6 +5333,7 @@ mod tests {
             fixed: state::test_env("A=1 B=two"),
             default_additions: state::test_env("C=3"),
             agent_only: Vec::new(),
+            setup: String::new(),
         };
         cx.update(|window, cx| {
             dialog.update(cx, |dialog, cx| {
@@ -5371,6 +5401,7 @@ mod tests {
             fixed: state::Env::default(),
             default_additions: state::Env::default(),
             agent_only: Vec::new(),
+            setup: String::new(),
         };
         cx.update(|window, cx| {
             dialog.update(cx, |dialog, cx| {
@@ -5834,7 +5865,7 @@ mod tests {
         // With only presets never to be preselected, none is.
         assert!(matches!(
             opens_on(&["unsafe"], None, Some("unsafe"), cx),
-            Runs::Own { command, .. } if command == state::DEFAULT_AGENT_COMMAND
+            Runs::Own { command, .. } if command == state::default_agent().command
         ));
     }
 

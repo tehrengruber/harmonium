@@ -375,10 +375,6 @@ fn clock(secs: u64) -> String {
 /// The collaboration part of the settings dialog.
 pub struct SettingsSection {
     ask_again_hours: Entity<InputState>,
-    /// What to write in a command, as fields so it can be selected and
-    /// copied.
-    agent_flags: Entity<InputState>,
-    sandbox_flags: Entity<InputState>,
 }
 
 impl SettingsSection {
@@ -392,8 +388,6 @@ impl SettingsSection {
         };
         Self {
             ask_again_hours: field(settings.ask_again_hours.to_string(), window, cx),
-            agent_flags: field(crate::mcp::AGENT_FLAGS.to_string(), window, cx),
-            sandbox_flags: field(crate::mcp::SANDBOX_FLAGS.to_string(), window, cx),
         }
     }
 
@@ -424,14 +418,6 @@ impl Render for SettingsSection {
                 .child(label(text))
                 .child(div().flex_1().min_w_0().child(ui::field(input)))
         };
-        let readonly_row = |text: &'static str, input: &Entity<InputState>| {
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(label(text))
-                .child(div().flex_1().min_w_0().child(ui::readonly_field(input)))
-        };
         div()
             .flex()
             .flex_col()
@@ -440,11 +426,9 @@ impl Render for SettingsSection {
                 div()
                     .text_color(theme::fg_dim())
                     .text_xs()
-                    .child("Agents with the harmonium environment can message each other and ask for new agents. The environment (listed under Environments) adds nothing to a command by itself: the command names what it provides — \"${HARMONIUM_MCP_CLAUDE_FLAGS[@]}\" among claude's arguments, and for claude-isol \"${HARMONIUM_CLAUDE_ISOL_FLAGS[@]}\" in front of its --, which mounts the agent's own share of the control directory and can be changed there. The shipped presets already do, and extend the environment; a command of your own needs both. The first message from one agent to another asks you, and asks again once the allowance is this many hours old (0: every time). It is also how long what an agent may message under Messaging in its form lasts, unless picked otherwise there."),
+                    .child("Agents with the harmonium environment can message each other and ask for new agents. The environment (listed under Environments) adds nothing to a command by itself: each agent takes what it provides its own way, which the shipped presets for that agent already spell out, extending the environments that do it. A command of your own needs the same. The first message from one agent to another asks you, and asks again once the allowance is this many hours old (0: every time). It is also how long what an agent may message under Messaging in its form lasts, unless picked otherwise there."),
             )
             .child(row("Ask again after (hours)", &self.ask_again_hours))
-            .child(readonly_row("Claude flags", &self.agent_flags))
-            .child(readonly_row("claude-isol flags", &self.sandbox_flags))
     }
 }
 

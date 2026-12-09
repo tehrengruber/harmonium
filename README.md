@@ -74,20 +74,26 @@ Safety: `show_file` contents are read inside the agent's sandbox and sent as
 bytes, checked by content; harmonium never opens a path an agent names. PDFs
 are rendered in a separate, resource-limited `harmonium-pdf` process per tab.
 
-Nothing is added to a command behind your back: the shipped presets name the
-flags in their commands, and your own presets do the same:
+Nothing is added to a command behind your back: the presets name what they
+use in their commands, and your own presets do the same. Each agent adds
+what it needs to the `harmonium` and `agent state` environments: claude its
+flags as arrays and a setup that adds its hooks, opencode a setup that adds
+to its config (both setups need `jq`). Ticking an environment turns that
+feature on. claude's presets make a new settings file for the hooks at each
+start; opencode's preset points at its plugins, installed with harmonium
+under `share/harmonium/opencode`.
 
 ```
-claude "${HARMONIUM_MCP_CLAUDE_FLAGS[@]}"
-claude-isol … "${HARMONIUM_CLAUDE_ISOL_FLAGS[@]}" -- "${HARMONIUM_MCP_CLAUDE_FLAGS[@]}"
+claude "${HARMONIUM_MCP_CLAUDE_FLAGS[@]}" ${HARMONIUM_CLAUDE_SETTINGS:+--settings="$HARMONIUM_CLAUDE_SETTINGS"}
+claude-isol … "${HARMONIUM_MCP_CLAUDE_ISOL_FLAGS[@]}" "${HARMONIUM_AGENT_STATE_CLAUDE_ISOL_FLAGS[@]}" -- …
 ```
 
 Under claude-isol each agent gets only its own files: a read-only share of
 the control directory holding its config, `harmonium-mcp` and the socket
 (brought in with `--socket`, so it works under `--vm` too), and a writable
 directory for its state file. To add claude-isol flags of your own, extend
-the array in the environment's additions with **Expand** ticked:
-`("${HARMONIUM_CLAUDE_ISOL_FLAGS[@]}" --tmpfs-on-disk)`. Unticked, that is
+an array in that environment's additions with **Expand** ticked:
+`("${HARMONIUM_MCP_CLAUDE_ISOL_FLAGS[@]}" --tmpfs-on-disk)`. Unticked, that is
 one argument of text, not two.
 
 claude-isol's notification daemon can stay quiet while harmonium, which
@@ -195,8 +201,10 @@ cargo test --no-default-features   # without the extensions
 
 Needs Rust 1.100+ and GPUI's Linux dependencies (list in
 `.github/actions/linux-build-deps/action.yml`). Default features:
-`collab`, `review`, `file-view` (all on `mcp`), `agent-state` and `math`;
-they reach the core only through `src/extension.rs`. Headless UI testing:
+`collab`, `review`, `file-view` (all on `mcp`), `agent-state`, `math`,
+and the agents `claude` (also what an empty command runs) and `opencode`
+(`src/agents/`); they reach the core only through `src/extension.rs` and,
+for the agents, `state::Agent`. Headless UI testing:
 `.claude/skills/headless-gui-testing/SKILL.md`. `harmonium plan <repo>
 <task…>` prints a plan without the UI.
 

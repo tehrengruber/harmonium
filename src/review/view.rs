@@ -10,6 +10,7 @@ use gpui::{
     MouseDownEvent, ParentElement as _, Render, ScrollHandle, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window,
 };
+use gpui_component::button::Button;
 use gpui_component::diff::{
     Diff, DiffAnnotation, DiffChangeIndicator, DiffEvent, DiffFile, DiffFileStatus,
     DiffHunkSeparator, DiffLinePosition, DiffLineRange, DiffMode, DiffSide, DiffSpanHighlight,
@@ -19,6 +20,7 @@ use gpui_component::input::{
     Editor as CodeEditor, EditorState, Input, InputEvent, InputState, TextareaState,
 };
 use gpui_component::list::ListItem;
+use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::radio::Radio;
 use gpui_component::resizable::{h_resizable, resizable_panel, ResizableState};
 use gpui_component::scroll::{Scrollbar, ScrollbarAxis, ScrollbarMode};
@@ -2690,31 +2692,43 @@ impl Render for ReviewTab {
                             .child("◂"),
                     )
                     .child(div().flex_1())
-                    .child(
-                        div()
-                            .id("all-files")
-                            .px_1()
-                            .py_0p5()
-                            .rounded(theme::CORNER_RADIUS)
-                            .text_sm()
-                            .cursor_pointer()
-                            .text_color(if self.all_files {
-                                theme::accent()
-                            } else {
-                                theme::fg_dim()
+                    .child({
+                        // A select box: which files the tree lists.
+                        let view = cx.entity();
+                        let all = self.all_files;
+                        Button::new("all-files")
+                            .outline()
+                            .xsmall()
+                            .text_xs()
+                            .dropdown_caret(true)
+                            .label(if all { "All files" } else { "Changed files" })
+                            .dropdown_menu(move |mut menu, _, _| {
+                                for (label, pick) in [("Changed files", false), ("All files", true)]
+                                {
+                                    let view = view.clone();
+                                    menu =
+                                        menu.item(
+                                            // Its own text, or the menu's larger
+                                            // one, not the box's.
+                                            PopupMenuItem::element(move |_, _| {
+                                                div().text_xs().child(label)
+                                            })
+                                            .accessibility_label(label)
+                                            .checked(pick == all)
+                                            .on_click(move |_, _, cx| {
+                                                view.update(cx, |this, cx| {
+                                                    if this.all_files != pick {
+                                                        this.all_files = pick;
+                                                        this.show_tree_files(cx);
+                                                        cx.notify();
+                                                    }
+                                                });
+                                            }),
+                                        );
+                                }
+                                menu
                             })
-                            .hover(|s| s.bg(theme::hover_bg()))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.all_files = !this.all_files;
-                                this.show_tree_files(cx);
-                                cx.notify();
-                            }))
-                            .child(if self.all_files {
-                                "All files"
-                            } else {
-                                "Changed files"
-                            }),
-                    ),
+                    }),
             );
         let content = column.child(
             div().flex_1().min_h_0().child(

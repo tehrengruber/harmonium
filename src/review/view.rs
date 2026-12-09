@@ -1658,32 +1658,19 @@ impl ReviewTab {
             .enumerate()
             .map(|(index, (text, color))| {
                 let closed = text.clone();
-                // A box in the note's own colour, faint behind its text.
-                div()
-                    .flex()
-                    .items_start()
-                    .gap_1()
-                    .px_2()
-                    .py_1()
-                    .rounded(theme::CORNER_RADIUS)
-                    .border_1()
-                    .border_color(color.opacity(0.5))
-                    .bg(color.opacity(0.08))
-                    .text_sm()
-                    .child(div().flex_1().min_w_0().text_color(color).child(text))
-                    .child(
-                        icon_button(
-                            SharedString::from(format!("close-note-{index}")),
-                            "Close",
-                            theme::fg_dim(),
-                            theme::fg(),
-                        )
-                        .child("×")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.closed_notes.insert(closed.clone());
-                            cx.notify();
-                        })),
+                ui::note(color, text).child(
+                    icon_button(
+                        SharedString::from(format!("close-note-{index}")),
+                        "Close",
+                        theme::fg_dim(),
+                        theme::fg(),
                     )
+                    .child("×")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.closed_notes.insert(closed.clone());
+                        cx.notify();
+                    })),
+                )
             })
             .collect()
     }

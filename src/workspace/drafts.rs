@@ -163,31 +163,24 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The draft behind `form` has been spawned: it is done with. A side
-    /// task leaves the user where they were before the draft; otherwise the
-    /// new agent is about to be selected.
-    pub(super) fn draft_spawned(
-        &mut self,
-        form: &WeakEntity<NewAgentForm>,
-        side_task: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// The draft behind `form` has been spawned: it is done with. Whether it
+    /// was on screen, where the new agent takes its place; anywhere else the
+    /// user has moved on, and is left there.
+    pub(super) fn draft_spawned(&mut self, form: &WeakEntity<NewAgentForm>) -> bool {
         let Some(id) = self
             .drafts
             .iter()
             .find(|draft| draft.form.downgrade() == *form)
             .map(|draft| draft.id)
         else {
-            return;
+            return false;
         };
         self.drafts.retain(|draft| draft.id != id);
-        if self.shown_draft == Some(id) {
+        let shown = self.shown_draft == Some(id);
+        if shown {
             self.shown_draft = None;
-            if side_task {
-                self.leave_draft(window, cx);
-            }
         }
+        shown
     }
 
     /// Off the shown draft, back to the agent before it — or to nothing.

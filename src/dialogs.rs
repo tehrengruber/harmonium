@@ -504,7 +504,28 @@ fn dialog_buttons<V: 'static>(
     cancel: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
     submit: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
 ) -> impl IntoElement {
-    dialog_buttons_focused(submit_label, cancel_label, None, cx, cancel, submit)
+    dialog_buttons_focused(submit_label, cancel_label, None, None, cx, cancel, submit)
+}
+
+/// [`dialog_buttons`], with `leading` just left of them — what the dialog is
+/// busy with, say.
+fn dialog_buttons_with<V: 'static>(
+    submit_label: &'static str,
+    cancel_label: &'static str,
+    leading: Option<gpui::AnyElement>,
+    cx: &Context<V>,
+    cancel: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+    submit: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+) -> impl IntoElement {
+    dialog_buttons_focused(
+        submit_label,
+        cancel_label,
+        None,
+        leading,
+        cx,
+        cancel,
+        submit,
+    )
 }
 
 /// [`dialog_buttons`], with the submit button on `submit_focus`, so the
@@ -513,12 +534,14 @@ fn dialog_buttons_focused<V: 'static>(
     submit_label: &'static str,
     cancel_label: &'static str,
     submit_focus: Option<&FocusHandle>,
+    leading: Option<gpui::AnyElement>,
     cx: &Context<V>,
     cancel: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
     submit: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
 ) -> impl IntoElement {
     div()
         .flex()
+        .items_center()
         // Wrapped for the same reason the chip rows are: a row justified to
         // the end overflows off the left of the panel, where the buttons
         // cannot be clicked.
@@ -528,6 +551,7 @@ fn dialog_buttons_focused<V: 'static>(
         // Tagged so a test can assert the buttons are still on screen when
         // the body above them is far taller than the window.
         .debug_selector(|| "dialog-buttons".into())
+        .children(leading)
         .child(
             // Wider than a chip — a button's label wants room around it —
             // but the same height, so the button row and the chip rows above
@@ -707,9 +731,6 @@ pub struct SpawnForm {
     /// The remote fetched, and the one the base branch is measured against;
     /// `None` when the repository has none.
     pub remote: Option<String>,
-    /// Leave the keyboard and the view where they are instead of switching
-    /// to the new agent.
-    pub side_task: bool,
     pub runs: Runs,
     pub env_presets: Vec<String>,
     /// What extensions' sections save, once the agent is spawned.
@@ -763,9 +784,6 @@ pub struct NewAgentForm {
     remote: Option<String>,
     /// Picks [`Self::remote`] when there is more than one to pick from.
     remote_select: Entity<RemoteSelect>,
-    /// Spawn without switching to the new agent. Off every time the dialog
-    /// opens: whether to look at the new agent is about this one task.
-    pub side_task: bool,
     pub error: Option<String>,
     /// The presets that can actually be spawned, each with its index in the
     /// settings list and already flattened. Snapshotted at open: presets
@@ -909,7 +927,6 @@ impl NewAgentForm {
             input,
             planning: false,
             fetch: true,
-            side_task: false,
             selectable_presets,
             // With nothing to pick there is nothing to follow, and the
             // command field is the only way to say what runs.
@@ -1155,7 +1172,6 @@ impl NewAgentForm {
             base_branch: self.base_branch(cx),
             fetch: self.fetch,
             remote: self.remote.clone(),
-            side_task: self.side_task,
             runs,
             env_presets,
             section_saves: self
@@ -1319,35 +1335,12 @@ impl Render for NewAgentForm {
                 )),
         );
         panel = panel.child(self.render_fetch(cx));
-        panel = panel.child(
-            Checkbox::new("new-agent-side-task")
-                .small()
-                .checked(self.side_task)
-                .accessibility_label("Side task")
-                .tooltip(
-                    "Spawn it in the background: stay on what you were looking at \
-                     instead of switching to the new agent.",
-                )
-                .child(div().flex().gap_1().child("Side task").child(
-                    div().text_color(theme::fg_dim()).child(if self.in_pane {
-                        "— return to the previous view instead of the new agent"
-                    } else {
-                        "— stay here, don't switch to the new agent"
-                    }),
-                ))
-                .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                    this.side_task = *checked;
-                    cx.notify();
-                })),
-        );
-
         if let Some(error) = &self.error {
-            panel = panel.child(
-                div()
-                    .text_color(theme::error())
-                    .text_sm()
-                    .child(ui::selectable("new-agent-error", error.clone())),
-            );
+            // Not closable: it says why the last try failed, until the next.
+            panel = panel.child(ui::note(
+                theme::error(),
+                ui::selectable("new-agent-error", error.clone()),
+            ));
         }
 
         // Title above, buttons below, the fields between them scrolling: the
@@ -1380,22 +1373,22 @@ impl Render for NewAgentForm {
             .on_action(cx.listener(|_, _: &Submit, _, cx| cx.emit(NewAgentEvent::Spawn)))
             .child(panel);
 
-        if self.planning {
-            frame.child(
+        frame.child(dialog_buttons_with(
+            "Spawn",
+            if self.in_pane { "Discard" } else { "Cancel" },
+            // Beside the buttons rather than in their place, so the form
+            // can still be discarded while the planner runs.
+            self.planning.then(|| {
                 div()
                     .text_color(theme::warn())
                     .text_sm()
-                    .child("Planning workspace with LLM…"),
-            )
-        } else {
-            frame.child(dialog_buttons(
-                "Spawn",
-                if self.in_pane { "Discard" } else { "Cancel" },
-                cx,
-                |_, _, cx| cx.emit(NewAgentEvent::Cancel),
-                |_, _, cx| cx.emit(NewAgentEvent::Spawn),
-            ))
-        }
+                    .child("Planning workspace with LLM…")
+                    .into_any_element()
+            }),
+            cx,
+            |_, _, cx| cx.emit(NewAgentEvent::Cancel),
+            |_, _, cx| cx.emit(NewAgentEvent::Spawn),
+        ))
     }
 }
 
@@ -2198,6 +2191,7 @@ impl Render for ConfirmDialog {
                 self.confirm_label,
                 "Cancel",
                 Some(&self.confirm_focus),
+                None,
                 cx,
                 |_, _, cx| cx.emit(ConfirmEvent::Cancel),
                 |_, _, cx| cx.emit(ConfirmEvent::Confirm),

@@ -1816,6 +1816,9 @@ impl Workspace {
         cx.notify();
 
         let planner_settings = self.planner_settings(&form.project_path, cx);
+        // Where the form is on screen, for a form that is not a draft: the
+        // new agent is switched to only if the user is still there.
+        let origin = self.shown_place();
         // Weak: escape may close the dialog while the planner runs, and a
         // dead handle is how the completion learns the error has nowhere to
         // go but the status line.
@@ -1896,10 +1899,11 @@ impl Workspace {
                 };
                 match outcome {
                     Ok(workspace) => {
-                        if done.is_none() {
-                            this.draft_spawned(&dialog, form.side_task, window, cx);
-                        }
-                        let spawned = this.finish_spawn(form, workspace, window, cx);
+                        let still_there = match done {
+                            None => this.draft_spawned(&dialog),
+                            Some(_) => this.shown_place() == origin,
+                        };
+                        let spawned = this.finish_spawn(form, workspace, still_there, window, cx);
                         if let (Some(done), Some(spawned)) = (done, spawned) {
                             done(spawned, cx);
                         }
@@ -2023,12 +2027,25 @@ impl Workspace {
             .find(|agent| agent.workdir == workspace.workdir)
     }
 
+    /// What the main pane shows: the agent selected and its tab, or `None`
+    /// on a draft.
+    fn shown_place(&self) -> Option<(AgentId, Option<String>)> {
+        if self.shown_draft.is_some() {
+            return None;
+        }
+        let agent = self.selected.clone()?;
+        let tab = self.active_tabs.get(&agent).cloned();
+        Some((agent, tab))
+    }
+
     /// Add the agent `form` describes in the place the planner found, and
-    /// start it. `None` when its project went away while planning.
+    /// start it, switching to it if `show`. `None` when its project went
+    /// away while planning.
     fn finish_spawn(
         &mut self,
         form: dialogs::SpawnForm,
         workspace: planner::Workspace,
+        show: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<SpawnOutcome> {
@@ -2038,7 +2055,6 @@ impl Workspace {
             group,
             runs,
             env_presets,
-            side_task,
             section_saves,
             ..
         } = form;
@@ -2090,7 +2106,7 @@ impl Workspace {
         // A brand-new agent has nothing saved to restore.
         self.restored.insert(id.clone());
         self.active_tabs.insert(id.clone(), id.clone());
-        if !side_task {
+        if show {
             self.select_agent(&id, window, cx);
         }
         Some(SpawnOutcome::Spawned {
@@ -6900,6 +6916,49 @@ mod tests {
             assert_eq!(this.selected.as_deref(), Some("a1"));
         });
         assert!(cx.debug_bounds("draft:0").is_none());
+    }
+
+    /// A spawned draft gives way to its agent only while it is on screen:
+    /// left for another agent it does not pull the user back, and returned
+    /// to while the planner ran it does.
+    #[gpui::test]
+    fn a_spawned_draft_is_followed_to_its_agent_only_while_shown(cx: &mut gpui::TestAppContext) {
+        let (workspace, cx) = test_window(cx);
+        workspace.update(cx, |this, _| {
+            this.unspawned_terminals = Some(Vec::new());
+            let mut project = ProjectRecord::new(PathBuf::from("/repo"));
+            project.agents.push(agent("a1", None));
+            this.state.projects.push(project);
+        });
+        let open = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                workspace.update(cx, |this, cx| {
+                    this.open_draft(PathBuf::from("/repo"), None, window, cx);
+                    this.drafts.last().unwrap().form.downgrade()
+                })
+            })
+        };
+        let leave = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                workspace.update(cx, |this, cx| this.select_agent(&"a1".into(), window, cx))
+            })
+        };
+
+        let form = open(cx);
+        leave(cx);
+        workspace.update(cx, |this, _| {
+            assert!(!this.draft_spawned(&form), "followed from another agent");
+            assert!(this.drafts.is_empty());
+            assert_eq!(this.selected.as_deref(), Some("a1"));
+        });
+
+        let form = open(cx);
+        leave(cx);
+        open(cx);
+        workspace.update(cx, |this, _| {
+            assert!(this.draft_spawned(&form), "not followed once back on it");
+            assert_eq!(this.shown_draft, None);
+        });
     }
 
     fn agent(name: &str, group: Option<&str>) -> AgentRecord {

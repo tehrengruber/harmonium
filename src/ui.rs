@@ -406,3 +406,21 @@ mod tests {
         assert!(cx.update(|window, _| field.is_focused(window)));
     }
 }
+
+/// A note in a box of its own colour, faint behind its text: what a view
+/// has to say about itself, such as an error. The caller adds what closes it,
+/// if anything does, as a further child.
+pub fn note(color: gpui::Hsla, text: impl IntoElement) -> Div {
+    div()
+        .flex()
+        .items_start()
+        .gap_1()
+        .px_2()
+        .py_1()
+        .rounded(theme::CORNER_RADIUS)
+        .border_1()
+        .border_color(color.opacity(0.5))
+        .bg(color.opacity(0.08))
+        .text_sm()
+        .child(div().flex_1().min_w_0().text_color(color).child(text))
+}

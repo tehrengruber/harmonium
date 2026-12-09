@@ -29,7 +29,8 @@ sidebar.
   Harmonium never updates the base branch itself.
 - **One task per directory**: a branch or checkout another agent already
   uses is refused, naming that agent.
-- **Side task** starts the agent without switching to it.
+- The view switches to the new agent only if its task form is still on
+  screen when planning finishes.
 - Removing an agent deletes its worktree only if it is clean; the branch is
   kept. A project can only be removed once it has no agents.
 

@@ -773,6 +773,9 @@ pub struct SpawnForm {
     /// The remote fetched, and the one the base branch is measured against;
     /// `None` when the repository has none.
     pub remote: Option<String>,
+    pub fast_forward: bool,
+    /// Go on from a base behind the remote: the user pressed Ignore.
+    pub allow_behind: bool,
     pub runs: Runs,
     pub env_presets: Vec<String>,
     /// What extensions' sections save, once the agent is spawned.
@@ -819,6 +822,14 @@ pub struct NewAgentForm {
     /// fetched. On every time the dialog opens, like the workspace mode: it
     /// is about the task being spawned, not a preference.
     pub fetch: bool,
+    /// Fast-forward a base branch behind [`Self::remote`] before cutting
+    /// the worktree from it. Off every time the dialog opens: it moves a
+    /// branch, and a checkout with it, that may not be this task's.
+    pub fast_forward: bool,
+    /// The last error was a base behind the remote, which Ignore gets past.
+    ignorable: bool,
+    /// Set by Ignore for the spawn it starts, and spent by it.
+    allow_behind: bool,
     /// The project's remotes, read when the form opens.
     remotes: Vec<String>,
     /// Which of them is fetched and measured against: `origin` by default,
@@ -969,6 +980,9 @@ impl NewAgentForm {
             input,
             planning: false,
             fetch: true,
+            fast_forward: false,
+            ignorable: false,
+            allow_behind: false,
             selectable_presets,
             // With nothing to pick there is nothing to follow, and the
             // command field is the only way to say what runs.
@@ -1140,6 +1154,22 @@ impl NewAgentForm {
                     .child(Select::new(&self.remote_select).small().cleanable(false)),
             );
         }
+        row = row.child(
+            Checkbox::new("new-agent-fast-forward")
+                .small()
+                .checked(self.fast_forward && self.remote.is_some())
+                .disabled(self.remote.is_none())
+                .label("Fast-forward base branch")
+                .tooltip(
+                    "If the base branch is behind the remote, fast-forward it before \
+                     the new branch is created from it. Where the base branch is \
+                     checked out, its files are updated too.",
+                )
+                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                    this.fast_forward = *checked;
+                    cx.notify();
+                })),
+        );
         row.into_any_element()
     }
 
@@ -1154,13 +1184,17 @@ impl NewAgentForm {
     pub fn set_planning(&mut self, cx: &mut Context<Self>) {
         self.planning = true;
         self.error = None;
+        self.ignorable = false;
+        self.allow_behind = false;
         cx.notify();
     }
 
-    /// Planning failed: the form is back for another try, saying why.
-    pub fn fail(&mut self, message: String, cx: &mut Context<Self>) {
+    /// Planning failed: the form is back for another try, saying why, and
+    /// offering to go on anyway where that is the user's call.
+    pub fn fail(&mut self, message: String, ignorable: bool, cx: &mut Context<Self>) {
         self.planning = false;
         self.error = Some(message);
+        self.ignorable = ignorable;
         cx.notify();
     }
 
@@ -1215,6 +1249,8 @@ impl NewAgentForm {
             base_branch: self.base_branch(cx),
             fetch: self.fetch,
             remote: self.remote.clone(),
+            fast_forward: self.fast_forward,
+            allow_behind: self.allow_behind,
             runs,
             env_presets,
             section_saves: self
@@ -1363,7 +1399,8 @@ impl Render for NewAgentForm {
                     "new-agent-base-branch-label",
                     "Base branch",
                     "The branch a new worktree forks from. Empty leaves it to the planner. \
-                     Not used in the repository root, which has no branch of its own to fork.",
+                     A remote branch, like origin/main, forks from it as fetched, \
+                     with no check that a local branch is behind. Not used in the repository root, which has no branch of its own to fork.",
                 ))
                 .child(div().flex_1().min_w_0().child(
                     if self.workspace_mode == WorkspaceMode::RepoRoot {
@@ -1376,10 +1413,27 @@ impl Render for NewAgentForm {
         panel = panel.child(self.render_fetch(cx));
         if let Some(error) = &self.error {
             // Not closable: it says why the last try failed, until the next.
-            panel = panel.child(ui::note(
+            let note = ui::note(
                 theme::error(),
                 ui::selectable("new-agent-error", error.clone()),
-            ));
+            );
+            panel = panel.child(if self.ignorable {
+                note.child(
+                    ui::button("new-agent-ignore")
+                        .px_3()
+                        .tooltip(help(
+                            "Spawn anyway: the new branch starts from the local base \
+                             branch, without the commits it is missing.",
+                        ))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.allow_behind = true;
+                            cx.emit(NewAgentEvent::Spawn);
+                        }))
+                        .child("Ignore"),
+                )
+            } else {
+                note
+            });
         }
 
         // Title above, buttons below, the fields between them scrolling: the

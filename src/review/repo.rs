@@ -23,6 +23,8 @@ pub enum Base {
     DefaultBranch,
     /// The last commit: uncommitted changes only.
     Head,
+    /// The branch the checked-out branch tracks.
+    Upstream,
     /// Anything `git rev-parse` understands.
     Ref(String),
 }
@@ -65,6 +67,7 @@ pub fn resolve_base(
                 note: None,
             });
         }
+        Base::Upstream => return forked_from_upstream(workdir, fetch),
         Base::DefaultBranch => default_branch.to_string(),
         Base::PullRequest => match pull_request_base(workdir) {
             Ok(branch) => branch,
@@ -116,6 +119,93 @@ fn forked_from(workdir: &Path, branch: &str, fetch: bool) -> Result<ResolvedBase
         label: remote,
         note,
     })
+}
+
+/// The branch the branch checked out in `workdir` tracks, as people say
+/// it: `origin/main`, or `main` for a local one. None without one.
+pub fn upstream(workdir: &Path) -> Option<String> {
+    upstream_ref(&open(workdir).ok()?)
+        .ok()
+        .map(|(_, name)| name)
+}
+
+/// The full name of the branch `HEAD`'s branch tracks, and its short one.
+fn upstream_ref(repo: &Repository) -> Result<(String, String)> {
+    let head = repo.head().context("reading HEAD")?;
+    if !head.is_branch() {
+        bail!("HEAD is not on a branch, so it has no upstream");
+    }
+    let branch = head.name().context("the branch's name is not UTF-8")?;
+    let full = repo
+        .branch_upstream_name(branch)
+        .with_context(|| format!("{} has no upstream", head.shorthand().unwrap_or(branch)))?;
+    let full = full
+        .as_str()
+        .context("the upstream's name is not UTF-8")?
+        .to_string();
+    let short = repo
+        .find_reference(&full)
+        .ok()
+        .and_then(|found| found.shorthand().map(str::to_string))
+        .unwrap_or_else(|| {
+            full.trim_start_matches("refs/remotes/")
+                .trim_start_matches("refs/heads/")
+                .to_string()
+        });
+    Ok((full, short))
+}
+
+/// Where the branch forked from the branch it tracks, brought up to date
+/// first with `fetch` when that is a remote's.
+fn forked_from_upstream(workdir: &Path, fetch: bool) -> Result<ResolvedBase> {
+    let repo = open(workdir)?;
+    let (full, short) = upstream_ref(&repo)?;
+    let mut note = None;
+    if fetch && full.starts_with("refs/remotes/") {
+        let head = repo.head()?;
+        let branch = head.name().context("the branch's name is not UTF-8")?;
+        let remote = repo.branch_upstream_remote(branch)?;
+        let merge = repo.branch_upstream_merge(branch)?;
+        if let (Some(remote), Some(merge)) = (remote.as_str(), merge.as_str()) {
+            if let Err(error) = git(workdir, &["fetch", "--quiet", remote, merge]) {
+                note = Some(format!(
+                    "could not fetch {short}, so this compares against the copy from the last \
+                     fetch: {error:#}"
+                ));
+            }
+        }
+    }
+    // Opened again: the fetch has just moved refs under the last one.
+    let repo = open(workdir)?;
+    let commit = commit_of(&repo, &full)
+        .with_context(|| format!("the upstream {short} is not here; fetch it first"))?;
+    Ok(ResolvedBase {
+        commit: merge_base(&repo, commit)?.to_string(),
+        label: short,
+        note,
+    })
+}
+
+/// The branches here, local ones first, then the remotes' (`origin/main`),
+/// each sorted; a remote's `HEAD` is left out.
+pub fn branches(workdir: &Path) -> Vec<String> {
+    let Ok(repo) = open(workdir) else {
+        return Vec::new();
+    };
+    let names = |kind| -> Vec<String> {
+        let Ok(found) = repo.branches(Some(kind)) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = found
+            .filter_map(|branch| branch.ok()?.0.name().ok()?.map(str::to_string))
+            .filter(|name| !name.ends_with("/HEAD"))
+            .collect();
+        names.sort();
+        names
+    };
+    let mut all = names(git2::BranchType::Local);
+    all.extend(names(git2::BranchType::Remote));
+    all
 }
 
 /// The base branch of the pull request for the branch checked out.
@@ -313,6 +403,55 @@ pub(super) mod tests {
 
     fn resolve(clone: &Path, base: &Base, fetch: bool) -> ResolvedBase {
         resolve_base(clone, base, "main", fetch).unwrap()
+    }
+
+    #[test]
+    fn the_upstream_is_fetched_and_measured_from_where_the_branch_forked() {
+        let repos = Repos::new();
+        assert_eq!(upstream(&repos.clone), None, "feature tracks nothing yet");
+        let err = resolve_base(&repos.clone, &Base::Upstream, "main", false).unwrap_err();
+        assert!(format!("{err:#}").contains("no upstream"), "{err:#}");
+
+        run(&repos.clone, &["branch", "--quiet", "-u", "origin/main"]);
+        assert_eq!(upstream(&repos.clone).as_deref(), Some("origin/main"));
+        // The agent pulls upstream's new commit, while the clone's copy of
+        // origin/main is left behind: fetched, it is not the agent's.
+        repos.upstream("theirs.rs", "theirs\n");
+        run(&repos.clone, &["pull", "--quiet", "--rebase"]);
+        let pulled = run(&repos.clone, &["rev-parse", "HEAD"]).trim().to_string();
+        run(
+            &repos.clone,
+            &["update-ref", "refs/remotes/origin/main", "HEAD~1"],
+        );
+        write(&repos.clone, "mine.rs", "mine\n");
+        commit_all(&repos.clone, "mine");
+
+        let found = resolve(&repos.clone, &Base::Upstream, true);
+        assert_eq!(found.label, "origin/main");
+        assert_eq!(found.note, None);
+        assert_eq!(found.commit, pulled);
+    }
+
+    #[test]
+    fn branches_list_local_ones_then_the_remotes() {
+        let repos = Repos::new();
+        run(&repos.clone, &["branch", "--quiet", "alpha"]);
+        assert_eq!(
+            branches(&repos.clone),
+            ["alpha", "feature", "main", "origin/main"]
+        );
+    }
+
+    #[test]
+    fn a_local_upstream_is_named_as_the_branch() {
+        let repos = Repos::new();
+        run(&repos.clone, &["branch", "--quiet", "-u", "main"]);
+        assert_eq!(upstream(&repos.clone).as_deref(), Some("main"));
+        let forked = run(&repos.clone, &["rev-parse", "HEAD"]).trim().to_string();
+        write(&repos.clone, "mine.rs", "mine\n");
+        commit_all(&repos.clone, "mine");
+        let found = resolve(&repos.clone, &Base::Upstream, true);
+        assert_eq!((found.label.as_str(), found.commit), ("main", forked));
     }
 
     #[test]

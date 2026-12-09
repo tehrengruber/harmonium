@@ -287,7 +287,8 @@ pub fn render(
     };
     if !said.is_empty() {
         out += "\nAnswer in a thread with reply_to_thread(thread, text), and resolve one with \
-                resolve_thread(thread). review_threads shows every thread's messages.\n";
+                resolve_thread(thread). review_threads shows every thread's messages. The user \
+                reads only the threads: do not repeat your answers in your session's output.\n";
     }
 
     // What the reviewer said of the review as a whole, then the threads on
@@ -577,7 +578,8 @@ pub fn render_ask(
     let _ = write!(
         out,
         "\n\nReply with reply_to_thread({}, text). If this asks for a change, make it and \
-         reply with what you did; if you are not sure it does, reply first.\n",
+         reply with what you did; if you are not sure it does, reply first. The user reads \
+         only the thread: do not repeat your reply in your session's output.\n",
         id.0
     );
     out
@@ -1131,7 +1133,8 @@ mod tests {
              thread.\n\n\
              ```rust\nlet a = 1;\n```\n\nWhy not a constant?\n\n\
              Reply with reply_to_thread(7, text). If this asks for a change, make it and reply \
-             with what you did; if you are not sure it does, reply first.\n"
+             with what you did; if you are not sure it does, reply first. The user reads only \
+             the thread: do not repeat your reply in your session's output.\n"
         );
     }
 

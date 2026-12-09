@@ -9,9 +9,15 @@
 // pi shows the model for no server whose tools it declares directly: they
 // go into the system prompt as a section of their own.
 //
+// On screen a message is one line, sender → recipient and its first line; the
+// expand key (ctrl+o, as for tool output) shows it whole. The model always
+// reads all of it.
+//
 // Without harmonium's environment (the planner) it does nothing.
 import { createConnection } from "node:net";
 import { readFileSync } from "node:fs";
+// The legacy name, which newer pi maps to its renamed package.
+import { Box, Text, truncateToWidth, visibleWidth } from "@mariozechner/pi-tui";
 
 const server = process.env.HARMONIUM_MCP_SERVER;
 const socket = process.env.HARMONIUM_MCP_SOCKET;
@@ -31,6 +37,8 @@ export default function (pi) {
     args: ["--tools-only"],
     exposure: "direct",
   });
+
+  pi.registerMessageRenderer("harmonium", render);
 
   let instructions;
   pi.on("before_agent_start", (event) => {
@@ -78,6 +86,11 @@ function connect(pi, setInstructions) {
           customType: "harmonium",
           content: channelTag(message),
           display: true,
+          details: {
+            from_name: message.from_name ?? message.from,
+            to_name: message.to_name,
+            text: message.text,
+          },
         },
         // Read after the tools running now, or at once if pi is idle.
         { deliverAs: "steer", triggerTurn: true },
@@ -133,6 +146,35 @@ function connect(pi, setInstructions) {
     clearTimeout(timer);
     conn?.destroy();
   };
+}
+
+// A message as one line, `harmonium · sender → recipient: first line
+// (+N lines)`, the first line cut to fit; expanded, the same label over the
+// whole text.
+function render(message, options, theme) {
+  const { from_name, to_name, text } = message.details ?? {};
+  const body = typeof text === "string" ? text : String(message.content ?? "");
+  const label = theme.fg("accent", `harmonium · ${from_name ?? "?"} → ${to_name ?? "you"}`);
+  const box = new Box(options.outputPad ?? 1, 0, (t) => theme.bg("customMessageBg", t));
+  if (options.expanded) {
+    box.addChild(new Text(`${label}\n${body}`, 0, 0));
+    return box;
+  }
+  const lines = body.split("\n").filter((line) => line.trim());
+  const headline = (lines[0] ?? "").replace(/^\s*#+\s*/, "").trim();
+  let more = lines.length > 1 ? ` (+${lines.length - 1} lines)` : "";
+  const hint = options.keyHint?.("app.tools.expand", "to expand");
+  if (hint) more += ` ${hint}`;
+  const prefix = `${label}: `;
+  const tail = more ? theme.fg("dim", more) : "";
+  box.addChild({
+    render: (width) => {
+      const room = Math.max(width - visibleWidth(prefix) - visibleWidth(tail), 1);
+      return [truncateToWidth(prefix + truncateToWidth(headline, room) + tail, width)];
+    },
+    invalidate() {},
+  });
+  return box;
 }
 
 // The message as Claude Code shows a channel message, so the server's

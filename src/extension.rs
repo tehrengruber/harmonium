@@ -13,6 +13,7 @@
 //! a handler may do anything, the [`Host`] included.
 
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use gpui::{
     div, AnyView, App, Div, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
@@ -30,6 +31,11 @@ use crate::workspace::Workspace;
 /// other question harmonium asks.
 #[cfg_attr(not(feature = "collab"), allow(unused_imports))]
 pub use crate::dialogs::{ConfirmDialog, ConfirmEvent};
+
+/// The sidebar's list of projects, groups and agents, for an extension to
+/// put beside what it asks — see [`Host::agent_picker`].
+#[cfg_attr(not(feature = "collab"), allow(unused_imports))]
+pub use crate::workspace::picker::{AgentPicker, PickerHooks, PickerRow};
 
 pub trait Extension: 'static {
     /// Environments offered beside the user's own: listed with them in the
@@ -68,10 +74,42 @@ pub trait Extension: 'static {
         RowDecoration::default()
     }
 
+    /// A section for the forms that say what an agent is: the new task's,
+    /// and the one editing an agent. Built each time one opens; called
+    /// while harmonium is updating, so it must not use the [`Host`] —
+    /// [`Host::agent_picker`] excepted, which only makes a view.
+    fn agent_form_section(
+        &self,
+        _form: &AgentForm,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Option<FormSection> {
+        None
+    }
+
     /// A section for the settings dialog, built each time it opens.
     fn settings_section(&self, _window: &mut Window, _cx: &mut App) -> Option<SettingsSection> {
         None
     }
+}
+
+/// Which form an [`Extension::agent_form_section`] is for.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgentForm {
+    /// The project the agent is in, or is to be spawned in.
+    pub project_path: PathBuf,
+    /// The agent edited; `None` for a task not spawned yet.
+    pub agent: Option<AgentId>,
+}
+
+pub struct FormSection {
+    /// What the form labels it as.
+    pub title: SharedString,
+    pub view: AnyView,
+    /// Called with the agent once the form is saved — for a new task, once
+    /// it is spawned — and never when it is cancelled. Called after
+    /// harmonium's update, so it may use the [`Host`].
+    pub save: Rc<dyn Fn(&AgentId, &mut App)>,
 }
 
 /// An environment an extension offers: what it needs, which the user sees
@@ -278,6 +316,8 @@ pub struct AgentInfo {
     pub name: String,
     pub project: String,
     pub project_path: PathBuf,
+    /// The sidebar group it sits under in its project, by name.
+    pub group: Option<String>,
     pub branch: Option<String>,
     /// Where it works: its worktree, or the project's checkout.
     pub workdir: PathBuf,
@@ -501,6 +541,20 @@ impl Host {
 
     // The Host's own, with no workspace method behind them.
 
+    /// The sidebar's list — projects, their groups and agents, in its order
+    /// and drawn with its rows — as a view an extension puts where it asks
+    /// the user to pick some of them. Only `open_project` is unfolded at
+    /// first; what a row does is up to `hooks`. Only makes the view, so it
+    /// may be called where the [`Host`] may not otherwise be.
+    pub fn agent_picker(
+        &self,
+        open_project: Option<PathBuf>,
+        hooks: PickerHooks,
+        cx: &mut App,
+    ) -> gpui::Entity<AgentPicker> {
+        AgentPicker::new(self.workspace.clone(), open_project, hooks, cx)
+    }
+
     /// Hear every [`WorkspaceEvent`], each after the update that caused it.
     /// Dropping the subscription stops it; an extension that listens for
     /// as long as harmonium runs detaches it.
@@ -552,7 +606,15 @@ mod tests {
     ];
 
     /// The Host's methods without a workspace method of the same name.
-    const HOST_ONLY: &[&str] = &["new", "read", "update", "subscribe", "is_open", "notify"];
+    const HOST_ONLY: &[&str] = &[
+        "new",
+        "read",
+        "update",
+        "agent_picker",
+        "subscribe",
+        "is_open",
+        "notify",
+    ];
 
     /// The Host forwards to the workspace under the same names, so one
     /// operation is called one thing on both sides.

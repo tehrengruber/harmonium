@@ -27,7 +27,7 @@ use gpui_component::Disableable as _;
 use gpui_component::Sizable as _;
 use gpui_component::WindowExt as _;
 
-use crate::extension::ProvidedEnvironment;
+use crate::extension::{FormSection, ProvidedEnvironment};
 use crate::planner;
 use crate::reorder::ReorderList;
 use crate::state;
@@ -702,6 +702,22 @@ pub struct SpawnForm {
     pub side_task: bool,
     pub runs: Runs,
     pub env_presets: Vec<String>,
+    /// What extensions' sections save, once the agent is spawned.
+    pub section_saves: Vec<std::rc::Rc<dyn Fn(&state::AgentId, &mut App)>>,
+}
+
+/// Extensions' sections of a form, each beside its title like the form's
+/// own fields.
+fn render_sections(sections: &[FormSection]) -> impl Iterator<Item = gpui::AnyElement> + '_ {
+    sections.iter().map(|section| {
+        div()
+            .flex()
+            .items_start()
+            .gap_2()
+            .child(setting_label(section.title.clone()).pt_0p5())
+            .child(div().flex_1().min_w_0().child(section.view.clone()))
+            .into_any_element()
+    })
 }
 
 pub enum NewAgentEvent {
@@ -769,6 +785,8 @@ pub struct NewAgentForm {
     /// Drawn as a page of the main pane — a draft in the sidebar — rather
     /// than as a dialog's content.
     pub in_pane: bool,
+    /// What extensions add to the form.
+    pub sections: Vec<FormSection>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -910,6 +928,7 @@ impl NewAgentForm {
             presets: settings.presets.clone(),
             heading: None,
             in_pane: false,
+            sections: Vec::new(),
             preset,
             // Always Auto, never the last choice: forcing a workspace is a
             // decision about *one* task, and inheriting it silently would put
@@ -1146,6 +1165,11 @@ impl NewAgentForm {
             side_task: self.side_task,
             runs,
             env_presets,
+            section_saves: self
+                .sections
+                .iter()
+                .map(|section| section.save.clone())
+                .collect(),
         }
     }
 
@@ -1243,6 +1267,8 @@ impl Render for NewAgentForm {
         } else {
             panel = panel.children(self.render_env_presets(cx));
         }
+
+        panel = panel.children(render_sections(&self.sections));
 
         // Workspace selector. The task description still names the agent in
         // every mode; this only picks where it works.
@@ -1507,6 +1533,8 @@ pub struct AgentDialog {
     /// the dialog in the record, and a preset list that changes underneath
     /// would leave an index pointing at the wrong one.
     attached: Vec<String>,
+    /// What extensions add to the dialog.
+    pub sections: Vec<FormSection>,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -1582,6 +1610,7 @@ impl AgentDialog {
             env_presets: env_presets.to_vec(),
             all_presets: presets.to_vec(),
             attached: Vec::new(),
+            sections: Vec::new(),
             focus_handle: cx.focus_handle(),
             _subscriptions: subscriptions,
         }
@@ -1856,6 +1885,7 @@ impl Render for AgentDialog {
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(AgentEvent::ShowResolved))),
             ),
         );
+        body = body.children(render_sections(&self.sections));
         dialog_frame(window)
             .track_focus(&self.focus_handle)
             .child(div().text_color(theme::fg()).child("Edit agent"))

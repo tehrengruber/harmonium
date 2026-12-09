@@ -38,7 +38,13 @@ const MESSAGES_TAB: &str = "messages";
 
 pub fn install(host: &Host, mcp: &Mcp, cx: &mut App) {
     let collab = new(host, mcp, Paths::new(&state::data_dir()), cx);
-    host.register_extension(CollabExtension { collab }, cx);
+    host.register_extension(
+        CollabExtension {
+            collab,
+            host: host.clone(),
+        },
+        cx,
+    );
 }
 
 fn new(host: &Host, mcp: &Mcp, paths: Paths, cx: &mut App) -> Entity<Collab> {
@@ -101,6 +107,7 @@ impl mcp::Tools for CollabTools {
 
 struct CollabExtension {
     collab: Entity<Collab>,
+    host: Host,
 }
 
 impl Extension for CollabExtension {
@@ -137,6 +144,34 @@ impl Extension for CollabExtension {
                 .get(agent)
                 .is_some_and(|view| !view.read(cx).requests.is_empty()),
         }
+    }
+
+    fn agent_form_section(
+        &self,
+        form: &extension::AgentForm,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> Option<extension::FormSection> {
+        // A new task has nothing held yet, and is not read for: an agent's
+        // spawn request opens its form while this extension is busy with
+        // the request.
+        let held = form
+            .agent
+            .as_ref()
+            .and_then(|agent| self.collab.read(cx).store.permissions.get(agent).cloned())
+            .unwrap_or_default();
+        let (agent, project) = (form.agent.clone(), form.project_path.clone());
+        let host = &self.host;
+        let view = cx.new(|cx| view::PermissionsView::new(host, agent, project, held, cx));
+        let collab = self.collab.clone();
+        Some(extension::FormSection {
+            title: "Messaging".into(),
+            view: view.clone().into(),
+            save: Rc::new(move |agent, cx| {
+                let permissions = view.read(cx).held.clone();
+                collab.update(cx, |collab, _| collab.set_permissions(agent, permissions));
+            }),
+        })
     }
 
     fn settings_section(
@@ -338,7 +373,11 @@ impl Collab {
                     // a message that cannot be delivered.
                     return self.deliver(message, caller.project, &recipient, reply, cx);
                 }
-                if self.store.allowed(&caller.id, &recipient.id, store::now()) {
+                if self.store.allowed(&caller.id, &recipient.id, store::now())
+                    || self
+                        .store
+                        .permitted(&member(&caller), &member(&recipient), store::now())
+                {
                     self.deliver(message, caller.project, &recipient, reply, cx);
                 } else {
                     self.ask_to_send(message, caller.project, recipient, reply, cx);
@@ -661,6 +700,15 @@ impl Collab {
         self.refresh(cx);
     }
 
+    fn set_permissions(&mut self, agent: &AgentId, permissions: store::Permissions) {
+        if permissions.is_empty() {
+            self.store.permissions.remove(agent);
+        } else {
+            self.store.permissions.insert(agent.clone(), permissions);
+        }
+        self.save();
+    }
+
     fn forget(&mut self, agent: &AgentId, cx: &mut Context<Self>) {
         self.settle_where(|pending| &pending.requester == agent, cx);
         self.views.remove(agent);
@@ -681,6 +729,15 @@ fn summary(info: &AgentInfo, caller: &AgentInfo) -> tools::AgentInfo {
         status: Some(if info.running { "running" } else { "stopped" }.into()),
         activity: info.activity.map(Into::into),
         is_self: info.id == caller.id,
+    }
+}
+
+/// An agent as a standing permission's target is matched against.
+fn member(info: &AgentInfo) -> store::Member<'_> {
+    store::Member {
+        id: &info.id,
+        project: &info.project_path,
+        group: info.group.as_deref(),
     }
 }
 
@@ -729,6 +786,7 @@ mod tests {
             host.register_extension(
                 CollabExtension {
                     collab: collab.clone(),
+                    host: host.clone(),
                 },
                 cx,
             );
@@ -823,14 +881,69 @@ mod tests {
         });
     }
 
+    /// A permission picked in the form editing `b`, both ways with `a`,
+    /// lets each message the other without the user being asked.
+    #[gpui::test]
+    fn a_permission_picked_in_the_agent_form_sends_without_asking(cx: &mut TestAppContext) {
+        let (fixture, cx) = fixture(cx);
+        let server = &fixture.server;
+        let a = server.connect(1, "a", "t-a", cx);
+        let b = server.connect(2, "b", "t-b", cx);
+        let host = fixture
+            .collab
+            .read_with(cx, |collab, _| collab.host.clone());
+        let extension = CollabExtension {
+            collab: fixture.collab.clone(),
+            host: host.clone(),
+        };
+        let project_path =
+            cx.update(|_, cx| host.agent(&"b".to_string(), cx).unwrap().project_path);
+        let section = cx.update(|window, cx| {
+            let form = extension::AgentForm {
+                project_path: project_path.clone(),
+                agent: Some("b".into()),
+            };
+            extension
+                .agent_form_section(&form, window, cx)
+                .expect("a section")
+        });
+        let view = section
+            .view
+            .clone()
+            .downcast::<view::PermissionsView>()
+            .unwrap();
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                let row = extension::PickerRow::Agent {
+                    id: "a".into(),
+                    project: project_path,
+                };
+                view.toggle(&row, store::Direction::Both, cx);
+            });
+            (section.save)(&"b".to_string(), cx);
+        });
+
+        server.call(1, 7, "send_message", say("b", "hello"), cx);
+        assert_eq!(response(&a).0, 7, "a was asked to be allowed");
+        assert!(matches!(b.try_recv(), Ok(AppMessage::Message(_))));
+        server.call(2, 8, "send_message", say("a", "back"), cx);
+        assert_eq!(response(&b).0, 8, "the other way was asked to be allowed");
+        assert!(matches!(a.try_recv(), Ok(AppMessage::Message(_))));
+        assert!(waiting(&fixture, "a", cx).is_none() && waiting(&fixture, "b", cx).is_none());
+    }
+
     /// The Messages tab of `agent`, as the tab row would label it.
     fn messages_tab(
         fixture: &Fixture,
         agent: &str,
         cx: &mut VisualTestContext,
     ) -> Option<TabLabel> {
+        let host = fixture
+            .collab
+            .read_with(cx, |collab, _| collab.host.clone());
         let kinds = CollabExtension {
             collab: fixture.collab.clone(),
+            host,
         }
         .agent_tab_kinds();
         assert_eq!(kinds.len(), 1);
@@ -1111,6 +1224,7 @@ mod tests {
             host.register_extension(
                 CollabExtension {
                     collab: collab.clone(),
+                    host: host.clone(),
                 },
                 cx,
             );
@@ -1187,6 +1301,7 @@ mod tests {
             name: name.into(),
             project: "p".into(),
             project_path: "/p".into(),
+            group: None,
             branch: None,
             workdir: "/p".into(),
             preset: None,

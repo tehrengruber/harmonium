@@ -56,6 +56,14 @@ impl Workspace {
         }
         let environments = self.offered_environments(cx);
         let last_used = self.last_spawned_preset(&project_path);
+        let sections = self.form_sections(
+            &extension::AgentForm {
+                project_path: project_path.clone(),
+                agent: None,
+            },
+            window,
+            cx,
+        );
         let form = cx.new(|cx| {
             let settings = &self.state.settings;
             let last_used = last_used.as_deref();
@@ -69,6 +77,7 @@ impl Workspace {
                 cx,
             );
             form.in_pane = true;
+            form.sections = sections;
             form
         });
         let id = self.next_draft;

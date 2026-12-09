@@ -145,6 +145,9 @@ pub struct ReviewTab {
     /// Threads folded or unfolded by hand; the rest are folded when
     /// resolved.
     thread_folds: HashMap<SharedString, bool>,
+    /// Messages folded to the line naming who said them, by thread and
+    /// where in it.
+    message_folds: HashSet<(ThreadId, usize)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -396,6 +399,7 @@ impl ReviewTab {
             snippets: HashMap::new(),
             deleting: None,
             thread_folds: HashMap::new(),
+            message_folds: HashSet::new(),
             closed_notes: HashSet::new(),
             _subscriptions: subscriptions,
         };
@@ -1966,6 +1970,7 @@ struct Drawn {
     ground: gpui::Hsla,
     /// The draft whose delete waits to be confirmed.
     deleting: Option<(ThreadId, usize)>,
+    message_folds: HashSet<(ThreadId, usize)>,
     /// Threads commented in at once, waiting for the agent.
     asked: HashMap<ThreadId, Asked>,
     texts: thread::Texts,
@@ -2264,6 +2269,7 @@ impl Render for ReviewTab {
             suggested,
             cannot_ask,
             deleting: self.deleting,
+            message_folds: self.message_folds.clone(),
             ground: cx.theme().background,
             asked,
             texts: self.texts.clone(),
@@ -3250,6 +3256,8 @@ fn thread_card(drawn: &Rc<Drawn>, id: &str, card: &Card, in_diff: bool) -> AnyEl
             card_box = card_box.child(editor(drawn));
             continue;
         }
+        let message_folded = drawn.message_folds.contains(&(thread, index));
+        let fold = tab(drawn);
         let mut by = thread::author(
             said_by(message),
             if message.by == By::Agent {
@@ -3257,6 +3265,28 @@ fn thread_card(drawn: &Rc<Drawn>, id: &str, card: &Card, in_diff: bool) -> AnyEl
             } else {
                 theme::fg_dim()
             },
+        )
+        .child(
+            icon_button(
+                SharedString::from(format!("{id}-{index}-fold")),
+                if message_folded {
+                    "Expand message"
+                } else {
+                    "Collapse message"
+                },
+                theme::fg_dim(),
+                theme::fg(),
+            )
+            .child(if message_folded { "▸" } else { "▾" })
+            .on_click(move |_, _, cx| {
+                fold.update(cx, |this, cx| {
+                    if !this.message_folds.remove(&(thread, index)) {
+                        this.message_folds.insert((thread, index));
+                    }
+                    cx.notify();
+                })
+                .ok();
+            }),
         );
         if card.live && message.unsent() && drawn.deleting == Some((thread, index)) {
             // A draft is gone once deleted: asked first, in its place.
@@ -3345,14 +3375,20 @@ fn thread_card(drawn: &Rc<Drawn>, id: &str, card: &Card, in_diff: bool) -> AnyEl
         card_box = card_box
             .child(thread::message(
                 by,
-                drawn
-                    .texts
-                    .markdown(body_id(id, index), message.body.clone()),
+                (!message_folded).then(|| {
+                    drawn
+                        .texts
+                        .markdown(body_id(id, index), message.body.clone())
+                }),
                 dim,
             ))
-            .when_some(drawn.suggested.get(&(thread, index)), |card, snippet| {
-                card.child(small_diff(snippet, drawn.row_height))
-            });
+            .when_some(
+                drawn
+                    .suggested
+                    .get(&(thread, index))
+                    .filter(|_| !message_folded),
+                |card, snippet| card.child(small_diff(snippet, drawn.row_height)),
+            );
     }
     if card.outdated.is_some() {
         for (title, snippet) in [

@@ -130,6 +130,27 @@ jobs:
           key: licenses-arch-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'packaging/about.*', 'packaging/third-party-licenses.sh', 'assets/icons/LICENSE-*') }}
           restore-keys: licenses-arch-
 
+      - name: Find the toolchain version
+        # The image takes whatever rust Arch ships that day, and artifacts of
+        # another compiler are worthless, so the cache key names it.
+        id: rust
+        run: echo "version=$(pacman -Q rust | cut -d' ' -f2)" >>"$GITHUB_OUTPUT"
+
+      - name: Restore the cargo build
+        # makepkg builds into $srcdir — packaging/arch/src, holding cargo's
+        # target directory and CARGO_HOME — and the PKGBUILD leaves it in
+        # place, so restoring it makes the build incremental. Before the
+        # build step for the same reason as the licenses. On a new toolchain
+        # the fallback still saves the download; on a new Cargo.lock, most
+        # of the compiling.
+        uses: actions/cache@v4
+        with:
+          path: packaging/arch/src
+          key: cargo-arch-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-arch-${{ steps.rust.outputs.version }}-
+            cargo-arch-
+
       - name: Build the package
         # makepkg refuses to run as root, so build as an unprivileged user
         # with passwordless sudo for its dependency check.
@@ -140,8 +161,10 @@ jobs:
           chown -R builder:builder .
           # $GITHUB_WORKSPACE, not github.workspace: in a container job that
           # names the path on the runner, not in here.
+          # --nocheck: check() would rebuild everything under cfg(test) in
+          # release mode, minutes for tests ci.yml already runs.
           sudo -u builder env HARMONIUM_LICENSES_CACHE="$GITHUB_WORKSPACE/.licenses-cache" \
-            bash -c 'cd packaging/arch && makepkg -sf --noconfirm'
+            bash -c 'cd packaging/arch && makepkg -sf --noconfirm --nocheck'
 
       - name: Inspect and install-test the packages
         # makepkg builds a -debug split package beside the real one (`debug`

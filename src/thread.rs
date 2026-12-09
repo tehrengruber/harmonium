@@ -70,6 +70,7 @@ pub fn heading(
 pub fn author(who: impl Into<SharedString>, color: Hsla) -> Div {
     div()
         .flex()
+        .items_center()
         .gap_2()
         .text_xs()
         .text_color(color)
@@ -77,14 +78,16 @@ pub fn author(who: impl Into<SharedString>, color: Hsla) -> Div {
 }
 
 /// One message: `by` (see [`author`]) over `body`, dimmed where it is only
-/// there as context.
-pub fn message(by: impl IntoElement, body: impl IntoElement, dim: bool) -> Div {
+/// there as context; `by` alone where the message is folded, `body` `None`.
+pub fn message(by: impl IntoElement, body: Option<impl IntoElement>, dim: bool) -> Div {
     div()
         .flex()
         .flex_col()
         .when(dim, |row| row.opacity(0.6))
         .child(in_line_with_field(by))
-        .child(in_line_with_field(div().text_sm().child(body)))
+        .when_some(body, |row, body| {
+            row.child(in_line_with_field(div().text_sm().child(body)))
+        })
 }
 
 /// Something under way in the thread, said in `text` beside a spinner,

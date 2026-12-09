@@ -34,6 +34,9 @@ macro_rules! secondary {
 
 /// Quit.
 pub const QUIT: &str = secondary!("q");
+/// Submit a form — spawn the task, save the agent or the settings — from
+/// anywhere in it.
+pub const SUBMIT: &str = secondary!("enter");
 /// Send a review comment now, from its editor, where `secondary-enter` adds
 /// it to the review.
 pub const SEND_NOW: &str = secondary!("shift-enter");

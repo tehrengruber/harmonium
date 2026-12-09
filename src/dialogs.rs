@@ -86,6 +86,32 @@ const AGENT_DIALOG_CHROME: Pixels = px(150.);
 /// How much of a preset name a chip shows before eliding the rest.
 const CHIP_LABEL_CHARS: usize = 40;
 
+/// Key context of everything that is submitted as a whole: every dialog's
+/// frame (see [`dialog_frame`]), the new-task page and the settings.
+const FORM_CONTEXT: &str = "HarmoniumForm";
+
+gpui::actions!(form, [Submit]);
+
+/// Call after the component library's own `init`.
+///
+/// Ctrl-enter submits a form — spawns, saves — from wherever in it the
+/// keyboard is, and enter never does: enter in a field is too easily pressed
+/// to finish typing, and the form is not finished with it. One binding on
+/// the form rather than a rule at each field, which is how it drifted.
+///
+/// A text field sees ctrl-enter first, being deeper; it does nothing with it
+/// and passes it on, gpui-component treating it as a submit that belongs to
+/// whatever holds the field. A one-line field passes enter on too, and the
+/// dialog layer would take that as OK and close the dialog, dropping
+/// everything typed — so enter is unbound here, above the fields and below
+/// the layer.
+pub fn init(cx: &mut App) {
+    cx.bind_keys([
+        gpui::KeyBinding::new(crate::platform::keys::SUBMIT, Submit, Some(FORM_CONTEXT)),
+        gpui::KeyBinding::new("enter", gpui::NoAction, Some(FORM_CONTEXT)),
+    ]);
+}
+
 /// The label column every settings row shares. One width, so a row holding
 /// chips starts its controls in the same place as a row holding a field;
 /// one size, so neither reads louder than the other. Without it the rows
@@ -143,56 +169,36 @@ fn env_field<S: ui::TextState>(state: &Entity<S>, read_only: bool) -> gpui::AnyE
     }
 }
 
-/// One text field, built the same way wherever a dialog needs one: a
-/// placeholder, what it starts out holding, and `rows` to make it a box that
-/// wraps and grows with what is typed instead of a slot that scrolls
-/// sideways.
-///
-/// `submit` is what enter means here, and only the caller knows that — one
-/// dialog spawns, another saves, the search box searches. When enter *fires*
-/// is not the caller's, though: a one-line field submits on it, and a
-/// multi-line one cannot, because enter is how a line is added there and only
-/// the secondary chord (ctrl-enter) is left. That rule was written out at
-/// every field before this, and drifted.
+/// One text field, built the same way wherever a form needs one: a
+/// placeholder and what it starts out holding. Neither it nor the boxes
+/// below submit the form; see [`init`].
 fn text_field<V: 'static>(
     placeholder: &'static str,
     value: &str,
-    submit: impl Fn(&mut V, &mut Context<V>) + 'static,
-    subscriptions: &mut Vec<Subscription>,
     window: &mut Window,
     cx: &mut Context<V>,
 ) -> Entity<InputState> {
     let value = value.to_string();
-    let input = cx.new(|cx| {
+    cx.new(|cx| {
         let mut state = InputState::new(window, cx).placeholder(placeholder);
         if !value.is_empty() {
             state.set_value(value, window, cx);
         }
         state
-    });
-    subscriptions.push(
-        cx.subscribe(&input, move |this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                submit(this, cx);
-            }
-        }),
-    );
-    input
+    })
 }
 
 /// The same for a box of `rows` lines that wraps and grows with what is
-/// typed. Enter adds a line here, so only ctrl-enter submits.
+/// typed.
 fn text_area<V: 'static>(
     placeholder: impl Into<SharedString>,
     value: &str,
     rows: std::ops::RangeInclusive<usize>,
-    submit: impl Fn(&mut V, &mut Context<V>) + 'static,
-    subscriptions: &mut Vec<Subscription>,
     window: &mut Window,
     cx: &mut Context<V>,
 ) -> Entity<TextareaState> {
     let value = value.to_string();
-    let input = cx.new(|cx| {
+    cx.new(|cx| {
         // soft_wrap is a multi-line input's default; set here so that
         // staying on is a decision and not an accident.
         let mut state = TextareaState::new(window, cx)
@@ -203,18 +209,7 @@ fn text_area<V: 'static>(
             state.set_value(value, window, cx);
         }
         state
-    });
-    subscriptions.push(
-        cx.subscribe(&input, move |this, _, event: &InputEvent, cx| {
-            if let InputEvent::PressEnter {
-                secondary: true, ..
-            } = event
-            {
-                submit(this, cx);
-            }
-        }),
-    );
-    input
+    })
 }
 
 /// [`text_area`] for bash — a command, a variable's value, a setup script —
@@ -223,30 +218,17 @@ fn text_area<V: 'static>(
 fn shell_area<V: 'static>(
     placeholder: &'static str,
     value: &str,
-    submit: impl Fn(&mut V, &mut Context<V>) + 'static,
-    subscriptions: &mut Vec<Subscription>,
     window: &mut Window,
     cx: &mut Context<V>,
 ) -> Entity<EditorState> {
     let value = value.to_string();
-    let input = cx.new(|cx| {
+    cx.new(|cx| {
         let mut state = ui::shell_state(placeholder, window, cx);
         if !value.is_empty() {
             state.set_value(value, window, cx);
         }
         state
-    });
-    subscriptions.push(
-        cx.subscribe(&input, move |this, _, event: &InputEvent, cx| {
-            if let InputEvent::PressEnter {
-                secondary: true, ..
-            } = event
-            {
-                submit(this, cx);
-            }
-        }),
-    );
-    input
+    })
 }
 
 /// One selector chip, styled the same in every dialog. Drawn on the shared
@@ -394,6 +376,7 @@ fn max_growth_rows(chrome: Pixels, window: &Window) -> usize {
 /// they can be clicked.
 fn dialog_frame(window: &Window) -> Div {
     div()
+        .key_context(FORM_CONTEXT)
         .flex()
         .flex_col()
         .gap_2()
@@ -804,16 +787,11 @@ impl NewAgentForm {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        // Escape is handled by the dialog layer, which owns it for every
-        // dialog; enter belongs to the field and, being multi-line, only
-        // ctrl-enter reaches this.
         let mut subscriptions = Vec::new();
         let input = text_area(
             crate::platform::keys::label("Describe the task… (secondary-enter to spawn)"),
             "",
             TASK_ROWS..=MAX_TASK_ROWS,
-            |_, cx| cx.emit(NewAgentEvent::Spawn),
-            &mut subscriptions,
             window,
             cx,
         );
@@ -856,19 +834,10 @@ impl NewAgentForm {
             picked.map_or(state::DEFAULT_AGENT_COMMAND, |preset| {
                 preset.command.as_str()
             }),
-            |_, cx| cx.emit(NewAgentEvent::Spawn),
-            &mut subscriptions,
             window,
             cx,
         );
-        let base_branch = text_field(
-            "Picked by the planner",
-            "",
-            |_, cx| cx.emit(NewAgentEvent::Spawn),
-            &mut subscriptions,
-            window,
-            cx,
-        );
+        let base_branch = text_field("Picked by the planner", "", window, cx);
         let env = cx.new(|cx| {
             EnvEditor::new(
                 "Env",
@@ -880,9 +849,6 @@ impl NewAgentForm {
             )
             .with_help("Variables given to this agent, its resumes and its shell tabs.")
         });
-        subscriptions.push(cx.subscribe(&env, |_, _, _: &EnvSubmit, cx| {
-            cx.emit(NewAgentEvent::Spawn);
-        }));
         let attached = picked
             .map(|preset| preset.env_presets.clone())
             .unwrap_or_default();
@@ -1365,6 +1331,7 @@ impl Render for NewAgentForm {
             // same padding, the title at the same size. Where it spawns is
             // the sidebar entry's place, so the title does not repeat it.
             div()
+                .key_context(FORM_CONTEXT)
                 .flex()
                 .flex_col()
                 .gap_2()
@@ -1382,7 +1349,9 @@ impl Render for NewAgentForm {
                 )),
             )
         };
-        let frame = frame.child(panel);
+        let frame = frame
+            .on_action(cx.listener(|_, _: &Submit, _, cx| cx.emit(NewAgentEvent::Spawn)))
+            .child(panel);
 
         if self.planning {
             frame.child(
@@ -1553,13 +1522,10 @@ impl AgentDialog {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut subscriptions = Vec::new();
-        let save = |_: &mut Self, cx: &mut Context<Self>| cx.emit(AgentEvent::Save);
-        let name = text_field("Agent name", "", save, &mut subscriptions, window, cx);
+        let name = text_field("Agent name", "", window, cx);
         let command = shell_area(
             "Command — the task, --continue or the planner's flags are appended",
             "",
-            save,
-            &mut subscriptions,
             window,
             cx,
         );
@@ -1578,9 +1544,6 @@ impl AgentDialog {
             .collect();
         let preset = cx.new(|cx| PresetSelect::new(SearchableVec::from(options), None, window, cx));
         let env = cx.new(|cx| EnvEditor::new("Env", &[], window, cx));
-        subscriptions.push(cx.subscribe(&env, |_, _, _: &EnvSubmit, cx| {
-            cx.emit(AgentEvent::Save);
-        }));
         subscriptions.push(cx.subscribe(
             &preset,
             |this: &mut Self, _, event: &SelectEvent<SearchableVec<PresetOption>>, cx| {
@@ -1888,6 +1851,7 @@ impl Render for AgentDialog {
         body = body.children(render_sections(&self.sections));
         dialog_frame(window)
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|_, _: &Submit, _, cx| cx.emit(AgentEvent::Save)))
             .child(div().text_color(theme::fg()).child("Edit agent"))
             .child(body)
             .child(dialog_buttons(
@@ -2228,29 +2192,27 @@ pub struct SearchDialog {
     pub wrap: bool,
     /// Result of the last search — "no matches", "wrapped", …
     pub status: Option<String>,
-    _subscriptions: Vec<Subscription>,
+    _subscription: Subscription,
 }
 
 impl EventEmitter<SearchEvent> for SearchDialog {}
 
 impl SearchDialog {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut subscriptions = Vec::new();
-        // Enter walks forward through the matches.
-        let input = text_field(
-            "Find in terminal…",
-            "",
-            |_, cx| cx.emit(SearchEvent::Search { forward: true }),
-            &mut subscriptions,
-            window,
-            cx,
-        );
+        let input = text_field("Find in terminal…", "", window, cx);
+        // Enter walks forward through the matches: a search, not a submit,
+        // so it is this field's and not the dialog's.
+        let subscription = cx.subscribe(&input, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                cx.emit(SearchEvent::Search { forward: true });
+            }
+        });
         Self {
             input,
             match_case: false,
             wrap: true,
             status: None,
-            _subscriptions: subscriptions,
+            _subscription: subscription,
         }
     }
 }
@@ -2435,10 +2397,6 @@ struct EnvInputs {
     expand: bool,
 }
 
-/// Raised when enter is pressed in one of the editor's single-line fields.
-/// The editor has no idea what submitting means — the dialog holding it does.
-pub struct EnvSubmit;
-
 /// An environment, edited one variable to a line: a name, a value that wraps,
 /// a `+` under the last one, and a `×` that asks before it drops anything.
 ///
@@ -2461,8 +2419,6 @@ pub struct EnvEditor {
     read_only: bool,
     subscriptions: Vec<Subscription>,
 }
-
-impl EventEmitter<EnvSubmit> for EnvEditor {}
 
 impl EnvEditor {
     pub fn with_help(mut self, help: &'static str) -> Self {
@@ -2546,10 +2502,9 @@ impl EnvEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> EnvInputs {
-        let submit = |_: &mut Self, cx: &mut Context<Self>| cx.emit(EnvSubmit);
         let subs = &mut self.subscriptions;
-        let name = text_field("NAME", name, submit, subs, window, cx);
-        let value = shell_area("value", value, submit, subs, window, cx);
+        let name = text_field("NAME", name, window, cx);
+        let value = shell_area("value", value, window, cx);
         // Redrawn as it is typed, for the warning under a literal array.
         subs.push(cx.subscribe(&value, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -2961,56 +2916,35 @@ impl SettingsView {
                     .position(|candidate| candidate.name == name)
             });
         }
-        let planner_command = Self::make_area(
+        let planner_command = shell_area(
             "Full command; leave empty to use the model below",
             &settings.planner_command,
-            &mut subscriptions,
             window,
             cx,
         );
-        let planner_model = Self::make_input(
-            planner::DEFAULT_MODEL,
-            &settings.planner_model,
-            &mut subscriptions,
-            window,
-            cx,
-        );
-        let terminal_font = Self::make_input(
+        let planner_model = text_field(planner::DEFAULT_MODEL, &settings.planner_model, window, cx);
+        let terminal_font = text_field(
             theme::DEFAULT_TERMINAL_FONT,
             &settings.terminal_font,
-            &mut subscriptions,
             window,
             cx,
         );
-        let ui_font = Self::make_input(
-            theme::DEFAULT_UI_FONT,
-            &settings.ui_font,
-            &mut subscriptions,
-            window,
-            cx,
-        );
+        let ui_font = text_field(theme::DEFAULT_UI_FONT, &settings.ui_font, window, cx);
         let mut env_preset_inputs: Vec<EnvPresetInputs> = settings
             .env_presets
             .iter()
             .map(|preset| EnvPresetInputs {
                 name: Self::make_env_name_input(&preset.name, &mut subscriptions, window, cx),
                 saved_as: (!preset.name.is_empty()).then(|| preset.name.clone()),
-                env: Self::make_env_editor(
-                    "Env",
-                    preset.env.vars(),
-                    &mut subscriptions,
-                    window,
-                    cx,
-                ),
+                env: cx.new(|cx| EnvEditor::new("Env", preset.env.vars(), window, cx)),
                 extends: Vec::new(),
                 agents_only: preset.agents_only,
                 // Resolved against the rows once those exist, below.
                 valid_for: Vec::new(),
                 valid_for_select: Self::make_valid_for_select(&mut subscriptions, window, cx),
-                setup: Self::make_area(
+                setup: shell_area(
                     "Setup (bash, run before an agent starts)",
                     &preset.setup,
-                    &mut subscriptions,
                     window,
                     cx,
                 ),
@@ -3124,13 +3058,7 @@ impl SettingsView {
                     fixed: cx.new(|cx| {
                         EnvEditor::new("Env", environment.fixed.vars(), window, cx).read_only()
                     }),
-                    additions: Self::make_env_editor(
-                        "Added",
-                        added.vars(),
-                        &mut self.subscriptions,
-                        window,
-                        cx,
-                    ),
+                    additions: cx.new(|cx| EnvEditor::new("Added", added.vars(), window, cx)),
                     default_additions: environment.default_additions.clone(),
                 }
             })
@@ -3168,67 +3096,6 @@ impl SettingsView {
         }
     }
 
-    /// One text field, wired to the same save-on-enter handling as the
-    /// preset fields.
-    ///
-    /// `rows` makes it a box that wraps and grows with what is typed, up to
-    /// that many lines — for the fields holding a command, which is long
-    /// enough often enough that scrolling it sideways through a one-line slot
-    /// means never seeing the half that isn't under the cursor.
-    fn make_input(
-        placeholder: &'static str,
-        value: &str,
-        subscriptions: &mut Vec<Subscription>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<InputState> {
-        text_field(
-            placeholder,
-            value,
-            |_, cx| cx.emit(SettingsEvent::Save),
-            subscriptions,
-            window,
-            cx,
-        )
-    }
-
-    /// The same as a box of bash that wraps and grows, for the fields
-    /// holding a command or a script, which is long enough often enough that
-    /// scrolling it sideways through a one-line slot means never seeing the
-    /// half that isn't under the cursor.
-    fn make_area(
-        placeholder: &'static str,
-        value: &str,
-        subscriptions: &mut Vec<Subscription>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<EditorState> {
-        shell_area(
-            placeholder,
-            value,
-            |_, cx| cx.emit(SettingsEvent::Save),
-            subscriptions,
-            window,
-            cx,
-        )
-    }
-
-    /// An environment editor whose enter key saves this dialog, like every
-    /// other single-line field in it.
-    fn make_env_editor(
-        label: &'static str,
-        vars: &[state::EnvVar],
-        subscriptions: &mut Vec<Subscription>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<EnvEditor> {
-        let editor = cx.new(|cx| EnvEditor::new(label, vars, window, cx));
-        subscriptions.push(cx.subscribe(&editor, |_, _, _: &EnvSubmit, cx| {
-            cx.emit(SettingsEvent::Save);
-        }));
-        editor
-    }
-
     /// An environment's name field: also what the other rows' **Valid for**
     /// dropdowns call it, so they are rebuilt as it is typed.
     fn make_env_name_input(
@@ -3237,7 +3104,7 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<InputState> {
-        let name = Self::make_input("Name", value, subscriptions, window, cx);
+        let name = text_field("Name", value, window, cx);
         subscriptions.push(
             cx.subscribe_in(&name, window, |this, _, event, window, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -3297,11 +3164,10 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> PresetInputs {
-        let name = Self::make_input("Preset name", &preset.name, subscriptions, window, cx);
-        let command = Self::make_area(
+        let name = text_field("Preset name", &preset.name, window, cx);
+        let command = shell_area(
             "Command (task, --continue or planner flags appended)",
             &preset.command,
-            subscriptions,
             window,
             cx,
         );
@@ -3353,13 +3219,7 @@ impl SettingsView {
             },
         ));
         let mut flag = |placeholder: &'static str, value: &Option<String>| {
-            Self::make_input(
-                placeholder,
-                value.as_deref().unwrap_or(""),
-                subscriptions,
-                window,
-                cx,
-            )
+            text_field(placeholder, value.as_deref().unwrap_or(""), window, cx)
         };
         let cli = CliInputs {
             prompt_flag: flag("positional", &preset.cli.prompt_flag),
@@ -3385,18 +3245,17 @@ impl SettingsView {
             saved_as: (!preset.name.is_empty()).then(|| preset.name.clone()),
             name,
             command,
-            env: Self::make_env_editor("Env", preset.env.vars(), subscriptions, window, cx),
+            env: cx.new(|cx| EnvEditor::new("Env", preset.env.vars(), window, cx)),
             parent_row: None,
             parent,
             template: preset.template,
             never_default: preset.never_default,
             // Resolved against the rows once those exist; see `new`.
             environments: Vec::new(),
-            setup: Self::make_area(
+            setup: shell_area(
                 "Setup (bash, before the agent starts): empty is the parent's, or \
                  running its environments' setups in order",
                 &preset.setup,
-                subscriptions,
                 window,
                 cx,
             ),
@@ -4136,18 +3995,12 @@ impl SettingsView {
         let inputs = EnvPresetInputs {
             name: Self::make_env_name_input("", &mut subscriptions, window, cx),
             saved_as: None,
-            env: Self::make_env_editor("Env", &[], &mut subscriptions, window, cx),
+            env: cx.new(|cx| EnvEditor::new("Env", &[], window, cx)),
             extends: Vec::new(),
             agents_only: false,
             valid_for: Vec::new(),
             valid_for_select: Self::make_valid_for_select(&mut subscriptions, window, cx),
-            setup: Self::make_area(
-                "Setup (bash, run before an agent starts)",
-                "",
-                &mut subscriptions,
-                window,
-                cx,
-            ),
+            setup: shell_area("Setup (bash, run before an agent starts)", "", window, cx),
             setup_open: false,
         };
         window.focus(&inputs.name.focus_handle(cx), cx);
@@ -4821,7 +4674,11 @@ impl Render for SettingsView {
         // holds scrolling, and the buttons that end the visit under it.
         div()
             .id("settings-view")
-            .key_context("Settings")
+            .key_context(
+                gpui::KeyContext::parse(&format!("Settings {FORM_CONTEXT}"))
+                    .expect("two identifiers"),
+            )
+            .on_action(cx.listener(|_, _: &Submit, _, cx| cx.emit(SettingsEvent::Save)))
             // Focus target of last resort: with no field to hold the
             // keyboard, it would fall back to a terminal that isn't shown.
             .track_focus(&self.focus_handle)
@@ -6201,68 +6058,172 @@ mod tests {
         assert!(!answer.checked);
     }
 
-    /// When enter submits is the one rule every dialog's fields share, and
-    /// the only one [`text_field`] decides for them: a one-line field is
-    /// finished by enter, a box that grows is not — enter is how a line is
-    /// added there, leaving only ctrl-enter.
-    ///
-    /// Written out at each field before they were one function, which is how
-    /// it came to differ between them.
+    /// Ctrl-enter saves from anywhere in the dialog, once, and enter from
+    /// nowhere: not a one-line field, where it used to, nor a box that grows,
+    /// where it adds a line.
     #[gpui::test]
-    fn enter_submits_a_one_line_field_and_only_ctrl_enter_a_growing_one(
-        cx: &mut gpui::TestAppContext,
-    ) {
+    fn only_ctrl_enter_submits_and_from_anywhere_in_the_dialog(cx: &mut gpui::TestAppContext) {
         let (dialog, cx) = agent_over(cx, Vec::new());
         cx.update(|window, cx| {
+            init(cx);
             dialog.update(cx, |dialog, cx| {
                 dialog.set_values("agent", &own("claude", "NAME=value"), &[], window, cx)
             })
         });
-        let editor = dialog.read_with(cx, |dialog, _| dialog.env.clone());
-        let (name, value) = editor.update(cx, |editor, _| {
-            (editor.vars[0].name.clone(), editor.vars[0].value.clone())
-        });
-
-        let submits = std::rc::Rc::new(std::cell::Cell::new(0));
-        let seen = submits.clone();
+        let saves = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = saves.clone();
         let _guard = cx.update(|_, cx| {
-            cx.subscribe(&editor, move |_, _: &EnvSubmit, _| {
-                seen.set(seen.get() + 1);
+            cx.subscribe(&dialog, move |_, event: &AgentEvent, _| {
+                if matches!(event, AgentEvent::Save) {
+                    seen.set(seen.get() + 1);
+                }
             })
         });
+        let (name, value, own_focus) = dialog.update(cx, |dialog, cx| {
+            let editor = dialog.env.read(cx);
+            (
+                editor.vars[0].name.focus_handle(cx),
+                editor.vars[0].value.focus_handle(cx),
+                dialog.focus_handle.clone(),
+            )
+        });
+        let mut press = |focus: &FocusHandle, keys: &str| {
+            cx.update(|window, cx| window.focus(focus, cx));
+            cx.simulate_keystrokes(keys);
+            saves.get()
+        };
 
-        fn press<S: EventEmitter<InputEvent>>(
-            cx: &mut gpui::VisualTestContext,
-            input: &Entity<S>,
-            secondary: bool,
-        ) {
-            input.update(cx, |_, cx| {
-                cx.emit(InputEvent::PressEnter {
-                    secondary,
-                    shift: false,
+        assert_eq!(
+            press(&name, "enter"),
+            0,
+            "enter saved from a one-line field"
+        );
+        assert_eq!(
+            press(&value, "enter"),
+            0,
+            "enter saved from a box that grows"
+        );
+        assert_eq!(press(&name, "ctrl-enter"), 1, "from a one-line field");
+        assert_eq!(press(&value, "ctrl-enter"), 2, "from a box that grows");
+        assert_eq!(press(&own_focus, "ctrl-enter"), 3, "from outside any field");
+    }
+
+    struct FormHost;
+
+    impl Render for FormHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    /// The new-task form spawns on ctrl-enter from anywhere in it, once, and
+    /// never on enter — as a page in the pane, where drafts show it, and as a
+    /// dialog, where enter in a one-line field would otherwise reach the
+    /// dialog layer and close it with the task in it.
+    #[gpui::test]
+    fn the_new_task_form_spawns_on_ctrl_enter_from_anywhere_in_it(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            init(cx);
+        });
+        for in_pane in [true, false] {
+            let mode = if in_pane { "page" } else { "dialog" };
+            let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let keep = holder.clone();
+            let (_root, cx) = cx.add_window_view(move |window, cx| {
+                let form = cx.new(|cx| {
+                    let mut form = NewAgentForm::new(
+                        "/repo".into(),
+                        None,
+                        None,
+                        &SettingsRecord::default(),
+                        Vec::new(),
+                        window,
+                        cx,
+                    );
+                    form.in_pane = in_pane;
+                    form
+                });
+                let host = cx.new(|_| FormHost);
+                *keep.borrow_mut() = Some((form.clone(), host.clone()));
+                let root = if in_pane {
+                    gpui::AnyView::from(form)
+                } else {
+                    gpui::AnyView::from(host)
+                };
+                gpui_component::Root::new(root, window, cx)
+            });
+            let (form, host) = holder.borrow().clone().expect("the form was built");
+            if !in_pane {
+                cx.update(|window, cx| {
+                    host.update(cx, |_, cx| {
+                        present_focused(&form, NEW_AGENT_WIDTH, window, cx)
+                    })
+                });
+            }
+            let spawned = std::rc::Rc::new(std::cell::Cell::new(0));
+            let seen = spawned.clone();
+            let _guard = cx.update(|_, cx| {
+                cx.subscribe(&form, move |_, event: &NewAgentEvent, _| {
+                    if matches!(event, NewAgentEvent::Spawn) {
+                        seen.set(seen.get() + 1);
+                    }
                 })
             });
-            cx.run_until_parked();
+            let (task, base_branch) = form.read_with(cx, |form, cx| {
+                (
+                    form.input.focus_handle(cx),
+                    form.base_branch.focus_handle(cx),
+                )
+            });
+            let press =
+                |cx: &mut gpui::VisualTestContext, focus: Option<&FocusHandle>, keys: &str| {
+                    if let Some(focus) = focus {
+                        cx.update(|window, cx| window.focus(focus, cx));
+                    }
+                    cx.simulate_keystrokes(keys);
+                    spawned.get()
+                };
+
+            assert_eq!(
+                press(cx, Some(&task), "h i enter"),
+                0,
+                "{mode}: enter spawned from the task"
+            );
+            assert_eq!(
+                press(cx, Some(&base_branch), "m a i n enter"),
+                0,
+                "{mode}: enter spawned from the base branch"
+            );
+            if !in_pane {
+                assert!(
+                    cx.update(|window, cx| window.has_active_dialog(cx)),
+                    "enter closed the dialog, and the task in it"
+                );
+            }
+            assert_eq!(
+                press(cx, Some(&task), "ctrl-enter"),
+                1,
+                "{mode}: from the task"
+            );
+            assert_eq!(
+                press(cx, Some(&base_branch), "ctrl-enter"),
+                2,
+                "{mode}: from the base branch"
+            );
+            // Off the fields, onto whatever control comes next.
+            press(cx, Some(&base_branch), "tab");
+            let stack = cx.update(|window, _| window.context_stack());
+            assert!(
+                !stack.iter().any(|context| context.contains("Input")),
+                "{mode}: tab stayed in a field: {stack:?}"
+            );
+            assert_eq!(
+                press(cx, None, "ctrl-enter"),
+                3,
+                "{mode}: from a control that is not a field"
+            );
         }
-
-        // The name is one line: plain enter finishes it.
-        press(cx, &name, false);
-        assert_eq!(submits.get(), 1, "enter did not submit a one-line field");
-
-        // The value grows and wraps: plain enter is a newline, not a submit.
-        press(cx, &value, false);
-        assert_eq!(
-            submits.get(),
-            1,
-            "enter submitted a growing field instead of adding a line to it"
-        );
-
-        press(cx, &value, true);
-        assert_eq!(
-            submits.get(),
-            2,
-            "ctrl-enter did not submit a growing field"
-        );
     }
 
     /// The agent dialog holds the same editor over the agent's own copy of an

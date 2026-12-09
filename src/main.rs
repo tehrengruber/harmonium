@@ -175,6 +175,7 @@ fn main() {
         // over a terminal — where the key belongs to the shell.
         terminal::view::init(cx);
         workspace::init_filter_keys(cx);
+        dialogs::init(cx);
         theme::sync_component_theme(cx);
 
         cx.on_window_closed(|cx, _| {

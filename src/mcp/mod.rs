@@ -75,9 +75,6 @@ pub const SEEDED: state::SeededEnvironment = state::SeededEnvironment {
     name: ENVIRONMENT,
     claude_flags: AGENT_FLAGS,
     sandbox_flags: SANDBOX_FLAGS,
-    opencode_setup: r#"[ -z "${HARMONIUM_MCP_SERVER:-}" ] ||
-  config=$(jq -c --arg server "$HARMONIUM_MCP_SERVER" \
-    '.mcp.harmonium = {type: "local", command: [$server]}' <<<"$config")"#,
 };
 
 /// What the server tells every model, ahead of what each set of tools adds.
@@ -213,8 +210,8 @@ fn new(host: &Host, paths: Paths, cx: &mut App) -> (Mcp, McpExtension) {
         paths: paths.clone(),
         tokens: tokens.clone(),
         conns: HashMap::new(),
-        agents: HashMap::new(),
         undelivered: HashMap::new(),
+        unconfirmed: HashMap::new(),
         providers: Vec::new(),
         tool_owners: HashMap::new(),
     });
@@ -469,6 +466,8 @@ struct Conn {
     agent: Option<AgentId>,
     writer: mpsc::Sender<AppMessage>,
     ready: bool,
+    /// Answers each message with whether it reached the agent.
+    confirms: bool,
 }
 
 struct Hub {
@@ -476,10 +475,10 @@ struct Hub {
     paths: Paths,
     tokens: Rc<RefCell<HashMap<AgentId, String>>>,
     conns: HashMap<ConnId, Conn>,
-    /// Each agent's current connection.
-    agents: HashMap<AgentId, ConnId>,
     /// Messages waiting for their recipient's session to come up.
     undelivered: HashMap<AgentId, Vec<(ChannelMessage, Delivered)>>,
+    /// Messages sent over a connection that confirms them, until it does.
+    unconfirmed: HashMap<ConnId, Vec<(ChannelMessage, Delivered)>>,
     providers: Vec<Rc<dyn Tools>>,
     /// Which provider serves each tool, by name, as they were registered.
     tool_owners: HashMap<String, Rc<dyn Tools>>,
@@ -531,6 +530,7 @@ impl Hub {
                         agent: None,
                         writer,
                         ready: false,
+                        confirms: false,
                     },
                 );
             }
@@ -557,19 +557,31 @@ impl Hub {
                     return;
                 }
                 if let Some(conn) = self.conns.get_mut(&conn) {
-                    conn.agent = Some(agent.clone());
+                    conn.agent = Some(agent);
                 }
-                self.agents.insert(agent, conn);
                 self.send(conn, AppMessage::Welcome(self.welcome()));
             }
-            (ClientMessage::Ready, Some(agent)) => {
+            (ClientMessage::Ready { confirms }, Some(agent)) => {
                 if let Some(conn) = self.conns.get_mut(&conn) {
                     conn.ready = true;
+                    conn.confirms = confirms;
                 }
                 cx.notify();
-                for (message, done) in self.undelivered.remove(&agent).unwrap_or_default() {
-                    self.hand_over(&agent, message, done, cx);
-                }
+                self.flush(&agent, cx);
+            }
+            (ClientMessage::Delivered { msg_id, error }, Some(_)) => {
+                let waiting = self.unconfirmed.get_mut(&conn);
+                let Some(index) = waiting
+                    .as_ref()
+                    .and_then(|waiting| waiting.iter().position(|(m, _)| m.msg_id == msg_id))
+                else {
+                    return log::error(format!(
+                        "mcp: connection {conn} confirmed {msg_id}, which it was not sent"
+                    ));
+                };
+                let (_, done) = waiting.expect("found in it").remove(index);
+                let result = error.map_or(Ok(()), Err);
+                cx.defer(move |cx| done(result, cx));
             }
             (ClientMessage::Request { id, method, params }, Some(agent)) => {
                 self.call(agent, Reply { conn, id }, method, params, window, cx);
@@ -609,10 +621,17 @@ impl Hub {
         let Some(closed) = self.conns.remove(&conn) else {
             return;
         };
+        let unconfirmed = self.unconfirmed.remove(&conn).unwrap_or_default();
         if let Some(agent) = closed.agent {
-            if self.agents.get(&agent) == Some(&conn) {
-                self.agents.remove(&agent);
+            if closed.ready {
                 cx.notify();
+            }
+            // Whether they reached the agent is unknown: sent again, to the
+            // next session that listens.
+            if !unconfirmed.is_empty() {
+                let waiting = self.undelivered.entry(agent.clone()).or_default();
+                waiting.splice(0..0, unconfirmed);
+                self.flush(&agent, cx);
             }
         }
         let providers = self.providers.clone();
@@ -652,10 +671,27 @@ impl Hub {
     }
 
     fn listening(&self, agent: &AgentId) -> bool {
-        self.agents
-            .get(agent)
-            .and_then(|conn| self.conns.get(conn))
-            .is_some_and(|conn| conn.ready)
+        self.receiver(agent).is_some()
+    }
+
+    /// The connection `agent`'s messages go to: of those listening, one that
+    /// confirms them, the newest first.
+    fn receiver(&self, agent: &AgentId) -> Option<ConnId> {
+        self.conns
+            .iter()
+            .filter(|(_, conn)| conn.ready && conn.agent.as_ref() == Some(agent))
+            .max_by_key(|(id, conn)| (conn.confirms, **id))
+            .map(|(id, _)| *id)
+    }
+
+    /// Send what waits for `agent`, if anything listens for it now.
+    fn flush(&mut self, agent: &AgentId, cx: &mut Context<Self>) {
+        if !self.listening(agent) {
+            return;
+        }
+        for (message, done) in self.undelivered.remove(agent).unwrap_or_default() {
+            self.hand_over(agent, message, done, cx);
+        }
     }
 
     fn hand_over(
@@ -665,15 +701,38 @@ impl Hub {
         done: Delivered,
         cx: &mut Context<Self>,
     ) {
-        let Some(conn) = self.agents.get(to).copied() else {
+        let Some(conn) = self.receiver(to) else {
+            self.undelivered
+                .entry(to.clone())
+                .or_default()
+                .push((message, done));
             return;
         };
-        self.send(conn, AppMessage::Message(message));
-        cx.defer(move |cx| done(Ok(()), cx));
+        self.send(conn, AppMessage::Message(message.clone()));
+        if self.conns.get(&conn).is_some_and(|conn| conn.confirms) {
+            self.unconfirmed
+                .entry(conn)
+                .or_default()
+                .push((message, done));
+        } else {
+            cx.defer(move |cx| done(Ok(()), cx));
+        }
     }
 
     fn forget(&mut self, agent: &AgentId, cx: &mut Context<Self>) {
-        for (_, done) in self.undelivered.remove(agent).unwrap_or_default() {
+        let theirs: Vec<ConnId> = self
+            .conns
+            .iter()
+            .filter(|(_, conn)| conn.agent.as_ref() == Some(agent))
+            .map(|(id, _)| *id)
+            .collect();
+        let unconfirmed = theirs
+            .iter()
+            .flat_map(|conn| self.unconfirmed.remove(conn).unwrap_or_default());
+        let waiting: Vec<_> = unconfirmed
+            .chain(self.undelivered.remove(agent).unwrap_or_default())
+            .collect();
+        for (_, done) in waiting {
             cx.defer(move |cx| done(Err("the agent was removed".into()), cx));
         }
         self.tokens.borrow_mut().remove(agent);
@@ -794,7 +853,7 @@ pub(crate) mod tests {
             self.event(
                 ServerEvent::Received {
                     conn,
-                    message: ClientMessage::Ready,
+                    message: ClientMessage::Ready { confirms: false },
                 },
                 cx,
             );
@@ -952,7 +1011,7 @@ pub(crate) mod tests {
             "a forged connection was answered"
         );
         fixture.mcp.hub.read_with(cx, |hub, _| {
-            assert!(!hub.agents.contains_key("a"));
+            assert!(!hub.conns.contains_key(&1));
         });
     }
 
@@ -1007,7 +1066,7 @@ pub(crate) mod tests {
         fixture.event(
             ServerEvent::Received {
                 conn: 2,
-                message: ClientMessage::Ready,
+                message: ClientMessage::Ready { confirms: false },
             },
             cx,
         );
@@ -1034,7 +1093,7 @@ pub(crate) mod tests {
         fixture.event(
             ServerEvent::Received {
                 conn: 1,
-                message: ClientMessage::Ready,
+                message: ClientMessage::Ready { confirms: false },
             },
             cx,
         );
@@ -1044,6 +1103,67 @@ pub(crate) mod tests {
         fixture.close(1, cx);
         assert!(!connected(cx));
         assert!(*heard.borrow() > after_ready);
+    }
+
+    fn ready(fixture: &Fixture, conn: ConnId, confirms: bool, cx: &mut VisualTestContext) {
+        let message = ClientMessage::Ready { confirms };
+        fixture.event(ServerEvent::Received { conn, message }, cx);
+    }
+
+    fn confirm(fixture: &Fixture, conn: ConnId, error: Option<&str>, cx: &mut VisualTestContext) {
+        let message = ClientMessage::Delivered {
+            msg_id: "m-1".into(),
+            error: error.map(String::from),
+        };
+        fixture.event(ServerEvent::Received { conn, message }, cx);
+    }
+
+    /// A plugin inside the agent hands messages to it and says whether that
+    /// worked: of an agent's connections, it gets them, and a message counts
+    /// as delivered only once it says so.
+    #[gpui::test]
+    fn a_connection_that_confirms_gets_the_messages_and_says_how_they_went(
+        cx: &mut TestAppContext,
+    ) {
+        let (fixture, cx) = with_echo(cx);
+        let plugin = fixture.hello(1, "b", "t-b", cx);
+        let _welcome = plugin.try_recv();
+        ready(&fixture, 1, true, cx);
+        // Connected after it, as the MCP server may be.
+        let server = fixture.connect(2, "b", "t-b", cx);
+
+        let outcome = deliver(&fixture, "b", "hello", cx);
+        assert!(matches!(plugin.try_recv(), Ok(AppMessage::Message(m)) if m.text == "hello"));
+        assert!(server.try_recv().is_err(), "sent twice");
+        assert_eq!(*outcome.borrow(), None, "delivered before it was confirmed");
+        confirm(&fixture, 1, None, cx);
+        assert_eq!(*outcome.borrow(), Some(Ok(())));
+
+        let outcome = deliver(&fixture, "b", "again", cx);
+        let _sent = plugin.try_recv();
+        confirm(&fixture, 1, Some("no session"), cx);
+        assert_eq!(*outcome.borrow(), Some(Err("no session".into())));
+    }
+
+    /// Whether a message reached the agent is unknown when the connection
+    /// that was to confirm it goes: it is sent again, to the next one.
+    #[gpui::test]
+    fn an_unconfirmed_message_is_sent_again_when_its_connection_goes(cx: &mut TestAppContext) {
+        let (fixture, cx) = with_echo(cx);
+        let first = fixture.hello(1, "b", "t-b", cx);
+        let _welcome = first.try_recv();
+        ready(&fixture, 1, true, cx);
+        let outcome = deliver(&fixture, "b", "hello", cx);
+        assert!(matches!(first.try_recv(), Ok(AppMessage::Message(_))));
+        fixture.close(1, cx);
+        assert_eq!(*outcome.borrow(), None);
+
+        let second = fixture.hello(2, "b", "t-b", cx);
+        let _welcome = second.try_recv();
+        ready(&fixture, 2, true, cx);
+        assert!(matches!(second.try_recv(), Ok(AppMessage::Message(m)) if m.text == "hello"));
+        confirm(&fixture, 2, None, cx);
+        assert_eq!(*outcome.borrow(), Some(Ok(())));
     }
 
     #[gpui::test]

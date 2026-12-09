@@ -37,6 +37,21 @@
 //! them. (The client also buffers any message that arrives early and
 //! delivers it after the handshake, so an early one is not lost either.)
 //!
+//! A connection that knows whether each message reached the agent — a
+//! plugin inside the agent, which hands them to it itself — says so in its
+//! `ready`, and then confirms every message it is sent, by its `msg_id`, with
+//! an `error` when it could not deliver it. `harmonium-mcp` cannot: claude
+//! answers nothing to a channel notification, and drops it unseen where an
+//! organisation's policy turns channels off. An agent with both is sent its
+//! messages over the one that confirms; a message a connection leaves
+//! unconfirmed when it closes is sent again.
+//!
+//! ```json
+//! {"type":"ready","confirms":true}
+//! {"type":"delivered","msg_id":"m-17"}
+//! {"type":"delivered","msg_id":"m-18","error":"no session"}
+//! ```
+//!
 //! Tool calls, each with an `id` unique on this connection, `method` the
 //! tool's name and `params` its arguments, left out when there are none.
 //! Calls may be outstanding concurrently; the app answers each one exactly
@@ -105,8 +120,19 @@ pub const USER_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 pub enum ClientMessage {
     /// First line on every connection.
     Hello { agent: String, token: String },
-    /// Claude has finished the MCP handshake: messages may be pushed now.
-    Ready,
+    /// Messages may be pushed now: claude has finished the MCP handshake.
+    Ready {
+        /// Each message sent will be answered with a
+        /// [`ClientMessage::Delivered`].
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        confirms: bool,
+    },
+    /// The message `msg_id` reached the agent, or with `error`, did not.
+    Delivered {
+        msg_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
     /// A tool call, to be answered with a [`AppMessage::Response`] of the
     /// same `id`.
     Request {
@@ -235,7 +261,22 @@ mod tests {
             wire(&hello),
             json!({"type": "hello", "agent": "a1", "token": "t"})
         );
-        assert_eq!(wire(&ClientMessage::Ready), json!({"type": "ready"}));
+        let ready = ClientMessage::Ready { confirms: false };
+        assert_eq!(wire(&ready), json!({"type": "ready"}));
+        let parsed: ClientMessage = serde_json::from_str(r#"{"type":"ready"}"#).unwrap();
+        assert_eq!(parsed, ready);
+        let confirming: ClientMessage =
+            serde_json::from_str(r#"{"type":"ready","confirms":true}"#).unwrap();
+        assert_eq!(confirming, ClientMessage::Ready { confirms: true });
+        let failed: ClientMessage =
+            serde_json::from_str(r#"{"type":"delivered","msg_id":"m1","error":"no"}"#).unwrap();
+        assert_eq!(
+            failed,
+            ClientMessage::Delivered {
+                msg_id: "m1".into(),
+                error: Some("no".into())
+            }
+        );
         let list = ClientMessage::Request {
             id: 1,
             method: "list_agents".into(),

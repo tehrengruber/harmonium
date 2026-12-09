@@ -11,9 +11,8 @@
 //! it, where no sandbox mounts it: its hooks are shell commands, which a
 //! session able to rewrite them could have run in the agent's next one.
 //!
-//! Any agent may write the words to `$HARMONIUM_AGENT_STATE_FILE`. opencode
-//! has no hooks to do it with, so a plugin for it (`agent_state/opencode.js`)
-//! is installed here, at `$HARMONIUM_AGENT_STATE_OPENCODE_PLUGIN`.
+//! Any agent may write the words to `$HARMONIUM_AGENT_STATE_FILE`, as
+//! opencode's plugin does (`agents/opencode`).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -102,17 +101,10 @@ pub fn install(host: &Host, window: &mut Window, cx: &mut App) {
         ));
         return;
     }
-    let plugin = dir.join("opencode");
-    if let Err(error) = install_opencode_plugin(&plugin) {
-        log::error(format!(
-            "agent state: opencode's plugin is not installed in {}: {error:#}",
-            plugin.display()
-        ));
-    }
     let shared = Rc::new(RefCell::new(Shared::default()));
     host.register_extension(
         AgentStateExtension {
-            environment: environment(&dir, &plugin),
+            environment: environment(&dir),
             dir: dir.clone(),
             shared: shared.clone(),
         },
@@ -153,9 +145,6 @@ const SANDBOX_VAR: &str = "HARMONIUM_AGENT_STATE_CLAUDE_ISOL_FLAGS";
 /// Where an agent writes its word.
 const FILE_VAR: &str = "HARMONIUM_AGENT_STATE_FILE";
 
-/// The plugin directory opencode is told to load.
-const OPENCODE_PLUGIN_VAR: &str = "HARMONIUM_AGENT_STATE_OPENCODE_PLUGIN";
-
 /// The two as a command names them.
 const AGENT_FLAGS: &str = "\"${HARMONIUM_AGENT_STATE_CLAUDE_FLAGS[@]}\"";
 const SANDBOX_FLAGS: &str = "\"${HARMONIUM_AGENT_STATE_CLAUDE_ISOL_FLAGS[@]}\"";
@@ -165,32 +154,9 @@ pub const SEEDED: state::SeededEnvironment = state::SeededEnvironment {
     name: ENVIRONMENT,
     claude_flags: AGENT_FLAGS,
     sandbox_flags: SANDBOX_FLAGS,
-    opencode_setup: r#"[ -z "${HARMONIUM_AGENT_STATE_OPENCODE_PLUGIN:-}" ] ||
-  config=$(jq -c --arg plugin "$HARMONIUM_AGENT_STATE_OPENCODE_PLUGIN" \
-    '.plugin += [$plugin]' <<<"$config")"#,
 };
 
-/// opencode loads a plugin from a package directory, never a lone file.
-fn install_opencode_plugin(dir: &Path) -> anyhow::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    let package = serde_json::json!({
-        "name": "harmonium-agent-state",
-        "type": "module",
-        "main": "index.js",
-    });
-    crate::fsutil::write_atomic(
-        &dir.join("package.json"),
-        package.to_string().as_bytes(),
-        None,
-    )?;
-    crate::fsutil::write_atomic(
-        &dir.join("index.js"),
-        include_str!("agent_state/opencode.js").as_bytes(),
-        None,
-    )
-}
-
-fn environment(dir: &Path, plugin: &Path) -> ProvidedEnvironment {
+fn environment(dir: &Path) -> ProvidedEnvironment {
     let var = |name: &str, value: String| state::EnvVar::expanded(name, value);
     ProvidedEnvironment {
         name: ENVIRONMENT.into(),
@@ -209,7 +175,6 @@ fn environment(dir: &Path, plugin: &Path) -> ProvidedEnvironment {
                 FILE_VAR,
                 "$HARMONIUM_AGENT_STATE_DIR/$HARMONIUM_TASK_AGENT_ID/state".into(),
             ),
-            state::EnvVar::literal(OPENCODE_PLUGIN_VAR, plugin.to_string_lossy().into_owned()),
         ]),
         // claude-isol's, so up to the user, as collaboration's mount is.
         // The agent's own directory alone: the whole one would let a session
@@ -345,34 +310,20 @@ mod tests {
     }
 
     #[test]
-    fn the_file_and_plugin_named_are_the_ones_used() {
-        let dir = state::data_dir().join(format!("agent-state-{}", uuid::Uuid::new_v4().simple()));
-        let plugin = dir.join("opencode");
-        install_opencode_plugin(&plugin).unwrap();
-        assert!(plugin.join("index.js").is_file());
-        let package: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(plugin.join("package.json")).unwrap())
-                .unwrap();
-        assert_eq!(package["main"], "index.js");
-        let env = environment(&dir, &plugin).with_additions(None).env;
+    fn the_file_named_is_the_one_read() {
+        let dir = Path::new("/data/agent-state");
+        let env = environment(dir).with_additions(None).env;
         let vars = crate::launch::resolve_env(
             std::slice::from_ref(&env),
             &[("HARMONIUM_TASK_AGENT_ID".to_string(), "a1".to_string())],
         );
         let resolved: std::collections::HashMap<_, _> = vars.env().into_iter().collect();
-        assert_eq!(Path::new(&resolved[FILE_VAR]), state_path(&dir, "a1"));
-        assert_eq!(Path::new(&resolved[OPENCODE_PLUGIN_VAR]), plugin);
-        assert!(SEEDED
-            .opencode_setup
-            .contains(&format!("${{{OPENCODE_PLUGIN_VAR}:-}}")));
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(Path::new(&resolved[FILE_VAR]), state_path(dir, "a1"));
     }
     #[test]
     fn a_sandbox_mounts_the_agents_own_directory_which_holds_its_state() {
         let dir = Path::new("/data dir/agent-state");
-        let env = environment(dir, &dir.join("opencode"))
-            .with_additions(None)
-            .env;
+        let env = environment(dir).with_additions(None).env;
         let vars = crate::launch::resolve_env(
             std::slice::from_ref(&env),
             &[("HARMONIUM_TASK_AGENT_ID".to_string(), "a1".to_string())],

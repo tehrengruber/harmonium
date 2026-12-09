@@ -12,6 +12,7 @@
 mod about;
 #[cfg(feature = "agent-state")]
 mod agent_state;
+mod agents;
 mod assets;
 #[cfg(feature = "collab")]
 mod collab;
@@ -108,6 +109,8 @@ fn main() {
     #[cfg(feature = "agent-state")]
     seeded.push(agent_state::SEEDED);
     state::set_seeded_environments(seeded);
+    #[cfg(feature = "opencode")]
+    state::set_seeded_agents(vec![agents::opencode::SEEDED]);
     // Debug helper: `harmonium plan <repo> <task…>` prints the derived plan and
     // exits, without starting the UI.
     let args: Vec<String> = std::env::args().collect();
@@ -255,6 +258,8 @@ fn main() {
                 }
                 #[cfg(feature = "agent-state")]
                 agent_state::install(&host, window, cx);
+                #[cfg(feature = "opencode")]
+                agents::opencode::install(&host, cx);
                 // A window-manager close (e.g. i3 `kill` sending
                 // WM_DELETE_WINDOW) only reaches us through this hook; gpui
                 // removes the window — and drops the workspace — before any

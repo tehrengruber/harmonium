@@ -47,6 +47,9 @@ It was unreachable when this session started; its tools appear once it is reacha
 #[derive(Clone)]
 pub struct HarmoniumServer {
     bridge: Bridge,
+    /// Whether the client shows channel messages, so the app may send them;
+    /// see `--tools-only`.
+    takes_messages: bool,
     /// Set once claude can be expected to listen for channel events; see
     /// [`LISTEN_SETTLE`].
     listening: Arc<watch::Sender<bool>>,
@@ -55,9 +58,10 @@ pub struct HarmoniumServer {
 }
 
 impl HarmoniumServer {
-    pub fn new(bridge: Bridge) -> Self {
+    pub fn new(bridge: Bridge, takes_messages: bool) -> Self {
         HarmoniumServer {
             bridge,
+            takes_messages,
             listening: Arc::new(watch::channel(false).0),
             listed: Arc::new(Mutex::new(None)),
         }
@@ -174,6 +178,9 @@ impl ServerHandler for HarmoniumServer {
     }
 
     async fn on_initialized(&self, _context: NotificationContext<RoleServer>) {
+        if !self.takes_messages {
+            return;
+        }
         let this = self.clone();
         tokio::spawn(async move {
             tokio::time::sleep(LISTEN_SETTLE).await;

@@ -192,7 +192,8 @@ impl Bridge {
         *self.inner.writer.lock().unwrap() = Some(tx);
         self.inner.connected.send_replace(true);
 
-        let ready_line = serde_json::to_string(&ClientMessage::Ready).expect("ready serializes");
+        let ready_line = serde_json::to_string(&ClientMessage::Ready { confirms: false })
+            .expect("ready serializes");
         let mut ready = self.inner.ready.subscribe();
         let writing = async {
             let mut told_ready = false;

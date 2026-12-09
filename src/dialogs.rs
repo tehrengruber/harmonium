@@ -3645,6 +3645,90 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// Add `presets` as new rows, each but one listed exactly as it would
+    /// be: what a fresh install starts with, for a list saved before those
+    /// changed. One whose name another preset has is added under a name of
+    /// its own, which is all it may differ by to count as listed, so adding
+    /// them twice adds nothing; a preset extending it extends it under that
+    /// name.
+    fn add_presets(
+        &mut self,
+        presets: Vec<PresetRecord>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let listed = self.values(cx).presets;
+        let row_named = |this: &Self, name: &str, cx: &Context<Self>| {
+            this.preset_inputs
+                .iter()
+                .position(|inputs| ui::text(&inputs.name, cx) == name)
+        };
+        // The name each preset is listed under, by its own.
+        let mut listed_as: std::collections::HashMap<String, String> = Default::default();
+        let mut subscriptions = Vec::new();
+        for preset in presets {
+            let preset = PresetRecord {
+                parent: preset
+                    .parent
+                    .map(|parent| listed_as.get(&parent).cloned().unwrap_or(parent)),
+                ..preset
+            };
+            let unnamed = |p: &PresetRecord| PresetRecord {
+                name: String::new(),
+                ..p.clone()
+            };
+            let same = listed
+                .iter()
+                .filter(|candidate| unnamed(candidate) == unnamed(&preset))
+                .min_by_key(|candidate| candidate.name != preset.name);
+            if let Some(same) = same {
+                listed_as.insert(preset.name, same.name.clone());
+                continue;
+            }
+            let mut name = preset.name.clone();
+            for n in 1.. {
+                if row_named(self, &name, cx).is_none() {
+                    break;
+                }
+                name = match n {
+                    1 => format!("{} (default)", preset.name),
+                    n => format!("{} (default {n})", preset.name),
+                };
+            }
+            let named = PresetRecord {
+                name: name.clone(),
+                ..preset.clone()
+            };
+            let mut inputs = Self::make_preset_inputs(&named, &mut subscriptions, window, cx);
+            inputs.saved_as = None;
+            inputs.parent_row = preset
+                .parent
+                .as_deref()
+                .and_then(|parent| row_named(self, parent, cx));
+            inputs.environments = preset
+                .env_presets
+                .iter()
+                .map(|environment| {
+                    match self
+                        .env_preset_inputs
+                        .iter()
+                        .position(|inputs| ui::text(&inputs.name, cx) == *environment)
+                    {
+                        Some(row) => EnvChoice::Row(row),
+                        None => EnvChoice::Provided(environment.clone()),
+                    }
+                })
+                .collect();
+            self.preset_list.order.push(self.preset_inputs.len());
+            self.preset_inputs.push(inputs);
+            listed_as.insert(preset.name, name);
+        }
+        self.subscriptions.extend(subscriptions);
+        self.refresh_parent_options(window, cx);
+        self.refresh_valid_for_options(window, cx);
+        cx.notify();
+    }
+
     fn remove_preset_row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index < self.preset_inputs.len() {
             self.preset_inputs.remove(index);
@@ -4583,14 +4667,33 @@ impl SettingsView {
                             self.render_preset_card(position, lifted, cx)
                         })
                         .into_any_element(),
-                    ui::control("preset-add")
-                        .px_2()
-                        .text_color(theme::accent())
-                        .hover(|s| s.bg(theme::hover_bg()))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.add_preset_row(window, cx);
-                        }))
-                        .child("+ Add preset")
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            ui::control("preset-add")
+                                .px_2()
+                                .text_color(theme::accent())
+                                .hover(|s| s.bg(theme::hover_bg()))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.add_preset_row(window, cx);
+                                }))
+                                .child("+ Add preset"),
+                        )
+                        .child(
+                            ui::control("preset-add-defaults")
+                                .px_2()
+                                .text_color(theme::accent())
+                                .hover(|s| s.bg(theme::hover_bg()))
+                                .tooltip(help(
+                                    "Add the presets harmonium starts with, each \
+                                     unless it is listed exactly so already",
+                                ))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.add_presets(state::default_presets(), window, cx);
+                                }))
+                                .child("+ Add default presets"),
+                        )
                         .into_any_element(),
                     section(
                         "Environments",
@@ -5059,6 +5162,62 @@ mod tests {
             "{:?}",
             replaced.preset_renames
         );
+    }
+
+    /// The default presets are added but for those listed exactly so; one
+    /// whose name is taken gets its own, and a preset extending it extends
+    /// the one added.
+    #[gpui::test]
+    fn default_presets_are_added_unless_listed_as_they_are(cx: &mut gpui::TestAppContext) {
+        let (dialog, cx) = settings_over(cx, state::Env::default());
+        let listed = dialog.read_with(cx, |dialog, cx| dialog.values(cx).presets);
+        let preset = |name: &str, command: &str, parent: Option<&str>| PresetRecord {
+            name: name.into(),
+            command: command.into(),
+            parent: parent.map(String::from),
+            env_presets: vec!["harmonium".into()],
+            ..PresetRecord::default()
+        };
+        let defaults = vec![
+            listed[0].clone(),
+            preset("preset", "claude --other", None),
+            preset("child", "$HARMONIUM_PARENT_PRESET_CMD --x", Some("preset")),
+        ];
+        let add = |defaults: &[PresetRecord], cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                dialog.update(cx, |dialog, cx| {
+                    dialog.add_presets(defaults.to_vec(), window, cx)
+                })
+            });
+            dialog.read_with(cx, |dialog, cx| dialog.values(cx))
+        };
+        // The first is listed as it is; the second's name is taken.
+        let values = add(&defaults, cx);
+        let summary: Vec<(&str, &str, Option<&str>)> = values
+            .presets
+            .iter()
+            .map(|p| (p.name.as_str(), p.command.as_str(), p.parent.as_deref()))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("preset", "claude", None),
+                ("preset (default)", "claude --other", None),
+                (
+                    "child",
+                    "$HARMONIUM_PARENT_PRESET_CMD --x",
+                    Some("preset (default)")
+                ),
+            ]
+        );
+        assert_eq!(values.presets[2].env_presets, ["harmonium"]);
+        assert!(
+            values.preset_renames.is_empty(),
+            "{:?}",
+            values.preset_renames
+        );
+        let added_again = add(&defaults, cx);
+        assert_eq!(added_again.presets, values.presets, "added twice");
     }
 
     /// What is on screen is the variables, not the string they are stored

@@ -12,15 +12,15 @@
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, px, transparent_black, AnyElement, App, Context, Div, ElementId, Entity,
-    InteractiveElement as _, IntoElement, KeyBinding, MouseButton, NoAction, RenderOnce,
-    SharedString, Stateful, Styled as _, Window,
+    div, px, transparent_black, AnyElement, App, Context, Div, ElementId, Entity, Focusable as _,
+    InteractiveElement as _, IntoElement, KeyBinding, MouseButton, NoAction, ParentElement as _,
+    RenderOnce, SharedString, Stateful, Styled as _, Window,
 };
 use gpui_base::SelectableText;
 use gpui_component::input::{
     Editor, EditorState, GutterStyle, Input, InputState, Textarea, TextareaState,
 };
-use gpui_component::Sizable as _;
+use gpui_component::{ActiveTheme as _, Sizable as _, ThemeStyled as _};
 
 use crate::theme;
 
@@ -126,6 +126,38 @@ impl TextState for InputState {
             .readonly(true)
             .into_any_element()
     }
+}
+
+/// A button and the field it acts on, joined into one control: one
+/// border spans both, split between them, and is the focus ring while the
+/// field has focus. The field takes the width the control is given beyond
+/// the button's.
+#[allow(dead_code)] // Unused since the review's Ref field became its base box.
+pub fn joined_field(
+    button: Stateful<Div>,
+    state: &Entity<InputState>,
+    window: &Window,
+    cx: &App,
+) -> Div {
+    let typing = state.focus_handle(cx).is_focused(window);
+    div()
+        .flex()
+        .items_center()
+        .border_1()
+        .border_color(cx.theme().input)
+        .rounded(theme::CORNER_RADIUS)
+        .when(typing, |this| this.focus_ring_style(window, cx))
+        .child(button.flex_none().border_0().border_r_1().rounded_r_none())
+        .child(
+            div().flex_1().min_w_0().child(
+                Input::new(state)
+                    .bordered(false)
+                    .px_1p5()
+                    .py_0p5()
+                    .h_auto()
+                    .rounded_l_none(),
+            ),
+        )
 }
 
 /// A one-line field drawn as [`field`] is, greyed out and taking no input:

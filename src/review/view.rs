@@ -16,7 +16,7 @@ use gpui_component::diff::{
     DiffState,
 };
 use gpui_component::input::{
-    Editor as CodeEditor, EditorState, Input, InputEvent, InputState, TextareaState,
+    Editor as CodeEditor, EditorState, InputEvent, InputState, TextareaState,
 };
 use gpui_component::list::ListItem;
 use gpui_component::radio::Radio;
@@ -28,7 +28,6 @@ use gpui_component::tree::{tree, TreeEvent, TreeState};
 use gpui_component::ActiveTheme as _;
 use gpui_component::IndexPath;
 use gpui_component::Sizable as _;
-use gpui_component::ThemeStyled as _;
 use std::ops::Not as _;
 
 use super::agent::{AgentReview, Asked, Shown};
@@ -95,13 +94,13 @@ pub struct ReviewTab {
     /// Past reviews folded or unfolded by hand; the rest follow
     /// [`Self::folded`]'s default.
     folds: HashMap<ReviewId, bool>,
-    reference: Entity<InputState>,
-    /// The two ends of the comparison.
-    from: Entity<PointSelect>,
+    /// The two ends of the comparison. From picks the base as well: one
+    /// of its choices is to compare from a base, and which.
+    from: Entity<FromSelect>,
     to: Entity<PointSelect>,
     /// What the boxes offer and show, as last set: they are set again only
     /// when the review changes them.
-    offered: (Vec<PointOption>, Vec<PointOption>, Option<View>),
+    offered: Option<(FromList, Vec<PointOption>, View)>,
     /// Narrows the diff to the files whose path has this in it.
     filter: Entity<InputState>,
     /// Every file the diff has, before the filter.
@@ -251,7 +250,6 @@ impl ReviewTab {
         // Every line the patch has: it has three around each change, as
         // git gives them, and a file asked for whole has all of its own.
         let diff = cx.new(|cx| DiffState::new(Vec::<DiffFile>::new(), cx).with_context_lines(None));
-        let reference = cx.new(|cx| InputState::new(window, cx).placeholder("any ref, e.g. v1.2"));
         let summary = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("What to say about the change as a whole…")
@@ -277,11 +275,6 @@ impl ReviewTab {
             }
             cx.notify();
         })];
-        subscriptions.push(cx.subscribe(&reference, |this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                this.apply_reference(cx);
-            }
-        }));
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter files…"));
         subscriptions.push(cx.subscribe(&filter, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -321,45 +314,58 @@ impl ReviewTab {
             }
         }));
         let tree_panel = cx.new(|_| ResizableState::default());
-        let new_select = |window: &mut Window, cx: &mut Context<Self>| {
-            cx.new(|cx| PointSelect::new(PointList::default(), None, window, cx).searchable(true))
-        };
-        let (from, to) = (new_select(window, cx), new_select(window, cx));
-        for (select, is_from) in [(&from, true), (&to, false)] {
-            subscriptions.push(cx.subscribe(
-                select,
-                move |this, _, event: &SelectEvent<PointList>, cx| {
-                    let SelectEvent::Confirm(Some(point)) = event else {
+        let from =
+            cx.new(|cx| FromSelect::new(FromList::default(), None, window, cx).searchable(true));
+        let to =
+            cx.new(|cx| PointSelect::new(PointList::default(), None, window, cx).searchable(true));
+        subscriptions.push(
+            cx.subscribe(&from, |this, _, event: &SelectEvent<FromList>, cx| {
+                let SelectEvent::Confirm(Some(choice)) = event else {
+                    return;
+                };
+                let (point, base) = match choice.clone() {
+                    Start::Base(base) => (Point::Base, Some(base)),
+                    Start::Point(point) => (point, None),
+                };
+                this.review.update(cx, |review, cx| {
+                    let Some(mut view) = review.review.as_ref().map(|r| r.view.clone()) else {
                         return;
                     };
-                    let point = point.clone();
-                    this.review.update(cx, |review, cx| {
-                        let Some(mut view) = review.review.as_ref().map(|r| r.view.clone()) else {
-                            return;
-                        };
-                        if is_from {
-                            view.from = point;
-                            // What it is compared to has to come after it.
-                            let order = |point: &Point| {
-                                review.review.as_ref().map_or(0, |r| r.order(point))
-                            };
-                            if order(&view.to) <= order(&view.from) {
-                                view.to = Point::Current;
-                            }
-                        } else {
-                            view.to = point;
-                        }
-                        review.set_view(view, cx);
-                    });
-                },
-            ));
-        }
+                    view.from = point;
+                    // What it is compared to has to come after it.
+                    let order =
+                        |point: &Point| review.review.as_ref().map_or(0, |r| r.order(point));
+                    if order(&view.to) <= order(&view.from) {
+                        view.to = Point::Current;
+                    }
+                    review.set_view(view, cx);
+                    if let Some(base) = base {
+                        review.set_base(base, cx);
+                    }
+                });
+            }),
+        );
+        subscriptions.push(
+            cx.subscribe(&to, |this, _, event: &SelectEvent<PointList>, cx| {
+                let SelectEvent::Confirm(Some(point)) = event else {
+                    return;
+                };
+                let point = point.clone();
+                this.review.update(cx, |review, cx| {
+                    let Some(mut view) = review.review.as_ref().map(|r| r.view.clone()) else {
+                        return;
+                    };
+                    view.to = point;
+                    review.set_view(view, cx);
+                });
+            }),
+        );
         let mut tab = Self {
             review,
             mcp,
             from,
             to,
-            offered: (Vec::new(), Vec::new(), None),
+            offered: None,
             filter,
             files: Vec::new(),
             search,
@@ -394,7 +400,6 @@ impl ReviewTab {
             submitted: None,
             clear_summary: false,
             folds: HashMap::new(),
-            reference,
             editor: None,
             replies: HashMap::new(),
             snippets: HashMap::new(),
@@ -1121,48 +1126,38 @@ impl ReviewTab {
             .collect()
     }
 
-    /// Compare against the ref typed beside the Ref chip; without one, go
-    /// type it.
-    fn use_reference(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.apply_reference(cx) {
-            window.focus(&self.reference.focus_handle(cx), cx);
-        }
-    }
-
-    /// Whether there was a ref typed to use.
-    fn apply_reference(&mut self, cx: &mut Context<Self>) -> bool {
-        let text = ui::text(&self.reference, cx);
-        if text.is_empty() {
-            return false;
-        }
-        self.review
-            .update(cx, |review, cx| review.set_base(Base::Ref(text), cx));
-        true
-    }
-
-    /// Keep the compare boxes in step with the review: the points it has,
-    /// and the two it compares.
+    /// Keep the compare boxes in step with the review: the bases and
+    /// points it has, and the two it compares.
     fn offer_points(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(review) = self.review.read(cx).review.clone() else {
+        let agent = self.review.read(cx);
+        let Some(review) = agent.review.as_ref() else {
             return;
         };
-        let offered = (
-            from_points(&review),
-            to_points(&review),
-            Some(review.view.clone()),
-        );
+        let offered = Some((
+            FromList::new(
+                review,
+                agent.default_branch.as_deref(),
+                agent.upstream.as_deref(),
+                &agent.branches,
+            ),
+            to_points(review),
+            review.view.clone(),
+        ));
         if offered == self.offered {
             return;
         }
-        for (select, options, point) in [
-            (&self.from, &offered.0, &review.view.from),
-            (&self.to, &offered.1, &review.view.to),
-        ] {
-            select.update(cx, |select, cx| {
-                select.set_items(PointList::new(options.clone()), window, cx);
-                select.set_selected_value(point, window, cx);
-            });
-        }
+        let from = start_of(review);
+        let Some((from_list, to_list, view)) = offered.clone() else {
+            return;
+        };
+        self.from.update(cx, |select, cx| {
+            select.set_items(from_list, window, cx);
+            select.set_selected_value(&from, window, cx);
+        });
+        self.to.update(cx, |select, cx| {
+            select.set_items(PointList::new(to_list), window, cx);
+            select.set_selected_value(&view.to, window, cx);
+        });
         self.offered = offered;
     }
 
@@ -1548,76 +1543,24 @@ impl ReviewTab {
         })
     }
 
-    fn toolbar(&self, review: &Review, busy: bool, window: &Window, cx: &mut Context<Self>) -> Div {
-        let base = &review.base.base;
+    fn toolbar(&self, review: &Review, busy: bool, cx: &mut Context<Self>) -> Div {
         // Three groups that wrap as wholes, so no label is left on a line
         // without what it labels.
         let group = || div().flex().flex_none().items_center().gap_1();
-        let mut row = group().child(label("Base"));
-        // The default branch by its name, once a refresh has asked the
-        // project what it is.
-        let default_branch = self
-            .review
-            .read(cx)
-            .default_branch
-            .clone()
-            .unwrap_or_else(|| "Default branch".into());
-        for (id, title, choice) in [
-            ("base-pr", "PR base".to_string(), Base::PullRequest),
-            ("base-default", default_branch, Base::DefaultBranch),
-            ("base-head", "HEAD".to_string(), Base::Head),
-        ] {
-            let picked = *base == choice;
-            row = row.child(chip(id, picked).child(title).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    let choice = choice.clone();
-                    this.review
-                        .update(cx, |review, cx| review.set_base(choice, cx));
-                },
-            )));
-        }
-        // The Ref chip and the field naming the ref, joined into one
-        // control under one border, which is the focus ring while the field
-        // has focus.
-        let is_ref = matches!(base, Base::Ref(_));
-        let typing = self.reference.focus_handle(cx).is_focused(window);
-        row = row.child(
-            div()
-                .flex()
-                .items_center()
-                .border_1()
-                .border_color(cx.theme().input)
-                .rounded(theme::CORNER_RADIUS)
-                .when(typing, |this| this.focus_ring_style(window, cx))
-                .child(
-                    chip("base-ref", is_ref)
-                        .border_0()
-                        .border_r_1()
-                        .rounded_r_none()
-                        .child("Ref")
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.use_reference(window, cx)),
-                        ),
-                )
-                .child(
-                    div().w_32().child(
-                        Input::new(&self.reference)
-                            .bordered(false)
-                            .px_1p5()
-                            .py_0p5()
-                            .h_auto()
-                            .rounded_l_none(),
-                    ),
-                ),
-        );
-
-        let bases = row;
         let compare = group()
             .child(label("From"))
             .child(
                 div()
                     .w_40()
-                    .child(Select::new(&self.from).small().cleanable(false)),
+                    // Wider open than shut: branch names run long, and the
+                    // usual bases say what they are beside their names.
+                    .child(
+                        Select::new(&self.from)
+                            .small()
+                            .cleanable(false)
+                            .menu_width(px(320.))
+                            .menu_max_h(FROM_MENU_HEIGHT),
+                    ),
             )
             .child(label("To"))
             .child(
@@ -1696,7 +1639,6 @@ impl ReviewTab {
             .items_center()
             .gap_x_4()
             .gap_y_1()
-            .child(bases)
             .child(compare)
             .child(div().flex_1())
             .child(actions)
@@ -2386,7 +2328,7 @@ impl Render for ReviewTab {
             .on_action(cx.listener(|this, _: &crate::SearchTerminal, window, cx| {
                 this.open_search(window, cx)
             }))
-            .child(div().px_2().child(self.toolbar(&review, busy, window, cx)));
+            .child(div().px_2().child(self.toolbar(&review, busy, cx)));
         column = column.children(
             self.note_rows(cx)
                 .into_iter()
@@ -2834,29 +2776,6 @@ fn option(review: &Review, point: Point) -> PointOption {
     }
 }
 
-/// What the From box offers: the base, each review sent, newest first,
-/// and the ref compared from, if one is. Not the current code: nothing
-/// comes after it.
-pub fn from_points(review: &Review) -> Vec<PointOption> {
-    let mut points = vec![option(review, Point::Base)];
-    // Whichever review is the newest: keeps the changes since the last
-    // review in sight as reviews go on.
-    if !review.reviews.is_empty() {
-        points.push(option(review, Point::LastReview));
-    }
-    if let Point::Ref(_) = &review.view.from {
-        points.push(option(review, review.view.from.clone()));
-    }
-    points.extend(
-        review
-            .reviews
-            .iter()
-            .rev()
-            .map(|sent| option(review, Point::Review(sent.id))),
-    );
-    points
-}
-
 /// What the To box offers: the points after the one compared from, the
 /// current code first.
 pub fn to_points(review: &Review) -> Vec<PointOption> {
@@ -2966,6 +2885,255 @@ impl SelectDelegate for PointList {
 }
 
 type PointSelect = SelectState<PointList>;
+
+/// Where the From box compares from: a base, which it also makes the
+/// review's base, or another point.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Start {
+    Base(Base),
+    Point(Point),
+}
+
+/// What the From box shows picked.
+fn start_of(review: &Review) -> Start {
+    match &review.view.from {
+        Point::Base => Start::Base(review.base.base.clone()),
+        point => Start::Point(point.clone()),
+    }
+}
+
+/// A choice the From box offers: its name, and what kind of choice it is
+/// when the name alone does not say.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FromOption {
+    label: SharedString,
+    hint: Option<&'static str>,
+    start: Start,
+}
+
+impl FromOption {
+    fn base(label: impl Into<SharedString>, hint: Option<&'static str>, base: Base) -> Self {
+        Self {
+            label: label.into(),
+            hint,
+            start: Start::Base(base),
+        }
+    }
+
+    fn point(review: &Review, point: Point) -> Self {
+        Self {
+            label: point_label(review, &point).into(),
+            hint: None,
+            start: Start::Point(point),
+        }
+    }
+}
+
+impl SelectItem for FromOption {
+    type Value = Start;
+
+    fn title(&self) -> SharedString {
+        self.label.clone()
+    }
+
+    fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        div().flex().gap_2().child(self.label.clone()).children(
+            self.hint
+                .map(|hint| div().text_color(theme::fg_dim()).child(hint)),
+        )
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.start
+    }
+}
+
+/// The From box's last section, after the usual bases and the reviews.
+const BRANCHES: usize = 2;
+
+/// What the From box offers, in three sections split by lines: the bases
+/// people usually mean, the reviews sent, newest first, and every branch
+/// not already among the first. What is typed in its search narrows them
+/// all, and is offered as a ref of its own.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FromList {
+    all: [Vec<FromOption>; 3],
+    shown: [Vec<FromOption>; 3],
+}
+
+impl FromList {
+    /// What is picked is offered too, even a ref that is no branch.
+    pub fn new(
+        review: &Review,
+        default_branch: Option<&str>,
+        upstream: Option<&str>,
+        branches: &[String],
+    ) -> Self {
+        let base = &review.base.base;
+        let mut favorites = vec![
+            FromOption::base("PR base", None, Base::PullRequest),
+            FromOption::base(
+                default_branch.unwrap_or("Default branch"),
+                Some("default branch"),
+                Base::DefaultBranch,
+            ),
+        ];
+        // Kept while picked, though the branch no longer tracks one.
+        if upstream.is_some() || *base == Base::Upstream {
+            favorites.push(FromOption::base(
+                upstream.unwrap_or("Upstream"),
+                Some("upstream"),
+                Base::Upstream,
+            ));
+        }
+        favorites.push(FromOption::base(
+            "HEAD",
+            Some("uncommitted changes"),
+            Base::Head,
+        ));
+
+        // Whichever review is the newest: keeps the changes since the last
+        // review in sight as reviews go on.
+        let mut reviews = Vec::new();
+        if !review.reviews.is_empty() {
+            reviews.push(FromOption::point(review, Point::LastReview));
+        }
+        reviews.extend(
+            review
+                .reviews
+                .iter()
+                .rev()
+                .map(|sent| FromOption::point(review, Point::Review(sent.id))),
+        );
+
+        // Without a branch of its name here, the default branch is
+        // origin's copy.
+        let default_here = default_branch.map(|name| {
+            if branches.iter().any(|branch| branch == name) {
+                name.to_string()
+            } else {
+                format!("origin/{name}")
+            }
+        });
+        let mut rest: Vec<FromOption> = branches
+            .iter()
+            .filter(|branch| Some(branch.as_str()) != upstream)
+            .filter(|branch| Some(*branch) != default_here.as_ref())
+            .map(|branch| FromOption::base(branch.clone(), None, Base::Ref(branch.clone())))
+            .collect();
+        if let Base::Ref(name) = base {
+            if !rest
+                .iter()
+                .any(|option| option.start == Start::Base(base.clone()))
+            {
+                rest.insert(0, FromOption::base(name.clone(), Some("ref"), base.clone()));
+            }
+        }
+        // A ref compared from as it is, not as a base: set by an agent.
+        if let Point::Ref(_) = &review.view.from {
+            rest.insert(0, FromOption::point(review, review.view.from.clone()));
+        }
+        let all = [favorites, reviews, rest];
+        Self {
+            shown: all.clone(),
+            all,
+        }
+    }
+
+    /// Narrowed to what `query` names, then `query` itself as a ref unless
+    /// a choice is called that: last, so enter picks a branch it names.
+    fn search(&mut self, query: &str) {
+        let query = query.trim();
+        let lower = query.to_lowercase();
+        self.shown = self.all.clone().map(|section| {
+            section
+                .into_iter()
+                .filter(|option| option.label.to_lowercase().contains(&lower))
+                .collect()
+        });
+        let named = self
+            .all
+            .iter()
+            .flatten()
+            .any(|option| option.label == query);
+        if !query.is_empty() && !named {
+            self.shown[BRANCHES].push(FromOption::base(
+                query.to_string(),
+                Some("ref"),
+                Base::Ref(query.to_string()),
+            ));
+        }
+    }
+}
+
+impl SelectDelegate for FromList {
+    type Item = FromOption;
+
+    fn sections_count(&self, _: &App) -> usize {
+        self.shown.len()
+    }
+
+    fn items_count(&self, section: usize) -> usize {
+        self.shown.get(section).map_or(0, Vec::len)
+    }
+
+    fn item(&self, ix: IndexPath) -> Option<&Self::Item> {
+        self.shown.get(ix.section)?.get(ix.row)
+    }
+
+    fn position<V>(&self, value: &V) -> Option<IndexPath>
+    where
+        Self::Item: SelectItem<Value = V>,
+        V: PartialEq,
+    {
+        self.shown
+            .iter()
+            .enumerate()
+            .find_map(|(section, options)| {
+                let row = options.iter().position(|option| option.value() == value)?;
+                Some(IndexPath::default().section(section).row(row))
+            })
+    }
+
+    fn perform_search(&mut self, query: &str, _: &mut Window, _: &mut App) -> gpui::Task<()> {
+        self.search(query);
+        gpui::Task::ready(())
+    }
+
+    /// The line between a section and those shown above it, as its header.
+    /// The list gives every header the height the first one's has, which
+    /// is none, so the line is drawn over the edge of the rows, taking no
+    /// room. A section without rows is not shown, header and all.
+    fn render_section_header(
+        &self,
+        section: usize,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Option<AnyElement> {
+        let above = self.shown[..section].iter().any(|shown| !shown.is_empty());
+        above.then(|| {
+            div()
+                .h_0()
+                .relative()
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h_px()
+                        .bg(theme::border()),
+                )
+                .into_any_element()
+        })
+    }
+}
+
+type FromSelect = SelectState<FromList>;
+
+/// Ten rows of the From box, its search field aside: a row is the small
+/// size's line and padding, and the list is padded 4px above and below.
+const FROM_MENU_HEIGHT: gpui::Rems = gpui::Rems(10. * 1.6875 + 0.5);
 
 /// Put what `id` draws at `place`: a thread's `card`, or the editor.
 fn push(
@@ -4192,18 +4360,8 @@ mod tests {
     }
 
     #[test]
-    fn to_offers_only_what_comes_after_from_and_from_never_the_current_code() {
+    fn to_offers_only_what_comes_after_from() {
         let mut review = reviewed(3);
-        assert_eq!(
-            titles(&from_points(&review)),
-            [
-                "Base",
-                "Last review (Review 3)",
-                "Review 3",
-                "Review 2",
-                "Review 1"
-            ]
-        );
         assert_eq!(
             titles(&to_points(&review)),
             ["Current", "Review 3", "Review 2", "Review 1"]
@@ -4216,30 +4374,92 @@ mod tests {
             ["Current"],
             "after the newest review"
         );
-        review.view.from = Point::Ref("v1".into());
         review.view.to = Point::Ref("v2".into());
-        assert_eq!(
-            titles(&from_points(&review)),
-            [
-                "Base",
-                "Last review (Review 3)",
-                "Ref v1",
-                "Review 3",
-                "Review 2",
-                "Review 1"
-            ]
-        );
         assert_eq!(titles(&to_points(&review))[..2], ["Current", "Ref v2"]);
     }
 
+    fn from_titles(list: &FromList) -> [Vec<String>; 3] {
+        list.shown
+            .clone()
+            .map(|section| section.iter().map(|o| o.label.to_string()).collect())
+    }
+
+    fn branches(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
     #[test]
-    fn what_is_typed_in_a_compare_box_is_offered_as_a_ref_first() {
+    fn from_offers_the_usual_bases_then_the_reviews_then_each_other_branch_once() {
         let review = reviewed(2);
-        let all = from_points(&review);
+        let all = branches(&["feature", "main", "origin/feature", "origin/main", "x"]);
+        let list = FromList::new(&review, Some("main"), Some("origin/main"), &all);
+        assert_eq!(
+            from_titles(&list),
+            [
+                vec!["PR base", "main", "origin/main", "HEAD"],
+                vec!["Last review (Review 2)", "Review 2", "Review 1"],
+                vec!["feature", "origin/feature", "x"]
+            ]
+        );
+        // Without a main here, the default branch is origin's.
+        let list = FromList::new(
+            &Review::default(),
+            Some("main"),
+            None,
+            &branches(&["feature", "origin/main"]),
+        );
+        assert_eq!(
+            from_titles(&list),
+            [vec!["PR base", "main", "HEAD"], vec![], vec!["feature"]]
+        );
+    }
+
+    #[test]
+    fn from_shows_the_base_compared_from_and_otherwise_the_point() {
+        let mut review = reviewed(1);
+        review.base.base = Base::Upstream;
+        assert_eq!(start_of(&review), Start::Base(Base::Upstream));
+        review.view.from = Point::Review(ReviewId(1));
+        assert_eq!(start_of(&review), Start::Point(Point::Review(ReviewId(1))));
+    }
+
+    #[test]
+    fn from_keeps_a_picked_ref_and_offers_what_is_typed() {
+        let mut review = reviewed(1);
+        review.base.base = Base::Ref("v1.2".into());
+        let mut list = FromList::new(&review, Some("main"), None, &branches(&["feature", "main"]));
+        assert_eq!(from_titles(&list)[BRANCHES], ["v1.2", "feature"]);
+        let picked = start_of(&review);
+        assert_eq!(list.position(&picked).map(|ix| ix.section), Some(BRANCHES));
+
+        list.search("fea");
+        assert_eq!(from_titles(&list), [vec![], vec![], vec!["feature", "fea"]]);
+        assert_eq!(
+            list.shown[BRANCHES][1].start,
+            Start::Base(Base::Ref("fea".into()))
+        );
+        // A branch by that very name is not offered twice.
+        list.search("feature");
+        assert_eq!(from_titles(&list), [vec![], vec![], vec!["feature"]]);
+        list.search("review");
+        assert_eq!(
+            from_titles(&list),
+            [
+                vec![],
+                vec!["Last review (Review 1)", "Review 1"],
+                vec!["review"]
+            ]
+        );
+    }
+
+    #[test]
+    fn what_is_typed_in_the_to_box_is_offered_as_a_ref_first() {
+        let review = reviewed(2);
+        let all = to_points(&review);
         assert_eq!(titles(&matching(&all, "")), titles(&all));
         assert_eq!(
             titles(&matching(&all, "review 2")),
-            ["Ref review 2", "Last review (Review 2)", "Review 2"]
+            ["Ref review 2", "Review 2"]
         );
         let typed = matching(&all, " origin/main ");
         assert_eq!(typed[0].point, Point::Ref("origin/main".into()));

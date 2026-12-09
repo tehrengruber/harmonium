@@ -319,7 +319,7 @@ fn tools_listed_before_the_app_is_up_are_updated_once_it_is() {
     assert!(init["instructions"]
         .as_str()
         .unwrap()
-        .contains("not reachable"));
+        .contains("unreachable"));
     let tools = mcp.request("tools/list", json!({}))["result"]["tools"].clone();
     assert_eq!(tools, json!([]));
 

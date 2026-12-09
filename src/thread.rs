@@ -123,6 +123,19 @@ fn in_line_with_field(text: impl IntoElement) -> Div {
     )
 }
 
+/// What an agent is told of how [`markdown`] shows what it writes.
+#[cfg(feature = "mcp")]
+pub fn format_instructions() -> String {
+    let mut text = String::from(
+        "Messages and thread replies are shown to the user as Markdown, without images; \
+         only http(s) and mailto links are clickable.",
+    );
+    if cfg!(feature = "math") {
+        text.push_str(" LaTeX math in $…$ or $$…$$ is typeset.");
+    }
+    text
+}
+
 /// What a message says, rendered as Markdown: selectable, copied as its
 /// source. Its text is an agent's, so it is kept inert: no image is loaded,
 /// from the network or from disk, and only web and mail links stay links,

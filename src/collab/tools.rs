@@ -6,17 +6,13 @@ use serde_json::{json, Value};
 use crate::mcp::protocol::Tool;
 
 pub const INSTRUCTIONS: &str = "\
-A message from another harmonium agent carries its agent id in from. \
-To answer one, call send_message with to set to its from value, your text, and reply_to set to its msg_id. \
-The first message to an agent may wait for the user to allow it.
-
-list_agents lists the agents you can message (scope \"project\" by default, \"all\" for every project). \
-list_projects lists the projects harmonium manages. \
-spawn_agent starts a new agent, with your own command and environment, on a task in one of those projects; \
-harmonium asks the user to confirm it first, so the call can take a while and can come back declined. \
-close_after_merge closes you once another agent has merged your branch: harmonium checks with git, \
-without asking the user, that your commits are in that agent's checkout and that your branch has \
-no open pull request, and refuses otherwise.";
+To answer an agent, call send_message with to set to its from and reply_to to its msg_id; \
+a first message to an agent may wait for the user to allow it. \
+list_agents lists the agents you can message (scope \"project\" or \"all\"), list_projects the projects. \
+spawn_agent starts an agent on a task, with your command and environment, once the user confirms: \
+it can be slow or declined. \
+close_after_merge closes you once another agent has merged your branch; harmonium checks with git, \
+without asking the user, that your commits are in its checkout and no pull request is open.";
 
 pub fn tools() -> Vec<Tool> {
     let tool = |name: &str, description: &str, input_schema: Value, waits_on_user: bool| Tool {

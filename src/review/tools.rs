@@ -24,23 +24,18 @@ const SNIFF: usize = 8000;
 
 pub fn instructions() -> String {
     format!(
-        "A message from=\"{FROM}\" is the user's: a code review of your changes, or a \
-         comment in one of its threads. A review approves, and you may then commit; requests \
-         changes, which you work on without committing until a later review approves; or \
-         comments only, which you answer without changing the code. A comment sent on its own \
-         you reply to right away, or, if it asks for a change, you make the change and reply \
-         with what you did; when you are not sure it does, reply first.\n\n\
-         What the user says is in numbered threads, each on lines, a file, or the change as a \
-         whole. A review carries only its own messages from each thread and says how many came \
-         before; review_threads shows the open threads with all their messages. Answer in a \
-         thread with reply_to_thread, and resolve it with resolve_thread once it is settled; \
-         the user may reopen it. The user reads your answers only in the threads: do not \
-         repeat or summarise them in your session's output, where they only cost tokens.\n\n\
-         A review names your code at points in time as states, by id, and files by their path \
-         in the repository. review_states lists the states and reviews. review_file reads a \
-         file as a state has it. review_diff compares two states, or a state with your code as \
-         it is now; on a large change, ask for stat first, then for the paths you need. \
-         get_review shows a review again."
+        "A message from=\"{FROM}\" is the user's: a review of your changes or a comment in one \
+         of its threads. A review approves (you may commit), requests changes (make them, \
+         uncommitted until approved) or only comments (answer, change nothing). Answer a lone \
+         comment at once, or make the change it asks for and say what you did; unsure whether \
+         it asks for one, ask first.\n\n\
+         Threads are numbered and sit on lines, a file or the whole change. A review carries \
+         only each thread's new messages; review_threads shows the open ones in full. Answer \
+         with reply_to_thread, and resolve_thread once settled. The user reads answers only in \
+         the threads: don't repeat them in your output.\n\n\
+         Reviews name versions of your code as states, by id. review_states lists states and \
+         reviews; review_file reads a file at a state; review_diff compares two states, or one \
+         with your code now (stat first on large changes); get_review shows a review again."
     )
 }
 

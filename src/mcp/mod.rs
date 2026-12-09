@@ -761,6 +761,7 @@ pub(crate) mod tests {
             // What a fresh state is seeded with depends on the agent modules
             // compiled in: a preset of its own instead.
             state.settings.presets = vec![state::PresetRecord {
+                id: "claude-code".into(),
                 name: "claude-code".into(),
                 command: "claude".into(),
                 ..Default::default()

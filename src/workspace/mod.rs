@@ -488,15 +488,11 @@ impl Workspace {
         self.extensions.push(Box::new(extension));
     }
 
-    /// The environments extensions offer, as they define them. One named
-    /// like one of the user's is left out: the user's is the one their
-    /// agents mean.
+    /// The environments extensions offer, as they define them.
     fn extension_environments(&self, cx: &App) -> Vec<ProvidedEnvironment> {
-        let own = &self.state.settings.env_presets;
         self.extensions
             .iter()
             .flat_map(|extension| extension.environments(cx))
-            .filter(|provided| !own.iter().any(|preset| preset.name == provided.name))
             .collect()
     }
 
@@ -505,7 +501,7 @@ impl Workspace {
         let additions = &self.state.settings.env_additions;
         self.extension_environments(cx)
             .iter()
-            .map(|provided| provided.with_additions(additions.get(&provided.name)))
+            .map(|provided| provided.with_additions(additions.get(&provided.id())))
             .collect()
     }
 
@@ -518,7 +514,7 @@ impl Workspace {
         state::sort_by_environment_order(
             &mut offered,
             &self.state.settings.environment_order,
-            |environment| &environment.name,
+            |environment| &environment.id,
         );
         offered
     }
@@ -932,7 +928,7 @@ impl Workspace {
             let mut dialog = NewAgentForm::new(
                 request.project_path.clone(),
                 None,
-                last_used.as_deref(),
+                last_used.as_ref(),
                 &self.state.settings,
                 environments,
                 window,
@@ -1060,19 +1056,19 @@ impl Workspace {
         self.environment_with(&record.env_presets, &own, cx)
     }
 
-    /// The environments named in `ticked`, the user's and extensions' alike,
-    /// in the order they are offered, with `own` laid over them.
+    /// The environments `ticked`, the user's and extensions' alike, in the
+    /// order they are offered, with `own` laid over them.
     fn environment_with(
         &self,
-        ticked: &[String],
+        ticked: &[state::EnvId],
         own: &state::EnvChain,
         cx: &App,
     ) -> state::EnvChain {
         let offered = self.offered_environments(cx);
-        let ordered: Vec<String> = offered
+        let ordered: Vec<state::EnvId> = offered
             .iter()
-            .map(|preset| preset.name.clone())
-            .filter(|name| ticked.contains(name))
+            .map(|preset| preset.id.clone())
+            .filter(|id| ticked.contains(id))
             .collect();
         let mut chain = state::resolve_env_presets(&ordered, &offered);
         chain.extend(own.iter().cloned());
@@ -1113,8 +1109,12 @@ impl Workspace {
             .launch(&self.state.settings.presets)
             .ok()
             .and_then(|launch| {
-                let from = match &record.preset {
-                    Some(preset) => format!("preset `{preset}`"),
+                let preset = record.preset.as_ref().and_then(|id| {
+                    let presets = &self.state.settings.presets;
+                    presets.iter().find(|preset| preset.id == *id)
+                });
+                let from = match preset {
+                    Some(preset) => format!("preset `{}`", preset.name),
                     None => format!("agent `{}`", record.name),
                 };
                 state::PresetSetup::new(from, &launch.setup)
@@ -1728,34 +1728,29 @@ impl Workspace {
             planner_preset,
             planner_env_presets,
             default_preset,
-            preset_renames,
-            env_renames,
             raise_project_on_turn_finish,
         } = values;
+        // Agents follow presets by id, so a renamed one keeps its agents. A
+        // removed one does not hand them to anything: they keep its id and
+        // refuse to start, saying so, until they are given another — not
+        // quietly run a different command than yesterday.
         self.state.settings.presets = presets;
-        // Agents follow presets by name, so a renamed one takes its agents
-        // with it. A removed one does not hand them to anything: they keep
-        // its name and refuse to start, saying so, until they are given
-        // another — not quietly run a different command than yesterday.
-        self.state.rename_presets(&preset_renames);
-        for (name, additions) in env_additions {
+        for (id, additions) in env_additions {
             match additions {
-                Some(additions) => self.state.settings.env_additions.insert(name, additions),
-                None => self.state.settings.env_additions.remove(&name),
+                Some(additions) => self.state.settings.env_additions.insert(id, additions),
+                None => self.state.settings.env_additions.remove(&id),
             };
         }
-        // Agents hold environments by name as well: a renamed one is
-        // followed, and one that is gone has to stop being referenced
-        // rather than silently resolving to nothing on the next start. The
-        // presets and the planner come out of the dialog already renamed.
-        self.state.rename_agent_environments(&env_renames);
-        let provided: Vec<String> = self
+        // Agents hold environments by id as well: one that is gone has to
+        // stop being referenced rather than silently resolving to nothing
+        // on the next start.
+        let provided: Vec<state::EnvId> = self
             .provided_environments(cx)
             .into_iter()
-            .map(|provided| provided.name)
+            .map(|provided| provided.id)
             .collect();
-        let exists = |name: &String| {
-            env_presets.iter().any(|preset| &preset.name == name) || provided.contains(name)
+        let exists = |id: &state::EnvId| {
+            env_presets.iter().any(|preset| preset.id == *id) || provided.contains(id)
         };
         for agent in self.state.agents_mut() {
             agent.env_presets.retain(exists);
@@ -1782,7 +1777,7 @@ impl Workspace {
     }
 
     /// The preset `project_path`'s last task was spawned with.
-    fn last_spawned_preset(&self, project_path: &Path) -> Option<String> {
+    fn last_spawned_preset(&self, project_path: &Path) -> Option<state::PresetId> {
         let project = self
             .state
             .projects
@@ -1821,12 +1816,12 @@ impl Workspace {
         dialog.update(cx, |dialog, cx| dialog.set_planning(cx));
         // A preset never to be preselected is not remembered either: the
         // next task opens on the one used before it.
-        let remembered = form.picked.clone().filter(|name| {
+        let remembered = form.picked.clone().filter(|id| {
             self.state
                 .settings
                 .presets
                 .iter()
-                .any(|p| &p.name == name && !p.never_default)
+                .any(|p| p.id == *id && !p.never_default)
         });
         if let Some(name) = remembered {
             let project = self
@@ -1968,14 +1963,14 @@ impl Workspace {
     }
 
     /// The preset the planner runs through, if one is selected and still
-    /// exists. Matched by name rather than index so reordering or editing the
+    /// exists. Matched by id rather than index so reordering or editing the
     /// list around it doesn't silently repoint the planner at another agent.
     fn planner_preset(&self) -> Option<state::Resolved> {
-        let name = self.state.settings.planner_preset.as_deref()?;
+        let id = self.state.settings.planner_preset.as_ref()?;
         let presets = &self.state.settings.presets;
         presets
             .iter()
-            .find(|preset| preset.name == name)
+            .find(|preset| preset.id == *id)
             // Flattened like a spawn's, so planning runs through the same
             // wrapper and environment the work will.
             .map(|preset| preset.resolved(presets))
@@ -2009,10 +2004,10 @@ impl Workspace {
         // those ticked for the planner, and the preset's own over them.
         let preset = self.planner_preset().map(|preset| {
             let own = &self.state.settings.env_presets;
-            let ticked: Vec<String> = preset
+            let ticked: Vec<state::EnvId> = preset
                 .env_presets
                 .iter()
-                .filter(|name| own.iter().any(|env| &env.name == *name))
+                .filter(|id| own.iter().any(|env| env.id == **id))
                 .chain(&self.state.settings.planner_env_presets)
                 .cloned()
                 .collect();
@@ -3120,7 +3115,7 @@ impl Workspace {
     }
 }
 
-/// The record a spawn creates. A preset it follows is held by name and
+/// The record a spawn creates. A preset it follows is held by id and
 /// nothing of the preset's own is copied beside it — there would only be a
 /// copy to drift from it; a command of its own is held as given.
 fn new_agent_record(
@@ -3128,7 +3123,7 @@ fn new_agent_record(
     task: &str,
     workspace: &planner::Workspace,
     runs: state::Runs,
-    env_presets: Vec<String>,
+    env_presets: Vec<state::EnvId>,
 ) -> AgentRecord {
     let mut record = AgentRecord {
         id,
@@ -3723,9 +3718,13 @@ mod tests {
         let (workspace, cx) = test_window(cx);
         workspace.update(cx, |this, _| {
             let env_preset = |name: &str, env: &str, extends: &[&str]| state::EnvPresetRecord {
+                id: name.into(),
                 name: name.into(),
                 env: state::test_env(env),
-                extends: extends.iter().map(|name| name.to_string()).collect(),
+                extends: extends
+                    .iter()
+                    .map(|name| state::EnvId::from(*name))
+                    .collect(),
                 agents_only: false,
                 valid_for: Default::default(),
                 setup: String::new(),
@@ -3769,11 +3768,12 @@ mod tests {
     #[test]
     fn an_inherited_environment_reaches_past_the_parent() {
         let preset = |name: &str, env: &str, parent: Option<&str>| PresetRecord {
+            id: name.into(),
             name: name.to_string(),
             command: format!("${} --{name}", state::PARENT_COMMAND_VAR),
             resume_command: None,
             env: state::test_env(env),
-            parent: parent.map(str::to_string),
+            parent: parent.map(state::PresetId::from),
             template: false,
             never_default: false,
             env_presets: Vec::new(),
@@ -4526,6 +4526,7 @@ mod tests {
         workspace.update(cx, |this, _| {
             this.register_extension(Provides);
             this.state.settings.presets.push(PresetRecord {
+                id: "with-flags".into(),
                 name: "with-flags".into(),
                 command: "isol ${EXT_MOUNT:-} -- claude ${EXT_FLAGS:-} $HARMONIUM_TASK_GIT_ROOT"
                     .into(),
@@ -4581,6 +4582,7 @@ mod tests {
         let (workspace, cx) = one_agent(cx);
         workspace.update(cx, |this, _| {
             this.state.settings.presets.push(PresetRecord {
+                id: "oc".into(),
                 name: "oc".into(),
                 command: "opencode".into(),
                 cli: state::AgentCli {
@@ -4678,6 +4680,7 @@ mod tests {
         let (workspace, cx) = one_agent(cx);
         workspace.update(cx, |this, _| {
             this.state.settings.env_presets = vec![state::EnvPresetRecord {
+                id: "sandbox".into(),
                 name: "sandbox".into(),
                 env: state::env_of([
                     ("MOUNT", "\"-v $HARMONIUM_TASK_WORKDIR:/w\""),
@@ -4814,6 +4817,7 @@ mod tests {
         let (workspace, cx) = one_agent(cx);
         workspace.update(cx, |this, _| {
             this.state.settings.env_presets = vec![state::EnvPresetRecord {
+                id: "needs a mount".into(),
                 name: "needs a mount".into(),
                 env: state::Env::default(),
                 extends: Vec::new(),
@@ -5973,6 +5977,7 @@ mod tests {
         let (workspace, cx) = test_window(cx);
         workspace.update(cx, |this, _| {
             this.state.settings.presets = vec![PresetRecord {
+                id: "probe".into(),
                 name: "probe".into(),
                 command: "claude --before".into(),
                 env: state::test_env("MODE=before"),
@@ -6032,6 +6037,7 @@ mod tests {
         let (workspace, cx) = test_window(cx);
         workspace.update(cx, |this, _| {
             this.state.settings.presets = vec![PresetRecord {
+                id: "still here".into(),
                 name: "still here".into(),
                 command: "/bin/sh -c 'sleep 30'".into(),
                 ..PresetRecord::default()
@@ -6065,7 +6071,7 @@ mod tests {
                 );
                 let Status { message, level } = this.status.clone().expect("nothing said why");
                 assert_eq!(level, log::Level::Error, "{how}: {message}");
-                assert!(message.contains("`removed`"), "{how}: {message}");
+                assert!(message.contains("`orphan`"), "{how}: {message}");
             });
         }
     }
@@ -6083,7 +6089,7 @@ mod tests {
         };
         let spawn = |runs| new_agent_record("a".into(), "the task", &plan, runs, Vec::new());
         let followed = spawn(state::Runs::Preset("probe".into()));
-        assert_eq!(followed.preset.as_deref(), Some("probe"));
+        assert_eq!(followed.preset, Some("probe".into()));
         assert_eq!(followed.command, None);
         assert_eq!(state::env_text(followed.env.vars()), "");
         let customized = spawn(state::Runs::Own {
@@ -6105,6 +6111,7 @@ mod tests {
         let (workspace, cx) = test_window(cx);
         workspace.update(cx, |this, _| {
             this.state.settings.presets = vec![PresetRecord {
+                id: "probe".into(),
                 name: "probe".into(),
                 command: "claude --probe".into(),
                 env: state::test_env("MODE=preset"),
@@ -6135,7 +6142,7 @@ mod tests {
             workspace.read_with(cx, |this, _| this.state.agent("a1").cloned().unwrap())
         };
         let linked = save(crate::state::Runs::Preset("probe".into()), cx);
-        assert_eq!(linked.preset.as_deref(), Some("probe"));
+        assert_eq!(linked.preset, Some("probe".into()));
         assert_eq!(linked.command, None);
         assert_eq!(state::env_text(linked.env.vars()), "");
         let own = save(
@@ -6152,10 +6159,10 @@ mod tests {
         assert_eq!(state::env_text(own.env.vars()), "MODE=x");
     }
 
-    /// Renaming a preset in settings takes the agents following it along;
-    /// removing one leaves them naming it, to be refused and fixed, rather
-    /// than quietly following something else. A renamed environment stays
-    /// on the agents given it; a removed one is taken off them.
+    /// A preset renamed in settings keeps the agents following it, by id;
+    /// removing one leaves them holding its id, to be refused and fixed,
+    /// rather than quietly following something else. A renamed environment
+    /// stays on the agents given it; a removed one is taken off them.
     #[gpui::test]
     fn saving_settings_follows_a_renamed_preset_and_keeps_a_removed_one(
         cx: &mut gpui::TestAppContext,
@@ -6163,6 +6170,7 @@ mod tests {
         let (workspace, cx) = test_window(cx);
         workspace.update(cx, |this, _| {
             let preset = |name: &str| PresetRecord {
+                id: name.into(),
                 name: name.into(),
                 command: "claude".into(),
                 ..PresetRecord::default()
@@ -6170,6 +6178,7 @@ mod tests {
             this.state.settings.presets = vec![preset("old"), preset("doomed")];
             this.state.settings.env_presets = ["cluster", "scratch", "gone"]
                 .map(|name| state::EnvPresetRecord {
+                    id: name.into(),
                     name: name.into(),
                     ..Default::default()
                 })
@@ -6192,13 +6201,15 @@ mod tests {
                     terminal_font: this.state.settings.terminal_font.clone(),
                     ui_font: this.state.settings.ui_font.clone(),
                     presets: vec![PresetRecord {
+                        id: "old".into(),
                         name: "new".into(),
                         command: "claude".into(),
                         ..PresetRecord::default()
                     }],
                     // Two swapped names, and one removed.
-                    env_presets: ["scratch", "cluster"]
-                        .map(|name| state::EnvPresetRecord {
+                    env_presets: [("scratch", "cluster"), ("cluster", "scratch")]
+                        .map(|(id, name)| state::EnvPresetRecord {
+                            id: id.into(),
                             name: name.into(),
                             ..Default::default()
                         })
@@ -6206,12 +6217,7 @@ mod tests {
                     environment_order: Vec::new(),
                     planner_preset: None,
                     planner_env_presets: Vec::new(),
-                    default_preset: Some("new".into()),
-                    preset_renames: vec![("old".into(), "new".into())],
-                    env_renames: vec![
-                        ("cluster".into(), "scratch".into()),
-                        ("scratch".into(), "cluster".into()),
-                    ],
+                    default_preset: Some("old".into()),
                     env_additions: Vec::new(),
                     raise_project_on_turn_finish: false,
                 };
@@ -6220,16 +6226,16 @@ mod tests {
         });
         workspace.read_with(cx, |this, _| {
             let preset = |id: &str| this.state.agent(id).unwrap().preset.clone();
-            assert_eq!(preset("renamed").as_deref(), Some("new"));
-            assert_eq!(preset("orphaned").as_deref(), Some("doomed"));
+            assert_eq!(preset("renamed"), Some("old".into()));
+            assert_eq!(preset("orphaned"), Some("doomed".into()));
             assert_eq!(
-                this.state.projects[0].last_spawned_preset.as_deref(),
-                Some("new")
+                this.state.projects[0].last_spawned_preset,
+                Some("old".into())
             );
-            assert_eq!(this.state.settings.default_preset.as_deref(), Some("new"));
+            assert_eq!(this.state.settings.default_preset, Some("old".into()));
             assert_eq!(
                 this.state.agent("renamed").unwrap().env_presets,
-                ["scratch", "cluster"]
+                ["cluster", "scratch"]
             );
         });
     }
@@ -6422,6 +6428,7 @@ mod tests {
         workspace.update(cx, |this, cx| {
             this.state.settings.presets = (0..24)
                 .map(|i| PresetRecord {
+                    id: format!("preset-{i}").into(),
                     name: format!("preset-{i}"),
                     command: "claude".into(),
                     resume_command: None,
@@ -6557,6 +6564,7 @@ mod tests {
             // Snapshotted when the dialog opens, so it has to be in place first.
             workspace.update(cx, |this, cx| {
                 this.state.settings.presets = vec![PresetRecord {
+                    id: "preset".into(),
                     name: "preset".into(),
                     command: command.into(),
                     resume_command: None,

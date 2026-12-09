@@ -99,7 +99,10 @@ eval "$HARMONIUM_PARENT_SETUP"
 /// not know.
 fn seeded_presets(isolation_available: bool, environments: &[&'static str]) -> Vec<PresetRecord> {
     let named = named(environments);
+    // Ids of their own, the names: they only tell these apart until
+    // `state::default_presets` gives them ids nothing else has.
     let preset = |name: &str, command: String| PresetRecord {
+        id: name.into(),
         name: name.into(),
         command,
         resume_command: None,
@@ -107,7 +110,7 @@ fn seeded_presets(isolation_available: bool, environments: &[&'static str]) -> V
         parent: None,
         template: false,
         never_default: false,
-        env_presets: environments.iter().map(|name| name.to_string()).collect(),
+        env_presets: environments.iter().map(|name| (*name).into()).collect(),
         cli: AgentCli::default(),
         setup: named.setup.clone(),
     };
@@ -188,10 +191,11 @@ mod tests {
             !base.command.contains(" --"),
             "a template holding the separator would not need to be one"
         );
-        for child in presets
-            .iter()
-            .filter(|p| p.parent.as_deref() == Some(ISOLATION_BASE_PRESET))
-        {
+        for child in presets.iter().filter(|p| {
+            p.parent
+                .as_ref()
+                .is_some_and(|parent| *parent == ISOLATION_BASE_PRESET)
+        }) {
             assert!(!child.template, "`{}` is meant to be spawned", child.name);
         }
         assert!(!presets[0].template, "the plain preset is always spawnable");

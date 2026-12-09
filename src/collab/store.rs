@@ -1211,7 +1211,7 @@ mod tests {
         store.forget_project(Path::new("/q"));
         let left: Vec<&Key> = store.permissions.keys().collect();
         assert_eq!(left, [&Key::new(&agent("a", "/p"), &project("/r"))]);
-        let periods = [("a".into(), [always("/r")].into())].into();
+        let periods: ProjectPeriods = [("a".into(), [always("/r")].into())].into();
         assert_eq!(store.project_periods, periods);
     }
 

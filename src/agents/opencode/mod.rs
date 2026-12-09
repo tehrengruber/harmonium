@@ -143,13 +143,14 @@ fn preset(environments: &[&'static str], jq: bool, plugins: Option<&Path>) -> Pr
         let plugins = plugins.map(|dir| EnvVar::literal(PLUGINS_VAR, dir.to_string_lossy()));
         (
             format!("{COMMAND} --standalone"),
-            environments.iter().map(|name| name.to_string()).collect(),
+            environments.iter().map(|name| (*name).into()).collect(),
             Env::from_vars(plugins),
         )
     } else {
         (COMMAND.to_string(), Vec::new(), Env::default())
     };
     PresetRecord {
+        id: COMMAND.into(),
         name: COMMAND.into(),
         command,
         env_presets,

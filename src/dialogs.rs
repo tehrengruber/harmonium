@@ -32,7 +32,8 @@ use crate::planner;
 use crate::reorder::ReorderList;
 use crate::state;
 use crate::state::{
-    AgentId, Env, EnvPresetRecord, PresetRecord, Runs, SettingsRecord, WorkspaceMode,
+    AgentId, Env, EnvId, EnvPresetRecord, PresetId, PresetRecord, Runs, SettingsRecord,
+    WorkspaceMode,
 };
 use crate::theme;
 use crate::ui;
@@ -825,15 +826,15 @@ pub fn confirm<V: 'static>(
 /// which is offered only what is valid everywhere.
 fn offered_to_agent<'a>(
     environments: &'a [EnvPresetRecord],
-    preset: Option<&str>,
+    preset: Option<&PresetId>,
     presets: &[PresetRecord],
-    attached: &[String],
+    attached: &[EnvId],
 ) -> Vec<(usize, &'a EnvPresetRecord)> {
     environments
         .iter()
         .enumerate()
         .filter(|(_, env)| {
-            attached.contains(&env.name) || env.valid_for.allows_preset(preset, presets)
+            attached.contains(&env.id) || env.valid_for.allows_preset(preset, presets)
         })
         .collect()
 }
@@ -845,9 +846,9 @@ pub struct SpawnForm {
     pub task: String,
     /// Group the new agent lands in, by id.
     pub group: Option<crate::state::GroupId>,
-    /// The preset picked, by name — remembered for the next form whether or
-    /// not the task was customized away from it.
-    pub picked: Option<String>,
+    /// The preset picked — remembered for the next form whether or not the
+    /// task was customized away from it.
+    pub picked: Option<PresetId>,
     pub workspace_mode: WorkspaceMode,
     pub base_branch: Option<String>,
     pub fetch: bool,
@@ -858,7 +859,7 @@ pub struct SpawnForm {
     /// Go on from a base behind the remote: the user pressed Ignore.
     pub allow_behind: bool,
     pub runs: Runs,
-    pub env_presets: Vec<String>,
+    pub env_presets: Vec<EnvId>,
     /// What extensions' sections save, once the agent is spawned.
     pub section_saves: Vec<std::rc::Rc<dyn Fn(&state::AgentId, &mut App)>>,
 }
@@ -941,7 +942,7 @@ pub struct NewAgentForm {
     env: Entity<EnvEditor>,
     /// Named environments on offer, and which of them this task takes.
     env_presets: Vec<EnvPresetRecord>,
-    attached: Vec<String>,
+    attached: Vec<EnvId>,
     /// Every preset, templates included, to tell which environments are
     /// valid for the one picked through what it extends.
     presets: Vec<PresetRecord>,
@@ -963,7 +964,7 @@ impl NewAgentForm {
     pub fn new(
         project_path: PathBuf,
         group: Option<String>,
-        last_used: Option<&str>,
+        last_used: Option<&PresetId>,
         settings: &SettingsRecord,
         environments: Vec<EnvPresetRecord>,
         window: &mut Window,
@@ -990,14 +991,14 @@ impl NewAgentForm {
         // none, the form opens on a command of its own rather than on a
         // preset nobody chose.
         let preselectable = |index: &usize| !settings.presets[*index].never_default;
-        let spawnable = |name: Option<&str>| {
-            name.and_then(|name| {
+        let spawnable = |id: Option<&PresetId>| {
+            id.and_then(|id| {
                 selectable_presets
                     .iter()
-                    .find(|(index, preset)| preset.name == name && preselectable(index))
+                    .find(|(index, preset)| preset.id == *id && preselectable(index))
             })
         };
-        let preset = spawnable(settings.default_preset.as_deref())
+        let preset = spawnable(settings.default_preset.as_ref())
             .or_else(|| spawnable(last_used))
             .or_else(|| {
                 selectable_presets
@@ -1109,10 +1110,10 @@ impl NewAgentForm {
         self.input.update(cx, |state, cx| {
             state.set_value(request.task.clone(), window, cx)
         });
-        let linked = request.preset.as_deref().and_then(|name| {
+        let linked = request.preset.as_ref().and_then(|id| {
             self.selectable_presets
                 .iter()
-                .find(|(_, preset)| preset.name == name)
+                .find(|(_, preset)| preset.id == *id)
                 .map(|(index, _)| *index)
         });
         if let Some(index) = linked {
@@ -1170,24 +1171,24 @@ impl NewAgentForm {
     /// Valid for the picked preset even once customized: the command is
     /// still that preset's, edited.
     fn render_env_presets(&self, cx: &Context<Self>) -> Option<gpui::AnyElement> {
-        let picked = self.picked().map(|preset| preset.name.as_str());
+        let picked = self.picked().map(|preset| &preset.id);
         let offered = offered_to_agent(&self.env_presets, picked, &self.presets, &self.attached);
         if offered.is_empty() {
             return None;
         }
         let mut row = chip_box();
         for (index, preset) in offered {
-            let name = preset.name.clone();
-            let on = self.attached.contains(&name);
+            let id = preset.id.clone();
+            let on = self.attached.contains(&id);
             row = row.child(
                 chip(("new-agent-env-preset", index), on)
                     .max_w_full()
                     .truncate()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(at) = this.attached.iter().position(|held| *held == name) {
+                        if let Some(at) = this.attached.iter().position(|held| *held == id) {
                             this.attached.remove(at);
                         } else {
-                            this.attached.push(name.clone());
+                            this.attached.push(id.clone());
                         }
                         cx.notify();
                     }))
@@ -1296,9 +1297,9 @@ impl NewAgentForm {
     /// extends. A customized command left empty runs what the picked preset
     /// would have, and without one the built-in default; an empty
     /// environment is no environment.
-    pub fn overrides(&self, cx: &App) -> (Runs, Vec<String>) {
+    pub fn overrides(&self, cx: &App) -> (Runs, Vec<EnvId>) {
         let runs = match self.picked().filter(|_| !self.customized) {
-            Some(preset) => Runs::Preset(preset.name.clone()),
+            Some(preset) => Runs::Preset(preset.id.clone()),
             None => {
                 let command = self.command.read(cx).value().trim().to_string();
                 let command = match self.picked() {
@@ -1330,7 +1331,7 @@ impl NewAgentForm {
             project_path: self.project_path.clone(),
             task: self.task(cx),
             group: self.group.clone(),
-            picked: self.picked().map(|preset| preset.name.clone()),
+            picked: self.picked().map(|preset| preset.id.clone()),
             workspace_mode: self.workspace_mode,
             base_branch: self.base_branch(cx),
             fetch: self.fetch,
@@ -1622,8 +1623,8 @@ pub struct AgentValues {
     pub name: String,
     /// What the agent runs as the dialog leaves it.
     pub runs: Runs,
-    /// Names of the environments it is given.
-    pub env_presets: Vec<String>,
+    /// The environments it is given.
+    pub env_presets: Vec<EnvId>,
 }
 
 /// One entry in the agent dialog's preset dropdown. The value is the entry's
@@ -1678,10 +1679,10 @@ pub struct AgentDialog {
     /// to run. Indexed by a `PresetOption`'s row.
     presets: Vec<state::Resolved>,
     picked: Option<usize>,
-    /// The preset the agent follows, by name; `None` while it has its own
-    /// command. May name one that no longer exists, which is shown as such
-    /// rather than quietly swapped for another.
-    linked: Option<String>,
+    /// The preset the agent follows; `None` while it has its own command.
+    /// May be one that no longer exists, which is shown as such rather than
+    /// quietly swapped for another.
+    linked: Option<PresetId>,
     /// The agent's own environment, for when it has its own command. Shown
     /// because it is half of what a command means: the remote presets put
     /// the host in here and reference it from the command line.
@@ -1697,10 +1698,10 @@ pub struct AgentDialog {
     /// The whole saved preset list, templates included, to tell which of
     /// them are valid for the preset the agent follows.
     all_presets: Vec<PresetRecord>,
-    /// Which of them this agent is given. Names, not indices: these outlive
+    /// Which of them this agent is given. Ids, not indices: these outlive
     /// the dialog in the record, and a preset list that changes underneath
     /// would leave an index pointing at the wrong one.
-    attached: Vec<String>,
+    attached: Vec<EnvId>,
     /// What extensions add to the dialog.
     pub sections: Vec<FormSection>,
     focus_handle: FocusHandle,
@@ -1789,7 +1790,7 @@ impl AgentDialog {
     fn render_env_presets(&self, cx: &Context<Self>) -> Option<gpui::AnyElement> {
         let offered = offered_to_agent(
             &self.env_presets,
-            self.linked.as_deref(),
+            self.linked.as_ref(),
             &self.all_presets,
             &self.attached,
         );
@@ -1798,18 +1799,18 @@ impl AgentDialog {
         }
         let mut row = chip_box();
         for (index, preset) in offered {
-            let name = preset.name.clone();
-            let on = self.attached.contains(&name);
+            let id = preset.id.clone();
+            let on = self.attached.contains(&id);
             row = row.child(
                 chip(("agent-env-preset", index), on)
                     .max_w_full()
                     .truncate()
                     .debug_selector({
-                        let name = name.clone();
-                        move || format!("env-preset:{name}")
+                        let id = id.clone();
+                        move || format!("env-preset:{id}")
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_env_preset(&name, cx);
+                        this.toggle_env_preset(&id, cx);
                     }))
                     .child(crate::text::ellipsize(&preset.name, CHIP_LABEL_CHARS)),
             );
@@ -1817,11 +1818,11 @@ impl AgentDialog {
         Some(labelled(setting_label("Extends"), row).into_any_element())
     }
 
-    fn toggle_env_preset(&mut self, name: &str, cx: &mut Context<Self>) {
-        if let Some(at) = self.attached.iter().position(|held| held == name) {
+    fn toggle_env_preset(&mut self, id: &EnvId, cx: &mut Context<Self>) {
+        if let Some(at) = self.attached.iter().position(|held| held == id) {
             self.attached.remove(at);
         } else {
-            self.attached.push(name.to_string());
+            self.attached.push(id.clone());
         }
         cx.notify();
     }
@@ -1833,7 +1834,7 @@ impl AgentDialog {
         let Some(preset) = self.picked.and_then(|row| self.presets.get(row)) else {
             return;
         };
-        self.linked = Some(preset.name.clone());
+        self.linked = Some(preset.id.clone());
         self.attached = preset.env_presets.clone();
         cx.notify();
     }
@@ -1859,8 +1860,8 @@ impl AgentDialog {
     /// The preset the agent follows, flattened, if it follows one that is
     /// still there.
     fn linked_preset(&self) -> Option<&state::Resolved> {
-        let name = self.linked.as_deref()?;
-        self.presets.iter().find(|preset| preset.name == name)
+        let id = self.linked.as_ref()?;
+        self.presets.iter().find(|preset| preset.id == *id)
     }
 
     /// Put values into the fields — the counterpart of [`Self::values`].
@@ -1868,7 +1869,7 @@ impl AgentDialog {
         &mut self,
         name: &str,
         runs: &Runs,
-        attached: &[String],
+        attached: &[EnvId],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1882,7 +1883,7 @@ impl AgentDialog {
                 self.picked = self
                     .presets
                     .iter()
-                    .position(|offered| offered.name == *preset);
+                    .position(|offered| offered.id == *preset);
                 let picked = self.picked;
                 self.preset.update(cx, |select, cx| {
                     select.set_selected_value(&picked.unwrap_or(usize::MAX), window, cx)
@@ -1950,7 +1951,7 @@ impl Render for AgentDialog {
         let mut body =
             dialog_body("agent-body", AGENT_WIDTH).child(row("Name", ui::field(&self.name), false));
         let hint: SharedString = match &self.linked {
-            Some(name) => {
+            Some(_) => {
                 let gone = self.linked_preset().is_none();
                 let mut preset_row = div()
                     .flex()
@@ -1973,10 +1974,8 @@ impl Render for AgentDialog {
                             .text_sm()
                             .child(ui::selectable(
                                 "agent-preset-gone",
-                                format!(
-                                    "The preset `{name}` no longer exists, so this agent \
-                                     will not start until it is given another."
-                                ),
+                                "The preset it followed no longer exists, so this agent \
+                                 will not start until it is given another.",
                             )),
                     );
                 }
@@ -2857,10 +2856,10 @@ impl Render for EnvEditor {
 }
 
 struct PresetInputs {
-    /// The name the row was saved under, `None` for one added in this visit:
-    /// how a rename is told apart from a removal and an addition, so the
-    /// agents following the preset can be taken along.
-    saved_as: Option<String>,
+    /// What the row is saved as: the preset's own, or a fresh one for a row
+    /// added in this visit. A rename keeps it, so what refers to the preset
+    /// follows it without being told.
+    id: PresetId,
     name: Entity<InputState>,
     command: Entity<EditorState>,
     env: Entity<EnvEditor>,
@@ -2961,7 +2960,7 @@ impl CliInputs {
 #[derive(Clone, Debug, PartialEq)]
 enum EnvChoice {
     Row(usize),
-    Provided(String),
+    Provided(EnvId),
 }
 
 /// What ticks environments in the settings dialog.
@@ -2973,6 +2972,7 @@ enum EnvHolder {
 
 /// An environment an extension provides, as the settings dialog shows it.
 struct ProvidedInputs {
+    id: EnvId,
     name: SharedString,
     /// What the extension sets, read-only.
     fixed: Entity<EnvEditor>,
@@ -2995,8 +2995,8 @@ enum EnvSlot {
 /// One named-environment row in the settings dialog.
 struct EnvPresetInputs {
     name: Entity<InputState>,
-    /// The name this row was opened with, to tell a rename from a new one.
-    saved_as: Option<String>,
+    /// What the row is saved as; see [`PresetInputs::id`].
+    id: EnvId,
     env: Entity<EnvEditor>,
     /// Rows this one extends, held as indices so renaming one in the same
     /// visit still points at it — the same reason an agent preset's parent
@@ -3041,26 +3041,18 @@ pub struct SettingsValues {
     pub ui_font: String,
     pub presets: Vec<PresetRecord>,
     pub env_presets: Vec<EnvPresetRecord>,
-    /// Name of the preset the planner runs through, resolved from the picked
-    /// row after empty rows are dropped. `None` is the default agent.
-    pub planner_preset: Option<String>,
-    pub planner_env_presets: Vec<String>,
-    /// Name of the preset the spawn dialog opens on, resolved like
-    /// `planner_preset`. `None` opens on the last one used.
-    pub default_preset: Option<String>,
-    /// Presets saved under another name than they were opened with, as
-    /// `(old, new)`. A preset whose row was removed is not in here: what
-    /// followed it is left naming it, and says so when it is started.
-    pub preset_renames: Vec<(String, String)>,
-    /// Environments saved under another name than they were opened with,
-    /// as `(old, new)`, for what refers to them outside this dialog — the
-    /// agents. A removed one is not in here: it is dropped from them.
-    pub env_renames: Vec<(String, String)>,
+    /// The preset the planner runs through, unless its row is dropped.
+    /// `None` is the default agent.
+    pub planner_preset: Option<PresetId>,
+    pub planner_env_presets: Vec<EnvId>,
+    /// The preset the spawn dialog opens on, like `planner_preset`. `None`
+    /// opens on the last one used.
+    pub default_preset: Option<PresetId>,
     /// What was added to each environment an extension provides; `None`
     /// where that is still the default, so a later default reaches it.
-    pub env_additions: Vec<(String, Option<Env>)>,
+    pub env_additions: Vec<(EnvId, Option<Env>)>,
     /// See [`SettingsRecord::environment_order`].
-    pub environment_order: Vec<String>,
+    pub environment_order: Vec<EnvId>,
     pub raise_project_on_turn_finish: bool,
 }
 
@@ -3100,9 +3092,9 @@ pub struct SettingsView {
     /// Every environment card, the user's and the provided, in the order
     /// shown and saved.
     env_list: ReorderList<EnvSlot>,
-    /// The order saved, by name, to place the provided environments among
+    /// The order saved, by id, to place the provided environments among
     /// the user's once they are known.
-    saved_env_order: Vec<String>,
+    saved_env_order: Vec<EnvId>,
     raise_project_on_turn_finish: bool,
     subscriptions: Vec<Subscription>,
 }
@@ -3118,11 +3110,11 @@ impl SettingsView {
             .map(|p| Self::make_preset_inputs(p, &mut subscriptions, window, cx))
             .collect();
         for (row, preset) in settings.presets.iter().enumerate() {
-            preset_inputs[row].parent_row = preset.parent.as_deref().and_then(|name| {
+            preset_inputs[row].parent_row = preset.parent.as_ref().and_then(|id| {
                 settings
                     .presets
                     .iter()
-                    .position(|candidate| candidate.name == name)
+                    .position(|candidate| candidate.id == *id)
             });
         }
         let planner_command = shell_area(
@@ -3144,7 +3136,7 @@ impl SettingsView {
             .iter()
             .map(|preset| EnvPresetInputs {
                 name: Self::make_env_name_input(&preset.name, &mut subscriptions, window, cx),
-                saved_as: (!preset.name.is_empty()).then(|| preset.name.clone()),
+                id: preset.id.clone(),
                 env: cx.new(|cx| EnvEditor::new("Env", preset.env.vars(), window, cx)),
                 extends: Vec::new(),
                 agents_only: preset.agents_only,
@@ -3160,20 +3152,25 @@ impl SettingsView {
                 setup_open: false,
             })
             .collect();
-        // Names resolved to rows once, here, where the saved list is still
+        // Ids resolved to rows once, here, where the saved list is still
         // what the rows were built from.
-        let env_row = |name: &String| {
+        let env_row = |id: &EnvId| {
             settings
                 .env_presets
                 .iter()
-                .position(|candidate| &candidate.name == name)
+                .position(|candidate| candidate.id == *id)
         };
-        let choices = |names: &[String]| -> Vec<EnvChoice> {
-            names
+        let preset_row = |id: &PresetId| {
+            settings
+                .presets
                 .iter()
-                .map(|name| match env_row(name) {
+                .position(|candidate| candidate.id == *id)
+        };
+        let choices = |ids: &[EnvId]| -> Vec<EnvChoice> {
+            ids.iter()
+                .map(|id| match env_row(id) {
                     Some(row) => EnvChoice::Row(row),
-                    None => EnvChoice::Provided(name.clone()),
+                    None => EnvChoice::Provided(id.clone()),
                 })
                 .collect()
         };
@@ -3182,42 +3179,18 @@ impl SettingsView {
         }
         let planner_environments = choices(&settings.planner_env_presets);
         for (row, preset) in settings.env_presets.iter().enumerate() {
-            // A name nothing answers to any more is dropped: there is no row
+            // An id nothing answers to any more is dropped: there is no row
             // to show it as, and nothing it could be offered to.
-            let presets = preset.valid_for.presets.iter().filter_map(|name| {
-                settings
-                    .presets
-                    .iter()
-                    .position(|candidate| &candidate.name == name)
-            });
+            let presets = preset.valid_for.presets.iter().filter_map(preset_row);
             let environments = preset.valid_for.environments.iter().filter_map(env_row);
             env_preset_inputs[row].valid_for = presets
                 .map(ValidTarget::Preset)
                 .chain(environments.map(ValidTarget::Env))
                 .collect();
-            env_preset_inputs[row].extends = preset
-                .extends
-                .iter()
-                .filter_map(|name| {
-                    settings
-                        .env_presets
-                        .iter()
-                        .position(|candidate| &candidate.name == name)
-                })
-                .collect();
+            env_preset_inputs[row].extends = preset.extends.iter().filter_map(env_row).collect();
         }
-        let planner_preset_row = settings.planner_preset.as_deref().and_then(|name| {
-            settings
-                .presets
-                .iter()
-                .position(|preset| preset.name == name)
-        });
-        let default_preset_row = settings.default_preset.as_deref().and_then(|name| {
-            settings
-                .presets
-                .iter()
-                .position(|preset| preset.name == name)
-        });
+        let planner_preset_row = settings.planner_preset.as_ref().and_then(preset_row);
+        let default_preset_row = settings.default_preset.as_ref().and_then(preset_row);
         let body_scroll = ScrollHandle::new();
         let mut this = Self {
             focus_handle: cx.focus_handle(),
@@ -3252,11 +3225,11 @@ impl SettingsView {
     }
 
     /// List environments harmonium provides beside the user's: what they
-    /// set, to read, and what the user added to them, `additions` by name.
+    /// set, to read, and what the user added to them, `additions` by id.
     pub fn show_provided_environments(
         &mut self,
         environments: &[ProvidedEnvironment],
-        additions: &std::collections::BTreeMap<String, Env>,
+        additions: &std::collections::BTreeMap<EnvId, Env>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -3264,9 +3237,10 @@ impl SettingsView {
             .iter()
             .map(|environment| {
                 let added = additions
-                    .get(&environment.name)
+                    .get(&environment.id())
                     .unwrap_or(&environment.default_additions);
                 ProvidedInputs {
+                    id: environment.id(),
                     name: SharedString::from(environment.name.clone()),
                     fixed: cx.new(|cx| {
                         EnvEditor::new("Env", environment.fixed.vars(), window, cx).read_only()
@@ -3284,30 +3258,22 @@ impl SettingsView {
         self.env_list
             .order
             .extend((0..self.provided_environments.len()).map(EnvSlot::Provided));
-        let names: Vec<String> = self
+        let mut slots: Vec<(EnvSlot, EnvId)> = self
             .env_list
             .order
             .iter()
-            .map(|slot| self.env_slot_name(*slot, cx))
+            .map(|slot| (*slot, self.env_slot_id(*slot)))
             .collect();
-        let mut named: Vec<(EnvSlot, String)> =
-            self.env_list.order.iter().copied().zip(names).collect();
-        state::sort_by_environment_order(&mut named, &self.saved_env_order, |(_, name)| name);
-        self.env_list.order = named.into_iter().map(|(slot, _)| slot).collect();
+        state::sort_by_environment_order(&mut slots, &self.saved_env_order, |(_, id)| id);
+        self.env_list.order = slots.into_iter().map(|(slot, _)| slot).collect();
         cx.notify();
     }
 
-    /// The name an environment card goes by now, empty for a row of the
-    /// user's not named yet.
-    fn env_slot_name(&self, slot: EnvSlot, cx: &App) -> String {
+    /// The id an environment card is saved under.
+    fn env_slot_id(&self, slot: EnvSlot) -> EnvId {
         match slot {
-            EnvSlot::Own(row) => self.env_preset_inputs[row]
-                .name
-                .read(cx)
-                .value()
-                .trim()
-                .to_string(),
-            EnvSlot::Provided(index) => self.provided_environments[index].name.to_string(),
+            EnvSlot::Own(row) => self.env_preset_inputs[row].id.clone(),
+            EnvSlot::Provided(index) => self.provided_environments[index].id.clone(),
         }
     }
 
@@ -3464,7 +3430,7 @@ impl SettingsView {
         }
         PresetInputs {
             cli,
-            saved_as: (!preset.name.is_empty()).then(|| preset.name.clone()),
+            id: preset.id.clone(),
             name,
             command,
             env: cx.new(|cx| EnvEditor::new("Env", preset.env.vars(), window, cx)),
@@ -3626,7 +3592,7 @@ impl SettingsView {
 
     /// What the fields hold, ready for the workspace to apply and persist.
     pub fn values(&self, cx: &App) -> SettingsValues {
-        // What each row will be saved as, or `None` for a row about to be
+        // What each row will be saved under, or `None` for a row about to be
         // dropped. Both the planner and a preset's parent point at rows, and
         // a row that survives can name one that does not, so the mapping has
         // to exist before any of them is resolved.
@@ -3642,6 +3608,12 @@ impl SettingsView {
                 }
             })
             .collect();
+        let saved_preset = |row: usize| {
+            saved_name
+                .get(row)
+                .and_then(Option::as_ref)
+                .map(|_| self.preset_inputs[row].id.clone())
+        };
         // Rows with no name are dropped, as agent preset rows are: a
         // nameless environment is one nothing could ask for.
         let env_names: Vec<Option<String>> = self
@@ -3652,52 +3624,44 @@ impl SettingsView {
                 (!name.is_empty()).then_some(name)
             })
             .collect();
-        let env_renames: Vec<(String, String)> = self
-            .env_preset_inputs
-            .iter()
-            .zip(&env_names)
-            .filter_map(|(inputs, name)| {
-                let (old, new) = (inputs.saved_as.as_ref()?, name.as_ref()?);
-                (old != new).then(|| (old.clone(), new.clone()))
-            })
-            .collect();
+        let saved_env = |row: usize| {
+            env_names
+                .get(row)
+                .and_then(Option::as_ref)
+                .map(|_| self.env_preset_inputs[row].id.clone())
+        };
         // One whose row was left nameless is dropped with it.
-        let env_name = |choice: &EnvChoice| match choice {
-            EnvChoice::Row(row) => env_names.get(*row).cloned().flatten(),
-            EnvChoice::Provided(name) => Some(name.clone()),
+        let env_id = |choice: &EnvChoice| match choice {
+            EnvChoice::Row(row) => saved_env(*row),
+            EnvChoice::Provided(id) => Some(id.clone()),
         };
         let mut presets: Vec<PresetRecord> = Vec::new();
         let mut planner_preset = None;
         let mut default_preset = None;
-        let mut preset_renames = Vec::new();
         for &row in &self.preset_list.order {
             let inputs = &self.preset_inputs[row];
             let Some(name) = saved_name[row].clone() else {
                 continue;
             };
-            if let Some(old) = inputs.saved_as.as_ref().filter(|old| **old != name) {
-                preset_renames.push((old.clone(), name.clone()));
-            }
             if self.planner_preset_row == Some(row) && !inputs.template {
-                planner_preset = Some(name.clone());
+                planner_preset = Some(inputs.id.clone());
             }
             if self.default_preset_row == Some(row) && !inputs.template && !inputs.never_default {
-                default_preset = Some(name.clone());
+                default_preset = Some(inputs.id.clone());
             }
             let env = inputs.env.read(cx).value(cx);
             presets.push(PresetRecord {
+                id: inputs.id.clone(),
                 name,
                 command: ui::text(&inputs.command, cx),
                 resume_command: None,
                 env,
                 template: inputs.template,
                 never_default: inputs.never_default,
-                env_presets: inputs.environments.iter().filter_map(env_name).collect(),
+                env_presets: inputs.environments.iter().filter_map(env_id).collect(),
                 // A parent whose row was left empty is dropped rather than
-                // kept dangling: there is no preset by that name to extend.
-                parent: inputs
-                    .parent_row
-                    .and_then(|parent| saved_name.get(parent).cloned().flatten()),
+                // kept dangling: there is no preset left to extend.
+                parent: inputs.parent_row.and_then(saved_preset),
                 // Hidden while extending, so whatever they still hold is
                 // not saved: the parent's are what runs.
                 cli: if inputs.parent_row.is_some() {
@@ -3714,15 +3678,16 @@ impl SettingsView {
             .enumerate()
             .filter_map(|(row, inputs)| {
                 Some(EnvPresetRecord {
+                    id: inputs.id.clone(),
                     name: env_names[row].clone()?,
                     env: inputs.env.read(cx).value(cx),
                     setup: ui::text(&inputs.setup, cx),
                     // A row left nameless is dropped, so what extended it
-                    // loses that link rather than keeping a dangling name.
+                    // loses that link rather than keeping a dangling one.
                     extends: inputs
                         .extends
                         .iter()
-                        .filter_map(|row| env_names.get(*row).cloned().flatten())
+                        .filter_map(|row| saved_env(*row))
                         .collect(),
                     agents_only: inputs.agents_only,
                     // Like extends, a target whose row is dropped is dropped.
@@ -3731,7 +3696,7 @@ impl SettingsView {
                             .valid_for
                             .iter()
                             .filter_map(|target| match target {
-                                ValidTarget::Preset(row) => saved_name.get(*row).cloned().flatten(),
+                                ValidTarget::Preset(row) => saved_preset(*row),
                                 ValidTarget::Env(_) => None,
                             })
                             .collect(),
@@ -3739,7 +3704,7 @@ impl SettingsView {
                             .valid_for
                             .iter()
                             .filter_map(|target| match target {
-                                ValidTarget::Env(row) => env_names.get(*row).cloned().flatten(),
+                                ValidTarget::Env(row) => saved_env(*row),
                                 ValidTarget::Preset(_) => None,
                             })
                             .collect(),
@@ -3759,18 +3724,16 @@ impl SettingsView {
             planner_env_presets: self
                 .planner_environments
                 .iter()
-                .filter_map(env_name)
+                .filter_map(env_id)
                 .collect(),
             default_preset,
-            preset_renames,
-            env_renames,
             env_additions: self
                 .provided_environments
                 .iter()
                 .map(|provided| {
                     let added = provided.additions.read(cx).value(cx);
                     let changed = added != provided.default_additions;
-                    (provided.name.to_string(), changed.then_some(added))
+                    (provided.id.clone(), changed.then_some(added))
                 })
                 .collect(),
             environment_order: self
@@ -3778,10 +3741,8 @@ impl SettingsView {
                 .order
                 .iter()
                 .filter_map(|slot| match *slot {
-                    EnvSlot::Own(row) => env_names[row].clone(),
-                    EnvSlot::Provided(index) => {
-                        Some(self.provided_environments[index].name.to_string())
-                    }
+                    EnvSlot::Own(row) => saved_env(row),
+                    EnvSlot::Provided(index) => Some(self.provided_environments[index].id.clone()),
                 })
                 .collect(),
             raise_project_on_turn_finish: self.raise_project_on_turn_finish,
@@ -3790,8 +3751,11 @@ impl SettingsView {
 
     fn add_preset_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut subscriptions = Vec::new();
-        let inputs =
-            Self::make_preset_inputs(&PresetRecord::default(), &mut subscriptions, window, cx);
+        let new = PresetRecord {
+            id: PresetId::new(),
+            ..PresetRecord::default()
+        };
+        let inputs = Self::make_preset_inputs(&new, &mut subscriptions, window, cx);
         // Typing should land in the row that was just added.
         window.focus(&inputs.name.focus_handle(cx), cx);
         self.preset_list.order.push(self.preset_inputs.len());
@@ -3805,9 +3769,9 @@ impl SettingsView {
     /// Add `presets` as new rows, each but one listed exactly as it would
     /// be: what a fresh install starts with, for a list saved before those
     /// changed. One whose name another preset has is added under a name of
-    /// its own, which is all it may differ by to count as listed, so adding
-    /// them twice adds nothing; a preset extending it extends it under that
-    /// name.
+    /// its own, which is all it may differ by — beside its id — to count as
+    /// listed, so adding them twice adds nothing; a preset extending one
+    /// already listed extends that one.
     fn add_presets(
         &mut self,
         presets: Vec<PresetRecord>,
@@ -3820,8 +3784,8 @@ impl SettingsView {
                 .iter()
                 .position(|inputs| ui::text(&inputs.name, cx) == name)
         };
-        // The name each preset is listed under, by its own.
-        let mut listed_as: std::collections::HashMap<String, String> = Default::default();
+        // The preset already listed in place of one of these, by its id.
+        let mut listed_as: std::collections::HashMap<PresetId, PresetId> = Default::default();
         let mut subscriptions = Vec::new();
         for preset in presets {
             let preset = PresetRecord {
@@ -3831,6 +3795,7 @@ impl SettingsView {
                 ..preset
             };
             let unnamed = |p: &PresetRecord| PresetRecord {
+                id: PresetId::default(),
                 name: String::new(),
                 ..p.clone()
             };
@@ -3839,7 +3804,7 @@ impl SettingsView {
                 .filter(|candidate| unnamed(candidate) == unnamed(&preset))
                 .min_by_key(|candidate| candidate.name != preset.name);
             if let Some(same) = same {
-                listed_as.insert(preset.name, same.name.clone());
+                listed_as.insert(preset.id, same.id.clone());
                 continue;
             }
             let mut name = preset.name.clone();
@@ -3857,11 +3822,11 @@ impl SettingsView {
                 ..preset.clone()
             };
             let mut inputs = Self::make_preset_inputs(&named, &mut subscriptions, window, cx);
-            inputs.saved_as = None;
-            inputs.parent_row = preset
-                .parent
-                .as_deref()
-                .and_then(|parent| row_named(self, parent, cx));
+            inputs.parent_row = preset.parent.as_ref().and_then(|parent| {
+                self.preset_inputs
+                    .iter()
+                    .position(|inputs| inputs.id == *parent)
+            });
             inputs.environments = preset
                 .env_presets
                 .iter()
@@ -3869,7 +3834,7 @@ impl SettingsView {
                     match self
                         .env_preset_inputs
                         .iter()
-                        .position(|inputs| ui::text(&inputs.name, cx) == *environment)
+                        .position(|inputs| inputs.id == *environment)
                     {
                         Some(row) => EnvChoice::Row(row),
                         None => EnvChoice::Provided(environment.clone()),
@@ -3878,7 +3843,6 @@ impl SettingsView {
                 .collect();
             self.preset_list.order.push(self.preset_inputs.len());
             self.preset_inputs.push(inputs);
-            listed_as.insert(preset.name, name);
         }
         self.subscriptions.extend(subscriptions);
         self.refresh_parent_options(window, cx);
@@ -4321,7 +4285,7 @@ impl SettingsView {
         let mut subscriptions = Vec::new();
         let inputs = EnvPresetInputs {
             name: Self::make_env_name_input("", &mut subscriptions, window, cx),
-            saved_as: None,
+            id: EnvId::new(),
             env: cx.new(|cx| EnvEditor::new("Env", &[], window, cx)),
             extends: Vec::new(),
             agents_only: false,
@@ -4436,8 +4400,9 @@ impl SettingsView {
                     (offered && !name.is_empty()).then_some((EnvChoice::Row(other), name))
                 }
                 EnvSlot::Provided(index) => {
-                    let name = self.provided_environments[index].name.to_string();
-                    Some((EnvChoice::Provided(name.clone()), name))
+                    let provided = &self.provided_environments[index];
+                    let choice = EnvChoice::Provided(provided.id.clone());
+                    Some((choice, provided.name.to_string()))
                 }
             })
             .collect()
@@ -5103,6 +5068,7 @@ mod tests {
         cx.update(gpui_component::init);
         let settings = SettingsRecord {
             presets: vec![PresetRecord {
+                id: "preset".into(),
                 name: "preset".into(),
                 command: "claude".into(),
                 resume_command: None,
@@ -5165,11 +5131,12 @@ mod tests {
     /// The presets the agent dialog offers, one a template the other extends.
     fn site_presets() -> Vec<PresetRecord> {
         let preset = |name: &str, command: &str, env: &str, parent: Option<&str>| PresetRecord {
+            id: name.into(),
             name: name.into(),
             command: command.into(),
             resume_command: None,
             env: state::test_env(env),
-            parent: parent.map(str::to_string),
+            parent: parent.map(PresetId::from),
             template: parent.is_none(),
             never_default: false,
             env_presets: if parent.is_some() {
@@ -5196,8 +5163,34 @@ mod tests {
         ]
     }
 
+    /// Two environments of one name are two chips: clicking one ticks that
+    /// one, not every environment the name would have stood for.
+    #[gpui::test]
+    fn clicking_one_of_two_environments_of_one_name_ticks_only_it(cx: &mut gpui::TestAppContext) {
+        let env = |id: &str| EnvPresetRecord {
+            id: id.into(),
+            name: "scratch".into(),
+            ..EnvPresetRecord::default()
+        };
+        let (dialog, cx) = agent_over_with(cx, site_presets(), vec![env("1"), env("2")]);
+        cx.update(|window, cx| {
+            dialog.update(cx, |dialog, cx| {
+                dialog.set_values("agent", &Runs::Preset("site gpu".into()), &[], window, cx)
+            })
+        });
+        cx.run_until_parked();
+        let click = |chip: &'static str, cx: &mut gpui::VisualTestContext| {
+            let chip = cx.debug_bounds(chip).expect("the chip is drawn").center();
+            cx.simulate_click(chip, gpui::Modifiers::default());
+            dialog.read_with(cx, |dialog, cx| dialog.values(cx).env_presets)
+        };
+        assert_eq!(click("env-preset:2", cx), ["2"]);
+        assert_eq!(click("env-preset:1", cx), ["2", "1"]);
+        assert_eq!(click("env-preset:2", cx), ["1"]);
+    }
+
     /// Use, on an agent with a command of its own, makes it follow the
-    /// preset — by name, not by copying what the preset says now — and the
+    /// preset — by id, not by copying what the preset says now — and the
     /// command and environment it had are given up with it.
     #[gpui::test]
     fn using_a_preset_makes_the_agent_follow_it(cx: &mut gpui::TestAppContext) {
@@ -5302,14 +5295,16 @@ mod tests {
         assert!(cx.debug_bounds("agent-customize").is_some());
     }
 
-    /// A row saved under another name than it opened with is a rename, and
-    /// says so; a removed row and a new one are not — even when the new one
-    /// takes the removed one's place.
+    /// A row saved under another name than it opened with keeps its id, so
+    /// what follows it still does; a removed row and a new one do not share
+    /// one — even when the new one takes the removed one's place and name.
     #[gpui::test]
-    fn renaming_a_preset_row_is_reported_and_removing_one_is_not(cx: &mut gpui::TestAppContext) {
+    fn a_renamed_preset_row_keeps_its_id_and_a_new_one_does_not_take_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
         let (dialog, cx) = settings_over(cx, state::Env::default());
         let unchanged = dialog.read_with(cx, |dialog, cx| dialog.values(cx));
-        assert!(unchanged.preset_renames.is_empty());
+        let id = unchanged.presets[0].id.clone();
 
         let name = dialog.read_with(cx, |dialog, _| dialog.preset_inputs[0].name.clone());
         cx.update(|window, cx| {
@@ -5318,10 +5313,8 @@ mod tests {
             })
         });
         let renamed = dialog.read_with(cx, |dialog, cx| dialog.values(cx));
-        assert_eq!(
-            renamed.preset_renames,
-            [("preset".to_string(), "renamed".to_string())]
-        );
+        assert_eq!(renamed.presets[0].name, "renamed");
+        assert_eq!(renamed.presets[0].id, id);
 
         cx.update(|window, cx| {
             dialog.update(cx, |dialog, cx| {
@@ -5329,17 +5322,13 @@ mod tests {
                 dialog.add_preset_row(window, cx);
                 let name = dialog.preset_inputs[0].name.clone();
                 name.update(cx, |state, cx| {
-                    state.set_value("other".to_string(), window, cx)
+                    state.set_value("preset".to_string(), window, cx)
                 });
             })
         });
         let replaced = dialog.read_with(cx, |dialog, cx| dialog.values(cx));
         assert_eq!(replaced.presets.len(), 1);
-        assert!(
-            replaced.preset_renames.is_empty(),
-            "{:?}",
-            replaced.preset_renames
-        );
+        assert_ne!(replaced.presets[0].id, id);
     }
 
     /// The default presets are added but for those listed exactly so; one
@@ -5349,15 +5338,20 @@ mod tests {
     fn default_presets_are_added_unless_listed_as_they_are(cx: &mut gpui::TestAppContext) {
         let (dialog, cx) = settings_over(cx, state::Env::default());
         let listed = dialog.read_with(cx, |dialog, cx| dialog.values(cx).presets);
+        // Ids of their own, as `state::default_presets` gives them.
         let preset = |name: &str, command: &str, parent: Option<&str>| PresetRecord {
+            id: format!("default {name}").into(),
             name: name.into(),
             command: command.into(),
-            parent: parent.map(String::from),
+            parent: parent.map(|parent| format!("default {parent}").into()),
             env_presets: vec!["harmonium".into()],
             ..PresetRecord::default()
         };
         let defaults = vec![
-            listed[0].clone(),
+            PresetRecord {
+                id: "default listed".into(),
+                ..listed[0].clone()
+            },
             preset("preset", "claude --other", None),
             preset("child", "$HARMONIUM_PARENT_PRESET_CMD --x", Some("preset")),
         ];
@@ -5371,10 +5365,17 @@ mod tests {
         };
         // The first is listed as it is; the second's name is taken.
         let values = add(&defaults, cx);
+        let name_of = |id: &PresetId| {
+            let parent = values.presets.iter().find(|p| p.id == *id);
+            parent.map(|parent| parent.name.as_str())
+        };
         let summary: Vec<(&str, &str, Option<&str>)> = values
             .presets
             .iter()
-            .map(|p| (p.name.as_str(), p.command.as_str(), p.parent.as_deref()))
+            .map(|p| {
+                let parent = p.parent.as_ref().and_then(name_of);
+                (p.name.as_str(), p.command.as_str(), parent)
+            })
             .collect();
         assert_eq!(
             summary,
@@ -5389,11 +5390,7 @@ mod tests {
             ]
         );
         assert_eq!(values.presets[2].env_presets, ["harmonium"]);
-        assert!(
-            values.preset_renames.is_empty(),
-            "{:?}",
-            values.preset_renames
-        );
+        assert_eq!(values.presets[0].id, listed[0].id, "the listed one is kept");
         let added_again = add(&defaults, cx);
         assert_eq!(added_again.presets, values.presets, "added twice");
     }
@@ -5505,7 +5502,7 @@ mod tests {
             assert!(!provided.additions.read(cx).read_only);
             let values = dialog.values(cx);
             assert!(values.env_presets.is_empty(), "it became one of the user's");
-            assert_eq!(values.env_additions, [("provided".to_string(), None)]);
+            assert_eq!(values.env_additions, [("provided".into(), None)]);
             provided.additions.clone()
         });
         cx.update(|window, cx| {
@@ -5516,7 +5513,7 @@ mod tests {
         let values = dialog.read_with(cx, |dialog, cx| dialog.values(cx));
         assert_eq!(
             values.env_additions,
-            [("provided".to_string(), Some(state::test_env("C=4 D=5")))]
+            [("provided".into(), Some(state::test_env("C=4 D=5")))]
         );
     }
 
@@ -5527,6 +5524,7 @@ mod tests {
         cx.update(gpui_component::init);
         let settings = SettingsRecord {
             env_presets: vec![EnvPresetRecord {
+                id: "own".into(),
                 name: "own".into(),
                 env: state::Env::default(),
                 extends: Vec::new(),
@@ -5561,8 +5559,19 @@ mod tests {
                 });
             })
         });
+        // By name: the new one's id is made up as it is added, and a
+        // provided one's is its name.
         let order = |dialog: &Entity<SettingsView>, cx: &mut gpui::VisualTestContext| {
-            dialog.read_with(cx, |dialog, cx| dialog.values(cx).environment_order)
+            let values = dialog.read_with(cx, |dialog, cx| dialog.values(cx));
+            let name = |id: &EnvId| {
+                let own = values.env_presets.iter().find(|env| env.id == *id);
+                own.map_or_else(|| id.to_string(), |env| env.name.clone())
+            };
+            values
+                .environment_order
+                .iter()
+                .map(name)
+                .collect::<Vec<_>>()
         };
         assert_eq!(order(&dialog, cx), ["provided", "own", "new"]);
 
@@ -5591,6 +5600,7 @@ mod tests {
     fn presets_keep_the_order_they_are_put_in(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_component::init);
         let preset = |name: &str| PresetRecord {
+            id: name.into(),
             name: name.into(),
             command: "claude".into(),
             ..PresetRecord::default()
@@ -5632,6 +5642,7 @@ mod tests {
         let settings = SettingsRecord {
             env_presets: vec![
                 EnvPresetRecord {
+                    id: "cluster".into(),
                     name: "cluster".into(),
                     env: state::test_env("ACCOUNT=proj01"),
                     extends: Vec::new(),
@@ -5640,6 +5651,7 @@ mod tests {
                     setup: String::new(),
                 },
                 EnvPresetRecord {
+                    id: "gpu".into(),
                     name: "gpu".into(),
                     env: state::test_env("GPUS=4"),
                     extends: vec!["cluster".into()],
@@ -5651,6 +5663,7 @@ mod tests {
             planner_env_presets: vec!["gpu".into(), "provided".into()],
             // A preset extending one of them, and one harmonium provides.
             presets: vec![PresetRecord {
+                id: "p".into(),
                 name: "p".into(),
                 command: "claude".into(),
                 env_presets: vec!["cluster".into(), "provided".into()],
@@ -5672,12 +5685,12 @@ mod tests {
         assert_eq!(values.env_presets.len(), 2);
         assert_eq!(values.env_presets[1].name, "gpu");
         assert_eq!(state::env_text(values.env_presets[1].env.vars()), "GPUS=4");
-        assert_eq!(values.env_presets[1].extends, vec!["cluster".to_string()]);
+        assert_eq!(values.env_presets[1].extends, ["cluster"]);
         assert_eq!(values.presets[0].env_presets, ["cluster", "provided"]);
         assert_eq!(values.planner_env_presets, ["gpu", "provided"]);
 
-        // Renaming the parent in this visit follows through, because what a
-        // row extends is a row and not the name it had when it opened.
+        // Renaming the parent in this visit follows through: what a row
+        // extends is a row, saved as its id, which the rename leaves be.
         cx.update(|window, cx| {
             dialog.update(cx, |dialog, cx| {
                 dialog.env_preset_inputs[0].name.update(cx, |state, cx| {
@@ -5686,13 +5699,14 @@ mod tests {
             })
         });
         let values = dialog.read_with(cx, |dialog, cx| dialog.values(cx));
-        assert_eq!(values.env_presets[1].extends, vec!["cluster-2".to_string()]);
-        assert_eq!(values.presets[0].env_presets, ["cluster-2", "provided"]);
+        assert_eq!(values.env_presets[0].name, "cluster-2");
+        assert_eq!(values.env_presets[1].extends, ["cluster"]);
+        assert_eq!(values.presets[0].env_presets, ["cluster", "provided"]);
 
         // Extending a second one is a toggle, and both are kept.
         dialog.update(cx, |dialog, cx| dialog.toggle_env_extends(0, 1, cx));
         let values = dialog.read_with(cx, |dialog, cx| dialog.values(cx));
-        assert_eq!(values.env_presets[0].extends, vec!["gpu".to_string()]);
+        assert_eq!(values.env_presets[0].extends, ["gpu"]);
     }
 
     /// An agents-only environment is not offered to a preset, the planner,
@@ -5702,15 +5716,17 @@ mod tests {
     fn an_environment_is_offered_only_where_it_is_valid(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_component::init);
         let valid_for = |presets: &[&str], environments: &[&str]| state::ValidFor {
-            presets: presets.iter().map(|name| name.to_string()).collect(),
-            environments: environments.iter().map(|name| name.to_string()).collect(),
+            presets: presets.iter().map(|name| (*name).into()).collect(),
+            environments: environments.iter().map(|name| (*name).into()).collect(),
         };
         let env = |name: &str, valid_for: state::ValidFor| EnvPresetRecord {
+            id: name.into(),
             name: name.into(),
             valid_for,
             ..EnvPresetRecord::default()
         };
         let preset = |name: &str, parent: Option<&str>| PresetRecord {
+            id: name.into(),
             name: name.into(),
             command: "claude".into(),
             parent: parent.map(Into::into),
@@ -5805,21 +5821,25 @@ mod tests {
     fn an_agent_is_offered_what_is_valid_for_its_preset() {
         let presets = [
             PresetRecord {
+                id: "base".into(),
                 name: "base".into(),
                 template: true,
                 ..PresetRecord::default()
             },
             PresetRecord {
+                id: "child".into(),
                 name: "child".into(),
                 parent: Some("base".into()),
                 ..PresetRecord::default()
             },
             PresetRecord {
+                id: "plain".into(),
                 name: "plain".into(),
                 ..PresetRecord::default()
             },
         ];
         let sandboxed = EnvPresetRecord {
+            id: "sandboxed".into(),
             name: "sandboxed".into(),
             valid_for: state::ValidFor {
                 presets: vec!["base".into()],
@@ -5829,13 +5849,15 @@ mod tests {
         };
         let environments = [
             EnvPresetRecord {
+                id: "anywhere".into(),
                 name: "anywhere".into(),
                 ..Default::default()
             },
             sandboxed,
         ];
-        let names = |preset: Option<&str>, attached: &[String]| -> Vec<String> {
-            offered_to_agent(&environments, preset, &presets, attached)
+        let names = |preset: Option<&str>, attached: &[EnvId]| -> Vec<String> {
+            let preset = preset.map(PresetId::from);
+            offered_to_agent(&environments, preset.as_ref(), &presets, attached)
                 .into_iter()
                 .map(|(_, env)| env.name.clone())
                 .collect()
@@ -5856,6 +5878,7 @@ mod tests {
     ) {
         cx.update(gpui_component::init);
         let env = |name: &str, agents_only: bool| EnvPresetRecord {
+            id: name.into(),
             name: name.into(),
             agents_only,
             ..EnvPresetRecord::default()
@@ -5873,11 +5896,13 @@ mod tests {
             ],
             presets: vec![
                 PresetRecord {
+                    id: "fresh".into(),
                     name: "fresh".into(),
                     command: "claude".into(),
                     ..PresetRecord::default()
                 },
                 PresetRecord {
+                    id: "old".into(),
                     name: "old".into(),
                     command: "claude".into(),
                     env_presets: vec!["mine".into()],
@@ -5954,6 +5979,7 @@ mod tests {
     fn the_spawn_dialog_opens_on_the_default_preset(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_component::init);
         let preset = |name: &str| PresetRecord {
+            id: name.into(),
             name: name.into(),
             command: "claude".into(),
             template: name == "fragment",
@@ -5969,21 +5995,13 @@ mod tests {
                 default_preset: default.map(Into::into),
                 ..SettingsRecord::default()
             };
-            let last = last.map(str::to_string);
+            let last = last.map(PresetId::from);
             let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
             let keep = holder.clone();
             let (_root, cx) = cx.add_window_view(move |window, cx| {
                 let dialog = cx.new(|cx| {
                     let path = PathBuf::from("/repo");
-                    NewAgentForm::new(
-                        path,
-                        None,
-                        last.as_deref(),
-                        &settings,
-                        Vec::new(),
-                        window,
-                        cx,
-                    )
+                    NewAgentForm::new(path, None, last.as_ref(), &settings, Vec::new(), window, cx)
                 });
                 *keep.borrow_mut() = Some(dialog.clone());
                 gpui_component::Root::new(gpui::AnyView::from(dialog), window, cx)
@@ -6030,6 +6048,7 @@ mod tests {
     fn the_spawn_dialog_fills_from_the_preset_and_keeps_edits(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_component::init);
         let preset = |name: &str, command: &str, env: &str| PresetRecord {
+            id: name.into(),
             name: name.into(),
             command: command.into(),
             resume_command: None,
@@ -6050,6 +6069,7 @@ mod tests {
                 },
             ],
             env_presets: vec![EnvPresetRecord {
+                id: "cluster".into(),
                 name: "cluster".into(),
                 env: state::test_env("ACCOUNT=proj01"),
                 extends: Vec::new(),
@@ -6100,7 +6120,7 @@ mod tests {
         cx.update(|window, cx| dialog.update(cx, |dialog, cx| dialog.pick_preset(1, window, cx)));
         let (picked, attached) = runs(&dialog, cx);
         assert_eq!(picked, Runs::Preset("sandboxed".into()));
-        assert_eq!(attached, vec!["cluster".to_string()]);
+        assert_eq!(attached, ["cluster"]);
 
         // Customized, the task gets the preset's command and environment as
         // its own, to edit.
@@ -6153,11 +6173,13 @@ mod tests {
         let settings = SettingsRecord {
             presets: vec![
                 PresetRecord {
+                    id: "plain".into(),
                     name: "plain".into(),
                     command: "claude".into(),
                     ..PresetRecord::default()
                 },
                 PresetRecord {
+                    id: "sandboxed".into(),
                     name: "sandboxed".into(),
                     command: "claude-isol --".into(),
                     ..PresetRecord::default()
@@ -6187,7 +6209,7 @@ mod tests {
         let dialog = holder.borrow().clone().expect("the dialog was built");
         let request = |preset: Option<&str>| crate::extension::SpawnRequest {
             task: "t".into(),
-            preset: preset.map(str::to_string),
+            preset: preset.map(PresetId::from),
             command: "requester --own".into(),
             env: state::test_env("MODE=own"),
             env_presets: vec!["cluster".into()],
@@ -6201,7 +6223,7 @@ mod tests {
             });
             dialog.read_with(cx, |dialog, cx| (dialog.preset, dialog.overrides(cx)))
         };
-        let cluster = vec!["cluster".to_string()];
+        let cluster = vec![EnvId::from("cluster")];
         assert_eq!(
             opened(Some("sandboxed"), cx),
             (Some(1), (Runs::Preset("sandboxed".into()), cluster.clone())),
@@ -6233,11 +6255,13 @@ mod tests {
         let settings = SettingsRecord {
             presets: vec![
                 PresetRecord {
+                    id: "claude".into(),
                     name: "claude".into(),
                     command: "claude".into(),
                     ..PresetRecord::default()
                 },
                 PresetRecord {
+                    id: "oc".into(),
                     name: "oc".into(),
                     command: "opencode".into(),
                     cli: opencode_cli(),
@@ -6304,12 +6328,14 @@ mod tests {
         let settings = SettingsRecord {
             presets: vec![
                 PresetRecord {
+                    id: "oc".into(),
                     name: "oc".into(),
                     command: "opencode".into(),
                     cli: opencode_cli(),
                     ..PresetRecord::default()
                 },
                 PresetRecord {
+                    id: "child".into(),
                     name: "child".into(),
                     command: "$HARMONIUM_PARENT_PRESET_CMD".into(),
                     parent: Some("oc".into()),
@@ -6329,7 +6355,7 @@ mod tests {
         let dialog = holder.borrow().clone().expect("the dialog was built");
         let values = dialog.read_with(cx, |dialog, cx| dialog.values(cx));
         assert_eq!(values.presets[0].cli, opencode_cli());
-        assert_eq!(values.presets[1].parent.as_deref(), Some("oc"));
+        assert_eq!(values.presets[1].parent, Some("oc".into()));
         assert_eq!(values.presets[1].cli, state::AgentCli::default());
     }
 
@@ -6340,6 +6366,7 @@ mod tests {
     fn a_command_customized_from_a_preset_keeps_its_cli(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_component::init);
         let oc = PresetRecord {
+            id: "oc".into(),
             name: "oc".into(),
             command: "opencode".into(),
             cli: opencode_cli(),

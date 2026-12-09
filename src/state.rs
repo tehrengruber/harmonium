@@ -18,14 +18,14 @@ pub struct AgentRecord {
     /// Branch checked out in `workdir`, if any. `None` means the agent works
     /// on whatever the base path has checked out.
     pub branch: Option<String>,
-    /// The preset this agent runs, by name. Its command and environment are
+    /// The preset this agent runs, by id. Its command and environment are
     /// resolved from the preset — through its whole chain — at every start,
     /// so editing the preset reaches this agent on its next one; `command`
     /// and `env` below are then unused. `None` is an agent with its own
     /// command and environment: one customized away from its preset, and
     /// every agent spawned before agents referred to presets at all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub preset: Option<String>,
+    pub preset: Option<PresetId>,
     /// Command line this agent runs when it has no `preset`.
     #[serde(default)]
     pub command: Option<String>,
@@ -59,7 +59,7 @@ pub struct AgentRecord {
     /// tabs never dragged are placed by [`arrange_tabs`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tab_order: Vec<String>,
-    /// Environment presets this agent is given, by name. Applied ahead of
+    /// Environment presets this agent is given, by id. Applied ahead of
     /// its environment — `env` above, or its preset's — in the order they
     /// appear in settings, so precedence is something you can see and not
     /// something that depends on the order they were ticked, and resolved at
@@ -68,7 +68,7 @@ pub struct AgentRecord {
     /// spawned or linked, and the agent's to change from then on, which a
     /// list merged with the preset's at every start would not let it do.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub env_presets: Vec<String>,
+    pub env_presets: Vec<EnvId>,
     /// The [`AgentGroup`] this agent sits under in the sidebar, by id.
     /// `None` — or an id the project has no group for — is the ungrouped
     /// run rendered above the first header.
@@ -146,6 +146,72 @@ fn new_group_id() -> GroupId {
     uuid::Uuid::new_v4().to_string()
 }
 
+/// What identifies a preset or an environment wherever something refers to
+/// one: it stays when the preset is renamed, and two of one name are still
+/// two. A type each, so neither is ever taken for a name or for the other.
+macro_rules! record_id {
+    ($(#[$doc:meta])* $name:ident) => {
+        $(#[$doc])*
+        #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        #[serde(transparent)]
+        pub struct $name(String);
+
+        impl $name {
+            /// A fresh id, unlike any other.
+            pub fn new() -> Self {
+                Self(uuid::Uuid::new_v4().to_string())
+            }
+
+            fn is_empty(&self) -> bool {
+                self.0.is_empty()
+            }
+        }
+
+        impl From<&str> for $name {
+            fn from(id: &str) -> Self {
+                Self(id.to_string())
+            }
+        }
+
+        impl From<String> for $name {
+            fn from(id: String) -> Self {
+                Self(id)
+            }
+        }
+
+        impl PartialEq<str> for $name {
+            fn eq(&self, other: &str) -> bool {
+                self.0 == other
+            }
+        }
+
+        impl PartialEq<&str> for $name {
+            fn eq(&self, other: &&str) -> bool {
+                self.0 == *other
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+    };
+}
+
+record_id!(
+    /// Identifies a [`PresetRecord`].
+    PresetId
+);
+
+record_id!(
+    /// Identifies an environment: an [`EnvPresetRecord`] of the user's, or
+    /// one an extension provides, whose id is its name — it is the
+    /// extension's to keep, and [`crate::extension::FormerNames`] carries
+    /// it over a rename.
+    EnvId
+);
+
 impl AgentGroup {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
@@ -182,13 +248,13 @@ pub struct ProjectRecord {
     /// exactly as it did before groups existed.
     #[serde(default)]
     pub groups: Vec<AgentGroup>,
-    /// Name of the preset this project's last task was spawned with, which
-    /// the spawn form opens on for its next — unless it is one never to be
-    /// preselected, which is not remembered. By name, like every other
-    /// reference to a preset, so reordering or removing presets cannot
-    /// repoint it at another one.
+    /// The preset this project's last task was spawned with, which the
+    /// spawn form opens on for its next — unless it is one never to be
+    /// preselected, which is not remembered. By id, like every other
+    /// reference to a preset, so reordering, renaming or removing presets
+    /// cannot repoint it at another one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_spawned_preset: Option<String>,
+    pub last_spawned_preset: Option<PresetId>,
 }
 
 fn default_true() -> bool {
@@ -652,6 +718,7 @@ impl PresetRecord {
         let mut chain = self.ancestry(presets).into_iter();
         let Some(root) = chain.next() else {
             return Resolved {
+                id: self.id.clone(),
                 name: self.name.clone(),
                 command: self.command.clone(),
                 env: vec![self.env.clone()],
@@ -666,13 +733,14 @@ impl PresetRecord {
         for preset in chain {
             command = splice_parent_command(&preset.command, &command);
             cli = preset.cli.over(&cli);
-            for name in &preset.env_presets {
-                if !env_presets.contains(name) {
-                    env_presets.push(name.clone());
+            for id in &preset.env_presets {
+                if !env_presets.contains(id) {
+                    env_presets.push(id.clone());
                 }
             }
         }
         Resolved {
+            id: self.id.clone(),
             name: self.name.clone(),
             command,
             setup: fold_setups(self.ancestry(presets)),
@@ -707,25 +775,25 @@ impl PresetRecord {
     /// either loops forever or silently runs the wrong command.
     fn ancestry<'a>(&'a self, presets: &'a [PresetRecord]) -> Vec<&'a PresetRecord> {
         let mut chain = vec![self];
-        let mut seen = vec![self.name.as_str()];
+        let mut seen = vec![&self.id];
         let mut current = self;
-        while let Some(parent) = current.parent.as_deref() {
-            if seen.contains(&parent) {
+        while let Some(parent) = current.parent.as_ref() {
+            let Some(found) = presets.iter().find(|preset| preset.id == *parent) else {
                 crate::log::error(format!(
-                    "preset `{}`: `{parent}` extends itself through this chain — \
-                     everything above it is ignored",
-                    self.name
-                ));
-                break;
-            }
-            let Some(found) = presets.iter().find(|preset| preset.name == parent) else {
-                crate::log::error(format!(
-                    "preset `{}`: extends `{parent}`, which no preset is named — \
+                    "preset `{}`: extends a preset that no longer exists (id `{parent}`) — \
                      running it as though it extended nothing",
                     self.name
                 ));
                 break;
             };
+            if seen.contains(&parent) {
+                crate::log::error(format!(
+                    "preset `{}`: `{}` extends itself through this chain — \
+                     everything above it is ignored",
+                    self.name, found.name
+                ));
+                break;
+            }
             seen.push(parent);
             chain.push(found);
             current = found;
@@ -966,10 +1034,11 @@ impl WorkspaceMode {
 /// appear in more than one of them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Resolved {
+    pub id: PresetId,
     pub name: String,
     pub command: String,
     pub env: EnvChain,
-    pub env_presets: Vec<String>,
+    pub env_presets: Vec<EnvId>,
     /// The nearest setting of each along the chain; unset ones are the
     /// default agent's.
     pub cli: AgentCli,
@@ -1021,7 +1090,7 @@ impl AgentRecord {
     /// its preset put it in, say — would be running something other than it
     /// did yesterday with nothing on screen to say so.
     pub fn launch(&self, presets: &[PresetRecord]) -> Result<Launch, String> {
-        let Some(name) = self.preset.as_deref() else {
+        let Some(id) = self.preset.as_ref() else {
             return Ok(Launch {
                 start: self.start_command(),
                 resume: self.resume_command(),
@@ -1030,9 +1099,9 @@ impl AgentRecord {
                 setup: self.setup.clone(),
             });
         };
-        let Some(preset) = presets.iter().find(|preset| preset.name == name) else {
+        let Some(preset) = presets.iter().find(|preset| preset.id == *id) else {
             return Err(format!(
-                "agent `{}` runs the preset `{name}`, which no longer exists — \
+                "agent `{}` runs a preset that no longer exists — \
                  pick a preset for it in Edit agent",
                 self.name
             ));
@@ -1126,9 +1195,9 @@ impl AgentRecord {
 /// `command` and `env`, as one choice.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Runs {
-    /// A preset, by name, resolved afresh at every start — so editing the
+    /// A preset, by id, resolved afresh at every start — so editing the
     /// preset reaches the agent.
-    Preset(String),
+    Preset(PresetId),
     /// A command and environment of the agent's own, which no preset edit
     /// reaches. An empty command is the [default agent](default_agent). `cli` and
     /// `setup` are the preset's it was customized away from, as that
@@ -1158,6 +1227,10 @@ pub fn or_default_command(command: &str) -> String {
 /// where asking for several *commands* would be meaningless.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct EnvPresetRecord {
+    /// What everything referring to this environment holds; given to one
+    /// read from a file from before environments had ids, as a preset's is.
+    #[serde(default)]
+    pub id: EnvId,
     pub name: String,
     #[serde(default)]
     pub env: Env,
@@ -1165,7 +1238,7 @@ pub struct EnvPresetRecord {
     /// an agent preset's single parent: combining sets is well defined, and
     /// the whole reason to name one is to put it in more than one place.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub extends: Vec<String>,
+    pub extends: Vec<EnvId>,
     /// Offered to agents, one at a time, but not to the presets and the
     /// planner, which everyone's agents share. Only what is offered changes:
     /// a preset that already names it keeps it, and it still applies.
@@ -1195,14 +1268,13 @@ pub struct EnvPresetRecord {
 /// A preset named here covers the presets extending it too, and the agents
 /// following any of them: picking the sandbox base should not mean picking
 /// every sandbox built on it one by one. An environment named here may
-/// extend it; one that is not, may not. Two lists rather than one, because
-/// a preset and an environment may well share a name.
+/// extend it; one that is not, may not.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct ValidFor {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub presets: Vec<String>,
+    pub presets: Vec<PresetId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub environments: Vec<String>,
+    pub environments: Vec<EnvId>,
 }
 
 impl ValidFor {
@@ -1213,34 +1285,31 @@ impl ValidFor {
     /// Whether an agent or preset running `lineage` — a preset and those it
     /// extends, in any order — is offered it. `None` is no preset at all: an
     /// agent with a command of its own, or the planner without a preset.
-    pub fn allows_lineage<'a>(&self, lineage: impl IntoIterator<Item = &'a str>) -> bool {
-        self.is_everywhere()
-            || lineage
-                .into_iter()
-                .any(|name| self.presets.iter().any(|preset| preset == name))
+    pub fn allows_lineage<'a>(&self, lineage: impl IntoIterator<Item = &'a PresetId>) -> bool {
+        self.is_everywhere() || lineage.into_iter().any(|id| self.presets.contains(id))
     }
 
     /// Whether the preset `preset` — and an agent following it — is offered
     /// it, looking through what the preset extends.
-    pub fn allows_preset(&self, preset: Option<&str>, presets: &[PresetRecord]) -> bool {
+    pub fn allows_preset(&self, preset: Option<&PresetId>, presets: &[PresetRecord]) -> bool {
         self.allows_lineage(
             preset
-                .map(|name| preset_lineage(name, presets))
+                .map(|id| preset_lineage(id, presets))
                 .unwrap_or_default(),
         )
     }
 }
 
-/// `name` and the presets it extends, nearest first. Quiet about a loop or a
+/// `id` and the presets it extends, nearest first. Quiet about a loop or a
 /// missing parent, which [`PresetRecord::resolved`] already reports: this is
 /// asked on every frame a dialog draws.
-fn preset_lineage<'a>(name: &'a str, presets: &'a [PresetRecord]) -> Vec<&'a str> {
-    let mut lineage = vec![name];
-    let mut current = name;
+fn preset_lineage<'a>(id: &'a PresetId, presets: &'a [PresetRecord]) -> Vec<&'a PresetId> {
+    let mut lineage = vec![id];
+    let mut current = id;
     while let Some(parent) = presets
         .iter()
-        .find(|preset| preset.name == current)
-        .and_then(|preset| preset.parent.as_deref())
+        .find(|preset| preset.id == *current)
+        .and_then(|preset| preset.parent.as_ref())
     {
         if lineage.contains(&parent) {
             break;
@@ -1266,20 +1335,20 @@ fn preset_lineage<'a>(name: &'a str, presets: &'a [PresetRecord]) -> Vec<&'a str
 /// or a cycle, is logged and skipped — the alternative is an agent that
 /// either does not start or starts with half an environment and no word
 /// about it.
-/// Sort `items` into `order`, by the names `name` gives them. One `order`
+/// Sort `items` into `order`, by the ids `id` gives them. One `order`
 /// does not name keeps its place among the others, after all that it does.
-pub fn sort_by_environment_order<T>(items: &mut [T], order: &[String], name: impl Fn(&T) -> &str) {
+pub fn sort_by_environment_order<T>(items: &mut [T], order: &[EnvId], id: impl Fn(&T) -> &EnvId) {
     items.sort_by_key(|item| {
-        let name = name(item);
+        let id = id(item);
         order
             .iter()
-            .position(|held| held == name)
+            .position(|held| held == id)
             .unwrap_or(usize::MAX)
     });
 }
 
-pub fn resolve_env_presets(names: &[String], presets: &[EnvPresetRecord]) -> EnvChain {
-    env_presets_in_order(names, presets)
+pub fn resolve_env_presets(ids: &[EnvId], presets: &[EnvPresetRecord]) -> EnvChain {
+    env_presets_in_order(ids, presets)
         .into_iter()
         .map(|preset| preset.env.clone())
         .collect()
@@ -1327,8 +1396,8 @@ pub fn chain_without(chain: EnvChain, names: &[String]) -> EnvChain {
 /// reached twice contributes once, ancestors go before what extends them,
 /// and a script runs in the order its variables are resolved. Environments
 /// with nothing to run are left out rather than returned empty.
-pub fn resolve_env_setups(names: &[String], presets: &[EnvPresetRecord]) -> Vec<Setup> {
-    env_presets_in_order(names, presets)
+pub fn resolve_env_setups(ids: &[EnvId], presets: &[EnvPresetRecord]) -> Vec<Setup> {
+    env_presets_in_order(ids, presets)
         .into_iter()
         .filter(|preset| !preset.setup.trim().is_empty())
         .map(|preset| Setup {
@@ -1346,54 +1415,55 @@ pub struct Setup {
     pub script: String,
 }
 
-/// `names` and everything they extend, ancestors first, each exactly once.
+/// `ids` and everything they extend, ancestors first, each exactly once.
 ///
 /// The one walk both resolvers use, so what an environment contributes and
 /// what it runs can never disagree about order or about being reached at
-/// all. A cycle and a name nothing answers to are logged and skipped, which
+/// all. A cycle and an id nothing answers to are logged and skipped, which
 /// is what lets the rest of a settings file still work.
 fn env_presets_in_order<'a>(
-    names: &'a [String],
+    ids: &'a [EnvId],
     presets: &'a [EnvPresetRecord],
 ) -> Vec<&'a EnvPresetRecord> {
     let mut found: Vec<&'a EnvPresetRecord> = Vec::new();
-    let mut done: Vec<&'a str> = Vec::new();
-    let mut path: Vec<&'a str> = Vec::new();
+    let mut done: Vec<&'a EnvId> = Vec::new();
+    let mut path: Vec<&'a EnvId> = Vec::new();
 
     fn visit<'a>(
-        name: &'a str,
+        id: &'a EnvId,
         presets: &'a [EnvPresetRecord],
         found: &mut Vec<&'a EnvPresetRecord>,
-        done: &mut Vec<&'a str>,
-        path: &mut Vec<&'a str>,
+        done: &mut Vec<&'a EnvId>,
+        path: &mut Vec<&'a EnvId>,
     ) {
-        if done.contains(&name) {
+        if done.contains(&id) {
             return;
         }
-        if path.contains(&name) {
+        let Some(preset) = presets.iter().find(|preset| preset.id == *id) else {
             crate::log::error(format!(
-                "environment `{name}`: extends itself through this chain — \
-                 the loop is ignored"
-            ));
-            return;
-        }
-        let Some(preset) = presets.iter().find(|preset| preset.name == name) else {
-            crate::log::error(format!(
-                "environment `{name}`: nothing is named this — skipped"
+                "environment `{id}`: no environment has this id — skipped"
             ));
             return;
         };
-        path.push(name);
+        if path.contains(&id) {
+            crate::log::error(format!(
+                "environment `{}`: extends itself through this chain — \
+                 the loop is ignored",
+                preset.name
+            ));
+            return;
+        }
+        path.push(id);
         for parent in &preset.extends {
             visit(parent, presets, found, done, path);
         }
         path.pop();
-        done.push(name);
+        done.push(id);
         found.push(preset);
     }
 
-    for name in names {
-        visit(name, presets, &mut found, &mut done, &mut path);
+    for id in ids {
+        visit(id, presets, &mut found, &mut done, &mut path);
     }
     found
 }
@@ -1401,6 +1471,11 @@ fn env_presets_in_order<'a>(
 /// A named agent command configuration selectable when spawning a task.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct PresetRecord {
+    /// What everything referring to this preset holds. Files from before
+    /// presets had ids have none: each is given one as it is read, and what
+    /// named it moved over to it (see [`AppState::link_presets_and_environments`]).
+    #[serde(default)]
+    pub id: PresetId,
     pub name: String,
     /// How to launch the agent. Everything else is appended to it as further
     /// arguments: the task text when spawning, the resume flag when resuming,
@@ -1418,12 +1493,12 @@ pub struct PresetRecord {
     /// `command`, which only reaches the process that command starts.
     #[serde(default)]
     pub env: Env,
-    /// Name of the preset this one extends, if any. The parent's environment
+    /// The preset this one extends, if any. The parent's environment
     /// comes before this preset's own, and the parent's command is available
     /// to this one's as [`PARENT_COMMAND_VAR`]. Skipped when absent so a
     /// state file written without inheritance looks exactly as it did before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent: Option<String>,
+    pub parent: Option<PresetId>,
     /// Only here to be extended, never to be run. A template is kept out of
     /// the pickers that choose what to spawn or plan with, which is what lets
     /// a base preset hold a fragment — the wrapper without its separator —
@@ -1435,12 +1510,12 @@ pub struct PresetRecord {
     /// permission prompts, say — only runs when picked on purpose.
     #[serde(default, skip_serializing_if = "is_false")]
     pub never_default: bool,
-    /// Environments this preset extends, by name. Picking the preset ticks
+    /// Environments this preset extends, by id. Picking the preset ticks
     /// them in the spawn dialog — where this one agent may still change
     /// them — so they reach the agent the way any it is given do. A child
     /// preset adds its own to its parent's.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub env_presets: Vec<String>,
+    pub env_presets: Vec<EnvId>,
     /// How the CLI this runs takes what harmonium appends; see [`AgentCli`].
     #[serde(flatten)]
     pub cli: AgentCli,
@@ -1657,10 +1732,35 @@ pub fn default_presets() -> Vec<PresetRecord> {
     let environments = AGENTS
         .get()
         .map_or(&[][..], |all| all.environments.as_slice());
-    agents()
+    with_fresh_ids(
+        agents()
+            .iter()
+            .flat_map(|agent| (agent.presets)(environments))
+            .collect(),
+    )
+}
+
+/// `presets` under ids nothing else has, what they extend among them
+/// moved along. An agent's presets come with ids of their own making, its
+/// names, which only have to tell them apart from each other: a fresh one
+/// each time they are listed is what keeps the second listing from taking
+/// the first's place.
+pub fn with_fresh_ids(mut presets: Vec<PresetRecord>) -> Vec<PresetRecord> {
+    let fresh: Vec<(PresetId, PresetId)> = presets
         .iter()
-        .flat_map(|agent| (agent.presets)(environments))
-        .collect()
+        .map(|preset| (preset.id.clone(), PresetId::new()))
+        .collect();
+    let lookup = |id: &PresetId| {
+        fresh
+            .iter()
+            .find(|(old, _)| old == id)
+            .map_or_else(|| id.clone(), |(_, new)| new.clone())
+    };
+    for preset in &mut presets {
+        preset.id = lookup(&preset.id);
+        preset.parent = preset.parent.as_ref().map(lookup);
+    }
+    presets
 }
 
 /// What every agent adds to `environment`, in the order given.
@@ -1729,16 +1829,16 @@ pub struct SettingsRecord {
     /// `last_spawned_preset` hold it. Read like it, and never written back.
     #[serde(rename = "last_preset", skip_serializing)]
     pub legacy_last_preset: Option<usize>,
-    /// Name of the preset the spawn dialog always opens on, ahead of the
-    /// project's last one used. `None` — or a name no spawnable preset has —
-    /// opens on the last one used.
+    /// The preset the spawn dialog always opens on, ahead of the project's
+    /// last one used. `None` — or an id no spawnable preset has — opens on
+    /// the last one used.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub default_preset: Option<String>,
+    pub default_preset: Option<PresetId>,
     pub theme: crate::theme::ThemeMode,
-    /// Name of the agent preset the planner runs through, so planning happens
-    /// with the same binary, wrapper and environment as the work itself.
-    /// `None` — or a name no preset has — means the default agent.
-    pub planner_preset: Option<String>,
+    /// The agent preset the planner runs through, so planning happens with
+    /// the same binary, wrapper and environment as the work itself. `None`
+    /// — or an id no preset has — means the default agent.
+    pub planner_preset: Option<PresetId>,
     /// Full planner command line; when set it replaces both the preset and
     /// the default, and the model is unused.
     pub planner_command: String,
@@ -1753,20 +1853,21 @@ pub struct SettingsRecord {
     /// Named environment bundles an agent can be given several of. Absent
     /// from state files written before they existed.
     pub env_presets: Vec<EnvPresetRecord>,
-    /// What the user added to environments extensions provide, by name. One
-    /// not in here has the extension's default additions.
+    /// What the user added to environments extensions provide, by id — which
+    /// for those is their name. One not in here has the extension's default
+    /// additions.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub env_additions: std::collections::BTreeMap<String, Env>,
-    /// Every environment, the user's and those extensions provide, by name
+    pub env_additions: std::collections::BTreeMap<EnvId, Env>,
+    /// Every environment, the user's and those extensions provide, by id
     /// in the order the user put them: how they are listed everywhere and
     /// the order they are applied in. One not in here comes after those
     /// that are, the user's before the provided.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub environment_order: Vec<String>,
+    pub environment_order: Vec<EnvId>,
     /// Environments the planner runs with, beside the user's own that its
     /// preset extends. Unlike those, these may be ones extensions provide.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub planner_env_presets: Vec<String>,
+    pub planner_env_presets: Vec<EnvId>,
     /// Move a project to the top of the sidebar whenever one of its agents
     /// finishes a turn, so the projects with something new to read gather
     /// at the top.
@@ -1809,70 +1910,107 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Every reference to the environment `old` made to `new`: what agents,
-    /// presets and the planner tick, what environments extend, and what the
-    /// user added to it. Whether anything changed.
+    /// Every reference to the provided environment `old` made to `new` —
+    /// its id being its name, so an extension renaming one moves what holds
+    /// it along: what agents, presets and the planner tick, what
+    /// environments extend, and what the user added to it. Whether anything
+    /// changed.
     pub fn rename_environment(&mut self, old: &str, new: &str) -> bool {
         let mut changed = false;
-        let mut rename = |names: &mut Vec<String>| {
-            for name in names.iter_mut().filter(|name| *name == old) {
-                *name = new.to_string();
+        self.env_refs_mut(|id| {
+            if *id == old {
+                *id = EnvId::from(new);
                 changed = true;
             }
-        };
-        for agent in self.agents_mut() {
-            rename(&mut agent.env_presets);
-        }
+        });
         let settings = &mut self.settings;
-        for preset in &mut settings.presets {
-            rename(&mut preset.env_presets);
-        }
-        for preset in &mut settings.env_presets {
-            rename(&mut preset.extends);
-            rename(&mut preset.valid_for.environments);
-        }
-        rename(&mut settings.planner_env_presets);
-        rename(&mut settings.environment_order);
-        if let Some(additions) = settings.env_additions.remove(old) {
+        if let Some(additions) = settings.env_additions.remove(&EnvId::from(old)) {
             settings
                 .env_additions
-                .entry(new.to_string())
+                .entry(EnvId::from(new))
                 .or_insert(additions);
             changed = true;
         }
         changed
     }
 
-    /// Every agent following a preset renamed in settings, `(old, new)`,
-    /// made to follow it under its new name. All at once rather than one
-    /// rename after another, so two presets that swapped names in one visit
-    /// do not end up with both sets of agents on one of them.
-    pub fn rename_presets(&mut self, renames: &[(String, String)]) {
+    /// Every reference to an environment: what agents, presets and the
+    /// planner tick, what environments extend and are valid for, and the
+    /// order they are listed in.
+    fn env_refs_mut(&mut self, mut each: impl FnMut(&mut EnvId)) {
         for agent in self.agents_mut() {
-            if let Some(preset) = &mut agent.preset {
-                *preset = renamed(preset, renames);
-            }
+            agent.env_presets.iter_mut().for_each(&mut each);
         }
-        // One that is gone is kept: the spawn form passes over a name no
-        // preset has.
-        for project in &mut self.projects {
-            if let Some(last) = &mut project.last_spawned_preset {
-                *last = renamed(last, renames);
-            }
+        let settings = &mut self.settings;
+        for preset in &mut settings.presets {
+            preset.env_presets.iter_mut().for_each(&mut each);
         }
+        for preset in &mut settings.env_presets {
+            preset.extends.iter_mut().for_each(&mut each);
+            preset.valid_for.environments.iter_mut().for_each(&mut each);
+        }
+        settings.planner_env_presets.iter_mut().for_each(&mut each);
+        settings.environment_order.iter_mut().for_each(&mut each);
     }
 
-    /// Every agent given an environment renamed in settings, `(old, new)`,
-    /// given it under its new name — all at once, like
-    /// [`Self::rename_presets`]. The settings themselves come out of the
-    /// dialog already renamed; agents are the one place outside it that
-    /// names environments.
-    pub fn rename_agent_environments(&mut self, renames: &[(String, String)]) {
-        for agent in self.agents_mut() {
-            for name in &mut agent.env_presets {
-                *name = renamed(name, renames);
+    /// Every reference to a preset: what agents follow, what projects last
+    /// spawned with, what presets extend, what environments are valid for,
+    /// and the spawn form's and the planner's.
+    fn preset_refs_mut(&mut self, mut each: impl FnMut(&mut PresetId)) {
+        for project in &mut self.projects {
+            project.last_spawned_preset.iter_mut().for_each(&mut each);
+            for agent in &mut project.agents {
+                agent.preset.iter_mut().for_each(&mut each);
             }
         }
+        let settings = &mut self.settings;
+        for preset in &mut settings.presets {
+            preset.parent.iter_mut().for_each(&mut each);
+        }
+        for preset in &mut settings.env_presets {
+            preset.valid_for.presets.iter_mut().for_each(&mut each);
+        }
+        settings.default_preset.iter_mut().for_each(&mut each);
+        settings.planner_preset.iter_mut().for_each(&mut each);
+    }
+
+    /// Give each preset and environment without an id — every one, in a
+    /// file from before they had them — an id of its own, and move what
+    /// refers to one by name over to the id of the first of that name,
+    /// which is the one a name found then. An id held twice, which only a
+    /// hand-edited file can have, stays with the first that holds it.
+    ///
+    /// A reference that is already an id is left alone, as is one nothing
+    /// answers to: a preset that is gone is reported where it is used, and
+    /// an environment only an extension provides has its name for an id.
+    pub fn link_presets_and_environments(&mut self) {
+        let settings = &mut self.settings;
+        let mut seen: Vec<PresetId> = Vec::new();
+        for preset in &mut settings.presets {
+            if preset.id.is_empty() || seen.contains(&preset.id) {
+                preset.id = PresetId::new();
+            }
+            seen.push(preset.id.clone());
+        }
+        let mut seen: Vec<EnvId> = Vec::new();
+        for preset in &mut settings.env_presets {
+            if preset.id.is_empty() || seen.contains(&preset.id) {
+                preset.id = EnvId::new();
+            }
+            seen.push(preset.id.clone());
+        }
+        let presets: Vec<(PresetId, String)> = settings
+            .presets
+            .iter()
+            .map(|preset| (preset.id.clone(), preset.name.clone()))
+            .collect();
+        let environments: Vec<(EnvId, String)> = settings
+            .env_presets
+            .iter()
+            .map(|preset| (preset.id.clone(), preset.name.clone()))
+            .collect();
+        self.preset_refs_mut(|held| relink(held, &presets));
+        self.env_refs_mut(|held| relink(held, &environments));
     }
 
     /// Every agent, project by project.
@@ -1946,13 +2084,15 @@ impl AppState {
     }
 }
 
-/// `name` under its new name if `renames` renames it, `(old, new)`.
-fn renamed(name: &str, renames: &[(String, String)]) -> String {
-    renames
-        .iter()
-        .find(|(old, _)| old == name)
-        .map_or(name, |(_, new)| new.as_str())
-        .to_string()
+/// `held` made the id of the first of `records` named it, unless it is
+/// one of their ids already.
+fn relink<Id: PartialEq + Clone + PartialEq<str>>(held: &mut Id, records: &[(Id, String)]) {
+    if records.iter().any(|(id, _)| id == held) {
+        return;
+    }
+    if let Some((id, _)) = records.iter().find(|(_, name)| *held == *name.as_str()) {
+        *held = id.clone();
+    }
 }
 
 /// Root directory for harmonium's own data (state file, managed worktrees).
@@ -2246,15 +2386,17 @@ fn parse_state(contents: &str) -> Result<AppState> {
         legacy_index.and_then(|index| settings.presets.get(index).map(|p| p.name.clone()))
     });
     if let Some(last) = legacy_last {
+        // A name, made an id below with every other.
         for project in &mut state.projects {
             project
                 .last_spawned_preset
-                .get_or_insert_with(|| last.clone());
+                .get_or_insert_with(|| PresetId::from(last.as_str()));
         }
     }
     for preset in &mut state.settings.presets {
         preset.migrate_resume_command();
     }
+    state.link_presets_and_environments();
     // A hand-edited state file can name a group twice, leave one unnamed, or
     // point an agent at a group that isn't there. None of that should cost a
     // row, so it is straightened out on the way in rather than guarded against
@@ -2475,6 +2617,7 @@ mod tests {
 
     fn preset(command: &str, resume: Option<&str>) -> PresetRecord {
         PresetRecord {
+            id: "p".into(),
             name: "p".into(),
             command: command.into(),
             resume_command: resume.map(str::to_string),
@@ -2508,6 +2651,7 @@ mod tests {
 
     fn opencode_preset() -> PresetRecord {
         PresetRecord {
+            id: "opencode".into(),
             name: "opencode".into(),
             command: "opencode".into(),
             cli: opencode_cli(),
@@ -2577,6 +2721,7 @@ mod tests {
     #[test]
     fn a_preset_inherits_each_flag_it_leaves_unset() {
         let child = |name: &str, cli: AgentCli| PresetRecord {
+            id: name.into(),
             name: name.into(),
             command: format!("${PARENT_COMMAND_VAR} --auto"),
             parent: Some("opencode".into()),
@@ -2702,6 +2847,7 @@ mod tests {
             format!("opencode run --model {OPENCODE_PLANNER_MODEL}")
         );
         let child = PresetRecord {
+            id: "child".into(),
             name: "child".into(),
             command: format!("${PARENT_COMMAND_VAR}"),
             parent: Some("opencode".into()),
@@ -2764,11 +2910,12 @@ mod tests {
 
     fn extending(name: &str, command: &str, env: &str, parent: Option<&str>) -> PresetRecord {
         PresetRecord {
+            id: name.into(),
             name: name.to_string(),
             command: command.to_string(),
             resume_command: None,
             env: test_env(env),
-            parent: parent.map(str::to_string),
+            parent: parent.map(PresetId::from),
             template: false,
             never_default: false,
             env_presets: Vec::new(),
@@ -3107,17 +3254,18 @@ mod tests {
 
     #[test]
     fn environments_sort_into_the_saved_order_and_unknown_ones_after() {
-        let mut names = vec!["a", "b", "c", "d"];
-        let order = ["c".to_string(), "gone".to_string(), "a".to_string()];
-        sort_by_environment_order(&mut names, &order, |name| name);
-        assert_eq!(names, ["c", "a", "b", "d"]);
+        let mut ids: Vec<EnvId> = ["a", "b", "c", "d"].map(EnvId::from).to_vec();
+        let order = ["c", "gone", "a"].map(EnvId::from);
+        sort_by_environment_order(&mut ids, &order, |id| id);
+        assert_eq!(ids, ["c", "a", "b", "d"]);
     }
 
     fn env_preset(name: &str, env: &str, extends: &[&str]) -> EnvPresetRecord {
         EnvPresetRecord {
+            id: name.into(),
             name: name.to_string(),
             env: test_env(env),
-            extends: extends.iter().map(|name| name.to_string()).collect(),
+            extends: extends.iter().map(|name| EnvId::from(*name)).collect(),
             agents_only: false,
             valid_for: Default::default(),
             setup: String::new(),
@@ -3142,7 +3290,7 @@ mod tests {
             with_setup("right", &["base"], "   "),
             with_setup("both", &["left", "right"], "mkdir -p both"),
         ];
-        let names = vec!["both".to_string()];
+        let names = vec![EnvId::from("both")];
         assert_eq!(
             resolve_env_setups(&names, &presets),
             ["base", "left", "both"].map(|name| Setup {
@@ -3206,9 +3354,10 @@ mod tests {
     #[test]
     fn preset_setups_fold_along_the_chain() {
         let preset = |name: &str, parent: Option<&str>, setup: &str| PresetRecord {
+            id: name.into(),
             name: name.into(),
             command: "claude".into(),
-            parent: parent.map(str::to_string),
+            parent: parent.map(PresetId::from),
             setup: setup.into(),
             ..PresetRecord::default()
         };
@@ -3260,8 +3409,9 @@ mod tests {
             env("it's second", "echo \"second $A\""),
         ];
         let preset = |name: &str, parent: Option<&str>, setup: &str| PresetRecord {
+            id: name.into(),
             name: name.into(),
-            parent: parent.map(str::to_string),
+            parent: parent.map(PresetId::from),
             setup: setup.into(),
             ..PresetRecord::default()
         };
@@ -3356,6 +3506,7 @@ mod tests {
     #[test]
     fn valid_for_a_preset_covers_what_extends_it() {
         let preset = |name: &str, parent: Option<&str>| PresetRecord {
+            id: name.into(),
             name: name.into(),
             parent: parent.map(Into::into),
             ..PresetRecord::default()
@@ -3369,21 +3520,21 @@ mod tests {
             presets: vec!["base".into()],
             environments: vec!["gpu".into()],
         };
-        assert!(valid.allows_preset(Some("base"), &presets));
-        assert!(valid.allows_preset(Some("container"), &presets));
-        assert!(!valid.allows_preset(Some("plain"), &presets));
+        assert!(valid.allows_preset(Some(&"base".into()), &presets));
+        assert!(valid.allows_preset(Some(&"container".into()), &presets));
+        assert!(!valid.allows_preset(Some(&"plain".into()), &presets));
         assert!(!valid.allows_preset(None, &presets));
 
         let narrower = ValidFor {
             presets: vec!["container".into()],
             ..ValidFor::default()
         };
-        assert!(!narrower.allows_preset(Some("base"), &presets));
+        assert!(!narrower.allows_preset(Some(&"base".into()), &presets));
         let helper = ValidFor {
             environments: vec!["gpu".into()],
             ..ValidFor::default()
         };
-        assert!(!helper.allows_preset(Some("base"), &presets));
+        assert!(!helper.allows_preset(Some(&"base".into()), &presets));
 
         let everywhere = ValidFor::default();
         assert!(everywhere.allows_preset(None, &presets));
@@ -3394,6 +3545,7 @@ mod tests {
     fn renaming_an_environment_renames_it_in_valid_for() {
         let mut state = AppState::default();
         state.settings.env_presets = vec![EnvPresetRecord {
+            id: "helper".into(),
             name: "helper".into(),
             valid_for: ValidFor {
                 presets: Vec::new(),
@@ -3421,17 +3573,17 @@ mod tests {
 
         // One preset drags its parent in ahead of itself.
         assert_eq!(
-            presets_text(&["gpu".to_string()], &presets),
+            presets_text(&["gpu".into()], &presets),
             "ACCOUNT=proj01 MODE=batch GPUS=4"
         );
         // Two, in the order asked for: `debug` last, so its MODE wins.
         assert_eq!(
-            presets_text(&["gpu".to_string(), "debug".to_string()], &presets),
+            presets_text(&["gpu".into(), "debug".into()], &presets),
             "ACCOUNT=proj01 MODE=batch GPUS=4 MODE=debug"
         );
         // The other way round, and it does not.
         assert_eq!(
-            presets_text(&["debug".to_string(), "gpu".to_string()], &presets),
+            presets_text(&["debug".into(), "gpu".into()], &presets),
             "MODE=debug ACCOUNT=proj01 MODE=batch GPUS=4"
         );
         assert_eq!(presets_text(&[], &presets), "");
@@ -3451,12 +3603,12 @@ mod tests {
             env_preset("both", "", &["left", "right"]),
         ];
         assert_eq!(
-            presets_text(&["both".to_string()], &presets),
+            presets_text(&["both".into()], &presets),
             "ROOT=/opt COUNT=1 LEFT=yes RIGHT=yes"
         );
         // Named twice at the top level, it is still applied once.
         assert_eq!(
-            presets_text(&["left".to_string(), "left".to_string()], &presets),
+            presets_text(&["left".into(), "left".into()], &presets),
             "ROOT=/opt COUNT=1 LEFT=yes"
         );
     }
@@ -3470,20 +3622,20 @@ mod tests {
             env_preset("b", "B=2", &["a"]),
         ];
         // Whatever it resolves to, it resolves — and keeps both halves.
-        let resolved = presets_text(&["a".to_string()], &looped);
+        let resolved = presets_text(&["a".into()], &looped);
         assert!(resolved.contains("A=1"), "got {resolved}");
         assert!(resolved.contains("B=2"), "got {resolved}");
 
         let orphan = vec![env_preset("only", "X=1", &["gone"])];
-        assert_eq!(presets_text(&["only".to_string()], &orphan), "X=1");
-        assert_eq!(presets_text(&["missing".to_string()], &orphan), "");
+        assert_eq!(presets_text(&["only".into()], &orphan), "X=1");
+        assert_eq!(presets_text(&["missing".into()], &orphan), "");
     }
 
     /// What [`resolve_env_presets`] composes, as the line it would be
     /// edited as — so an entry a later environment overrides is visible
     /// rather than collapsed away by the comparison.
-    fn presets_text(names: &[String], presets: &[EnvPresetRecord]) -> String {
-        chain_text(&resolve_env_presets(names, presets))
+    fn presets_text(ids: &[EnvId], presets: &[EnvPresetRecord]) -> String {
+        chain_text(&resolve_env_presets(ids, presets))
     }
 
     fn record(preset: Option<&str>, command: Option<&str>, env: &str) -> AgentRecord {
@@ -3493,7 +3645,7 @@ mod tests {
             description: String::new(),
             workdir: PathBuf::from("/w"),
             branch: None,
-            preset: preset.map(str::to_string),
+            preset: preset.map(PresetId::from),
             command: command.map(str::to_string),
             resume_command: None,
             env: test_env(env),
@@ -3517,6 +3669,7 @@ mod tests {
     fn an_agent_follows_its_preset_and_one_with_its_own_command_does_not() {
         let mut presets = vec![
             PresetRecord {
+                id: "base".into(),
                 name: "base".into(),
                 command: "wrapper".into(),
                 env: test_env("HOST=one"),
@@ -3524,6 +3677,7 @@ mod tests {
                 ..PresetRecord::default()
             },
             PresetRecord {
+                id: "sandbox".into(),
                 name: "sandbox".into(),
                 command: format!("${PARENT_COMMAND_VAR} --"),
                 env: test_env("MODE=sandbox"),
@@ -3584,7 +3738,7 @@ mod tests {
         presets.remove(1);
         let refused = following.launch(&presets).unwrap_err();
         assert!(
-            refused.contains("`sandbox`") && refused.contains("no longer exists"),
+            refused.contains("`a`") && refused.contains("no longer exists"),
             "{refused}"
         );
         assert_eq!(own.launch(&presets).unwrap(), own_expected);
@@ -3595,6 +3749,7 @@ mod tests {
     #[test]
     fn a_followed_preset_with_no_command_starts_claude() {
         let presets = vec![PresetRecord {
+            id: "bare".into(),
             name: "bare".into(),
             ..PresetRecord::default()
         }];
@@ -3613,35 +3768,79 @@ mod tests {
         let following = serde_json::to_value(record(Some("p"), None, "")).unwrap();
         assert_eq!(following["preset"], "p");
         let read: AgentRecord = serde_json::from_value(following).unwrap();
-        assert_eq!(read.preset.as_deref(), Some("p"));
+        assert_eq!(read.preset, Some("p".into()));
     }
 
-    /// A preset renamed in settings takes the agents following it along —
-    /// all renames at once, so two presets that swapped names keep their
-    /// own agents rather than one of them collecting both.
+    /// A file from before presets and environments had ids: each is given
+    /// one, and everything that named one now holds the id of the first of
+    /// that name — a preset or an environment renamed later keeps what
+    /// follows it, and one named like another is not taken for it.
     #[test]
-    fn renaming_presets_moves_the_agents_that_follow_them() {
-        let mut state = AppState::default();
-        let mut project = ProjectRecord::new(PathBuf::from("/r"));
-        for (id, preset) in [
-            ("1", Some("a")),
-            ("2", Some("b")),
-            ("3", Some("c")),
-            ("4", None),
-        ] {
-            project.agents.push(AgentRecord {
-                id: id.into(),
-                ..record(preset, None, "")
-            });
-        }
-        state.projects.push(project);
-        state.rename_presets(&[("a".into(), "b".into()), ("b".into(), "a".into())]);
-        let presets: Vec<Option<&str>> = state.projects[0]
-            .agents
-            .iter()
-            .map(|agent| agent.preset.as_deref())
-            .collect();
-        assert_eq!(presets, [Some("b"), Some("a"), Some("c"), None]);
+    fn references_by_name_are_moved_to_ids_when_read() {
+        let state = parse_state(
+            r#"{"projects":[{"path":"/p","name":"p","last_spawned_preset":"child",
+                "agents":[{"id":"x","name":"x","description":"","workdir":"/p",
+                    "preset":"child","env_presets":["env","harmonium","gone"]}]}],
+              "settings":{
+                "presets":[{"name":"base","command":"c"},
+                    {"name":"child","command":"","parent":"base","env_presets":["env"]}],
+                "env_presets":[{"name":"env","extends":["inner"],
+                        "valid_for":{"presets":["base"],"environments":["inner"]}},
+                    {"name":"inner"},{"name":"env"}],
+                "default_preset":"child","planner_preset":"base",
+                "planner_env_presets":["inner"],"environment_order":["inner","env"]}}"#,
+        )
+        .unwrap();
+        let settings = &state.settings;
+        let [base, child] = [&settings.presets[0].id, &settings.presets[1].id];
+        let [env, inner, second] = [0, 1, 2].map(|at| &settings.env_presets[at].id);
+        assert!(base != child && env != inner && env != second && inner != second);
+        assert_eq!(settings.presets[1].parent.as_ref(), Some(base));
+        assert_eq!(settings.presets[1].env_presets, [env.clone()]);
+        assert_eq!(settings.env_presets[0].extends, [inner.clone()]);
+        assert_eq!(settings.env_presets[0].valid_for.presets, [base.clone()]);
+        assert_eq!(
+            settings.env_presets[0].valid_for.environments,
+            [inner.clone()]
+        );
+        assert_eq!(settings.default_preset.as_ref(), Some(child));
+        assert_eq!(settings.planner_preset.as_ref(), Some(base));
+        assert_eq!(settings.planner_env_presets, [inner.clone()]);
+        assert_eq!(settings.environment_order, [inner.clone(), env.clone()]);
+        let project = &state.projects[0];
+        assert_eq!(project.last_spawned_preset.as_ref(), Some(child));
+        let agent = &project.agents[0];
+        assert_eq!(agent.preset.as_ref(), Some(child));
+        // What no environment of the user's is named stays as it was: an
+        // extension's, whose id is its name, or one that is gone.
+        assert_eq!(
+            agent.env_presets,
+            [env.clone(), "harmonium".into(), "gone".into()]
+        );
+
+        // Read again as written, nothing moves.
+        let again = parse_state(&serde_json::to_string(&state).unwrap()).unwrap();
+        assert_eq!(again.settings.presets, state.settings.presets);
+        assert_eq!(again.settings.env_presets, state.settings.env_presets);
+        assert_eq!(again.projects[0].agents[0].env_presets, agent.env_presets);
+    }
+
+    /// Two environments of one name are two: an agent given one is not
+    /// given the other, and renaming either takes nothing along.
+    #[test]
+    fn environments_of_one_name_stay_apart() {
+        let presets = vec![
+            EnvPresetRecord {
+                id: "1".into(),
+                ..env_preset("same", "A=1", &[])
+            },
+            EnvPresetRecord {
+                id: "2".into(),
+                ..env_preset("same", "B=2", &[])
+            },
+        ];
+        assert_eq!(presets_text(&["2".into()], &presets), "B=2");
+        assert_eq!(presets_text(&["1".into()], &presets), "A=1");
     }
 
     /// Restarting without the flag is the same command line with nothing
@@ -3892,11 +4091,20 @@ mod tests {
         let presets = r#""presets":[{"name":"a","command":"x"},{"name":"b","command":"y"}]"#;
         let projects = r#"[{"path":"/p","name":"p","agents":[]},
             {"path":"/q","name":"q","agents":[],"last_spawned_preset":"a"}]"#;
+        // By name, as they are written, which reading made them ids of.
         let lasts = |state: &AppState| -> Vec<Option<String>> {
             state
                 .projects
                 .iter()
-                .map(|p| p.last_spawned_preset.clone())
+                .map(|p| {
+                    let last = p.last_spawned_preset.as_ref()?;
+                    let preset = state
+                        .settings
+                        .presets
+                        .iter()
+                        .find(|preset| preset.id == *last);
+                    Some(preset.map_or_else(|| last.to_string(), |preset| preset.name.clone()))
+                })
                 .collect()
         };
         for settings in [r#""last_preset":1"#, r#""last_spawned_preset":"b""#] {
@@ -3906,7 +4114,8 @@ mod tests {
             .unwrap();
             assert_eq!(lasts(&state), [Some("b".into()), Some("a".into())]);
             let written = serde_json::to_value(&state).unwrap();
-            assert_eq!(written["projects"][0]["last_spawned_preset"], "b");
+            let b = state.settings.presets[1].id.to_string();
+            assert_eq!(written["projects"][0]["last_spawned_preset"], b);
             assert!(written["settings"].get("last_preset").is_none());
             assert!(written["settings"].get("last_spawned_preset").is_none());
         }
@@ -3942,6 +4151,7 @@ mod tests {
         });
         state.projects.push(project);
         state.settings.presets = vec![PresetRecord {
+            id: "plain".into(),
             name: "plain".into(),
             command: "claude ${OLD_FLAGS}".into(),
             env_presets: vec!["old".into()],
@@ -3950,6 +4160,7 @@ mod tests {
         state.settings.planner_env_presets = vec!["old".into()];
         state.settings.environment_order = vec!["mine".into(), "old".into()];
         state.settings.env_presets.push(EnvPresetRecord {
+            id: "mine".into(),
             name: "mine".into(),
             env: Env::default(),
             extends: vec!["old".into()],
@@ -3974,10 +4185,11 @@ mod tests {
         assert_eq!(settings.planner_env_presets, ["new"]);
         assert_eq!(settings.env_presets[0].extends, ["new"]);
         assert_eq!(settings.environment_order, ["mine", "new"]);
-        assert!(!settings.env_additions.contains_key("old"));
-        assert_eq!(settings.env_additions["new"].vars()[0].value, "$NEW_FLAGS");
+        let new = EnvId::from("new");
+        assert!(!settings.env_additions.contains_key(&EnvId::from("old")));
+        assert_eq!(settings.env_additions[&new].vars()[0].value, "$NEW_FLAGS");
         assert_eq!(
-            settings.env_additions["new"].vars()[1].value,
+            settings.env_additions[&new].vars()[1].value,
             "$OLD_FLAGS",
             "a literal value names nothing"
         );

@@ -137,8 +137,8 @@ fn main() {
         // and stay out of this debug helper.
         let preset = settings
             .planner_preset
-            .as_deref()
-            .and_then(|name| settings.presets.iter().find(|p| p.name == name))
+            .as_ref()
+            .and_then(|id| settings.presets.iter().find(|p| p.id == *id))
             .map(|preset| preset.resolved(&settings.presets));
         let vars = launch::planner_task_env(&state::project_name_from_path(&repo), &repo);
         let planner_settings = planner::PlannerSettings {

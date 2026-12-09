@@ -140,6 +140,11 @@ pub struct ProvidedEnvironment {
 }
 
 impl ProvidedEnvironment {
+    /// What refers to it: its name, which the extension keeps.
+    pub fn id(&self) -> crate::state::EnvId {
+        self.name.as_str().into()
+    }
+
     /// The environment as agents get it: `additions`, or the defaults
     /// without any, laid over what is fixed — except where they would
     /// replace part of it.
@@ -157,6 +162,7 @@ impl ProvidedEnvironment {
             ),
         );
         EnvPresetRecord {
+            id: self.id(),
             name: self.name.clone(),
             env,
             extends: Vec::new(),
@@ -352,9 +358,9 @@ pub struct AgentInfo {
     pub branch: Option<String>,
     /// Where it works: its worktree, or the project's checkout.
     pub workdir: PathBuf,
-    /// The preset it runs, by name, if it runs one; `command` is then that
+    /// The preset it runs, by id, if it runs one; `command` is then that
     /// preset's, resolved as of now.
-    pub preset: Option<String>,
+    pub preset: Option<crate::state::PresetId>,
     /// What a fresh session is started with. Empty for an agent whose preset
     /// no longer exists, which cannot be started.
     pub command: String,
@@ -362,7 +368,7 @@ pub struct AgentInfo {
     /// them instead. Not the environments it is given: those are composed
     /// at every start, and composing is where values are resolved.
     pub env: Env,
-    pub env_presets: Vec<String>,
+    pub env_presets: Vec<crate::state::EnvId>,
     /// Its session has been started in this run of harmonium and not exited.
     pub running: bool,
     /// What its session is doing, as an extension last set it with
@@ -372,7 +378,8 @@ pub struct AgentInfo {
 }
 
 impl AgentInfo {
-    /// Whether it is given the environment `name`.
+    /// Whether it is given the environment `name`, one an extension
+    /// provides — whose id is its name.
     pub fn has_environment(&self, name: &str) -> bool {
         self.env_presets.iter().any(|held| held == name)
     }
@@ -397,12 +404,12 @@ pub struct SpawnRequest {
     pub workspace: WorkspaceMode,
     /// Branch the new worktree forks from; empty leaves it to the planner.
     pub base_branch: String,
-    /// The preset to run, by name. When it names one, the form opens linked
+    /// The preset to run, by id. When it names one, the form opens linked
     /// to it and `command` and `env` are ignored.
-    pub preset: Option<String>,
+    pub preset: Option<crate::state::PresetId>,
     pub command: String,
     pub env: Env,
-    pub env_presets: Vec<String>,
+    pub env_presets: Vec<crate::state::EnvId>,
     /// Replaces the form's title.
     pub heading: Option<String>,
 }

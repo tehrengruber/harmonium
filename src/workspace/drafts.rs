@@ -68,7 +68,7 @@ impl Workspace {
         );
         let form = cx.new(|cx| {
             let settings = &self.state.settings;
-            let last_used = last_used.as_deref();
+            let last_used = last_used.as_ref();
             let mut form = NewAgentForm::new(
                 project_path,
                 group,

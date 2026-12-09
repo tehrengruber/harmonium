@@ -88,7 +88,7 @@ fn preset(environments: &[&'static str], extensions: Option<&Path>) -> PresetRec
                 .collect();
             (
                 format!("{COMMAND} {}", flags.join(" ")),
-                environments.iter().map(|name| name.to_string()).collect(),
+                environments.iter().map(|name| (*name).into()).collect(),
                 // A path: used as it is, whatever characters it holds.
                 Env::from_vars([EnvVar::literal(EXTENSIONS_VAR, dir.to_string_lossy())]),
             )
@@ -96,6 +96,7 @@ fn preset(environments: &[&'static str], extensions: Option<&Path>) -> PresetRec
         None => (COMMAND.to_string(), Vec::new(), Env::default()),
     };
     PresetRecord {
+        id: COMMAND.into(),
         name: COMMAND.into(),
         command,
         env_presets,

@@ -221,7 +221,8 @@ CI (`ci.yml`) builds, tests with and without extensions, checks dependency
 licenses against `deny.toml` (`cargo deny check licenses sources`), and runs
 clippy (advisory). `packages.yml` builds the packages below, attaches them to `v*`
 releases and, on every push to `main`, replaces the `nightly` release.
-`smoke.yml` starts the app under headless sway weekly.
+`smoke.yml` starts the app under headless sway weekly, and `cache-prune.yml`
+deletes build caches a newer one on `main` has replaced.
 
 ## Packaging
 

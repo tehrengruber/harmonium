@@ -100,6 +100,15 @@ to follow; this was done once already. Catch it before the commit instead:
 - Before asking for a merge, check what the branch adds with
   `git log -p main..HEAD`, its messages included.
 
+## Merging into main: keep the README current
+
+`README.md` is brief and concise by design, and easy to let drift. On every
+merge into `main`, check what the branch changes against it: new or changed
+features, keys, settings, environment variables, binaries, cargo features,
+packaging, CI and the source layout. Update it in the same merge, or as a
+`docs(readme)` commit right after, in the README's terse style: what a user
+needs to know, not how it is implemented.
+
 ## Sandbox: what is actually mounted
 
 Sessions run inside claude-container-isolation

@@ -114,6 +114,8 @@ fn main() {
     compiled.push(agents::claude::AGENT);
     #[cfg(feature = "opencode")]
     compiled.push(agents::opencode::AGENT);
+    #[cfg(feature = "pi")]
+    compiled.push(agents::pi::AGENT);
     state::set_agents(environments, compiled);
     // Debug helper: `harmonium plan <repo> <task…>` prints the derived plan and
     // exits, without starting the UI.

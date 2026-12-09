@@ -33,6 +33,8 @@ cp "$root/packaging/macos/Harmonium.icns" "$app/Contents/Resources/"
 cp "$root/LICENSE" "$app/Contents/Resources/"
 # opencode's plugins, which its preset names (src/agents/opencode).
 cp -R "$root/src/agents/opencode/plugins" "$app/Contents/Resources/opencode"
+# pi's extensions, which its preset names (src/agents/pi).
+cp -R "$root/src/agents/pi/extensions" "$app/Contents/Resources/pi"
 cp "$notices" "$app/Contents/Resources/THIRD-PARTY-LICENSES"
 for bin in harmonium harmonium-mcp harmonium-pdf harmonium-math; do
   builds=()

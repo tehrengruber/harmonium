@@ -117,6 +117,10 @@ package() {
     _plugin=$(basename "$(dirname "$_file")")
     install -Dm644 "$_file" "$pkgdir/usr/share/$pkgname/opencode/$_plugin/$(basename "$_file")"
   done
+  # pi's extensions, which its preset names (src/agents/pi).
+  for _file in "$_repo"/src/agents/pi/extensions/*; do
+    install -Dm644 "$_file" "$pkgdir/usr/share/$pkgname/pi/$(basename "$_file")"
+  done
   install -Dm644 "$_repo/packaging/harmonium.desktop" \
     "$pkgdir/usr/share/applications/$pkgname.desktop"
   install -Dm644 "$_repo/packaging/linux/harmonium.svg" \

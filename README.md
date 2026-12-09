@@ -5,8 +5,8 @@
 
 A terminal emulator for running coding agents side by side. Add git
 repositories as projects, describe a task, and harmonium starts an agent
-(Claude Code, opencode, or any CLI) in a worktree of its own, in an embedded
-terminal. Runs on Linux and macOS.
+(Claude Code, opencode, pi, or any CLI) in a worktree of its own, in an
+embedded terminal. Runs on Linux and macOS.
 
 <!-- demo-video -->
 https://github.com/user-attachments/assets/8665b3b6-a321-4add-9b84-bd041c2e77e3
@@ -68,8 +68,9 @@ for a time (a project's: Settings → Collaboration → *Ask again after*,
 unless changed).
 
 claude gets messages and review comments over a development channel.
-opencode shows no channel: its `messages` plugin hands each one to the
-session and confirms it, and `harmonium-mcp` runs `--tools-only` there.
+opencode and pi show no channel: opencode's `messages` plugin and pi's
+`harmonium.js` extension hand each one to the session and confirm it, and
+`harmonium-mcp` runs `--tools-only` there.
 
 Messages and review threads render Markdown, including LaTeX math (`$…$`,
 `$$…$$`), typeset in a separate, resource-limited `harmonium-math` process.
@@ -86,7 +87,9 @@ flags as arrays and a setup that adds its hooks, opencode a setup that adds
 to its config (both setups need `jq`). Ticking an environment turns that
 feature on. claude's presets make a new settings file for the hooks at each
 start; opencode's preset points at its plugins, installed with harmonium
-under `share/harmonium/opencode`.
+under `share/harmonium/opencode`. pi's preset loads its extensions with
+`-e` from `share/harmonium/pi`; each acts only when its environment is
+ticked.
 
 ```
 claude "${HARMONIUM_MCP_CLAUDE_FLAGS[@]}" ${HARMONIUM_CLAUDE_SETTINGS:+--settings="$HARMONIUM_CLAUDE_SETTINGS"}
@@ -127,7 +130,7 @@ flag, or one-shot flags plus a model when planning; how the CLI spells these
 is set per preset (Prompt / Resume / One-shot / Model Arg, Planner Model), so
 non-Claude CLIs work. Shipped presets: `claude-code`, the sandboxed
 [claude-isol](https://github.com/tehrengruber/claude-container-isolation)
-variants, and `opencode` (each when installed). Settings → **Add default
+variants, `opencode` and `pi` (each when installed). Settings → **Add default
 presets** adds the ones missing from your list.
 
 - A preset can **extend** one other; the parent's command is
@@ -208,9 +211,9 @@ cargo test --no-default-features   # without the extensions
 Needs Rust 1.100+ and GPUI's Linux dependencies (list in
 `.github/actions/linux-build-deps/action.yml`). Default features:
 `collab`, `review`, `file-view` (all on `mcp`), `agent-state`, `math`,
-and the agents `claude` (also what an empty command runs) and `opencode`
-(`src/agents/`); they reach the core only through `src/extension.rs` and,
-for the agents, `state::Agent`. Headless UI testing:
+and the agents `claude` (also what an empty command runs), `opencode` and
+`pi` (`src/agents/`); they reach the core only through `src/extension.rs`
+and, for the agents, `state::Agent`. Headless UI testing:
 `.claude/skills/headless-gui-testing/SKILL.md`. `harmonium plan <repo>
 <task…>` prints a plan without the UI.
 

@@ -8,3 +8,5 @@
 pub mod claude;
 #[cfg(feature = "opencode")]
 pub mod opencode;
+#[cfg(feature = "pi")]
+pub mod pi;

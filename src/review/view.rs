@@ -1,7 +1,7 @@
 //! The Review tab: what the agent changed, the comments on it, and Send.
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
@@ -54,6 +54,9 @@ pub const COMPARE_CONTEXT: &str = "ReviewCompare";
 /// The Conversation page, where [`FindInConversation`] is bound.
 pub const CONVERSATION_CONTEXT: &str = "ReviewConversation";
 
+/// Lines a fold's arrows unfold at a time.
+const UNFOLD: usize = 10;
+
 pub struct ReviewTab {
     review: Entity<AgentReview>,
     mcp: Mcp,
@@ -61,10 +64,10 @@ pub struct ReviewTab {
     /// The version of what is shown that the diff holds.
     shown_version: u64,
     parse_error: Option<String>,
-    /// The patch the diff holds, and the files it shows in full: it is
-    /// given its files again only when these change, which would lose its
-    /// scroll and folds.
-    patch: Option<(String, Vec<(String, String)>)>,
+    /// The patch the diff holds, the files it shows in full, and the
+    /// changed files shown whole: it is given its files again only when
+    /// these change, which would lose its scroll and what was unfolded.
+    patch: Option<(String, Vec<(String, String)>, BTreeSet<String>)>,
     /// The file to scroll to once the diff has it: one just added.
     go_to: Option<SharedString>,
     /// The line last under the pointer: about where the user is reading,
@@ -273,9 +276,13 @@ impl ReviewTab {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        // Every line the patch has: it has three around each change, as
-        // git gives them, and a file asked for whole has all of its own.
-        let diff = cx.new(|cx| DiffState::new(Vec::<DiffFile>::new(), cx).with_context_lines(None));
+        // The patch has more around each change than the three lines shown:
+        // the rest is folded, for the user to unfold a few lines at a time.
+        let diff = cx.new(|cx| {
+            DiffState::new(Vec::<DiffFile>::new(), cx)
+                .with_context_lines(Some(super::diff::CONTEXT as usize))
+                .with_expansion_lines(UNFOLD)
+        });
         let summary = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("What to say about the change as a whole…")
@@ -344,12 +351,19 @@ impl ReviewTab {
             }
         }));
         // Which threads are drawn depends on which files are collapsed.
-        subscriptions.push(cx.subscribe(&diff, |_, _, event: &DiffEvent, cx| {
-            if matches!(
-                event,
-                DiffEvent::FileCollapsed(_) | DiffEvent::FileExpanded(_)
-            ) {
-                cx.notify();
+        subscriptions.push(cx.subscribe(&diff, |this, _, event: &DiffEvent, cx| {
+            match event {
+                DiffEvent::FileCollapsed(_) => cx.notify(),
+                // A file left collapsed was not unfolded with the rest.
+                DiffEvent::FileExpanded(path) => {
+                    if this.unfold(Some(path), cx) {
+                        let path = path.clone();
+                        this.diff
+                            .update(cx, |diff, cx| diff.scroll_to_file(&path, cx));
+                    }
+                    cx.notify();
+                }
+                _ => {}
             }
         }));
         let tree_panel = cx.new(|_| ResizableState::default());
@@ -473,6 +487,12 @@ impl ReviewTab {
             .as_ref()
             .map(|shown| (shown.diff.patch.clone(), shown.in_full.clone()))
             .unwrap_or_default();
+        let whole = review
+            .review
+            .as_ref()
+            .map(|review| review.whole_files.clone())
+            .unwrap_or_default();
+        let patch = (patch.0, patch.1, whole);
         // A comment written, answered or resolved changes what is shown,
         // not the diff: it stays where it is scrolled to. The tree may
         // list other files all the same.
@@ -503,19 +523,82 @@ impl ReviewTab {
     }
 
     /// Back to about where the user was reading: the line last under the
-    /// pointer if the new code has it, else its file. The diff says no more
-    /// of where it was scrolled to.
+    /// pointer if the new code has it, else its file, else the top. The
+    /// diff says no more of where it was scrolled to.
     fn return_to_reading(&mut self, cx: &mut Context<Self>) {
-        let Some(line) = self.reading.clone() else {
-            return;
-        };
+        let line = self.reading.clone();
         self.diff.update(cx, |diff, cx| {
-            if diff.has_line(&line) {
-                diff.scroll_to_line(line, cx);
-            } else if diff.files().iter().any(|file| file.path() == line.path()) {
-                diff.scroll_to_file(line.path(), cx);
+            let has_file = |path: &str| diff.files().iter().any(|file| file.path() == path);
+            match line {
+                Some(line) if diff.has_line(&line) => diff.scroll_to_line(line, cx),
+                Some(line) if has_file(line.path()) => diff.scroll_to_file(line.path(), cx),
+                _ => {
+                    if let Some(first) = diff.files().first().map(|file| file.path().clone()) {
+                        diff.scroll_to_file(&first, cx);
+                    }
+                }
             }
         });
+    }
+
+    /// Unfold what the diff must show however it is folded: every line of
+    /// the files asked for whole, and the lines threads are on, as a fold
+    /// would hide a thread with its line. Only in `only` when given, and
+    /// not in a collapsed file: unfolding it would open it. Whether
+    /// anything was looked for, which scrolls the diff.
+    fn unfold(&mut self, only: Option<&SharedString>, cx: &mut Context<Self>) -> bool {
+        let review = self.review.read(cx);
+        let (Some(shown), Some(on)) = (&review.shown, &review.review) else {
+            return false;
+        };
+        let diff = self.diff.read(cx);
+        let wanted = |path: &SharedString| {
+            only.is_none_or(|only| only == path) && !diff.is_file_collapsed(path)
+        };
+        let mut lines = Vec::new();
+        for path in &on.whole_files {
+            let Some((path, twins)) = self.twins.get_key_value(path.as_str()) else {
+                continue;
+            };
+            if wanted(path) {
+                lines.extend(
+                    fold_lines(twins)
+                        .map(|line| DiffLinePosition::new(path.clone(), DiffSide::Modified, line)),
+                );
+            }
+        }
+        for (_, anchor) in &shown.anchors {
+            let (side, path, start, end) = match anchor {
+                Anchor::Lines {
+                    side,
+                    path,
+                    start,
+                    end,
+                } => (*side, path, *start, *end),
+                Anchor::Outdated {
+                    near: Some(near), ..
+                } => (near.side, &near.path, near.line, near.line),
+                _ => continue,
+            };
+            let Some(file) = diff.files().iter().find(|file| names(file, path)) else {
+                continue;
+            };
+            if wanted(file.path()) {
+                lines.extend((start..=end).map(|line| {
+                    DiffLinePosition::new(file.path().clone(), side_of(side), line as usize)
+                }));
+            }
+        }
+        if lines.is_empty() {
+            return false;
+        }
+        // Going to a folded line is what unfolds it from outside the diff.
+        self.diff.update(cx, |diff, cx| {
+            for line in lines {
+                diff.scroll_to_line(line, cx);
+            }
+        });
+        true
     }
 
     /// What the filter holds, in lower case: nothing while the tree it sits
@@ -539,6 +622,7 @@ impl ReviewTab {
             .cloned()
             .collect();
         self.diff.update(cx, |diff, cx| diff.set_files(files, cx));
+        self.unfold(None, cx);
         self.find(false, cx);
         let paths: Vec<SharedString> = self.in_file.keys().cloned().collect();
         for path in paths {
@@ -2576,7 +2660,10 @@ impl ReviewTab {
                 let on_file = tab.clone();
                 let on_lines = tab.clone();
                 let reading = tab.clone();
+                // A hunk holds much more than is shown, folded: where it
+                // starts says nothing; that lines are left out between, does.
                 let mut diff = Diff::new(&self.diff)
+                    .hunk_separator(DiffHunkSeparator::LineInfo)
                     .on_line_hover(move |line, _, cx| {
                         if let Some(line) = line {
                             let line = line.clone();
@@ -4380,6 +4467,27 @@ fn twins(patch: &str, files: &[DiffFile]) -> HashMap<SharedString, HashMap<usize
         .collect()
 }
 
+/// A line of each fold a file can have, given the old line each unchanged
+/// new line is: the first, the last and the first past the context of each
+/// run of unchanged lines, as a fold is in one run and takes in one of these.
+fn fold_lines(twins: &HashMap<usize, usize>) -> impl Iterator<Item = usize> + '_ {
+    let mut unchanged: Vec<usize> = twins.keys().copied().collect();
+    unchanged.sort_unstable();
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for new in unchanged {
+        match runs.last_mut() {
+            // Next on both sides: no line added or taken out between.
+            Some((_, last)) if *last + 1 == new && twins[&*last] + 1 == twins[&new] => {
+                *last = new;
+            }
+            _ => runs.push((new, new)),
+        }
+    }
+    let past = super::diff::CONTEXT as usize;
+    runs.into_iter()
+        .flat_map(move |(first, last)| [first, (first + past).min(last), last])
+}
+
 /// Whether `file` is one the filter `lower`, in lower case, lets through:
 /// its path, or the one it had before a rename, has it in it.
 pub fn passes(file: &DiffFile, lower: &str) -> bool {
@@ -4585,6 +4693,20 @@ mod tests {
         // An unchanged line, once.
         assert_eq!(find_in(&files(), "three", false).len(), 1);
         assert!(find_in(&files(), "", false).is_empty());
+    }
+
+    #[test]
+    fn a_line_of_every_fold_is_unfolded() {
+        // New lines 1–20 unchanged, then 21 added, then 22–40 unchanged,
+        // with an old line taken out between 30 and 31.
+        let twins: HashMap<usize, usize> = (1..=20)
+            .map(|n| (n, n))
+            .chain((22..=30).map(|n| (n, n - 1)))
+            .chain((31..=40).map(|n| (n, n)))
+            .collect();
+        let mut lines: Vec<usize> = fold_lines(&twins).collect();
+        lines.sort_unstable();
+        assert_eq!(lines, [1, 4, 20, 22, 25, 30, 31, 34, 40]);
     }
 
     #[test]

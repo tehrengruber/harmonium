@@ -13,7 +13,8 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     div, px, transparent_black, AnyElement, App, Context, Div, ElementId, Entity,
-    InteractiveElement as _, IntoElement, RenderOnce, SharedString, Stateful, Styled as _, Window,
+    InteractiveElement as _, IntoElement, KeyBinding, MouseButton, NoAction, RenderOnce,
+    SharedString, Stateful, Styled as _, Window,
 };
 use gpui_base::SelectableText;
 use gpui_component::input::{
@@ -23,12 +24,39 @@ use gpui_component::Sizable as _;
 
 use crate::theme;
 
+/// Key context of [`control`].
+const CONTROL_CONTEXT: &str = "Control";
+
+/// Leave enter and space to a focused [`control`], which gpui turns into its
+/// click. Key bindings are matched before any element's own key handling,
+/// and the dialog layer binds enter to an OK button our dialogs do not use,
+/// so without this enter on a focused button did nothing. Call after the
+/// component library's own `init`.
+pub fn init_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("enter", NoAction, Some(CONTROL_CONTEXT)),
+        KeyBinding::new("space", NoAction, Some(CONTROL_CONTEXT)),
+    ]);
+}
+
 /// A one-line control — chip, toggle, button. What is fixed here is only the
 /// box; the colours, the hover and the click belong to the caller, and are
 /// the whole of what says which kind of control this is.
+///
+/// Reachable with tab, and pressed with enter or space once there — gpui
+/// turns either into the caller's click. A click with the pointer leaves the
+/// keyboard where it was, though: picking a chip under a field must not take
+/// the keyboard out of the field the user is typing in.
 pub fn control(id: impl Into<ElementId>) -> Stateful<Div> {
     div()
         .id(id)
+        .key_context(CONTROL_CONTEXT)
+        .tab_index(0)
+        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+        // The border, not a ring outside it: there is no outline in gpui,
+        // and the border is already reserved on every control. Only the
+        // keyboard, or a dialog opening on it, ever puts focus here.
+        .focus(|s| s.border_color(theme::fg()))
         .px_1p5()
         .py_0p5()
         // Bordered even where nothing is drawn: a 1px line present on some
@@ -245,4 +273,104 @@ pub fn button(id: impl Into<ElementId>) -> Stateful<Div> {
         .border_color(theme::border())
         .text_color(theme::fg())
         .hover(|s| s.bg(theme::hover_bg()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{
+        AppContext as _, FocusHandle, ParentElement as _, Render, StatefulInteractiveElement as _,
+        TestAppContext, VisualTestContext,
+    };
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    /// A field and a control after it, the way a form puts them.
+    struct Form {
+        field: FocusHandle,
+        clicks: Rc<Cell<usize>>,
+    }
+
+    impl Render for Form {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let clicks = self.clicks.clone();
+            div()
+                .size_full()
+                .child(
+                    div()
+                        .size_10()
+                        .track_focus(&self.field.clone().tab_index(0).tab_stop(true)),
+                )
+                .child(
+                    control("button")
+                        .debug_selector(|| "button".into())
+                        .size_10()
+                        .on_click(move |_, _, _| clicks.set(clicks.get() + 1)),
+                )
+        }
+    }
+
+    fn form(cx: &mut TestAppContext) -> (FocusHandle, Rc<Cell<usize>>, &mut VisualTestContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            init_keys(cx);
+        });
+        let clicks = Rc::new(Cell::new(0));
+        let field = cx.update(|cx| cx.focus_handle());
+        let (_, cx) = cx.add_window_view({
+            let (field, clicks) = (field.clone(), clicks.clone());
+            move |window, cx| {
+                let form = cx.new(|_| Form { field, clicks });
+                gpui_component::Root::new(form, window, cx)
+            }
+        });
+        cx.update(|window, cx| window.focus(&field, cx));
+        cx.run_until_parked();
+        (field, clicks, cx)
+    }
+
+    fn press(cx: &mut VisualTestContext, key: &'static str) {
+        let Ok(keystroke) = gpui::Keystroke::parse(key) else {
+            panic!("not a key: {key}");
+        };
+        cx.update(|window, cx| {
+            window.dispatch_event(
+                gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                    keystroke: keystroke.clone(),
+                    is_held: false,
+                    prefer_character_input: false,
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn tab_reaches_a_control_and_enter_or_space_presses_it(cx: &mut TestAppContext) {
+        let (field, clicks, cx) = form(cx);
+        press(cx, "tab");
+        assert!(!cx.update(|window, _| field.is_focused(window)));
+        press(cx, "enter");
+        press(cx, "space");
+        assert_eq!(clicks.get(), 2);
+    }
+
+    /// Picking a chip under a field must leave the keyboard in the field.
+    #[gpui::test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "debug selectors are only recorded in debug builds"
+    )]
+    fn clicking_a_control_leaves_the_keyboard_where_it_was(cx: &mut TestAppContext) {
+        let (field, clicks, cx) = form(cx);
+        let button = cx.debug_bounds("button").expect("drawn").center();
+        cx.simulate_click(button, gpui::Modifiers::default());
+        assert_eq!(clicks.get(), 1);
+        assert!(cx.update(|window, _| field.is_focused(window)));
+    }
 }

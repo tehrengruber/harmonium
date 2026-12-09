@@ -3837,6 +3837,8 @@ mod tests {
         cx.update(|cx| {
             gpui_component::init(cx);
             init_filter_keys(cx);
+            dialogs::init(cx);
+            crate::ui::init_keys(cx);
         });
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let session = state::data_dir()
@@ -6183,6 +6185,80 @@ mod tests {
             cx.debug_bounds("settings-view").is_none(),
             "still drawn after cancel"
         );
+    }
+
+    /// Press and release `keys`, one after another. gpui clicks a focused
+    /// element on the release, which `simulate_keystrokes` never sends.
+    fn press_keys(cx: &mut gpui::VisualTestContext, keys: &'static str) {
+        for key in keys.split(' ') {
+            let Ok(keystroke) = gpui::Keystroke::parse(key) else {
+                panic!("not a key: {key}");
+            };
+            cx.update(|window, cx| {
+                window.dispatch_event(
+                    gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                        keystroke: keystroke.clone(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    }),
+                    cx,
+                );
+                window.dispatch_event(
+                    gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
+                    cx,
+                );
+            });
+            cx.run_until_parked();
+        }
+    }
+
+    /// A yes/no opens with the keyboard on its confirm button, so enter
+    /// confirms; tab moves to Cancel and shift-tab back.
+    #[gpui::test]
+    fn a_confirmation_answers_enter_and_tab(cx: &mut gpui::TestAppContext) {
+        let (workspace, cx) = test_window(cx);
+        let answers = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let ask = |cx: &mut gpui::VisualTestContext| {
+            let answers = answers.clone();
+            cx.update(|window, cx| {
+                workspace.update(cx, |_, cx| {
+                    dialogs::confirm(
+                        "Sure?",
+                        None,
+                        "Yes",
+                        None,
+                        move |_: &mut Workspace, answer, _, _| {
+                            answers.borrow_mut().push(answer.confirmed)
+                        },
+                        window,
+                        cx,
+                    );
+                })
+            });
+            cx.run_until_parked();
+        };
+
+        ask(cx);
+        press_keys(cx, "enter");
+        ask(cx);
+        press_keys(cx, "tab enter");
+        ask(cx);
+        press_keys(cx, "tab shift-tab enter");
+
+        assert_eq!(*answers.borrow(), vec![true, false, true]);
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+    }
+
+    /// Escape leaves the settings for what was on screen before them.
+    #[gpui::test]
+    fn escape_leaves_the_settings(cx: &mut gpui::TestAppContext) {
+        let (workspace, cx) = test_window(cx);
+        cx.update(|window, cx| workspace.update(cx, |this, cx| this.open_settings(window, cx)));
+        cx.run_until_parked();
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(workspace.read_with(cx, |this, _| this.settings_view.is_none()));
     }
 
     /// Opening a dialog has to reach the dialog layer — the layer is the

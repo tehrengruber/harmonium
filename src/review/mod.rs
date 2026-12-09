@@ -21,7 +21,9 @@ use std::rc::Rc;
 
 use gpui::{App, AppContext as _, Entity};
 
-use crate::extension::{Activity, AgentTabKind, Extension, Host, TabLabel, WorkspaceEvent};
+use crate::extension::{
+    Activity, AgentTabKind, Extension, Host, TabLabel, TabView, WorkspaceEvent,
+};
 use crate::log;
 use crate::mcp::Mcp;
 use crate::state::AgentId;
@@ -180,7 +182,10 @@ impl Extension for ReviewExtension {
                 // Harmonium is mid-update while it opens a tab; reading the
                 // review asks it about the agent, so it waits until after.
                 cx.defer(move |cx| review.update(cx, |review, cx| review.activate(cx)));
-                view.into()
+                TabView {
+                    focus: Some(view.read(cx).focus.clone()),
+                    view: view.into(),
+                }
             }),
         }]
     }

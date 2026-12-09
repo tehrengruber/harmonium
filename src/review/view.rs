@@ -82,6 +82,9 @@ pub struct ReviewTab {
     /// Held by those pages, rather than by anything on them, while they
     /// take Page Up and Page Down.
     page_focus: FocusHandle,
+    /// Held by the whole tab, where harmonium puts the keyboard as it shows
+    /// it: the search key opens the comparison's bar from there too.
+    pub(super) focus: FocusHandle,
     /// What had focus as a press on a page began: a press that leaves it
     /// there landed on nothing that takes focus, and gives it to the page.
     focus_at_press: Option<FocusHandle>,
@@ -396,6 +399,7 @@ impl ReviewTab {
             submit_scroll: ScrollHandle::default(),
             texts: thread::Texts::default(),
             page_focus: cx.focus_handle(),
+            focus: cx.focus_handle(),
             focus_at_press: None,
             summary,
             verdict: Verdict::RequestChanges,
@@ -1933,6 +1937,18 @@ struct Drawn {
 
 impl Render for ReviewTab {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &crate::SearchTerminal, window, cx| {
+                this.open_search(window, cx)
+            }))
+            .child(self.page(window, cx))
+    }
+}
+
+impl ReviewTab {
+    fn page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.offer_points(window, cx);
         self.file_searches(window, cx);
         let agent = self.review.read(cx);
@@ -2314,9 +2330,6 @@ impl Render for ReviewTab {
         column = column
             .key_context(COMPARE_CONTEXT)
             .on_action(cx.listener(|this, _: &FindInDiff, window, cx| this.open_search(window, cx)))
-            .on_action(cx.listener(|this, _: &crate::SearchTerminal, window, cx| {
-                this.open_search(window, cx)
-            }))
             .child(div().px_2().child(self.toolbar(&review, busy, cx)));
         column = column.children(
             self.note_rows(cx)
@@ -4791,5 +4804,13 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(in_file(cx), (0, None), "emptied");
         assert_eq!(found(cx), (false, 0, None), "the bar stays closed");
+
+        // From the keyboard harmonium gives the tab as it shows it, with
+        // nothing in the comparison focused yet.
+        let focus = tab.read_with(cx, |tab, _| tab.focus.clone());
+        cx.update(|window, cx| window.focus(&focus, cx));
+        cx.dispatch_action(crate::SearchTerminal);
+        cx.run_until_parked();
+        assert_eq!(found(cx).0, true, "opened from the tab's own focus");
     }
 }

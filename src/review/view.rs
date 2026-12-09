@@ -3870,8 +3870,21 @@ fn thread_card(drawn: &Rc<Drawn>, id: &str, card: &Card, in_diff: bool) -> AnyEl
             .when(card.resolved, |card| card.opacity(0.7))
             .into_any_element();
     }
+    // The lines it is on come first, above what was said about them.
     if let Some(quote) = &card.quote {
         card_box = card_box.child(small_diff(quote, drawn.row_height));
+    }
+    if card.outdated.is_some() {
+        for (title, snippet) in [
+            ("Commented on", &card.quoted),
+            ("Changed since", &card.change),
+        ] {
+            if let Some(snippet) = snippet {
+                card_box = card_box
+                    .child(label(title))
+                    .child(small_diff(snippet, drawn.row_height));
+            }
+        }
     }
     let editing = drawn.editor.as_ref().map(|parts| parts.what.clone());
     for (index, message, dim) in &card.messages {
@@ -4020,18 +4033,6 @@ fn thread_card(drawn: &Rc<Drawn>, id: &str, card: &Card, in_diff: bool) -> AnyEl
                     .filter(|_| !message_folded),
                 |card, snippet| card.child(small_diff(snippet, drawn.row_height)),
             );
-    }
-    if card.outdated.is_some() {
-        for (title, snippet) in [
-            ("Commented on", &card.quoted),
-            ("Changed since", &card.change),
-        ] {
-            if let Some(snippet) = snippet {
-                card_box = card_box
-                    .child(label(title))
-                    .child(small_diff(snippet, drawn.row_height));
-            }
-        }
     }
     // Answered last, after all there is to read.
     if let Some(reply) = drawn

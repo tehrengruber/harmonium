@@ -34,7 +34,8 @@ pub fn instructions() -> String {
          whole. A review carries only its own messages from each thread and says how many came \
          before; review_threads shows the open threads with all their messages. Answer in a \
          thread with reply_to_thread, and resolve it with resolve_thread once it is settled; \
-         the user may reopen it.\n\n\
+         the user may reopen it. The user reads your answers only in the threads: do not \
+         repeat or summarise them in your session's output, where they only cost tokens.\n\n\
          A review names your code at points in time as states, by id, and files by their path \
          in the repository. review_states lists the states and reviews. review_file reads a \
          file as a state has it. review_diff compares two states, or a state with your code as \

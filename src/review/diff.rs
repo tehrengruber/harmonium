@@ -72,8 +72,9 @@ struct Side<'a> {
 }
 
 /// What changed from `from` to `to`, both states of the repository `repo`
-/// kept under `states`; the files at the paths in `whole` with every line
-/// of theirs as context: the whole file, its changes in it.
+/// kept under `states`, for the view: with [`SHOWN_CONTEXT`] lines around
+/// each change, for it to fold and the user to unfold, and the files at
+/// the paths in `whole` with every line of theirs.
 pub fn diff(
     repo: &Repository,
     states: &Path,
@@ -81,10 +82,11 @@ pub fn diff(
     to: &State,
     whole: &BTreeSet<String>,
 ) -> Result<Diff> {
-    compare(repo, states, from, to, None, whole)
+    compare(repo, states, from, to, None, whole, SHOWN_CONTEXT)
 }
 
-/// [`diff`] without whole files, of only the paths in `only` when it is given: a rename is in
+/// [`diff`] with [`CONTEXT`] lines around each change, as git gives them,
+/// of only the paths in `only` when it is given: a rename is in
 /// when either end is.
 pub fn diff_paths(
     repo: &Repository,
@@ -93,11 +95,15 @@ pub fn diff_paths(
     to: &State,
     only: Option<&BTreeSet<String>>,
 ) -> Result<Diff> {
-    compare(repo, states, from, to, only, &BTreeSet::new())
+    compare(repo, states, from, to, only, &BTreeSet::new(), CONTEXT)
 }
 
 /// Lines of context around a change, as git gives them.
 pub(super) const CONTEXT: u32 = 3;
+
+/// Lines around a change the view has for the user to unfold, past the
+/// [`CONTEXT`] it shows: bounded, as a file can be large.
+pub(super) const SHOWN_CONTEXT: u32 = 200;
 
 /// Context enough for any file: all of it.
 const WHOLE: u32 = 1 << 30;
@@ -109,8 +115,9 @@ fn compare(
     to: &State,
     only: Option<&BTreeSet<String>>,
     whole: &BTreeSet<String>,
+    around: u32,
 ) -> Result<Diff> {
-    let context = |path: &str| if whole.contains(path) { WHOLE } else { CONTEXT };
+    let context = |path: &str| if whole.contains(path) { WHOLE } else { around };
     let wanted = |path: &str| only.is_none_or(|only| only.contains(path));
     let mut candidates: BTreeSet<String> = from
         .listed()
@@ -475,20 +482,29 @@ mod tests {
     }
 
     #[test]
-    fn a_file_asked_for_whole_has_every_line_around_its_change() {
+    fn the_view_has_more_around_a_change_than_an_agent_is_given() {
         let mut f = Fixture::new();
-        let lines: String = (1..=20).map(|n| format!("{n}\n")).collect();
+        let lines: String = (1..=500).map(|n| format!("{n}\n")).collect();
         write(f.dir(), "long.rs", &lines);
         commit_all(f.dir(), "long");
         let base = f.base();
-        write(f.dir(), "long.rs", &lines.replace("10\n", "ten\n"));
+        write(
+            f.dir(),
+            "long.rs",
+            &lines.replace("\n250\n", "\nTWO-FIFTY\n"),
+        );
         let now = f.capture();
         let repo = f.repo();
         let states = states_dir(&repo, AGENT);
         let whole = BTreeSet::from(["long.rs".to_string()]);
         let patch = diff(&repo, &states, &base, &now, &whole).unwrap().patch;
-        assert!(patch.contains("@@ -1,20 +1,20 @@"), "{patch}");
-        assert!(f.diff(&base, &now).patch.contains("@@ -7,7 +7,7 @@"));
+        assert!(patch.contains("@@ -1,500 +1,500 @@"), "{patch}");
+        // The view's own, to fold, and to unfold from.
+        let shown = f.diff(&base, &now).patch;
+        assert!(shown.contains("@@ -50,401 +50,401 @@"), "{shown}");
+        // What review_diff answers with.
+        let given = diff_paths(&repo, &states, &base, &now, None).unwrap().patch;
+        assert!(given.contains("@@ -247,7 +247,7 @@"), "{given}");
     }
 
     #[test]

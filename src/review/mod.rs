@@ -110,6 +110,13 @@ pub fn install(host: &Host, mcp: &Mcp, cx: &mut App) {
         },
         Some("Input"),
     )]);
+    // Search the whole diff. Outside a text field only: those search
+    // themselves on it.
+    cx.bind_keys([gpui::KeyBinding::new(
+        crate::platform::keys::FIND,
+        view::FindInDiff,
+        Some(view::COMPARE_CONTEXT),
+    )]);
     host.register_extension(ReviewExtension { reviews }, cx);
 }
 

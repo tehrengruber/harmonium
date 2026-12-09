@@ -42,8 +42,10 @@ pub const SEND_NOW: &str = secondary!("shift-enter");
 pub const NEW_TASK: &str = app!("n");
 /// A new shell tab for the selected agent.
 pub const NEW_TERMINAL_TAB: &str = app!("t");
-/// Search the visible terminal's scrollback.
+/// Search the visible terminal's scrollback, or a review tab's diff.
 pub const SEARCH_TERMINAL: &str = app!("f");
+/// Find in what is shown, where nothing else takes the key: a review's diff.
+pub const FIND: &str = secondary!("f");
 /// Into the sidebar's project filter.
 pub const FOCUS_FILTER: &str = app!("p");
 

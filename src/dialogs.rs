@@ -88,7 +88,7 @@ const CHIP_LABEL_CHARS: usize = 40;
 
 /// Key context of everything that is submitted as a whole: every dialog's
 /// frame (see [`dialog_frame`]), the new-task page and the settings.
-const FORM_CONTEXT: &str = "HarmoniumForm";
+pub(crate) const FORM_CONTEXT: &str = "HarmoniumForm";
 
 /// Key context of [`SettingsView`], besides [`FORM_CONTEXT`].
 const SETTINGS_CONTEXT: &str = "Settings";

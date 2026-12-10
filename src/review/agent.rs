@@ -596,8 +596,20 @@ impl AgentReview {
         self.send_ask(Asking::Thread(id), body, suggestion, true, cx);
     }
 
-    pub fn delete_draft(&mut self, id: ThreadId, index: usize, cx: &mut Context<Self>) {
-        self.edit(cx, |review| review.delete_draft(id, index));
+    pub fn delete_message(&mut self, id: ThreadId, index: usize, cx: &mut Context<Self>) {
+        self.edit(cx, |review| review.delete_message(id, index, state_now()));
+    }
+
+    pub fn restore_message(&mut self, id: ThreadId, index: usize, cx: &mut Context<Self>) {
+        self.edit(cx, |review| review.restore_message(id, index));
+    }
+
+    pub fn delete_thread(&mut self, id: ThreadId, cx: &mut Context<Self>) {
+        self.edit(cx, |review| review.delete_thread(id, state_now()));
+    }
+
+    pub fn restore_thread(&mut self, id: ThreadId, cx: &mut Context<Self>) {
+        self.edit(cx, |review| review.restore_thread(id));
     }
 
     /// Show the file at `path` in full beside the change.

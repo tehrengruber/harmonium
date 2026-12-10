@@ -93,8 +93,9 @@ impl AgentPicker {
             .id(id)
             .w_4()
             .flex_none()
-            .text_color(theme::fg_dim())
-            .child(if expanded { "▾" } else { "▸" })
+            .flex()
+            .items_center()
+            .child(crate::ui::fold_chevron(expanded))
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 toggle(this);

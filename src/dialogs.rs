@@ -181,6 +181,33 @@ fn row_button(id: impl Into<ElementId>, glyph: &'static str, danger: bool) -> St
         .child(glyph)
 }
 
+/// A [`row_button`] with a chevron: down to unfold what it folds, up to
+/// fold it again.
+fn chevron_button(id: impl Into<ElementId>, folded: bool) -> Stateful<Div> {
+    let id = id.into();
+    div()
+        .id(id.clone())
+        .group(SharedString::from(id.to_string()))
+        .px_1()
+        .py_0p5()
+        .flex()
+        .items_center()
+        .flex_none()
+        .rounded(theme::CORNER_RADIUS)
+        .cursor_pointer()
+        .hover(|s| s.bg(theme::selected_bg()))
+        .child(
+            ui::chevron(if folded {
+                ui::Chevron::Down
+            } else {
+                ui::Chevron::Up
+            })
+            .group_hover(SharedString::from(id.to_string()), |s| {
+                s.text_color(theme::fg())
+            }),
+        )
+}
+
 /// A field of an Env row, read-only for an environment harmonium provides.
 fn env_field<S: ui::TextState>(state: &Entity<S>, read_only: bool) -> gpui::AnyElement {
     if read_only {
@@ -4267,22 +4294,20 @@ impl SettingsView {
                                     format!("{lines} lines")
                                 }),
                         )
-                        .child(
-                            row_button(fold_id, if folded { "▾" } else { "▴" }, false).on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    let open = match holder {
-                                        SetupHolder::Env(row) => {
-                                            &mut this.env_preset_inputs[row].setup_open
-                                        }
-                                        SetupHolder::Preset(row) => {
-                                            &mut this.preset_inputs[row].setup_open
-                                        }
-                                    };
-                                    *open = !*open;
-                                    cx.notify();
-                                }),
-                            ),
-                        ),
+                        .child(chevron_button(fold_id, folded).on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                let open = match holder {
+                                    SetupHolder::Env(row) => {
+                                        &mut this.env_preset_inputs[row].setup_open
+                                    }
+                                    SetupHolder::Preset(row) => {
+                                        &mut this.preset_inputs[row].setup_open
+                                    }
+                                };
+                                *open = !*open;
+                                cx.notify();
+                            },
+                        ))),
                 )
             })
             .into_any_element()

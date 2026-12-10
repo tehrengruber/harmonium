@@ -515,3 +515,33 @@ pub fn error_note(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Di
 pub fn warning_note(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Div {
     note(id, theme::warn(), text)
 }
+
+/// Which way a [`chevron`] points.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Chevron {
+    Down,
+    Right,
+    Left,
+    Up,
+}
+
+/// The arrow that folds, unfolds, shows or hides something, dim. An svg
+/// takes no colour from what holds it: to follow a hover, give the holder a
+/// `group` and the chevron a `group_hover`.
+pub fn chevron(way: Chevron) -> gpui::Svg {
+    gpui::svg()
+        .path(match way {
+            Chevron::Down => "icons/chevron-down.svg",
+            Chevron::Right => "icons/chevron-right.svg",
+            Chevron::Left => "icons/chevron-left.svg",
+            Chevron::Up => "icons/chevron-up.svg",
+        })
+        .size_3()
+        .flex_none()
+        .text_color(theme::fg_dim())
+}
+
+/// A fold's [`chevron`]: down while open, right while folded.
+pub fn fold_chevron(open: bool) -> gpui::Svg {
+    chevron(if open { Chevron::Down } else { Chevron::Right })
+}

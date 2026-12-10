@@ -1553,10 +1553,7 @@ impl Render for NewAgentForm {
         panel = panel.child(self.render_fetch(cx));
         if let Some(error) = &self.error {
             // Not closable: it says why the last try failed, until the next.
-            let note = ui::note(
-                theme::error(),
-                ui::selectable("new-agent-error", error.clone()),
-            );
+            let note = ui::error_note("new-agent-error", error.clone());
             panel = panel.child(if self.ignorable {
                 note.child(
                     ui::button("new-agent-ignore")
@@ -2020,17 +2017,11 @@ impl Render for AgentDialog {
                 }
                 body = body.child(preset_row);
                 if gone {
-                    body = body.child(
-                        div()
-                            .pl(FIELD_INDENT)
-                            .text_color(theme::error())
-                            .text_sm()
-                            .child(ui::selectable(
-                                "agent-preset-gone",
-                                "The preset it followed no longer exists, so this agent \
-                                 will not start until it is given another.",
-                            )),
-                    );
+                    body = body.child(ui::error_note(
+                        "agent-preset-gone",
+                        "The preset it followed no longer exists, so this agent \
+                         will not start until it is given another.",
+                    ));
                 }
                 body = body.children(self.render_env_presets(cx));
                 "Runs the preset as it is when the session starts, so editing \
@@ -2160,11 +2151,7 @@ impl Render for ResolvedDialog {
         };
         let mut body = dialog_body("resolved-body", AGENT_WIDTH);
         if let Some(problem) = &self.launch.problem {
-            body = body.child(
-                div()
-                    .text_color(theme::error())
-                    .child(ui::selectable("resolved-problem", problem.clone())),
-            );
+            body = body.child(ui::error_note("resolved-problem", problem.clone()));
         }
         let mut id = 0;
         let mut next = || {
@@ -2879,13 +2866,18 @@ impl Render for EnvEditor {
                 );
             let typed = state::EnvVar::literal("", ui::text(&var.value, cx));
             if !var.expand && typed.literal_array() {
-                list = list.child(div().flex().gap_2().child(self.label_cell(false)).child(
-                    div().text_xs().text_color(theme::warn()).child(
-                        "Not ticked Expand, so this is one piece of text, not an array: \
+                list = list.child(
+                    div().flex().gap_2().child(self.label_cell(false)).child(
+                        ui::warning_note(
+                            id("env-not-expanded", slot),
+                            "Not ticked Expand, so this is one piece of text, not an array: \
                              a command naming it as \"${NAME[@]}\" gets the parentheses and \
                              quotes as a single argument.",
+                        )
+                        .flex_1()
+                        .min_w_0(),
                     ),
-                ));
+                );
             }
         }
         if read_only {

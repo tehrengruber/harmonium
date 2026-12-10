@@ -1296,7 +1296,7 @@ impl ReviewTab {
                     ))),
             );
         if let Some(error) = error {
-            page = page.child(div().text_sm().text_color(theme::error()).child(error));
+            page = page.child(ui::error_note("submit-error", error));
         }
         // What the submit sends: the open threads with drafts not sent yet.
         // What was sent now is under Conversation; a
@@ -2045,7 +2045,7 @@ impl ReviewTab {
             .enumerate()
             .map(|(index, (text, color))| {
                 let closed = text.clone();
-                ui::note(color, text).child(
+                ui::note(("note", index), color, text).child(
                     icon_button(
                         SharedString::from(format!("close-note-{index}")),
                         "Close",

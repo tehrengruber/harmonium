@@ -13,7 +13,7 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window,
 };
 
-use crate::theme;
+use crate::{theme, ui};
 
 /// Scales the view may be zoomed to, in screen pixels per image pixel.
 const MIN_SCALE: f32 = 0.02;
@@ -238,7 +238,10 @@ impl Render for ImageView {
         let fallback = || {
             div()
                 .text_color(theme::error())
-                .child("This image could not be decoded.")
+                .child(ui::selectable(
+                    "undecodable",
+                    "This image could not be decoded.",
+                ))
                 .into_any_element()
         };
         let picture = match self.placement {

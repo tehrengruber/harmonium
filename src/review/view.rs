@@ -905,6 +905,35 @@ impl ReviewTab {
         }
     }
 
+    /// The Compare page at the lines `thread` is on, or at its file: see
+    /// [`in_comparison`]. A filter hiding the file is cleared.
+    fn go_to_thread(&mut self, thread: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        let review = self.review.read(cx);
+        let anchor = review
+            .shown
+            .iter()
+            .flat_map(|shown| &shown.anchors)
+            .find(|(id, _)| *id == thread)
+            .map(|(_, anchor)| anchor);
+        let Some((path, line)) = in_comparison(&self.files, anchor) else {
+            return;
+        };
+        self.page = Page::Compare;
+        if !self.diff.read(cx).files().iter().any(|f| *f.path() == path) {
+            self.compare_files
+                .filter
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.show_files(cx);
+        }
+        // Read from there on, as if the pointer were on it.
+        self.reading = line.clone().or(self.reading.take());
+        self.diff.update(cx, |diff, cx| match line {
+            Some(line) if diff.has_line(&line) => diff.scroll_to_line(line, cx),
+            _ => diff.scroll_to_file(&path, cx),
+        });
+        cx.notify();
+    }
+
     fn go_to_line(&mut self, line: Option<DiffLinePosition>, cx: &mut Context<Self>) {
         if let Some(line) = line {
             self.diff
@@ -1138,7 +1167,9 @@ impl ReviewTab {
     ) -> Card {
         Card {
             thread: thread.id,
-            heading: format!("Thread {} · {}", thread.id.0, location(&thread.target)),
+            heading: format!("Thread {}", thread.id.0),
+            location: location(&thread.target),
+            goes_to: false,
             messages,
             quote: quote.cloned(),
             live: false,
@@ -2253,6 +2284,12 @@ struct Header {
 struct Card {
     thread: ThreadId,
     heading: String,
+    /// What it is on, after the heading.
+    location: String,
+    /// Its location goes to its place in the comparison: it is still on
+    /// the code compared, not outdated, so where it is is where it was
+    /// written.
+    goes_to: bool,
     /// The messages shown: where each is in the thread, and whether it is
     /// only there as context, dimmed.
     messages: Vec<(usize, Message, bool)>,
@@ -2513,6 +2550,7 @@ impl ReviewTab {
                 let card = Card {
                     live: true,
                     unseen: thread.unseen(),
+                    goes_to: in_comparison(&self.files, anchors.get(&thread.id).copied()).is_some(),
                     outdated: match anchors.get(&thread.id) {
                         Some(Anchor::Outdated { reason, change, .. }) => {
                             Some((*reason, change.clone()))
@@ -3905,6 +3943,26 @@ impl IdString for DiffAnnotation {
     }
 }
 
+/// Where a thread anchored at `anchor` is in the code compared: its file
+/// there, and its first line when it is on lines. An outdated thread has
+/// none: the lines it was written on are not the ones there now.
+fn in_comparison(
+    files: &[DiffFile],
+    anchor: Option<&Anchor>,
+) -> Option<(SharedString, Option<DiffLinePosition>)> {
+    let (path, line) = match anchor? {
+        Anchor::Lines {
+            side, path, start, ..
+        } => (path, Some((*side, *start))),
+        Anchor::File { path } => (path, None),
+        Anchor::Overall | Anchor::Outdated { .. } => return None,
+    };
+    let file = files.iter().find(|file| names(file, path))?.path().clone();
+    let line =
+        line.map(|(side, line)| DiffLinePosition::new(file.clone(), side_of(side), line as usize));
+    Some((file, line))
+}
+
 /// Where a comment is, as its card heads it: the file, and the lines in it.
 fn location(target: &Target) -> String {
     match target {
@@ -4097,6 +4155,25 @@ fn thread_card(drawn: &Rc<Drawn>, id: &str, card: &Card, in_diff: bool) -> AnyEl
             .ok();
         },
     );
+    heading = heading.child("·");
+    heading = if card.goes_to {
+        let go = tab(drawn);
+        heading.child(
+            div()
+                .id(SharedString::from(format!("{id}-go")))
+                .debug_selector(|| format!("{id}-go"))
+                .cursor_pointer()
+                .text_color(theme::fg())
+                .hover(|s| s.text_color(theme::accent()).underline())
+                .child(card.location.clone())
+                .on_click(move |_, window, cx| {
+                    go.update(cx, |this, cx| this.go_to_thread(thread, window, cx))
+                        .ok();
+                }),
+        )
+    } else {
+        heading.child(div().text_color(theme::fg()).child(card.location.clone()))
+    };
     if card.resolved {
         heading = heading.child("resolved");
     }
@@ -4178,7 +4255,9 @@ fn thread_card(drawn: &Rc<Drawn>, id: &str, card: &Card, in_diff: bool) -> AnyEl
     } else {
         theme::border()
     };
-    let mut card_box = thread::frame(mark, (!in_diff).then_some(drawn.ground)).child(heading);
+    let mut card_box = thread::frame(mark, (!in_diff).then_some(drawn.ground))
+        .debug_selector(|| id.to_string())
+        .child(heading);
     // A folded thread is its heading alone; a resolved one is dimmed.
     if card.folded {
         return card_box
@@ -5821,6 +5900,90 @@ mod tests {
             cx.update(|window, _| diff.is_focused(window)),
             "the diff was not given the keyboard"
         );
+    }
+
+    /// A thread's location, clicked under Conversation, goes to its lines
+    /// in the comparison, past a filter that hid them, resolved or not; an
+    /// outdated one's is not a link.
+    #[gpui::test]
+    fn a_thread_clicked_goes_to_its_lines(cx: &mut gpui::TestAppContext) {
+        use crate::review::repo::tests::write;
+        use crate::review::store::{Side, Target};
+
+        let (fixture, cx) = super::super::tests::fixture(cx);
+        let lines: String = (1..=200).map(|n| format!("line {n}\n")).collect();
+        write(&fixture.repos.clone, "lib.rs", &lines);
+        write(&fixture.repos.clone, "other.rs", "other\n");
+        let review = super::super::tests::open(&fixture, "a", cx);
+        let to = review.read_with(cx, |review, _| review.shown.as_ref().unwrap().to);
+        cx.update(|_, cx| {
+            review.update(cx, |review, cx| {
+                for line in [150, 151, 180] {
+                    let target = Target::Lines {
+                        state: to,
+                        side: Side::New,
+                        path: "lib.rs".into(),
+                        start: line,
+                        end: line,
+                        removed: None,
+                    };
+                    review.comment(target, format!("On {line}."), None, cx);
+                }
+            })
+        });
+        cx.run_until_parked();
+        let (resolved, next, outdated) = review.read_with(cx, |review, _| {
+            let threads = &review.review.as_ref().unwrap().threads;
+            (threads[0].id, threads[1].id, threads[2].id)
+        });
+        cx.update(|_, cx| review.update(cx, |review, cx| review.resolve(resolved, cx)));
+        write(
+            &fixture.repos.clone,
+            "lib.rs",
+            &lines.replace("line 180\n", "changed\n"),
+        );
+        cx.update(|_, cx| review.update(cx, |review, cx| review.refresh(cx)));
+        cx.run_until_parked();
+
+        let mcp = cx.update(|_, cx| fixture.reviews.read(cx).shared.mcp.clone());
+        let holder = Rc::new(std::cell::RefCell::new(None));
+        let keep = holder.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let tab = cx.new(|cx| ReviewTab::new(review, mcp, window, cx));
+            *keep.borrow_mut() = Some(tab.clone());
+            gpui_component::Root::new(tab, window, cx)
+        });
+        let tab = holder.borrow_mut().take().unwrap();
+        cx.run_until_parked();
+        // The diff draws no resolved thread: the open one on the next line
+        // shows where it is.
+        let in_diff: &'static str = format!("thread-{}", next.0).leak();
+        assert!(cx.debug_bounds(in_diff).is_none(), "far down the diff");
+
+        cx.update(|window, cx| {
+            tab.update(cx, |tab, cx| {
+                tab.compare_files
+                    .filter
+                    .update(cx, |input, cx| input.set_value("other", window, cx));
+                tab.filtered(Beside::Compare, cx);
+                tab.page = Page::Conversation;
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        let link = |thread: ThreadId| -> &'static str {
+            format!("{}-go", conversation_card(thread)).leak()
+        };
+        assert!(cx.debug_bounds(link(outdated)).is_none(), "outdated");
+        let at = cx.debug_bounds(link(resolved)).expect("a link").center();
+        cx.simulate_click(at, gpui::Modifiers::none());
+        cx.run_until_parked();
+
+        let (page, filter) =
+            tab.read_with(cx, |tab, cx| (tab.page, tab.compare_files.filter_text(cx)));
+        assert_eq!(page, Page::Compare);
+        assert_eq!(filter, "", "the filter hid the file");
+        assert!(cx.debug_bounds(in_diff).is_some(), "scrolled to its lines");
     }
 
     /// The search bar opens on the app's find chord, finds as it is typed

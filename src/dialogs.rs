@@ -12,7 +12,7 @@ use std::path::PathBuf;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, px, relative, AnyElement, App, AppContext as _, Context, Div, ElementId, Entity,
+    div, px, relative, AnyElement, AnyView, App, AppContext as _, Context, Div, ElementId, Entity,
     EventEmitter, FocusHandle, Focusable as _, InteractiveElement as _, IntoElement, ParentElement,
     Pixels, Render, RenderOnce, ScrollHandle, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window,
@@ -2318,6 +2318,9 @@ pub struct ConfirmDialog {
     /// what it is; the caller reads the state back with the answer.
     checkbox: Option<&'static str>,
     checked: bool,
+    /// More to pick before answering, between the detail and the buttons,
+    /// held and read back by the caller.
+    extra: Option<AnyView>,
     focus_handle: FocusHandle,
     /// The confirm button's. The dialog opens with the keyboard on it,
     /// since opening it was already the request: enter presses it, tab
@@ -2339,9 +2342,21 @@ impl ConfirmDialog {
             confirm_label,
             checkbox,
             checked: false,
+            extra: None,
             focus_handle: cx.focus_handle(),
             confirm_focus: cx.focus_handle().tab_index(0).tab_stop(true),
         }
+    }
+
+    pub fn with_extra(mut self, extra: AnyView) -> Self {
+        self.extra = Some(extra);
+        self
+    }
+
+    /// What [`Self::with_extra`] put in, for a test to pick in it.
+    #[cfg(test)]
+    pub fn extra_for_test(&self) -> Option<AnyView> {
+        self.extra.clone()
     }
 
     /// Tick the box from a test, where there is no pointer to click it.
@@ -2393,6 +2408,7 @@ impl Render for ConfirmDialog {
                         .child(ui::selectable("confirm-detail", detail)),
                 )
             })
+            .when_some(self.extra.clone(), |frame, extra| frame.child(extra))
             .when_some(self.checkbox, |frame, label| {
                 frame.child(
                     Checkbox::new("confirm-option")

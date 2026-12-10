@@ -382,18 +382,19 @@ impl Collab {
                 if !mcp::takes_part(&recipient) {
                     // Said now rather than after asking the user to allow
                     // a message that cannot be delivered.
-                    return self.deliver(message, caller.project, &recipient, reply, cx);
+                    return self.deliver(message, caller.project, &recipient, None, reply, cx);
                 }
-                if self.store.allowed(&caller.id, &recipient.id, store::now())
-                    || self.store.links().permitted(
-                        &member(&caller),
-                        &member(&recipient),
-                        store::now(),
-                    )
-                {
-                    self.deliver(message, caller.project, &recipient, reply, cx);
-                } else {
-                    self.ask_to_send(message, caller.project, recipient, reply, cx);
+                let permission =
+                    self.store
+                        .take_permission(&member(&caller), &member(&recipient), store::now());
+                match permission {
+                    Some(used) => {
+                        if used.is_some() {
+                            self.save();
+                        }
+                        self.deliver(message, caller.project, &recipient, used, reply, cx);
+                    }
+                    None => self.ask_to_send(message, &caller, recipient, reply, cx),
                 }
             }
             Request::SpawnAgent(params) => {
@@ -525,31 +526,35 @@ impl Collab {
     fn ask_to_send(
         &mut self,
         message: ChannelMessage,
-        from_project: String,
+        caller: &AgentInfo,
         recipient: AgentInfo,
         reply: Reply,
         cx: &mut Context<Self>,
     ) {
-        let hours = self.store.settings.ask_again_hours;
-        let detail = if hours == 0 {
-            "You are asked for every message.".to_string()
-        } else {
-            format!(
-                "Allowing it lets {} message {} for {hours} hours.",
-                message.from_name, recipient.name
+        let from_project = caller.project.clone();
+        let (sender, receiver) = (member(caller).agent, member(&recipient).agent);
+        let collab = cx.entity();
+        let allowance = cx.new(|_| {
+            view::Allowance::new(
+                collab,
+                sender.clone(),
+                message.from_name.clone().into(),
+                recipient.name.clone().into(),
+                recipient.project_path.clone(),
             )
-        };
+        });
         let dialog = cx.new(|cx| {
             ConfirmDialog::new(
                 format!(
                     "{} wants to message {}:\n\n{}",
                     message.from_name, recipient.name, message.text
                 ),
-                Some(detail.into()),
+                None,
                 "Allow",
                 None,
                 cx,
             )
+            .with_extra(allowance.clone().into())
         });
         let requester = message.from.clone();
         self.add_request(
@@ -563,12 +568,21 @@ impl Collab {
                         };
                         match event {
                             ConfirmEvent::Confirm => {
-                                this.store.allow(&message.from, &recipient.id, store::now());
+                                let picked = allowance.read(cx);
+                                let (direction, lasts) = (picked.direction, picked.lasts);
+                                this.store.allow(
+                                    &sender,
+                                    &receiver,
+                                    direction,
+                                    lasts,
+                                    store::now(),
+                                );
                                 this.save();
                                 this.deliver(
                                     message.clone(),
                                     from_project.clone(),
                                     &recipient,
+                                    None,
                                     reply,
                                     cx,
                                 );
@@ -662,19 +676,27 @@ impl Collab {
     }
 
     /// Hand the message to the server, and once it is in the recipient's
-    /// session, log it and tell the sender.
+    /// session, log it and tell the sender. `used`, the permission for one
+    /// message it went by, is given back if it does not arrive.
     fn deliver(
         &mut self,
         message: ChannelMessage,
         from_project: String,
         recipient: &AgentInfo,
+        used: Option<store::Used>,
         reply: Reply,
         cx: &mut Context<Self>,
     ) {
         let logged = LoggedMessage::new(&message, from_project, recipient);
         let this = cx.entity().downgrade();
         let done = Box::new(move |result: Result<(), String>, cx: &mut App| {
-            let _ = this.update(cx, |this, cx| this.delivered(logged, reply, result, cx));
+            let _ = this.update(cx, |this, cx| {
+                if let (Err(_), Some(used)) = (&result, used) {
+                    used.give_back(&mut this.store);
+                    this.save();
+                }
+                this.delivered(logged, reply, result, cx)
+            });
         });
         self.mcp.deliver(recipient, message, done, cx);
     }
@@ -815,10 +837,33 @@ mod tests {
     }
 
     fn answer(fixture: &Fixture, agent: &str, confirm: bool, cx: &mut VisualTestContext) {
+        answer_for(fixture, agent, confirm, None, cx);
+    }
+
+    /// Answers the request waiting for `agent`, allowing it the ways and
+    /// for as long as `picked` says, else as the dialog offers.
+    fn answer_for(
+        fixture: &Fixture,
+        agent: &str,
+        confirm: bool,
+        picked: Option<(store::Direction, store::Lasts)>,
+        cx: &mut VisualTestContext,
+    ) {
         let dialog = waiting(fixture, agent, cx)
             .expect("a request waiting")
             .downcast::<ConfirmDialog>()
             .expect("a message approval");
+        if let Some((direction, lasts)) = picked {
+            let picker = dialog
+                .read_with(cx, |dialog, _| dialog.extra_for_test())
+                .expect("how long it lasts, to pick")
+                .downcast::<view::Allowance>()
+                .expect("the lasts picker");
+            picker.update(cx, |picker, _| {
+                picker.direction = direction;
+                picker.lasts = lasts;
+            });
+        }
         dialog.update(cx, |_, cx| {
             cx.emit(if confirm {
                 ConfirmEvent::Confirm
@@ -830,7 +875,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_first_message_waits_for_the_user_and_later_ones_do_not(cx: &mut TestAppContext) {
+    fn a_message_waits_for_the_user_and_later_ones_as_long_as_allowed(cx: &mut TestAppContext) {
         let (fixture, cx) = fixture(cx);
         let server = &fixture.server;
         let a = server.connect(1, "a", "t-a", cx);
@@ -866,17 +911,27 @@ mod tests {
             "the approval stayed up"
         );
 
+        // Allowed for one message, the one sent: the next asks again.
         server.call(1, 8, "send_message", say("agent-b", "again"), cx);
-        assert_eq!(response(&a).0, 8, "a second message asked again");
+        assert!(a.try_recv().is_err(), "one message was allowed, not two");
+        let day = store::Lasts::For(store::Period::Hours(24));
+        answer_for(&fixture, "a", true, Some((store::Direction::To, day)), cx);
+        assert_eq!(response(&a).0, 8);
         assert!(matches!(b.try_recv(), Ok(AppMessage::Message(_))));
-        // The reverse direction is a pair of its own.
-        server.call(2, 9, "send_message", say("a", "back"), cx);
+        server.call(1, 9, "send_message", say("b", "and again"), cx);
+        assert_eq!(response(&a).0, 9, "a third message waited for the user");
+        assert!(matches!(b.try_recv(), Ok(AppMessage::Message(_))));
+        // The way back keeps its own: one message, from the first answer.
+        server.call(2, 10, "send_message", say("a", "back"), cx);
+        assert_eq!(response(&b).0, 10, "b's answer waited for the user");
+        server.call(2, 11, "send_message", say("a", "back again"), cx);
+        assert!(b.try_recv().is_err(), "b's second answer did not wait");
         assert!(waiting(&fixture, "b", cx).is_some());
         fixture.collab.read_with(cx, |collab, cx| {
             assert_eq!(
                 collab.views["b"].read(cx).log.len(),
-                2,
-                "b's log has both of a's"
+                4,
+                "b's log has all of a's and its answer"
             );
         });
     }

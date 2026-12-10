@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use gpui::{
     div, list, prelude::FluentBuilder as _, px, AnyElement, AnyView, App, AppContext as _, Context,
@@ -21,7 +22,7 @@ use crate::paging;
 use crate::state::AgentId;
 use crate::{theme, thread, ui};
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_component::Sizable as _;
 
 /// Something an agent asked for that waits on the user.
@@ -440,9 +441,9 @@ impl Render for SettingsSection {
                 div()
                     .text_color(theme::fg_dim())
                     .text_xs()
-                    .child("Agents with the harmonium environment can message each other and ask for new agents. The environment (listed under Environments) adds nothing to a command by itself: each agent takes what it provides its own way, which the shipped presets for that agent already spell out, extending the environments that do it. A command of your own needs the same. The first message from one agent to another asks you, and asks again once the allowance is this many hours old (0: every time). It is also how long what an agent may message under Messaging in its form lasts, unless picked otherwise there."),
+                    .child("Agents with the harmonium environment can message each other and ask for new agents. The environment (listed under Environments) adds nothing to a command by itself: each agent takes what it provides its own way, which the shipped presets for that agent already spell out, extending the environments that do it. A command of your own needs the same. A message from one agent to another it may not message yet asks you, and allowing it lets one message through each way unless you pick otherwise. These hours are how long what an agent may message under Messaging in its form lasts as its project's, unless picked otherwise there (0: not at all)."),
             )
-            .child(row("Ask again after (hours)", &self.ask_again_hours))
+            .child(row("Project's permissions last (hours)", &self.ask_again_hours))
     }
 }
 
@@ -596,7 +597,8 @@ pub struct PermissionsView {
 }
 
 /// What a link can be picked to last, the project's aside.
-const PERIODS: [Period; 5] = [
+const PERIODS: [Period; 6] = [
+    Period::Once,
     Period::Hours(1),
     Period::Hours(8),
     Period::Hours(24),
@@ -609,6 +611,7 @@ fn period_text(period: Period) -> String {
         Period::Hours(hours) if hours % 24 == 0 && hours > 24 => format!("{} days", hours / 24),
         Period::Hours(0) => "ask each time".into(),
         Period::Hours(hours) => format!("{hours} h"),
+        Period::Once => "one message".into(),
         Period::Always => "always".into(),
     }
 }
@@ -750,13 +753,15 @@ impl PermissionsView {
 
     /// How long `row` lasts, as a menu to pick from: on a project, always,
     /// since what is in it may take the project's; elsewhere once picked.
+    /// It shows how long this agent may message the other; where being
+    /// messaged by it lasts otherwise, that comes second, to go left of it.
     fn lasts_menu(
         &self,
         row: &PickerRow,
         key: &str,
         view: &Entity<Self>,
         cx: &App,
-    ) -> Option<gpui::AnyElement> {
+    ) -> Option<(gpui::AnyElement, Option<gpui::AnyElement>)> {
         let target = self.target(row)?;
         let Target::Agent { id, .. } = &self.me.agent else {
             return None;
@@ -764,69 +769,113 @@ impl PermissionsView {
         let store = &self.collab.read(cx).store;
         let links = self.edits.over(store);
         let project = links.project_period(id, target.project());
-        let default = links.default_period();
-        // The default is offered wherever it falls, to go back to.
-        let mut periods = PERIODS.to_vec();
-        if !periods.contains(&default) {
-            let at = periods
-                .iter()
-                .position(|period| match (period, default) {
-                    (Period::Hours(hours), Period::Hours(default)) => *hours > default,
-                    _ => true,
-                })
-                .unwrap_or(periods.len());
-            periods.insert(at, default);
-        }
-        let periods = periods.into_iter().map(Lasts::For);
-        let (current, options): (Lasts, Vec<Lasts>) = match row {
-            PickerRow::Project { .. } => (Lasts::For(project), periods.collect()),
+        let periods = period_options(links.default_period())
+            .into_iter()
+            .map(Lasts::For);
+        let mut back_way = None;
+        let (label, current, options) = match row {
+            PickerRow::Project { .. } => {
+                let lasts = Lasts::For(project);
+                (lasts_text(lasts, project), Some(lasts), periods.collect())
+            }
             _ => {
-                let lasts = links.lasts(&self.me.agent, &target, store::now())?;
-                (
-                    lasts,
-                    std::iter::once(Lasts::Project).chain(periods).collect(),
-                )
+                // Lasting as the project's, the way back takes the other
+                // agent's period for this agent's project.
+                let back_project = match &target {
+                    Target::Agent { id, .. } => links.project_period(id, self.me.agent.project()),
+                    _ => project,
+                };
+                let (label, current) = match links.lasts(&self.me.agent, &target, store::now())? {
+                    [Some(to), back] => {
+                        let to_text = lasts_text(to, project);
+                        back_way = back
+                            .map(|back| lasts_text(back, back_project))
+                            .filter(|back| *back != to_text);
+                        (to_text, Some(to))
+                    }
+                    [None, Some(back)] => (lasts_text(back, back_project), Some(back)),
+                    [None, None] => return None,
+                };
+                let options = std::iter::once(Lasts::Project).chain(periods).collect();
+                (label, current, options)
             }
         };
-        let label = match current {
-            Lasts::Project => format!("{} (project)", period_text(project)),
-            Lasts::For(period) => period_text(period),
-        };
+        let back = back_way.map(|text| self.back_way(row, key, text, view));
         let (view, row) = (view.clone(), row.clone());
-        let button = Button::new(SharedString::from(format!("lasts{key}")))
-            .ghost()
-            .xsmall()
-            .label(label)
-            .tooltip("How long this lasts from when it was picked")
-            .dropdown_menu(move |mut menu, _, _| {
-                for &lasts in &options {
-                    let label = match lasts {
-                        Lasts::Project => format!("As the project: {}", period_text(project)),
-                        Lasts::For(period) => period_text(period),
-                    };
-                    let (view, row) = (view.clone(), row.clone());
-                    menu = menu.item(
-                        PopupMenuItem::new(label)
-                            .checked(lasts == current)
-                            .on_click(move |_, _, cx| {
-                                view.update(cx, |view, cx| view.set_lasts(&row, lasts, cx));
-                            }),
-                    );
-                }
-                menu
-            });
-        Some(
-            div()
-                .flex()
-                .flex_none()
-                .justify_end()
-                .w(gpui::px(LASTS_WIDTH))
-                // Or the row hears the click too, and picks itself.
-                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_mouse_up(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(button)
-                .into_any_element(),
-        )
+        let pick = Rc::new(move |lasts, cx: &mut App| {
+            view.update(cx, |view, cx| view.set_lasts(&row, lasts, cx));
+        });
+        let button = lasts_button(
+            format!("lasts{key}"),
+            label,
+            current,
+            project,
+            options,
+            pick,
+        );
+        let menu = div()
+            .flex()
+            .flex_none()
+            .justify_end()
+            .w(gpui::px(LASTS_WIDTH))
+            // Or the row hears the click too, and picks itself.
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(button)
+            .into_any_element();
+        Some((menu, back))
+    }
+
+    /// How long being messaged by the agent `row` lasts, `text`, where it
+    /// lasts otherwise than messaging it: lighter, left of the menu, with a
+    /// right-click menu to take it away, saved with the form.
+    fn back_way(
+        &self,
+        row: &PickerRow,
+        key: &str,
+        text: String,
+        view: &Entity<Self>,
+    ) -> gpui::AnyElement {
+        let (view, row) = (view.clone(), row.clone());
+        let id = SharedString::from(format!("back{key}"));
+        div()
+            .id(id.clone())
+            .debug_selector(move || format!("permission{id}"))
+            .flex_none()
+            .px_1()
+            .text_xs()
+            .text_color(theme::fg_dim())
+            .child(format!("← {text}"))
+            .tooltip(|window, cx| {
+                gpui_component::tooltip::Tooltip::new(
+                    "Recipient (←) has a permission of its own. Right-click to remove it.",
+                )
+                .build(window, cx)
+            })
+            // Or the row hears the click too, and picks itself.
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .context_menu(move |menu, _, _| {
+                let (view, row) = (view.clone(), row.clone());
+                // As wide as its one item, not a menu's usual width.
+                menu.min_w(gpui::px(0.))
+                    .item(PopupMenuItem::new("Remove").on_click(move |_, _, cx| {
+                        view.update(cx, |view, cx| view.remove_back(&row, cx));
+                    }))
+            })
+            .into_any_element()
+    }
+
+    /// Takes away the permission `row` has to message this agent, until
+    /// the form is saved: see [`Edits::remove_way`].
+    fn remove_back(&mut self, row: &PickerRow, cx: &mut Context<Self>) {
+        let Some(target) = self.target(row) else {
+            return;
+        };
+        let store = &self.collab.read(cx).store;
+        self.edits
+            .remove_way(store, &self.me.agent, &target, &target);
+        cx.notify();
     }
 
     /// How long it lasts, then the three arrows, at the end of a row that
@@ -841,39 +890,13 @@ impl PermissionsView {
             PickerRow::Group { id, .. } => format!("g:{id}"),
             PickerRow::Agent { id, .. } => format!("a:{id}"),
         };
-        let arrow = |direction: Direction, glyph: &'static str, help: &'static str| {
+        let arrow = |direction: Direction| {
             let on = picked == Some(direction);
             let implied = !on && effective == Some(direction);
             let (view, row) = (view.clone(), row.clone());
-            let id = SharedString::from(format!("{glyph}{key}"));
-            div()
-                .id(id.clone())
-                .debug_selector(move || format!("permission{id}"))
-                .flex_none()
-                .px_1()
-                .rounded(theme::CORNER_RADIUS)
-                .border_1()
-                .text_sm()
-                .border_color(if on {
-                    theme::accent()
-                } else {
-                    gpui::transparent_black()
-                })
-                .text_color(if on || implied {
-                    theme::accent()
-                } else {
-                    theme::fg_dim()
-                })
-                .hover(|s| s.bg(theme::hover_bg()).text_color(theme::fg()))
-                .tooltip(move |window, cx| {
-                    gpui_component::tooltip::Tooltip::new(help).build(window, cx)
-                })
-                .on_click(move |_, _, cx| {
-                    // Or the row hears the click too, and undoes it.
-                    cx.stop_propagation();
-                    view.update(cx, |view, cx| view.toggle(&row, direction, cx));
-                })
-                .child(glyph)
+            direction_arrow(direction, &key, on, implied, move |cx| {
+                view.update(cx, |view, cx| view.toggle(&row, direction, cx));
+            })
         };
         Some(
             div()
@@ -881,27 +904,226 @@ impl PermissionsView {
                 .flex_none()
                 .items_center()
                 .gap_0p5()
-                .child(
-                    self.lasts_menu(row, &key, view, cx)
-                        .unwrap_or_else(|| div().w(gpui::px(LASTS_WIDTH)).into_any_element()),
-                )
-                .child(arrow(
-                    Direction::To,
-                    "→",
-                    "May message it without asking you. Clicking the row does the same.",
-                ))
-                .child(arrow(
-                    Direction::From,
-                    "←",
-                    "May be messaged by it without asking you.",
-                ))
-                .child(arrow(
-                    Direction::Both,
-                    "⇄",
-                    "May message it, and be messaged by it, without asking you.",
-                ))
+                .map(|controls| match self.lasts_menu(row, &key, view, cx) {
+                    Some((menu, back)) => controls.children(back).child(menu),
+                    None => controls.child(div().w(gpui::px(LASTS_WIDTH))),
+                })
+                .children(DIRECTIONS.map(arrow))
                 .into_any_element(),
         )
+    }
+}
+
+const DIRECTIONS: [Direction; 3] = [Direction::To, Direction::From, Direction::Both];
+
+/// The arrow that picks `direction`, seen from the agent whose form or
+/// request it is in; `key` tells it apart from the other rows' arrows.
+/// `implied`: it is not picked, but other links let messages go that way.
+fn direction_arrow(
+    direction: Direction,
+    key: &str,
+    on: bool,
+    implied: bool,
+    click: impl Fn(&mut App) + 'static,
+) -> impl IntoElement {
+    let (glyph, help) = match direction {
+        Direction::To => (
+            "→",
+            "May message it without asking you. Clicking the row does the same.",
+        ),
+        Direction::From => ("←", "May be messaged by it without asking you."),
+        Direction::Both => (
+            "⇄",
+            "May message it, and be messaged by it, without asking you.",
+        ),
+    };
+    let id = SharedString::from(format!("{glyph}{key}"));
+    div()
+        .id(id.clone())
+        .debug_selector(move || format!("permission{id}"))
+        .flex_none()
+        .px_1()
+        .rounded(theme::CORNER_RADIUS)
+        .border_1()
+        .text_sm()
+        .border_color(if on {
+            theme::accent()
+        } else {
+            gpui::transparent_black()
+        })
+        .text_color(if on || implied {
+            theme::accent()
+        } else {
+            theme::fg_dim()
+        })
+        .hover(|s| s.bg(theme::hover_bg()).text_color(theme::fg()))
+        .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(help).build(window, cx))
+        .on_click(move |_, _, cx| {
+            // In a form, or the row hears the click too, and undoes it.
+            cx.stop_propagation();
+            click(cx);
+        })
+        .child(glyph)
+}
+
+/// What a link can be picked to last, with `default`, the period of a
+/// project not picked otherwise, wherever it falls, to go back to.
+fn period_options(default: Period) -> Vec<Period> {
+    let mut periods = PERIODS.to_vec();
+    if !periods.contains(&default) {
+        let at = periods
+            .iter()
+            .position(|period| *period > default)
+            .unwrap_or(periods.len());
+        periods.insert(at, default);
+    }
+    periods
+}
+
+/// `lasts` in words; `project` is what lasting as the project's comes to.
+fn lasts_text(lasts: Lasts, project: Period) -> String {
+    match lasts {
+        Lasts::Project => format!("{} (project)", period_text(project)),
+        Lasts::For(period) => period_text(period),
+    }
+}
+
+/// A menu to pick how long something lasts from `options`, labelled
+/// `label`, with `current` ticked if it is one; `project` is what lasting
+/// as the project's comes to.
+fn lasts_button(
+    id: String,
+    label: String,
+    current: Option<Lasts>,
+    project: Period,
+    options: Vec<Lasts>,
+    pick: Rc<dyn Fn(Lasts, &mut App)>,
+) -> impl IntoElement {
+    Button::new(SharedString::from(id))
+        .ghost()
+        .xsmall()
+        .label(label)
+        .tooltip(
+            "How long this lasts from when it was picked, or for one message \
+             each way it goes",
+        )
+        .dropdown_menu(move |mut menu, _, _| {
+            for &lasts in &options {
+                let label = match lasts {
+                    Lasts::Project => format!("As the project: {}", period_text(project)),
+                    Lasts::For(period) => period_text(period),
+                };
+                let pick = pick.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(label)
+                        .checked(Some(lasts) == current)
+                        .on_click(move |_, _, cx| pick(lasts, cx)),
+                );
+            }
+            menu
+        })
+}
+
+/// What allowing an agent's message lets it and the agent it messages do
+/// from then on, picked in the request with the arrows and menu an agent's
+/// form has: message each other, for one message each way, unless picked
+/// otherwise. See [`store::Store::allow`].
+pub struct Allowance {
+    collab: Entity<super::Collab>,
+    /// The agent that sent the message, as a [`Target::Agent`].
+    from: Target,
+    from_name: SharedString,
+    to_name: SharedString,
+    to_project: PathBuf,
+    pub direction: Direction,
+    pub lasts: Lasts,
+}
+
+impl Allowance {
+    pub fn new(
+        collab: Entity<super::Collab>,
+        from: Target,
+        from_name: SharedString,
+        to_name: SharedString,
+        to_project: PathBuf,
+    ) -> Self {
+        Self {
+            collab,
+            from,
+            from_name,
+            to_name,
+            to_project,
+            direction: Direction::Both,
+            lasts: Lasts::For(Period::Once),
+        }
+    }
+}
+
+impl Render for Allowance {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Target::Agent { id, .. } = &self.from else {
+            return div();
+        };
+        let links = self.collab.read(cx).store.links();
+        let project = links.project_period(id, &self.to_project);
+        let options = std::iter::once(Lasts::Project)
+            .chain(
+                period_options(links.default_period())
+                    .into_iter()
+                    .map(Lasts::For),
+            )
+            .collect();
+        let this = cx.entity().downgrade();
+        let pick = Rc::new(move |lasts, cx: &mut App| {
+            let _ = this.update(cx, |this, cx| {
+                this.lasts = lasts;
+                cx.notify();
+            });
+        });
+        let (from, to) = (&self.from_name, &self.to_name);
+        let lets = match self.direction {
+            Direction::To => format!("Allowing it lets {from} message {to}:"),
+            Direction::From => format!("Allowing it lets {to} message {from}:"),
+            Direction::Both => format!("Allowing it lets {from} and {to} message each other:"),
+        };
+        let arrow = |direction: Direction| {
+            let this = cx.entity().downgrade();
+            direction_arrow(
+                direction,
+                "allow",
+                self.direction == direction,
+                false,
+                move |cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.direction = direction;
+                        cx.notify();
+                    });
+                },
+            )
+        };
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .text_color(theme::fg_dim())
+            .text_xs()
+            .child(lets)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_0p5()
+                    .child(lasts_button(
+                        "allow-lasts".into(),
+                        lasts_text(self.lasts, project),
+                        Some(self.lasts),
+                        project,
+                        options,
+                        pick,
+                    ))
+                    .children(DIRECTIONS.map(arrow)),
+            )
     }
 }
 
@@ -920,7 +1142,7 @@ impl Render for PermissionsView {
                 "Who this agent may message, or be messaged by, without asking you: \
                  click a project, group or agent for →, or pick ← or ⇄. The other \
                  agent's form shows the same, and either can change it. Pick how long \
-                 each lasts: a project's as long as the Collaboration setting says \
+                 each lasts, or have it let one message each way it goes: a project's as long as the Collaboration setting says \
                  unless changed, and what is picked inside it as the project's unless \
                  given its own. Anyone else is asked for as before.",
             ))

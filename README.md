@@ -61,16 +61,18 @@ and these tools:
 
 | Tools | |
 | --- | --- |
-| `list_agents`, `list_projects`, `send_message`, `spawn_agent` | message other agents and ask for new ones; the first message between two agents, and every spawn, waits for you to allow it in the **Messages** tab |
+| `list_agents`, `list_projects`, `send_message`, `spawn_agent` | message other agents and ask for new ones; a message an agent may not send yet, and every spawn, waits for you to allow it in the **Messages** tab |
 | `close_after_merge` | an agent closes itself once git shows its branch merged into another agent's checkout (and no PR is open) |
 | `show_file` | opens an image (PNG, JPEG, GIF, WebP, BMP), a PDF or Markdown in a tab beside the agent; Markdown is selectable, for drafts the user is to answer |
 | `get_review`, `review_*`, `reply_to_thread`, `resolve_thread` | read your review of its changes and answer in its threads |
 
 **Messaging** in the task form and the agent dialog lets an agent message
 chosen projects, groups or agents without asking (`→`), be messaged by them
-(`←`), or both (`⇄`), for a time (a project's: Settings → Collaboration →
-*Ask again after*, unless changed). Each link is kept once: both agents'
-forms show it, and either can change it.
+(`←`), or both (`⇄`), for one message each way or for a time (a
+project's: Settings → Collaboration, unless changed); each way lasts on its
+own. Each link is kept once: both agents' forms show it, and either can
+change it. **Allow** on a message sets the same, both ways for one message
+unless picked otherwise; it keeps the way back where that allows more.
 
 claude gets messages and review comments over a development channel.
 opencode and pi show no channel: opencode's `messages` plugin and pi's

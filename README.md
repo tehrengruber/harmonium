@@ -122,10 +122,12 @@ compared from: the PR base, the default branch, the upstream, `HEAD`, a
 past review, or any branch or typed ref. Select lines to comment,
 optionally with a suggested change; `ctrl-enter` adds a comment to the review,
 `ctrl-shift-enter` sends it now. `ctrl-f` (or **Find**) searches the whole
-diff, the field in a file's title just that file. Send the review as
+diff, **Find** in a file's title just that file. Send the review as
 *approve*, *request changes* or *comment*. Threads, past reviews and
 outdated comments are listed under Conversation, whose field (`ctrl-f`)
-finds text in its messages, unfolding a thread to show a match.
+finds text in its messages, unfolding a thread to show a match. Its file
+sidebar, filtered apart from the diff's, narrows the threads to a file;
+a file title's *N unresolved threads* opens it filtered to that file.
 
 ## Presets and environments
 

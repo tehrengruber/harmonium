@@ -216,6 +216,16 @@ pub enum Target {
     Overall,
 }
 
+impl Target {
+    /// The file it is on, if it is on one.
+    pub fn path(&self) -> Option<&str> {
+        match self {
+            Target::Lines { path, .. } | Target::File { path } => Some(path),
+            Target::Overall => None,
+        }
+    }
+}
+
 /// Lines `start..=end` of `path` as `state` has it, taken out since.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Removed {

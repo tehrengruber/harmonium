@@ -1,12 +1,11 @@
 //! The Review tab: what the agent changed, the comments on it, and Send.
 
-use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, point, px, rems, AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Div,
+    div, point, px, rems, size, AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Div,
     Entity, FocusHandle, Focusable as _, FontWeight, InteractiveElement as _, IntoElement,
     KeyDownEvent, MouseDownEvent, ParentElement as _, Pixels, Render, ScrollHandle, SharedString,
     Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window,
@@ -86,8 +85,8 @@ pub struct ReviewTab {
     /// The thread last written in on another page: the Conversation page,
     /// drawn next, is held with its end at the bottom.
     written_in: Option<ThreadId>,
-    /// The thread the Conversation page is held at, while `aim` holds it.
-    held: Option<ThreadId>,
+    /// What the Conversation page is held at, while `aim` holds it.
+    held: Option<HeldAt>,
     aim: Option<Aim>,
     /// The messages' text, parsed, so a page is as tall as it was when
     /// its tab is shown again, and stays where it was scrolled to.
@@ -294,9 +293,6 @@ struct ConversationFind {
     /// user's, and left be.
     unfolded_thread: Option<(SharedString, Option<bool>)>,
     unfolded_message: Option<(ThreadId, usize)>,
-    /// Set while the page is to scroll to the match gone to, once it is
-    /// laid out with it.
-    scroll: Rc<Cell<bool>>,
 }
 
 /// The tab's pages: the comparison, with the drafts written on it, and
@@ -565,7 +561,6 @@ impl ReviewTab {
                 matches: Matches::default(),
                 unfolded_thread: None,
                 unfolded_message: None,
-                scroll: Rc::new(Cell::new(false)),
             },
             closed_notes: HashSet::new(),
             _subscriptions: subscriptions,
@@ -964,23 +959,20 @@ impl ReviewTab {
             .map(|review| in_messages(review, &query, self.in_conversation.match_case, &filter))
             .unwrap_or_default();
         let at = self.in_conversation.matches.set(found, go);
-        self.go_to_message(at, cx);
+        self.go_to_message(at.map(|found| found.at), cx);
     }
 
     fn step_in_conversation(&mut self, forward: bool, cx: &mut Context<Self>) {
         let at = self.in_conversation.matches.step(forward);
-        self.go_to_message(at, cx);
+        self.go_to_message(at.map(|found| found.at), cx);
     }
 
-    /// Scroll the Conversation page to `found`, unfolding its thread and
-    /// the message if they are folded. What the match gone to before
-    /// unfolded is folded again, unless `found` is in it too.
-    fn go_to_message(&mut self, found: Option<InMessage>, cx: &mut Context<Self>) {
-        let Some(InMessage {
-            at: (thread, index),
-            ..
-        }) = found
-        else {
+    /// Scroll the Conversation page to the match in message `index` of
+    /// `thread`, unfolding the thread and the message if they are folded.
+    /// What the match gone to before unfolded is folded again, unless this
+    /// one is in it too.
+    fn go_to_message(&mut self, at: Option<(ThreadId, usize)>, cx: &mut Context<Self>) {
+        let Some((thread, index)) = at else {
             return;
         };
         let card = conversation_card(thread);
@@ -1008,7 +1000,38 @@ impl ReviewTab {
         if self.message_folds.remove(&(thread, index)) {
             self.in_conversation.unfolded_message = Some((thread, index));
         }
-        self.in_conversation.scroll.set(true);
+        self.aim_at((thread, index), false, cx);
+    }
+
+    /// The oldest of `thread`'s messages the user has not seen, gone to on
+    /// the Conversation page, at its bottom; then all of them seen. The
+    /// thread and message are unfolded as by hand: a search going on does
+    /// not fold them again.
+    fn go_to_unseen(&mut self, thread: ThreadId, cx: &mut Context<Self>) {
+        let first = self
+            .review
+            .read(cx)
+            .review
+            .as_ref()
+            .and_then(|review| review.thread(thread))
+            .and_then(Thread::first_unseen);
+        if let Some(index) = first {
+            self.fold_by_hand(conversation_card(thread), false);
+            self.in_conversation
+                .unfolded_message
+                .take_if(|was| *was == (thread, index));
+            self.message_folds.remove(&(thread, index));
+            self.aim_at((thread, index), true, cx);
+        }
+        self.review
+            .update(cx, |review, cx| review.mark_seen(thread, cx));
+    }
+
+    /// Scroll the Conversation page to message `at` once it is laid out,
+    /// to its bottom or its top.
+    fn aim_at(&mut self, (thread, index): (ThreadId, usize), bottom: bool, cx: &mut Context<Self>) {
+        self.held = Some(HeldAt::Message(thread, index));
+        self.aim = Some(Aim::new(if bottom { Align::Start } else { Align::Top }));
         cx.notify();
     }
 
@@ -2408,13 +2431,14 @@ struct Drawn {
 }
 
 /// The messages a search under Conversation finds, by thread and where
-/// in it, and the one gone to; with the page's scroll, and whether it is
-/// to be scrolled to that one.
+/// in it, and the current match; with the message the page is held at,
+/// how, and what holds it there.
 struct FoundMarks {
     found: HashSet<(ThreadId, usize)>,
     current: Option<(ThreadId, usize)>,
+    held: Option<((ThreadId, usize), Aim)>,
+    tab: WeakEntity<ReviewTab>,
     scroll: ScrollHandle,
-    go: Rc<Cell<bool>>,
 }
 
 impl Render for ReviewTab {
@@ -2773,6 +2797,20 @@ impl ReviewTab {
         }
         let cannot_ask = self.review.read(cx).cannot_ask(cx);
         let asked = self.review.read(cx).asked(cx);
+        if self.page == Page::Conversation {
+            if let Some(id) = self.written_in.take() {
+                self.held = Some(HeldAt::Thread(id));
+                self.aim = Some(Aim::new(Align::End));
+            }
+            let held = self.held.map(|held| conversation_card(held.thread()));
+            // A thread the filter hides is not waited for.
+            if !held.is_some_and(|card| conversation.iter().any(|(id, _)| *id == card)) {
+                self.aim = None;
+            }
+            if self.aim.is_none() {
+                self.held = None;
+            }
+        }
         let drawn = Rc::new(Drawn {
             tab: cx.entity().downgrade(),
             cards,
@@ -2790,8 +2828,14 @@ impl ReviewTab {
                 FoundMarks {
                     found: matches.found.iter().map(|found| found.at).collect(),
                     current: matches.current().map(|found| found.at),
+                    held: match (self.held, self.aim) {
+                        (Some(HeldAt::Message(thread, index)), Some(aim)) => {
+                            Some(((thread, index), aim))
+                        }
+                        _ => None,
+                    },
+                    tab: cx.entity().downgrade(),
                     scroll: self.conversation_scroll.clone(),
-                    go: self.in_conversation.scroll.clone(),
                 }
             }),
         });
@@ -2881,24 +2925,15 @@ impl ReviewTab {
                 open: self.deleted_open.contains(&None),
                 cards: deleted_cards,
             };
-            if let Some(id) = self.written_in.take() {
-                self.held = Some(id);
-                self.aim = Some(Aim::new(Align::End));
-            }
-            let held = self.held.map(conversation_card);
-            // A thread the filter hides is not waited for.
-            if !held.is_some_and(|card| conversation.iter().any(|(id, _)| *id == card)) {
-                self.aim = None;
-            }
-            if self.aim.is_none() {
-                self.held = None;
-            }
-            let held = self.held.zip(self.aim).map(|(id, aim)| Held {
-                card: conversation_card(id),
-                aim,
-                tab: cx.entity().downgrade(),
-                scroll: self.conversation_scroll.clone(),
-            });
+            let held = match (self.held, self.aim) {
+                (Some(HeldAt::Thread(id)), Some(aim)) => Some(Held {
+                    card: conversation_card(id),
+                    aim,
+                    tab: cx.entity().downgrade(),
+                    scroll: self.conversation_scroll.clone(),
+                }),
+                _ => None,
+            };
             let list = conversation_page(&drawn, &conversation, &deleted, filtered, held, cx)
                 .track_scroll(&self.conversation_scroll)
                 .into_any_element();
@@ -3530,48 +3565,24 @@ fn in_messages(review: &Review, query: &str, match_case: bool, filter: &str) -> 
         .collect()
 }
 
-/// `row`, the message `at`, marked if the search found it: the one gone to
-/// more strongly, and scrolled to once laid out when that is asked for.
+/// `row`, the message `at`, marked if the search found it, the current
+/// match more strongly; scrolled to once laid out if it is the message
+/// gone to and that is asked for.
 fn mark_found(row: Div, at: (ThreadId, usize), marks: &FoundMarks) -> Div {
-    if !marks.found.contains(&at) {
-        return row;
-    }
-    let current = marks.current == Some(at);
-    let row = row.relative().rounded(theme::CORNER_RADIUS).bg(if current {
-        theme::accent().alpha(0.25)
+    let row = if marks.found.contains(&at) {
+        row.rounded(theme::CORNER_RADIUS)
+            .bg(if marks.current == Some(at) {
+                theme::accent().alpha(0.25)
+            } else {
+                theme::warn().alpha(0.15)
+            })
     } else {
-        theme::warn().alpha(0.15)
-    });
-    if !current {
-        return row;
+        row
+    };
+    match marks.held {
+        Some((held, aim)) if held == at => held_at(row, aim, marks.tab.clone(), &marks.scroll),
+        _ => row,
     }
-    let (scroll, go) = (marks.scroll.clone(), marks.go.clone());
-    // Where the message is is known only once laid out: then the page is
-    // moved, if it does not show the message whole, to its top.
-    let measure = gpui::canvas(
-        move |bounds, window, _| {
-            if !go.replace(false) {
-                return;
-            }
-            let view = scroll.bounds();
-            if bounds.top() >= view.top() && bounds.bottom() <= view.bottom() {
-                return;
-            }
-            let offset = scroll.offset();
-            let room = window.line_height();
-            let y = (offset.y - (bounds.top() - view.top()) + room)
-                .min(px(0.))
-                .max(-scroll.max_offset().y);
-            scroll.set_offset(point(offset.x, y));
-            window.refresh();
-        },
-        |_, _, _, _| {},
-    )
-    .absolute()
-    .top_0()
-    .left_0()
-    .size_full();
-    row.child(measure)
 }
 
 /// How the Conversation page is held at what was gone to (see
@@ -3599,6 +3610,26 @@ impl Aim {
 enum Align {
     /// Its bottom, however tall: the end of a thread just written in.
     End,
+    /// Its top, a line down, if it is not shown whole: a match.
+    Top,
+    /// Its bottom, with what came before it above; its top if it is taller
+    /// than the page: the oldest new message, read from its start.
+    Start,
+}
+
+/// What the Conversation page is held at: a thread's card, or a message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeldAt {
+    Thread(ThreadId),
+    Message(ThreadId, usize),
+}
+
+impl HeldAt {
+    fn thread(self) -> ThreadId {
+        match self {
+            Self::Thread(id) | Self::Message(id, _) => id,
+        }
+    }
 }
 
 /// `element`, what the page `scroll` moves is held at as `aim` says, `tab`
@@ -3609,11 +3640,27 @@ fn held_at(element: Div, mut aim: Aim, tab: WeakEntity<ReviewTab>, scroll: &Scro
     let measure = gpui::canvas(
         move |bounds, window, cx| {
             let offset = scroll.offset();
-            let held = if aim.scrolled_to.is_some_and(|at| at != offset) {
+            let view = scroll.bounds();
+            let whole = bounds.top() >= view.top() && bounds.bottom() <= view.bottom();
+            let held = if aim.scrolled_to.is_some_and(|at| at != offset)
+                || (aim.scrolled_to.is_none() && aim.align == Align::Top && whole)
+            {
                 None
             } else {
                 let moved = match aim.align {
                     Align::End => end_at_bottom(bounds, &scroll),
+                    Align::Start => {
+                        let height = bounds.size.height.min(view.size.height);
+                        let start = Bounds::new(bounds.origin, size(bounds.size.width, height));
+                        end_at_bottom(start, &scroll)
+                    }
+                    Align::Top => {
+                        let y = (offset.y - (bounds.top() - view.top()) + window.line_height())
+                            .min(px(0.))
+                            .max(-scroll.max_offset().y);
+                        scroll.set_offset(point(offset.x, y));
+                        y != offset.y
+                    }
                 };
                 if moved {
                     // This frame was laid out where the page was: drawn
@@ -4548,16 +4595,23 @@ fn thread_card(drawn: &Rc<Drawn>, id: &str, card: &Card, in_diff: bool) -> AnyEl
     }
     if card.unseen > 0 && card.live {
         let seen = tab(drawn);
+        // Under Conversation, where every message is, it goes to them.
+        let go = drawn.found.is_some();
         heading = heading.child(
             div()
                 .id(SharedString::from(format!("{id}-seen")))
+                .debug_selector(|| format!("{id}-seen"))
                 .text_color(theme::accent())
                 .cursor_pointer()
                 .child(format!("{} new", card.unseen))
                 .on_click(move |_, _, cx| {
                     seen.update(cx, |this, cx| {
-                        this.review
-                            .update(cx, |review, cx| review.mark_seen(thread, cx));
+                        if go {
+                            this.go_to_unseen(thread, cx);
+                        } else {
+                            this.review
+                                .update(cx, |review, cx| review.mark_seen(thread, cx));
+                        }
                     })
                     .ok();
                 }),
@@ -4814,7 +4868,8 @@ fn thread_card(drawn: &Rc<Drawn>, id: &str, card: &Card, in_diff: bool) -> AnyEl
                     .markdown(body_id(id, index), message.body.clone())
             }),
             dim,
-        );
+        )
+        .debug_selector(|| format!("{id}-message-{index}"));
         card_box = card_box
             .child(match &drawn.found {
                 Some(marks) => mark_found(row, (thread, index), marks),
@@ -6659,6 +6714,105 @@ mod tests {
             "the draft is not edited"
         );
         assert!(cx.debug_bounds(reply).is_some(), "the reply is gone");
+    }
+
+    /// A thread's new messages, clicked under Conversation, go to the
+    /// oldest of them, and are seen.
+    #[gpui::test]
+    fn new_messages_clicked_go_to_the_oldest(cx: &mut gpui::TestAppContext) {
+        use crate::review::repo::tests::write;
+        use crate::review::store::{Asking, Side, Target};
+
+        let (fixture, cx) = super::super::tests::fixture(cx);
+        write(&fixture.repos.clone, "lib.rs", "line\n");
+        let review = super::super::tests::open(&fixture, "a", cx);
+        let to = review.read_with(cx, |review, _| review.shown.as_ref().unwrap().to);
+        // Long, so the new messages are well below the first screen.
+        let long = "paragraph\n\n".repeat(100);
+        // Past what is parsed at once: laid out short until its parse,
+        // in the background, comes in.
+        let first = "word ".repeat(1000);
+        assert!(first.len() > 4096);
+        let thread = cx.update(|_, cx| {
+            review.update(cx, |review, cx| {
+                let target = Target::Lines {
+                    state: to,
+                    side: Side::New,
+                    path: "lib.rs".into(),
+                    start: 1,
+                    end: 1,
+                    removed: None,
+                };
+                let ours = review.review.as_mut().unwrap();
+                let id = ours.ask_in(Asking::Target(target), &long, None).unwrap();
+                ours.asked(id, &long, None, 1).unwrap();
+                ours.agent_reply(id, long.clone(), 2).unwrap();
+                ours.mark_seen(id).unwrap();
+                for (now, text) in [(3, first.as_str()), (4, &long), (5, "The last.")] {
+                    ours.agent_reply(id, text.to_string(), now).unwrap();
+                }
+                cx.notify();
+                id
+            })
+        });
+        cx.run_until_parked();
+
+        let mcp = cx.update(|_, cx| fixture.reviews.read(cx).shared.mcp.clone());
+        let holder = Rc::new(std::cell::RefCell::new(None));
+        let keep = holder.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let tab = cx.new(|cx| ReviewTab::new(review, mcp, window, cx));
+            *keep.borrow_mut() = Some(tab.clone());
+            gpui_component::Root::new(tab, window, cx)
+        });
+        let tab = holder.borrow_mut().take().unwrap();
+        cx.update(|_, cx| {
+            tab.update(cx, |tab, cx| {
+                tab.page = Page::Conversation;
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        let card = conversation_card(thread);
+        let first_new: &'static str = format!("{card}-message-2").leak();
+        let shown = |cx: &mut gpui::VisualTestContext| {
+            let view = tab.read_with(cx, |tab, _| tab.conversation_scroll.bounds());
+            cx.debug_bounds(first_new)
+                .is_some_and(|at| at.top() >= view.top() && at.bottom() <= view.bottom())
+        };
+        assert!(!shown(cx), "below the first screen");
+
+        let new: &'static str = format!("{card}-seen").leak();
+        let at = cx.debug_bounds(new).expect("its new messages").center();
+        cx.simulate_click(at, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(shown(cx), "gone to the oldest new message");
+        let (view, max) = tab.read_with(cx, |tab, _| {
+            let scroll = &tab.conversation_scroll;
+            (scroll.bounds(), scroll.max_offset().y)
+        });
+        let at = cx.debug_bounds(first_new).unwrap();
+        assert!(
+            (view.bottom() - at.bottom()).abs() < px(1.),
+            "{at:?} ends at the bottom of {view:?}"
+        );
+        assert!(max > px(0.));
+
+        // Scrolled by the user, it is no longer held there.
+        cx.update(|_, cx| {
+            tab.update(cx, |tab, _| tab.conversation_scroll.page(false));
+            tab.update(cx, |_, cx| cx.notify());
+        });
+        cx.run_until_parked();
+        let held = tab.read_with(cx, |tab, _| tab.aim.is_some());
+        assert!(!held, "held after the user scrolled");
+        assert!(!shown(cx), "moved back to it");
+        let unseen = tab.read_with(cx, |tab, cx| {
+            let review = tab.review.read(cx).review.clone().unwrap();
+            review.unseen()
+        });
+        assert_eq!(unseen, 0, "seen");
+        assert!(cx.debug_bounds(new).is_none());
     }
 
     /// The search bar opens on the app's find chord, finds as it is typed

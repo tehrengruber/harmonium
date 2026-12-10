@@ -170,6 +170,18 @@ impl Thread {
         self.agent_messages().saturating_sub(self.seen)
     }
 
+    /// Where the oldest of the agent's messages the user has not seen is,
+    /// of those not deleted.
+    pub fn first_unseen(&self) -> Option<usize> {
+        self.messages
+            .iter()
+            .enumerate()
+            .filter(|(_, message)| message.by == By::Agent)
+            .skip(self.seen)
+            .find(|(_, message)| message.deleted.is_none())
+            .map(|(index, _)| index)
+    }
+
     fn agent_messages(&self) -> usize {
         self.messages.iter().filter(|m| m.by == By::Agent).count()
     }
@@ -1286,6 +1298,25 @@ mod tests {
         review.agent_resolve(asked).unwrap();
         assert!(review.thread(asked).unwrap().resolved);
         assert!(review.agent_reply(ThreadId(99), "x".into(), 4).is_err());
+    }
+
+    #[test]
+    fn the_oldest_unseen_is_the_first_agent_message_not_seen_nor_deleted() {
+        let mut review = compared();
+        let id = review
+            .ask_in(Asking::Target(lines(1)), "why?", None)
+            .unwrap();
+        review.asked(id, "why?", None, 1).unwrap();
+        review.agent_reply(id, "seen".into(), 2).unwrap();
+        review.mark_seen(id).unwrap();
+        assert_eq!(review.thread(id).unwrap().first_unseen(), None);
+        review.reply(id, "more?", None, 3).unwrap();
+        for (now, text) in [(4, "new"), (5, "newer")] {
+            review.agent_reply(id, text.into(), now).unwrap();
+        }
+        assert_eq!(review.thread(id).unwrap().first_unseen(), Some(3));
+        review.delete_message(id, 3, 6).unwrap();
+        assert_eq!(review.thread(id).unwrap().first_unseen(), Some(4));
     }
 
     #[test]

@@ -481,10 +481,11 @@ mod tests {
     }
 }
 
-/// A note in a box of its own colour, faint behind its text: what a view
-/// has to say about itself, such as an error. The caller adds what closes it,
-/// if anything does, as a further child.
-pub fn note(color: gpui::Hsla, text: impl IntoElement) -> Div {
+/// A message in a box of its own colour, faint behind its text: what a view
+/// has to say about itself or one of its fields. The one element for errors
+/// and warnings, so they look alike and can all be copied. The caller adds
+/// what acts on it, such as a × that closes it, as a further child.
+pub fn note(id: impl Into<ElementId>, color: gpui::Hsla, text: impl Into<SharedString>) -> Div {
     div()
         .flex()
         .items_start()
@@ -496,5 +497,21 @@ pub fn note(color: gpui::Hsla, text: impl IntoElement) -> Div {
         .border_color(color.opacity(0.5))
         .bg(color.opacity(0.08))
         .text_sm()
-        .child(div().flex_1().min_w_0().text_color(color).child(text))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_color(color)
+                .child(selectable(id, text)),
+        )
+}
+
+/// A [`note`] saying what went wrong.
+pub fn error_note(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Div {
+    note(id, theme::error(), text)
+}
+
+/// A [`note`] saying what may go wrong.
+pub fn warning_note(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Div {
+    note(id, theme::warn(), text)
 }

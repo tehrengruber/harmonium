@@ -14,7 +14,7 @@ use gpui::{
     Styled as _, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 
-use crate::theme;
+use crate::{theme, ui};
 
 struct Fatal {
     headline: SharedString,
@@ -82,13 +82,13 @@ impl Render for Fatal {
                         div()
                             .text_color(theme::error())
                             .text_lg()
-                            .child(self.headline.clone()),
+                            .child(ui::selectable("fatal-headline", self.headline.clone())),
                     )
-                    .children(
-                        self.paragraphs
-                            .iter()
-                            .map(|text| div().text_color(theme::fg_dim()).child(text.clone())),
-                    )
+                    .children(self.paragraphs.iter().enumerate().map(|(index, text)| {
+                        div()
+                            .text_color(theme::fg_dim())
+                            .child(ui::selectable(("fatal-paragraph", index), text.clone()))
+                    }))
                     .child(
                         div().flex().justify_end().pt_2().child(
                             div()
@@ -148,7 +148,11 @@ pub fn show(headline: impl Into<SharedString>, paragraphs: Vec<SharedString>) {
                     }),
                     ..Default::default()
                 },
-                |window, cx| cx.new(|cx| Fatal::new(headline, paragraphs, window, cx)),
+                // In a Root, which draws the selection and copies it.
+                |window, cx| {
+                    let fatal = cx.new(|cx| Fatal::new(headline, paragraphs, window, cx));
+                    cx.new(|cx| gpui_component::Root::new(fatal, window, cx))
+                },
             );
             // Nowhere to report this to but the terminal, which already has the
             // message this window was going to carry.

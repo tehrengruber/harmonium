@@ -28,7 +28,7 @@ use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::scroll::{Scrollbar, ScrollbarAxis, ScrollbarMode};
 
 use super::pdf_protocol::{self as protocol, Request};
-use crate::theme;
+use crate::{theme, ui};
 use renderer::{RenderError, Renderer};
 
 pub use protocol::MAX_PAGES;
@@ -465,7 +465,7 @@ impl Render for PdfView {
                     .justify_center()
                     .text_sm()
                     .text_color(theme::error())
-                    .child(text)
+                    .child(ui::selectable("notice", text))
             };
             // The image would take its pixel size as its own: a box around
             // it sets the size instead.

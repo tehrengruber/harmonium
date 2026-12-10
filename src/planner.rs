@@ -12,8 +12,8 @@ use std::process::Command;
 
 use crate::git::{
     base_start_point, branch_exists_locally, commits_behind_remote, default_branch,
-    existing_worktree_for_branch, fast_forward_branch, git, local_branches, remote_branches,
-    remote_ref_for_branch, sanitize_for_path, worktrees_dir,
+    existing_worktree_for_branch, fast_forward_branch, git, local_branches, lock_reason,
+    lock_worktree, remote_branches, remote_ref_for_branch, sanitize_for_path, worktrees_dir,
 };
 use crate::shell;
 use crate::state::WorkspaceMode;
@@ -543,8 +543,14 @@ pub fn resolve_workspace(
                 .filter(|b| !b.trim().is_empty())
                 .ok_or_else(|| anyhow!("plan mode {mode:?} requires a branch"))?;
 
-            // One worktree per branch: reuse if it already exists.
+            let reason = lock_reason(&agent_name);
+            // One worktree per branch: reuse if it already exists. Locked
+            // like a new one, as harmonium deletes it with the agent alike.
             if let Some(path) = existing_worktree_for_branch(repo, &branch) {
+                let main = crate::platform::real_path(repo.to_path_buf());
+                if crate::platform::real_path(path.clone()) != main {
+                    lock_worktree(repo, &path, &reason)?;
+                }
                 return Ok(Workspace {
                     workdir: path,
                     branch: Some(branch),
@@ -561,12 +567,27 @@ pub fn resolve_workspace(
 
             if mode == PlanMode::ExistingBranch {
                 if branch_exists_locally(repo, &branch) {
-                    git(repo, &["worktree", "add", &dir_str, &branch])?;
+                    git(
+                        repo,
+                        &[
+                            "worktree", "add", "--lock", "--reason", &reason, &dir_str, &branch,
+                        ],
+                    )?;
                 } else if let Some(remote_ref) = remote_ref_for_branch(repo, &branch) {
                     // Create a local tracking branch in the new worktree.
                     git(
                         repo,
-                        &["worktree", "add", "-b", &branch, &dir_str, &remote_ref],
+                        &[
+                            "worktree",
+                            "add",
+                            "--lock",
+                            "--reason",
+                            &reason,
+                            "-b",
+                            &branch,
+                            &dir_str,
+                            &remote_ref,
+                        ],
                     )?;
                 } else {
                     bail!("branch `{branch}` not found locally or on any remote");
@@ -579,7 +600,12 @@ pub fn resolve_workspace(
                     .unwrap_or_else(|| default_branch(repo));
                 if branch_exists_locally(repo, &branch) {
                     // Planner said "new" but it already exists; just use it.
-                    git(repo, &["worktree", "add", &dir_str, &branch])?;
+                    git(
+                        repo,
+                        &[
+                            "worktree", "add", "--lock", "--reason", &reason, &dir_str, &branch,
+                        ],
+                    )?;
                 } else {
                     let start = base_start_point(repo, &base)?;
                     // Refused rather than silently started behind: a worktree
@@ -607,7 +633,13 @@ pub fn resolve_workspace(
                             .into());
                         }
                     }
-                    git(repo, &["worktree", "add", "-b", &branch, &dir_str, &start])?;
+                    git(
+                        repo,
+                        &[
+                            "worktree", "add", "--lock", "--reason", &reason, "-b", &branch,
+                            &dir_str, &start,
+                        ],
+                    )?;
                 }
             }
             Ok(Workspace {
@@ -622,7 +654,7 @@ pub fn resolve_workspace(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::{fetch_remote, is_dirty, remove_worktree};
+    use crate::git::{fetch_remote, is_dirty, remove_worktree, worktree_lock};
 
     #[test]
     fn parses_plain_json() {
@@ -947,9 +979,8 @@ mod tests {
             base_branch: Some("main".into()),
             agent_name: Some("stale base".into()),
         };
-        // `HARMONIUM_DATA_DIR` is deliberately left alone: `worktree_lifecycle`
-        // sets it, these tests share a process, and two of them writing one
-        // global would be a race. Under `cfg(test)` `data_dir()` already
+        // `HARMONIUM_DATA_DIR` is deliberately left alone: these tests share
+        // a process, and writing one global would be a race. Under `cfg(test)` `data_dir()` already
         // refuses to resolve to a real session, which is all this needs.
         let error = resolve_workspace(&repo, &plan, "stale base", BaseCheck::against("origin"))
             .expect_err("a base behind origin must not be branched from");
@@ -1070,13 +1101,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         let repo = base.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
-        // Put the worktrees this test makes next to everything else it makes,
-        // so removing `base` at the end takes them with it. Isolation from a
-        // running harmonium doesn't depend on this line — `data_dir()` refuses
-        // to resolve to a real session under `cfg(test)` — but the cleanup
-        // does. Tests in this module run in one process; only this one touches
-        // the env var.
-        std::env::set_var("HARMONIUM_DATA_DIR", base.join("data"));
+        // `HARMONIUM_DATA_DIR` is left alone: the tests share a process, and
+        // pointing it at `base`, removed below, removed the worktrees of
+        // tests running alongside. This test's own worktrees directory is
+        // named after `repo`, so it is removed alone at the end.
 
         let run = |args: &[&str]| {
             let out = Command::new("git")
@@ -1110,6 +1138,11 @@ mod tests {
             resolve_workspace(&repo, &plan, "test task", BaseCheck::against("origin")).unwrap();
         assert!(ws.workdir.join("a.txt").exists());
         assert_eq!(ws.branch.as_deref(), Some("harmonium/test-task"));
+        // Locked, so no other agent's `git worktree prune` can take it.
+        assert_eq!(
+            worktree_lock(&repo, &ws.workdir).as_deref(),
+            Some("harmonium agent test task")
+        );
 
         // Same branch again: must reuse the same worktree (one per branch).
         let ws2 =
@@ -1132,6 +1165,7 @@ mod tests {
         .unwrap();
         assert!(ws3.workdir.join("a.txt").exists());
         assert_ne!(ws3.workdir, ws.workdir);
+        assert!(worktree_lock(&repo, &ws3.workdir).is_some());
 
         // A given base: the new branch forks from it, not from main.
         let git_out = |dir: &Path, args: &[&str]| git(dir, args).unwrap().trim().to_string();
@@ -1148,6 +1182,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ws5.branch.as_deref(), Some("on-feature"));
+        assert!(worktree_lock(&repo, &ws5.workdir).is_some());
         assert_eq!(
             git_out(&ws5.workdir, &["rev-parse", "HEAD"]),
             git_out(&repo, &["rev-parse", "feature/existing"])
@@ -1178,12 +1213,33 @@ mod tests {
         assert_eq!(ws4.workdir, repo);
         assert!(ws4.branch.is_none());
 
+        // What another agent's sandbox sees: the shared `.git`, but not this
+        // worktree. Its prune, explicit or from `gc --auto`, leaves it be.
+        let hidden = base.join("hidden");
+        std::fs::rename(&ws.workdir, &hidden).unwrap();
+        run(&["worktree", "prune"]);
+        std::fs::rename(&hidden, &ws.workdir).unwrap();
+        assert_eq!(
+            existing_worktree_for_branch(&repo, "harmonium/test-task"),
+            Some(ws.workdir.clone())
+        );
+        assert!(!is_dirty(&ws.workdir).unwrap(), "the worktree still works");
+
+        // A worktree from before harmonium locked them is removed alike.
+        run(&["worktree", "unlock", &ws3.workdir.to_string_lossy()]);
+        remove_worktree(&repo, &ws3.workdir).unwrap();
+        assert!(!ws3.workdir.exists());
+
         // A fresh worktree is clean; any uncommitted work makes it dirty.
         assert!(!is_dirty(&ws.workdir).unwrap());
         std::fs::write(ws.workdir.join("b.txt"), "wip").unwrap();
         assert!(is_dirty(&ws.workdir).unwrap(), "untracked file counts");
         // Removal refuses while it is dirty, so no work can be lost.
         assert!(remove_worktree(&repo, &ws.workdir).is_err());
+        assert!(
+            worktree_lock(&repo, &ws.workdir).is_some(),
+            "a refused removal leaves it locked"
+        );
         std::fs::remove_file(ws.workdir.join("b.txt")).unwrap();
         assert!(!is_dirty(&ws.workdir).unwrap());
 
@@ -1193,6 +1249,7 @@ mod tests {
         assert!(branch_exists_locally(&repo, "harmonium/test-task"));
         assert!(existing_worktree_for_branch(&repo, "harmonium/test-task").is_none());
 
+        let _ = std::fs::remove_dir_all(worktrees_dir(&repo));
         let _ = std::fs::remove_dir_all(&base);
     }
 

@@ -163,6 +163,7 @@ fn main() {
     // Before anything is opened: a state file we can't read is fatal, and the
     // message for it belongs on the terminal, not behind a window.
     let (state_file, state) = load_state_or_exit();
+    git::lock_agent_worktrees(&state);
     if let Some(problem) = shell::bash_problem() {
         eprintln!("harmonium: {problem}");
         fatal::show("Harmonium can't start", vec![problem.into()]);

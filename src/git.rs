@@ -128,12 +128,94 @@ pub fn is_dirty(workdir: &Path) -> Result<bool> {
     Ok(!git(workdir, &["status", "--porcelain"])?.trim().is_empty())
 }
 
+/// Why harmonium locks an agent's worktree, as `git worktree list` shows it.
+pub(crate) fn lock_reason(agent: &str) -> String {
+    format!("harmonium agent {agent}")
+}
+
+/// Lock the worktree at `workdir`, so no `git worktree prune` deletes its
+/// record — `git gc --auto` runs one after commits, fetches and merges.
+/// An agent's sandbox mounts the shared `.git` but only its own worktree,
+/// so to it every other agent's worktree looks gone, and an unlocked one
+/// would be pruned from under its agent. Already locked counts as done.
+pub(crate) fn lock_worktree(repo: &Path, workdir: &Path, reason: &str) -> Result<()> {
+    let path = workdir.to_string_lossy();
+    match git(repo, &["worktree", "lock", "--reason", reason, &path]) {
+        Err(error) if !format!("{error:#}").contains("already locked") => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Lock the worktrees of agents created before harmonium locked them, in
+/// the background: one `git` per agent is not worth delaying the window for.
+/// Agents in the repository's own checkout have no worktree to lock.
+pub fn lock_agent_worktrees(state: &crate::state::AppState) {
+    let worktrees: Vec<_> = state
+        .projects
+        .iter()
+        .flat_map(|project| {
+            project
+                .agents
+                .iter()
+                .filter(|agent| agent.branch.is_some() && agent.workdir != project.path)
+                .map(|agent| {
+                    (
+                        project.path.clone(),
+                        agent.workdir.clone(),
+                        agent.name.clone(),
+                    )
+                })
+        })
+        .collect();
+    std::thread::spawn(move || {
+        for (repo, workdir, name) in worktrees {
+            if !workdir.is_dir() || worktree_lock(&repo, &workdir).is_some() {
+                continue;
+            }
+            match lock_worktree(&repo, &workdir, &lock_reason(&name)) {
+                Ok(()) => crate::log::info(format!("agent {name}: worktree locked")),
+                Err(error) => crate::log::info(format!(
+                    "agent {name}: cannot lock worktree {}: {error:#}",
+                    workdir.display()
+                )),
+            }
+        }
+    });
+}
+
+/// The reason `workdir` is locked with, if it is.
+pub(crate) fn worktree_lock(repo: &Path, workdir: &Path) -> Option<String> {
+    let out = git(repo, &["worktree", "list", "--porcelain"]).ok()?;
+    let target = crate::platform::real_path(workdir.to_path_buf());
+    let mut here = false;
+    for line in out.lines() {
+        if let Some(p) = line.strip_prefix("worktree ") {
+            here = crate::platform::real_path(PathBuf::from(p)) == target;
+        } else if here && (line == "locked" || line.starts_with("locked ")) {
+            return Some(line["locked".len()..].trim().to_string());
+        }
+    }
+    None
+}
+
 /// Delete the worktree at `workdir`, both its directory and the metadata
 /// `repo` keeps for it. The **branch is left alone**: its commits are what the
 /// work actually is, and they stay reachable once the checkout is gone.
+///
+/// Unlocks it first, since git refuses to remove a locked worktree, and
+/// locks it again if git refuses anyway (uncommitted changes), so a refused
+/// removal leaves it protected as before.
 pub fn remove_worktree(repo: &Path, workdir: &Path) -> Result<()> {
-    git(repo, &["worktree", "remove", &workdir.to_string_lossy()])?;
-    Ok(())
+    let path = workdir.to_string_lossy();
+    let lock = worktree_lock(repo, workdir);
+    if lock.is_some() {
+        git(repo, &["worktree", "unlock", &path])?;
+    }
+    let removed = git(repo, &["worktree", "remove", &path]);
+    if let (Err(_), Some(reason)) = (&removed, &lock) {
+        let _ = lock_worktree(repo, workdir, reason);
+    }
+    removed.map(drop)
 }
 
 pub(crate) fn branch_exists_locally(repo: &Path, branch: &str) -> bool {

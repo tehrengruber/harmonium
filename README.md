@@ -35,6 +35,8 @@ sidebar.
   screen when planning finishes.
 - Removing an agent deletes its worktree only if it is clean; the branch is
   kept. A project can only be removed once it has no agents.
+- Agents' worktrees are locked (`git worktree lock`), so a `git worktree
+  prune` or `git gc` in a sandbox that can't see them leaves them alone.
 
 Each agent has its terminal plus any number of shell tabs (draggable) in its
 workdir. Sessions restart lazily when selected, resuming the previous one.

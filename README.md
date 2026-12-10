@@ -131,6 +131,8 @@ finds text in its messages, unfolding a thread to show a match. Its file
 sidebar, filtered apart from the diff's, narrows the threads to a file;
 a file title's *N unresolved threads* opens it filtered to that file. A
 thread's location, unless outdated, goes back to its lines in the diff.
+Threads and messages can be deleted; they stay in a folded **Deleted**
+section, hidden from the agent, until restored.
 
 ## Presets and environments
 

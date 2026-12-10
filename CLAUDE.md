@@ -43,6 +43,11 @@
   `cfg(test)` `data_dir()` refuses to resolve to a real data directory and
   falls back to a per-process temp dir. **Running the binary is not** — always
   start it with `HARMONIUM_DATA_DIR` pointing somewhere disposable.
+- **No `Rc<Cell>`/`RefCell` flags in tests** to record that a callback ran or
+  a view was notified. Assert on the outcome instead: what is drawn (tag the
+  element with `debug_selector` and read `cx.debug_bounds`) or the state an
+  entity holds. Only fall back to a cell when the outcome can't be observed
+  without adding test-only code to the app.
 - When a test needs the real `claude` CLI running inside a terminal (e.g.
   reproducing TUI rendering or selection behaviour), **always pin a cheap
   model**: `claude --model haiku`. The same goes for the planner, which

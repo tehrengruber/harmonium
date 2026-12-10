@@ -505,6 +505,16 @@ impl Workspace {
             .collect()
     }
 
+    /// What a new task's form offers to tick, read from here as it draws.
+    fn offered_to_forms(cx: &Context<Self>) -> dialogs::Offered {
+        dialogs::Offered::from(&cx.entity(), |this: &Self, cx| {
+            (
+                this.offered_environments(cx),
+                this.state.settings.presets.clone(),
+            )
+        })
+    }
+
     /// The user's environments and those extensions offer, in the order
     /// the user put them: what the dialogs list to tick, and what an
     /// agent's are looked up in.
@@ -915,7 +925,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyView {
-        let environments = self.offered_environments(cx);
+        let offered = Self::offered_to_forms(cx);
         let last_used = self.last_spawned_preset(&request.project_path);
         let agent = state::new_agent_id();
         let form = extension::AgentForm {
@@ -930,7 +940,7 @@ impl Workspace {
                 None,
                 last_used.as_ref(),
                 &self.state.settings,
-                environments,
+                offered,
                 window,
                 cx,
             );
@@ -6238,6 +6248,62 @@ mod tests {
                 ["cluster", "scratch"]
             );
         });
+    }
+
+    /// A draft open while the settings are saved shows the environments in
+    /// their new order.
+    #[gpui::test]
+    fn an_open_draft_follows_the_environments_saved(cx: &mut gpui::TestAppContext) {
+        let (workspace, cx) = test_window(cx);
+        let environments = |names: &[&str]| -> Vec<state::EnvPresetRecord> {
+            names
+                .iter()
+                .map(|name| state::EnvPresetRecord {
+                    id: (*name).into(),
+                    name: name.to_string(),
+                    ..Default::default()
+                })
+                .collect()
+        };
+        workspace.update(cx, |this, _| {
+            this.state.settings.env_presets = environments(&["a", "b"]);
+            this.state
+                .projects
+                .push(ProjectRecord::new(PathBuf::from("/repo")));
+        });
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.open_draft(PathBuf::from("/repo"), None, window, cx)
+            })
+        });
+        cx.run_until_parked();
+        let a_first = |cx: &mut gpui::VisualTestContext| {
+            let a = cx.debug_bounds("environment:a").unwrap();
+            let b = cx.debug_bounds("environment:b").unwrap();
+            (a.origin.y, a.origin.x) < (b.origin.y, b.origin.x)
+        };
+        assert!(a_first(cx));
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                let values = SettingsValues {
+                    planner_command: String::new(),
+                    planner_model: String::new(),
+                    terminal_font: this.state.settings.terminal_font.clone(),
+                    ui_font: this.state.settings.ui_font.clone(),
+                    presets: Vec::new(),
+                    env_presets: environments(&["a", "b"]),
+                    environment_order: vec!["b".into(), "a".into()],
+                    planner_preset: None,
+                    planner_env_presets: Vec::new(),
+                    default_preset: None,
+                    env_additions: Vec::new(),
+                    raise_project_on_turn_finish: false,
+                };
+                this.save_settings(values, window, cx);
+            })
+        });
+        cx.run_until_parked();
+        assert!(!a_first(cx), "the draft still shows the old order");
     }
 
     /// The same for the settings, which are no dialog but replace the whole

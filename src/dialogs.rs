@@ -839,6 +839,49 @@ fn offered_to_agent<'a>(
         .collect()
 }
 
+/// The environments a form offers and the presets they are valid for,
+/// read from where they are kept each time the form draws, so it shows them
+/// as they are now: a draft stays open while the settings change.
+pub struct Offered {
+    read: Box<dyn Fn(&App) -> (Vec<EnvPresetRecord>, Vec<PresetRecord>)>,
+    /// Redraws the form whenever what `read` reads changes.
+    follow: Option<Box<dyn FnOnce(&mut Context<NewAgentForm>) -> Subscription>>,
+}
+
+impl Offered {
+    /// Read off `source` by `read`.
+    pub fn from<T: 'static>(
+        source: &Entity<T>,
+        read: impl Fn(&T, &App) -> (Vec<EnvPresetRecord>, Vec<PresetRecord>) + 'static,
+    ) -> Self {
+        let weak = source.downgrade();
+        let source = source.clone();
+        Self {
+            read: Box::new(move |cx| {
+                weak.upgrade()
+                    .map(|source| read(source.read(cx), cx))
+                    .unwrap_or_default()
+            }),
+            follow: Some(Box::new(move |cx| {
+                cx.observe(&source, |_, _, cx| cx.notify())
+            })),
+        }
+    }
+
+    /// Always the same, for a form nothing else changes.
+    #[cfg(test)]
+    pub fn fixed(environments: Vec<EnvPresetRecord>, presets: Vec<PresetRecord>) -> Self {
+        Self {
+            read: Box::new(move |_| (environments.clone(), presets.clone())),
+            follow: None,
+        }
+    }
+
+    fn read(&self, cx: &App) -> (Vec<EnvPresetRecord>, Vec<PresetRecord>) {
+        (self.read)(cx)
+    }
+}
+
 pub struct SpawnForm {
     /// The id to spawn the agent with: see [`NewAgentForm::agent`].
     pub agent: AgentId,
@@ -940,12 +983,11 @@ pub struct NewAgentForm {
     command: Entity<EditorState>,
     /// Likewise its environment.
     env: Entity<EnvEditor>,
-    /// Named environments on offer, and which of them this task takes.
-    env_presets: Vec<EnvPresetRecord>,
+    /// Named environments on offer, with every preset, templates included,
+    /// to tell which are valid for the one picked through what it extends.
+    offered: Offered,
+    /// Which of the environments this task takes.
     attached: Vec<EnvId>,
-    /// Every preset, templates included, to tell which environments are
-    /// valid for the one picked through what it extends.
-    presets: Vec<PresetRecord>,
     /// Replaces the title, for a form opened on someone else's behalf.
     heading: Option<String>,
     /// Drawn as a page of the main pane — a draft in the sidebar — rather
@@ -959,18 +1001,23 @@ pub struct NewAgentForm {
 impl EventEmitter<NewAgentEvent> for NewAgentForm {}
 
 impl NewAgentForm {
-    /// `environments` are those offered to tick, which may be more than the
+    /// `offered` are the environments to tick, which may be more than the
     /// settings' own; `last_used` is the preset the project's last task ran.
     pub fn new(
         project_path: PathBuf,
         group: Option<String>,
         last_used: Option<&PresetId>,
         settings: &SettingsRecord,
-        environments: Vec<EnvPresetRecord>,
+        mut offered: Offered,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut subscriptions = Vec::new();
+        let mut subscriptions: Vec<Subscription> = offered
+            .follow
+            .take()
+            .map(|follow| follow(cx))
+            .into_iter()
+            .collect();
         let input = text_area(
             crate::platform::keys::label("Describe the task… (secondary-enter to spawn)"),
             "",
@@ -1075,9 +1122,8 @@ impl NewAgentForm {
             customized,
             command,
             env,
-            env_presets: environments,
+            offered,
             attached,
-            presets: settings.presets.clone(),
             heading: None,
             in_pane: false,
             sections: Vec::new(),
@@ -1172,7 +1218,8 @@ impl NewAgentForm {
     /// still that preset's, edited.
     fn render_env_presets(&self, cx: &Context<Self>) -> Option<gpui::AnyElement> {
         let picked = self.picked().map(|preset| &preset.id);
-        let offered = offered_to_agent(&self.env_presets, picked, &self.presets, &self.attached);
+        let (environments, presets) = self.offered.read(cx);
+        let offered = offered_to_agent(&environments, picked, &presets, &self.attached);
         if offered.is_empty() {
             return None;
         }
@@ -1182,6 +1229,10 @@ impl NewAgentForm {
             let on = self.attached.contains(&id);
             row = row.child(
                 chip(("new-agent-env-preset", index), on)
+                    .debug_selector({
+                        let id = id.clone();
+                        move || format!("environment:{id}")
+                    })
                     .max_w_full()
                     .truncate()
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -6001,7 +6052,15 @@ mod tests {
             let (_root, cx) = cx.add_window_view(move |window, cx| {
                 let dialog = cx.new(|cx| {
                     let path = PathBuf::from("/repo");
-                    NewAgentForm::new(path, None, last.as_ref(), &settings, Vec::new(), window, cx)
+                    NewAgentForm::new(
+                        path,
+                        None,
+                        last.as_ref(),
+                        &settings,
+                        Offered::fixed(Vec::new(), Vec::new()),
+                        window,
+                        cx,
+                    )
                 });
                 *keep.borrow_mut() = Some(dialog.clone());
                 gpui_component::Root::new(gpui::AnyView::from(dialog), window, cx)
@@ -6091,7 +6150,7 @@ mod tests {
                     None,
                     None,
                     &settings,
-                    environments,
+                    Offered::fixed(environments, settings.presets.clone()),
                     window,
                     cx,
                 )
@@ -6198,7 +6257,7 @@ mod tests {
                     None,
                     None,
                     &settings,
-                    Vec::new(),
+                    Offered::fixed(Vec::new(), Vec::new()),
                     window,
                     cx,
                 )
@@ -6385,7 +6444,7 @@ mod tests {
                     None,
                     None,
                     &settings,
-                    Vec::new(),
+                    Offered::fixed(Vec::new(), Vec::new()),
                     window,
                     cx,
                 )
@@ -6565,7 +6624,7 @@ mod tests {
                         None,
                         None,
                         &SettingsRecord::default(),
-                        Vec::new(),
+                        Offered::fixed(Vec::new(), Vec::new()),
                         window,
                         cx,
                     );

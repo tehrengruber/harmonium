@@ -54,7 +54,7 @@ impl Workspace {
             }
             self.persist(cx);
         }
-        let environments = self.offered_environments(cx);
+        let offered = Self::offered_to_forms(cx);
         let last_used = self.last_spawned_preset(&project_path);
         let agent = crate::state::new_agent_id();
         let sections = self.form_sections(
@@ -74,7 +74,7 @@ impl Workspace {
                 group,
                 last_used,
                 settings,
-                environments,
+                offered,
                 window,
                 cx,
             );

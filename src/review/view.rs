@@ -4098,6 +4098,7 @@ fn editor_of(drawn: &Rc<Drawn>, parts: &EditorParts, trailing: Option<AnyElement
     // Room enough around the field for its focus ring to stay inside
     // whatever holds the editor.
     div()
+        .debug_selector(|| key)
         .p_1()
         .flex()
         .flex_col()
@@ -4281,10 +4282,20 @@ fn thread_card(drawn: &Rc<Drawn>, id: &str, card: &Card, in_diff: bool) -> AnyEl
         }
     }
     let editing = drawn.editor.as_ref().map(|parts| parts.what.clone());
+    // The last message edited takes the reply's place, and what it ends with.
+    let editing_last = card
+        .messages
+        .last()
+        .is_some_and(|(index, ..)| editing == Some(Writing::Edit(thread, *index)));
     for (index, message, dim) in &card.messages {
         let (index, dim) = (*index, *dim);
         if editing == Some(Writing::Edit(thread, index)) {
-            card_box = card_box.child(editor(drawn));
+            card_box = card_box.child(match (&drawn.editor, editing_last && card.live) {
+                (Some(parts), true) => {
+                    editor_of(drawn, parts, Some(answering("").into_any_element()))
+                }
+                _ => editor(drawn),
+            });
             continue;
         }
         let message_folded = drawn.message_folds.contains(&(thread, index));
@@ -4428,19 +4439,22 @@ fn thread_card(drawn: &Rc<Drawn>, id: &str, card: &Card, in_diff: bool) -> AnyEl
                 |card, snippet| card.child(small_diff(snippet, drawn.row_height)),
             );
     }
-    // Answered last, after all there is to read.
-    if let Some(reply) = drawn
-        .replies
-        .get(&thread)
-        .filter(|_| card.live && !card.resolved)
-    {
-        card_box = card_box.child(editor_of(
-            drawn,
-            reply,
-            Some(answering("").into_any_element()),
-        ));
-    } else if card.live {
-        card_box = card_box.child(answering(""));
+    // Answered last, after all there is to read; by the last message's
+    // editor while it is edited.
+    if !editing_last {
+        if let Some(reply) = drawn
+            .replies
+            .get(&thread)
+            .filter(|_| card.live && !card.resolved)
+        {
+            card_box = card_box.child(editor_of(
+                drawn,
+                reply,
+                Some(answering("").into_any_element()),
+            ));
+        } else if card.live {
+            card_box = card_box.child(answering(""));
+        }
     }
     card_box.into_any_element()
 }
@@ -5984,6 +5998,75 @@ mod tests {
         assert_eq!(page, Page::Compare);
         assert_eq!(filter, "", "the filter hid the file");
         assert!(cx.debug_bounds(in_diff).is_some(), "scrolled to its lines");
+    }
+
+    /// A thread's reply is not shown while its last message, a draft, is
+    /// edited in its place; it is while an earlier draft is.
+    #[gpui::test]
+    fn editing_the_last_draft_hides_the_reply(cx: &mut gpui::TestAppContext) {
+        use crate::review::repo::tests::write;
+        use crate::review::store::{Side, Target};
+
+        let (fixture, cx) = super::super::tests::fixture(cx);
+        write(&fixture.repos.clone, "lib.rs", "one\ntwo\n");
+        let review = super::super::tests::open(&fixture, "a", cx);
+        let to = review.read_with(cx, |review, _| review.shown.as_ref().unwrap().to);
+        cx.update(|_, cx| {
+            review.update(cx, |review, cx| {
+                for body in ["First.", "Second."] {
+                    let target = Target::Lines {
+                        state: to,
+                        side: Side::New,
+                        path: "lib.rs".into(),
+                        start: 1,
+                        end: 1,
+                        removed: None,
+                    };
+                    review.comment(target, body.into(), None, cx);
+                }
+            })
+        });
+        cx.run_until_parked();
+        let thread = review.read_with(cx, |review, _| {
+            let threads = &review.review.as_ref().unwrap().threads;
+            assert_eq!(threads.len(), 1);
+            assert_eq!(threads[0].messages.len(), 2);
+            threads[0].id
+        });
+
+        let mcp = cx.update(|_, cx| fixture.reviews.read(cx).shared.mcp.clone());
+        let holder = Rc::new(std::cell::RefCell::new(None));
+        let keep = holder.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let tab = cx.new(|cx| ReviewTab::new(review, mcp, window, cx));
+            *keep.borrow_mut() = Some(tab.clone());
+            gpui_component::Root::new(tab, window, cx)
+        });
+        let tab = holder.borrow_mut().take().unwrap();
+        cx.run_until_parked();
+        let reply: &'static str = format!("reply-{}", thread.0).leak();
+        assert!(cx.debug_bounds(reply).is_some(), "no reply to begin with");
+
+        let edit = |index: usize, cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                tab.update(cx, |tab, cx| {
+                    tab.start(Writing::Edit(thread, index), "", None, window, cx)
+                })
+            });
+            cx.run_until_parked();
+        };
+        edit(1, cx);
+        assert!(
+            cx.debug_bounds("editor").is_some(),
+            "the draft is not edited"
+        );
+        assert!(cx.debug_bounds(reply).is_none(), "the reply is still shown");
+        edit(0, cx);
+        assert!(
+            cx.debug_bounds("editor").is_some(),
+            "the draft is not edited"
+        );
+        assert!(cx.debug_bounds(reply).is_some(), "the reply is gone");
     }
 
     /// The search bar opens on the app's find chord, finds as it is typed

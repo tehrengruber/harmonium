@@ -98,6 +98,18 @@ pub enum Period {
     Always,
 }
 
+impl Period {
+    /// When something picked at `since` for this period runs out, in
+    /// seconds since the epoch; `None` if time does not end it.
+    fn end(self, since: u64) -> Option<u64> {
+        const HOUR: u64 = 3600;
+        match self {
+            Period::Hours(hours) => Some(since.saturating_add(hours.saturating_mul(HOUR))),
+            Period::Once | Period::Always => None,
+        }
+    }
+}
+
 /// How long a [`Link`] stays allowed.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -275,19 +287,19 @@ impl<'a> Links<'a> {
 
     /// Whether `way` still lets `from` message `to` at `now`.
     fn lives(self, way: &Way, from: &Target, to: &Target, now: u64) -> bool {
-        match self.period(way, from, to) {
-            Period::Hours(hours) => now < way.since.saturating_add(hours.saturating_mul(3600)),
-            Period::Once | Period::Always => true,
-        }
+        self.period(way, from, to)
+            .end(way.since)
+            .is_none_or(|end| now < end)
     }
 
     /// How much `way` lets `from` message `to`, to compare: one message is
     /// least, then a period ending later, and always most.
     fn reach(self, way: &Way, from: &Target, to: &Target) -> (u8, u64) {
-        match self.period(way, from, to) {
-            Period::Once => (0, 0),
-            Period::Hours(hours) => (1, way.since.saturating_add(hours.saturating_mul(3600))),
-            Period::Always => (2, 0),
+        let period = self.period(way, from, to);
+        match period.end(way.since) {
+            _ if period == Period::Once => (0, 0),
+            Some(end) => (1, end),
+            None => (2, 0),
         }
     }
 

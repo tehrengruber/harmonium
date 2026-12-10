@@ -29,6 +29,7 @@ mod log;
 mod math;
 #[cfg(feature = "mcp")]
 mod mcp;
+mod paging;
 mod planner;
 mod platform;
 mod reorder;
@@ -187,6 +188,7 @@ fn main() {
         workspace::init_filter_keys(cx);
         dialogs::init(cx);
         ui::init_keys(cx);
+        paging::init(cx);
         theme::sync_component_theme(cx);
 
         cx.on_window_closed(|cx, _| {

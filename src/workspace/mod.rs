@@ -30,6 +30,7 @@ use crate::extension::{
 use crate::git;
 use crate::launch::{self, Spawn};
 use crate::log;
+use crate::paging::{PageDown, PageUp};
 use crate::planner;
 use crate::state;
 use crate::state::{
@@ -77,6 +78,8 @@ struct OpenedTab {
     id: String,
     title: SharedString,
     view: gpui::AnyView,
+    /// Where the keyboard goes while it is shown, as for an extension's tab.
+    focus: Option<gpui::FocusHandle>,
     /// Opened or replaced since the user last had it on screen: its tab and
     /// its agent's row say so.
     unseen: bool,
@@ -298,6 +301,9 @@ pub struct Workspace {
     /// shows the dialog, and nothing has to remember to clear it.
     search_dialog: Option<WeakEntity<SearchDialog>>,
     inline_edit: Option<InlineEdit>,
+    /// A Page Up or Down is being handed to the tab on screen; see
+    /// [`Self::forward_page`].
+    forwarding_page: bool,
     resizing_sidebar: bool,
     /// The line under the terminal saying what just went wrong.
     status: Option<Status>,
@@ -427,6 +433,7 @@ impl Workspace {
             settings_view: None,
             search_dialog: None,
             inline_edit: None,
+            forwarding_page: false,
             resizing_sidebar: false,
             status: None,
             drag_target: None,
@@ -566,15 +573,16 @@ impl Workspace {
     }
 
     /// Where the keyboard goes while `agent_id`'s active tab is shown: its
-    /// terminal, or the focus an extension's tab asked for.
+    /// terminal, or the focus an extension's tab, or opened tab, asked for.
     fn active_focus(&self, agent_id: &AgentId, cx: &App) -> Option<gpui::FocusHandle> {
         if let Some(view) = self.active_terminal(agent_id) {
             return Some(view.focus_handle(cx));
         }
-        let kind = self
-            .active_tabs
-            .get(agent_id)?
-            .strip_prefix(EXTENSION_TAB_PREFIX)?;
+        let active = self.active_tabs.get(agent_id)?;
+        if let Some(opened) = self.opened_tab(agent_id, active) {
+            return opened.focus.clone();
+        }
+        let kind = active.strip_prefix(EXTENSION_TAB_PREFIX)?;
         self.extension_tabs(agent_id, cx)
             .find(|(tab, _)| tab.id.as_ref() == kind)?;
         self.extension_views
@@ -643,7 +651,7 @@ impl Workspace {
         &mut self,
         agent: &AgentId,
         title: SharedString,
-        view: gpui::AnyView,
+        view: extension::TabView,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<String> {
@@ -657,7 +665,8 @@ impl Workspace {
             .push(OpenedTab {
                 id: id.clone(),
                 title,
-                view,
+                view: view.view,
+                focus: view.focus,
                 unseen: true,
             });
         self.reveal_opened_tab(agent, &id, window, cx);
@@ -670,7 +679,7 @@ impl Workspace {
         agent: &AgentId,
         tab: &str,
         title: SharedString,
-        view: gpui::AnyView,
+        view: extension::TabView,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -682,7 +691,8 @@ impl Workspace {
             return false;
         };
         opened.title = title;
-        opened.view = view;
+        opened.view = view.view;
+        opened.focus = view.focus;
         opened.unseen = true;
         self.reveal_opened_tab(agent, tab, window, cx);
         true
@@ -2837,6 +2847,37 @@ impl Workspace {
         cx.notify();
     }
 
+    /// A Page Up or Down, `action`, that nothing the keyboard is in took —
+    /// it is in the sidebar, say — for the tab on screen, which keeps the
+    /// keyboard where it is. It comes back here when that tab has no use
+    /// for it either, and is dropped.
+    fn forward_page(
+        &mut self,
+        action: Box<dyn gpui::Action>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.forwarding_page {
+            return;
+        }
+        let Some(focus) = (self.selected.as_ref()).and_then(|agent| self.active_focus(agent, cx))
+        else {
+            return;
+        };
+        if focus.contains_focused(window, cx) {
+            return;
+        }
+        let this = cx.entity().downgrade();
+        window.defer(cx, move |window, cx| {
+            let forwarding = |on, cx: &mut App| {
+                this.update(cx, |this, _| this.forwarding_page = on).ok();
+            };
+            forwarding(true, cx);
+            focus.dispatch_action(&*action, window, cx);
+            forwarding(false, cx);
+        });
+    }
+
     fn show_tab(
         &mut self,
         agent_id: AgentId,
@@ -3206,6 +3247,12 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::new_task))
             .on_action(cx.listener(Self::search_terminal))
             .on_action(cx.listener(Self::focus_filter))
+            .on_action(cx.listener(|this, _: &PageUp, window, cx| {
+                this.forward_page(Box::new(PageUp), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &PageDown, window, cx| {
+                this.forward_page(Box::new(PageDown), window, cx)
+            }))
             .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
                 if this.resizing_sidebar {
                     if event.pressed_button == Some(gpui::MouseButton::Left) {
@@ -3914,6 +3961,7 @@ mod tests {
             init_filter_keys(cx);
             dialogs::init(cx);
             crate::ui::init_keys(cx);
+            crate::paging::init(cx);
         });
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let session = state::data_dir()
@@ -5282,6 +5330,80 @@ mod tests {
                 "the view outlived its agent"
             )
         });
+    }
+
+    /// A tab that pages, as a file shown is: rows enough for a few screens.
+    struct Paged {
+        focus: gpui::FocusHandle,
+        scroll: ScrollHandle,
+    }
+
+    impl Render for Paged {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let rows = div()
+                .id("paged")
+                .size_full()
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll)
+                .children((0..500).map(|row| div().child(format!("row {row}"))));
+            crate::paging::pages(
+                div().size_full().track_focus(&self.focus),
+                self.scroll.clone(),
+                cx.entity_id(),
+            )
+            .child(rows)
+        }
+    }
+
+    /// Page Up and Down page the tab on screen: from the keyboard it is
+    /// given as it is shown, and from the sidebar's filter, which keeps the
+    /// keyboard.
+    #[gpui::test]
+    fn the_tab_on_screen_pages_wherever_the_keyboard_is(cx: &mut gpui::TestAppContext) {
+        let (workspace, cx) = test_window(cx);
+        workspace.update(cx, |this, _| {
+            let mut project = ProjectRecord::new(PathBuf::from("/repo"));
+            project.agents.push(agent("a1", None));
+            this.state.projects.push(project);
+            this.unspawned_terminals = Some(Vec::new());
+        });
+        let a1: AgentId = "a1".into();
+        cx.update(|window, cx| workspace.update(cx, |this, cx| this.select_agent(&a1, window, cx)));
+        let host = extension::Host::new(workspace.downgrade());
+        let scroll = ScrollHandle::new();
+        let kept = scroll.clone();
+        cx.update(|window, cx| {
+            let view = cx.new(|cx| Paged {
+                focus: cx.focus_handle(),
+                scroll: kept,
+            });
+            let focus = Some(view.read(cx).focus.clone());
+            let view = extension::TabView {
+                view: view.into(),
+                focus,
+            };
+            host.open_tab(&a1, "notes.md".into(), view, window, cx)
+        })
+        .expect("a tab");
+        cx.run_until_parked();
+        let top = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            -scroll.offset().y
+        };
+        let screen = scroll.bounds().size.height;
+        assert!(screen > px(0.), "the tab was never drawn");
+
+        cx.simulate_keystrokes("pagedown");
+        assert_eq!(top(cx), screen, "a screen down, from the tab's own focus");
+
+        let filter = workspace.read_with(cx, |this, cx| this.filter.focus_handle(cx));
+        cx.update(|window, cx| window.focus(&filter, cx));
+        cx.simulate_keystrokes("pagedown pagedown pageup");
+        assert_eq!(top(cx), screen * 2., "paged from the sidebar's filter");
+        assert!(
+            cx.update(|window, _| filter.is_focused(window)),
+            "the keyboard was taken out of the filter"
+        );
     }
 
     #[gpui::test]

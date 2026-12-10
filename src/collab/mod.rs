@@ -18,7 +18,7 @@ use gpui::{App, AppContext as _, Context, Entity, SharedString, Subscription, Wi
 
 use crate::extension::{
     self, AgentInfo, AgentTabKind, ConfirmDialog, ConfirmEvent, Extension, Host, RowDecoration,
-    SpawnOutcome, SpawnRequest, TabLabel, WorkspaceEvent,
+    SpawnOutcome, SpawnRequest, TabLabel, TabView, WorkspaceEvent,
 };
 use crate::log;
 use crate::mcp::{self, protocol::ChannelMessage, Call, ConnId, Mcp, Reply};
@@ -135,7 +135,11 @@ impl Extension for CollabExtension {
                 })
             }),
             open: Box::new(move |agent, _window, cx| {
-                opens.update(cx, |collab, cx| collab.view(agent, cx)).into()
+                let view = opens.update(cx, |collab, cx| collab.view(agent, cx));
+                TabView {
+                    focus: Some(view.read(cx).focus.clone()),
+                    view: view.into(),
+                }
             }),
         }]
     }
@@ -267,7 +271,8 @@ impl Collab {
             .into_iter()
             .map(|agent| {
                 let messages = log.read(&agent);
-                let view = cx.new(|_| MessagesView::new(agent.clone(), host.clone(), messages));
+                let view =
+                    cx.new(|cx| MessagesView::new(agent.clone(), host.clone(), messages, cx));
                 (agent, view)
             })
             .collect();
@@ -299,7 +304,7 @@ impl Collab {
         self.views
             .entry(agent.clone())
             .or_insert_with(|| {
-                cx.new(|_| MessagesView::new(agent.clone(), self.host.clone(), Vec::new()))
+                cx.new(|cx| MessagesView::new(agent.clone(), self.host.clone(), Vec::new(), cx))
             })
             .clone()
     }

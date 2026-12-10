@@ -188,6 +188,8 @@ On macOS, `cmd` replaces `ctrl-shift` and `ctrl`.
 | `ctrl-shift-t` | new shell tab |
 | `ctrl-shift-f` | search the terminal's scrollback, or the review diff or conversation |
 | `ctrl-shift-p` | sidebar filter |
+| `pageup` / `pagedown` | page through the tab on screen (a terminal's program gets them) |
+| `shift-pageup` / `shift-pagedown` | page through a terminal's scrollback |
 | `ctrl-enter` | submit a form (spawn, save); `enter` never does |
 | `tab` / `enter`, `space` | move between / press buttons; a confirmation opens on its confirm button |
 | `escape` | leave Settings without saving |

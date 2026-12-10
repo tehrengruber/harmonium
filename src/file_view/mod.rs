@@ -49,11 +49,11 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use base64::Engine as _;
-use gpui::{App, AppContext as _, Image, ImageFormat, Window};
+use gpui::{App, AppContext as _, Entity, Focusable, Image, ImageFormat, Render, Window};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::extension::{Extension, Host, WorkspaceEvent};
+use crate::extension::{Extension, Host, TabView, WorkspaceEvent};
 use crate::mcp::protocol::{FileArg, Tool, MAX_FILE_BYTES};
 use crate::mcp::{self, Call, Mcp};
 use crate::state::AgentId;
@@ -222,12 +222,13 @@ impl mcp::Tools for FileTools {
                                     let pages = document.pages();
                                     let view =
                                         cx.new(|cx| PdfView::new(path, document, window, cx));
-                                    ("pdf", Extent::Pdf { pages }, view.into())
+                                    ("pdf", Extent::Pdf { pages }, focused(view, cx))
                                 }
                                 Content::Markdown(text) => {
                                     let lines = text.lines().count();
                                     let view = cx.new(|cx| MarkdownView::new(path, text, cx));
-                                    ("markdown", Extent::Markdown { lines }, view.into())
+                                    let view = focused(view, cx);
+                                    ("markdown", Extent::Markdown { lines }, view)
                                 }
                             };
                             let shown_in = match tab {
@@ -275,6 +276,15 @@ impl mcp::Tools for FileTools {
 }
 
 /// `show_file`, the one tool.
+/// `view`, given the keyboard while its tab is shown: it pages on Page Up
+/// and Page Down.
+fn focused<V: Render + Focusable>(view: Entity<V>, cx: &App) -> TabView {
+    TabView {
+        focus: Some(view.focus_handle(cx)),
+        view: view.into(),
+    }
+}
+
 fn tools() -> Vec<Tool> {
     vec![Tool {
         name: "show_file".into(),

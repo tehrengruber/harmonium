@@ -663,11 +663,29 @@ impl Terminal {
     }
 
     /// Translate a keystroke to terminal input. Returns true if consumed.
+    ///
+    /// Shift with Page Up or Down pages through the scrollback instead, as
+    /// in most terminals, the program's or not. On the alternate screen
+    /// there is none, and the program gets the key.
     pub fn try_keystroke(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) -> bool {
+        let mode = *self.term.lock().mode();
+        let mods = &keystroke.modifiers;
+        let shift_only = mods.shift && !(mods.control || mods.alt || mods.platform);
+        if shift_only && !mode.contains(TermMode::ALT_SCREEN) {
+            let page = match keystroke.key.as_str() {
+                "pageup" => Some(Scroll::PageUp),
+                "pagedown" => Some(Scroll::PageDown),
+                _ => None,
+            };
+            if let Some(page) = page {
+                self.term.lock().scroll_display(page);
+                cx.notify();
+                return true;
+            }
+        }
         if self.exited {
             return false;
         }
-        let mode = *self.term.lock().mode();
         if let Some(bytes) = keystroke_to_bytes(keystroke, mode) {
             self.clear_selection();
             self.scroll_to_bottom();
@@ -1613,6 +1631,62 @@ pub(crate) mod tests {
             screen.contains("MODE=[child]"),
             "the process was given an earlier assignment than the last: {screen:?}"
         );
+    }
+
+    /// Shift with Page Up and Down pages through the scrollback, a screen
+    /// at a time, and no further than its ends.
+    #[gpui::test]
+    fn shift_page_keys_page_the_scrollback(cx: &mut gpui::TestAppContext) {
+        let _ptys = RealPtys::allow(&cx.executor());
+        let terminal = cx
+            .update(|cx| {
+                Terminal::create(
+                    "page-test".to_string(),
+                    "/bin/sh".to_string(),
+                    vec![
+                        "-c".to_string(),
+                        "i=0; while [ $i -lt 300 ]; do i=$((i+1)); echo line $i; done; sleep 30"
+                            .to_string(),
+                    ],
+                    Vec::new(),
+                    std::env::temp_dir(),
+                    false,
+                    cx,
+                )
+            })
+            .expect("spawning a shell");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let history = cx.update(|cx| terminal.read(cx).capture_history().join("\n"));
+            if history.contains("line 300") || std::time::Instant::now() > deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let at = |cx: &mut gpui::TestAppContext| {
+            cx.update(|cx| terminal.read(cx).term.lock().grid().display_offset())
+        };
+        let screen = cx.update(|cx| terminal.read(cx).term.lock().screen_lines());
+        assert_eq!(at(cx), 0, "not at the bottom to start with");
+        let press = |key: &'static str, cx: &mut gpui::TestAppContext| {
+            let key = Keystroke::parse(key).expect("a key");
+            cx.update(|cx| terminal.update(cx, |terminal, cx| terminal.try_keystroke(&key, cx)))
+        };
+
+        assert!(press("shift-pageup", cx));
+        assert_eq!(at(cx), screen, "a screen back");
+        for _ in 0..100 {
+            press("shift-pageup", cx);
+        }
+        let top = at(cx);
+        assert!(top >= 300 - screen, "back to the first line: {top}");
+        assert!(press("shift-pagedown", cx));
+        assert_eq!(at(cx), top - screen, "a screen forward");
+        for _ in 0..100 {
+            press("shift-pagedown", cx);
+        }
+        assert_eq!(at(cx), 0, "at the bottom again");
     }
 
     #[test]

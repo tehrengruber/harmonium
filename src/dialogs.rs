@@ -28,6 +28,7 @@ use gpui_component::Sizable as _;
 use gpui_component::WindowExt as _;
 
 use crate::extension::{FormSection, ProvidedEnvironment};
+use crate::paging::{PageDown, PageUp, Paged as _};
 use crate::planner;
 use crate::reorder::ReorderList;
 use crate::state;
@@ -566,7 +567,8 @@ impl RenderOnce for DialogBody {
         // scrolling clips: the content gets room for it on every side, taken
         // back from the frame so the fields stay where they were.
         let ring_room = px(3.);
-        div()
+        // Page Up and Down, from a field in the body.
+        crate::paging::pages(div(), scroll.clone(), window.current_view())
             .relative()
             .flex_1()
             .min_h_0()
@@ -5035,6 +5037,15 @@ impl Render for SettingsView {
             )
             .on_action(cx.listener(|_, _: &Submit, _, cx| cx.emit(SettingsEvent::Save)))
             .on_action(cx.listener(|_, _: &LeaveSettings, _, cx| cx.emit(SettingsEvent::Cancel)))
+            // Wherever the keyboard is, the page shown.
+            .on_action(cx.listener(|this, _: &PageUp, _, cx| {
+                this.body_scroll.page(false);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &PageDown, _, cx| {
+                this.body_scroll.page(true);
+                cx.notify();
+            }))
             // Focus target of last resort: with no field to hold the
             // keyboard, it would fall back to a terminal that isn't shown.
             .track_focus(&self.focus_handle)
@@ -6742,6 +6753,72 @@ mod tests {
             dialog.read_with(cx, |dialog, cx| dialog.values(cx)).runs,
             own("claude", "HOST=gpu01")
         );
+    }
+
+    /// A field of one line over rows enough that the body has to scroll.
+    struct PagedForm {
+        name: Entity<InputState>,
+    }
+
+    impl Render for PagedForm {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            // As tall as the window, as the settings' body is.
+            div().size_full().flex().flex_col().child(
+                dialog_body("paged-body", SETTINGS_WIDTH)
+                    .child(
+                        div()
+                            .debug_selector(|| "paged-field".into())
+                            .child(ui::field(&self.name)),
+                    )
+                    .children((0..200).map(|row| div().child(format!("row {row}")))),
+            )
+        }
+    }
+
+    /// Page Up and Down page a dialog's body from a field in it, a screen
+    /// at a time, and the field keeps the keyboard.
+    #[gpui::test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "debug selectors are only recorded in debug builds"
+    )]
+    fn a_body_pages_from_a_field_in_it(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::paging::init(cx);
+        });
+        let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let keep = holder.clone();
+        let (_, cx) = cx.add_window_view(move |window, cx| {
+            let name = cx.new(|cx| InputState::new(window, cx));
+            *keep.borrow_mut() = Some(name.clone());
+            let form = cx.new(|_| PagedForm { name });
+            gpui_component::Root::new(form, window, cx)
+        });
+        let name = holder.borrow().clone().expect("the form was built");
+        cx.update(|window, cx| window.focus(&name.focus_handle(cx), cx));
+        cx.run_until_parked();
+        let field = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.debug_bounds("paged-field")
+                .expect("the field was never drawn")
+                .origin
+                .y
+        };
+        let body = cx
+            .debug_bounds("dialog-body")
+            .expect("the body was never drawn");
+        let start = field(cx);
+        cx.simulate_keystrokes("pagedown");
+        let down = field(cx);
+        assert!(down < start, "the body did not page: field at {start:?}");
+        cx.simulate_keystrokes("pagedown");
+        let screen = down - field(cx);
+        assert_eq!(start - down, screen, "a screen each time");
+        assert!(screen < body.size.height, "past what the body holds");
+        cx.simulate_keystrokes("pageup pageup pageup");
+        assert_eq!(field(cx), start, "back at the top, and no further");
+        assert!(cx.update(|window, cx| name.focus_handle(cx).is_focused(window)));
     }
 
     /// A body of fields: a shell box holding `lines` lines, shown `rows`

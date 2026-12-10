@@ -22,10 +22,15 @@ pub const KEY_CONTEXT: &str = "Terminal";
 /// deeper, higher-precedence one — lets the keystroke fall through to
 /// [`TerminalView::on_key_down`] and out to the PTY. Call after the component
 /// library's own `init`.
+///
+/// Page Up and Page Down are freed the same way, from the app's paging
+/// ([`crate::paging`]): a program in the terminal reads them.
 pub fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("tab", NoAction, Some(KEY_CONTEXT)),
         KeyBinding::new("shift-tab", NoAction, Some(KEY_CONTEXT)),
+        KeyBinding::new("pageup", NoAction, Some(KEY_CONTEXT)),
+        KeyBinding::new("pagedown", NoAction, Some(KEY_CONTEXT)),
     ]);
 }
 
@@ -132,18 +137,21 @@ mod tests {
                 .when_some(self.context, |this, context| this.key_context(context))
                 .track_focus(&self.focus_handle)
                 .size_full()
+                // As the workspace around a terminal takes them.
+                .on_action(|_: &crate::paging::PageUp, _, _| {})
                 .on_key_down(move |_: &KeyDownEvent, _, _| seen.set(seen.get() + 1))
         }
     }
 
-    /// Presses `tab` on a focused element in `context` and reports how many
+    /// Presses `key` on a focused element in `context` and reports how many
     /// key-down events the element saw. The probe is mounted under
     /// [`gpui_component::Root`], as it is in the real window — the library's
     /// focus-cycling binding is scoped to the root's key context, so a window
     /// without one would never eat the key and the test would pass on its own.
-    fn tabs_seen(cx: &mut gpui::TestAppContext, context: Option<&'static str>) -> usize {
+    fn keys_seen(cx: &mut gpui::TestAppContext, context: Option<&'static str>, key: &str) -> usize {
         cx.update(|cx| {
             gpui_component::init(cx);
+            crate::paging::init(cx);
             init(cx);
         });
         let seen = Rc::new(Cell::new(0));
@@ -165,7 +173,7 @@ mod tests {
         let focus_handle = holder.borrow().clone().expect("the probe was built");
         cx.update(|window, cx| window.focus(&focus_handle, cx));
         cx.run_until_parked();
-        cx.simulate_keystrokes("tab");
+        cx.simulate_keystrokes(key);
         seen.get()
     }
 
@@ -174,7 +182,7 @@ mod tests {
     #[gpui::test]
     fn tab_reaches_a_focused_terminal(cx: &mut gpui::TestAppContext) {
         assert_eq!(
-            tabs_seen(cx, Some(KEY_CONTEXT)),
+            keys_seen(cx, Some(KEY_CONTEXT), "tab"),
             1,
             "tab was swallowed before the terminal could send it to the shell"
         );
@@ -185,9 +193,25 @@ mod tests {
     #[gpui::test]
     fn tab_still_moves_focus_elsewhere(cx: &mut gpui::TestAppContext) {
         assert_eq!(
-            tabs_seen(cx, None),
+            keys_seen(cx, None, "tab"),
             0,
             "tab stopped being focus navigation outside the terminal"
         );
+    }
+
+    /// Page Up and Down are the program's too, not the app's paging.
+    #[gpui::test]
+    fn page_keys_reach_a_focused_terminal(cx: &mut gpui::TestAppContext) {
+        assert_eq!(
+            keys_seen(cx, Some(KEY_CONTEXT), "pageup"),
+            1,
+            "pageup was taken for paging before the terminal could send it"
+        );
+    }
+
+    /// The other half: elsewhere they page.
+    #[gpui::test]
+    fn page_keys_page_elsewhere(cx: &mut gpui::TestAppContext) {
+        assert_eq!(keys_seen(cx, None, "pageup"), 0);
     }
 }

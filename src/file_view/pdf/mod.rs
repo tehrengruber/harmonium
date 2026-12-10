@@ -20,15 +20,15 @@ use std::sync::{mpsc, Arc};
 use futures::StreamExt as _;
 use gpui::{
     div, img, point, prelude::FluentBuilder as _, px, relative, size, AppContext as _, ClickEvent,
-    Context, Entity, Focusable as _, InteractiveElement as _, IntoElement, ParentElement as _,
-    Point, Render, RenderImage, ScrollHandle, SharedString, Size, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, Window,
+    Context, Entity, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
+    ParentElement as _, Point, Render, RenderImage, ScrollHandle, SharedString, Size,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::scroll::{Scrollbar, ScrollbarAxis, ScrollbarMode};
 
 use super::pdf_protocol::{self as protocol, Request};
-use crate::theme;
+use crate::{paging, theme};
 use renderer::{RenderError, Renderer};
 
 pub use protocol::MAX_PAGES;
@@ -97,6 +97,8 @@ pub struct PdfView {
     widest: f32,
     zoom: Zoom,
     scroll: ScrollHandle,
+    /// Held while the tab is shown, for Page Up and Page Down.
+    focus: FocusHandle,
     /// The page number: the page in view, or one typed to go to.
     page_input: Entity<InputState>,
     /// The page the field last showed, to update it only when that changes,
@@ -177,6 +179,7 @@ impl PdfView {
             widest,
             zoom: Zoom::FitWidth,
             scroll: ScrollHandle::new(),
+            focus: cx.focus_handle(),
             page_input,
             shown_page: 0,
             requests,
@@ -391,6 +394,12 @@ fn drive(
     (requests, outgoing, started)
 }
 
+impl Focusable for PdfView {
+    fn focus_handle(&self, _: &gpui::App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
 impl Render for PdfView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.render_pages(window, cx);
@@ -500,47 +509,51 @@ impl Render for PdfView {
             .when(!fit, |column| column.w(px(self.widest * scale + 2. * GAP)))
             .children(pages);
 
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(theme::surface())
-            .child(header)
-            .child(
-                // The bars sit in a still box over the scroller: inside it,
-                // they would be laid out in content space and slide away
-                // with the pages.
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .relative()
-                    .child(
-                        div()
-                            .id("pdf-pages")
-                            .size_full()
-                            .overflow_scroll()
-                            .track_scroll(&self.scroll)
-                            // For the page number and the pages to follow.
-                            .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
-                            .child(column),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .right_0()
-                            .bottom_0()
-                            .child(
-                                Scrollbar::new(&self.scroll)
-                                    .id("pdf-scrollbar")
-                                    // Sideways too, once zoomed past the tab's width.
-                                    .axis(ScrollbarAxis::Both)
-                                    // Each drawn only while the pages overflow that way.
-                                    .mode(ScrollbarMode::Always),
-                            ),
-                    ),
-            )
+        paging::pages(
+            div().track_focus(&self.focus),
+            self.scroll.clone(),
+            cx.entity_id(),
+        )
+        .size_full()
+        .flex()
+        .flex_col()
+        .bg(theme::surface())
+        .child(header)
+        .child(
+            // The bars sit in a still box over the scroller: inside it,
+            // they would be laid out in content space and slide away
+            // with the pages.
+            div()
+                .flex_1()
+                .min_h_0()
+                .relative()
+                .child(
+                    div()
+                        .id("pdf-pages")
+                        .size_full()
+                        .overflow_scroll()
+                        .track_scroll(&self.scroll)
+                        // For the page number and the pages to follow.
+                        .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
+                        .child(column),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .child(
+                            Scrollbar::new(&self.scroll)
+                                .id("pdf-scrollbar")
+                                // Sideways too, once zoomed past the tab's width.
+                                .axis(ScrollbarAxis::Both)
+                                // Each drawn only while the pages overflow that way.
+                                .mode(ScrollbarMode::Always),
+                        ),
+                ),
+        )
     }
 }
 

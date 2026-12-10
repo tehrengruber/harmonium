@@ -750,7 +750,10 @@ pub(crate) mod tests {
             agents: Vec<AgentRecord>,
             cx: &mut TestAppContext,
         ) -> (Self, &mut VisualTestContext) {
-            cx.update(gpui_component::init);
+            cx.update(|cx| {
+                gpui_component::init(cx);
+                crate::paging::init(cx);
+            });
             let dir = state::data_dir().join(format!("mcp-{}", uuid::Uuid::new_v4().simple()));
             let (state_file, mut state) =
                 StateFile::load_from(dir.join("state.json")).expect("a state file of its own");

@@ -44,6 +44,7 @@ use super::store::{
 };
 use crate::extension::TabLabel;
 use crate::mcp::Mcp;
+use crate::paging::{PageDown, PageUp, Paged as _};
 use crate::ui::button;
 use crate::{theme, thread, ui};
 
@@ -85,8 +86,8 @@ pub struct ReviewTab {
     /// The messages' text, parsed, so a page is as tall as it was when
     /// its tab is shown again, and stays where it was scrolled to.
     texts: thread::Texts,
-    /// Held by those pages, rather than by anything on them, while they
-    /// take Page Up and Page Down.
+    /// Held by those pages, rather than by anything on them, once clicked
+    /// where nothing else takes the keyboard.
     page_focus: FocusHandle,
     /// Held by the whole tab, where harmonium puts the keyboard as it shows
     /// it: the search key opens the comparison's bar from there too.
@@ -1170,10 +1171,8 @@ impl ReviewTab {
         cx.notify();
     }
 
-    /// `list`, a page scrolled by `scroll`, with a scrollbar beside it and
-    /// moved a screen at a time by Page Up and Page Down.
+    /// `list`, a page scrolled by `scroll`, with a scrollbar beside it.
     fn scroller(&self, list: AnyElement, scroll: &ScrollHandle, cx: &Context<Self>) -> Div {
-        let keys = scroll.clone();
         div()
             .relative()
             .flex_1()
@@ -1188,21 +1187,6 @@ impl ReviewTab {
                 if window.focused(cx) == this.focus_at_press.take() {
                     window.focus(&this.page_focus, cx);
                 }
-            }))
-            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                if !this.page_focus.is_focused(window) {
-                    return;
-                }
-                let screen = keys.bounds().size.height;
-                let offset = keys.offset();
-                let y = match event.keystroke.key.as_str() {
-                    "pageup" => (offset.y + screen).min(px(0.)),
-                    "pagedown" => (offset.y - screen).max(-keys.max_offset().y),
-                    _ => return,
-                };
-                keys.set_offset(point(offset.x, y));
-                cx.stop_propagation();
-                cx.notify();
             }))
             .child(list)
             // The bar sits in a still box over the scroller: inside it, it
@@ -2358,11 +2342,40 @@ impl Render for ReviewTab {
                     this.open_search(window, cx)
                 }
             }))
+            // Wherever the keyboard is in the tab, on the page on screen.
+            .on_action(cx.listener(|this, _: &PageUp, window, cx| this.page_by(false, window, cx)))
+            .on_action(cx.listener(|this, _: &PageDown, window, cx| this.page_by(true, window, cx)))
             .child(self.page(window, cx))
     }
 }
 
 impl ReviewTab {
+    /// Page Up or Down, `down`, on the page on screen. The diff pages
+    /// through itself while it has the keyboard, so on the comparison it is
+    /// given the keyboard and the key again.
+    fn page_by(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let scroll = match self.page {
+            Page::Conversation => &self.conversation_scroll,
+            Page::Past => &self.past_scroll,
+            Page::Submit => &self.submit_scroll,
+            Page::Compare => {
+                let diff = self.diff.read(cx).focus_handle(cx);
+                if diff.is_focused(window) {
+                    return;
+                }
+                window.focus(&diff, cx);
+                let key = if down { "pagedown" } else { "pageup" };
+                let key = gpui::Keystroke::parse(key).expect("a key");
+                window.defer(cx, move |window, cx| {
+                    window.dispatch_keystroke(key, cx);
+                });
+                return;
+            }
+        };
+        scroll.page(down);
+        cx.notify();
+    }
+
     fn page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.offer_points(window, cx);
         self.file_searches(window, cx);
@@ -5429,7 +5442,8 @@ mod tests {
 
     /// The Conversation page keeps where it is scrolled to while another
     /// page is shown, long messages and all, and moves a screen at a time
-    /// on Page Up and Down.
+    /// on Page Up and Down: with the keyboard where harmonium puts it as it
+    /// shows the tab, and in the find field.
     #[gpui::test]
     fn the_conversation_scrolls_by_page_and_stays_where_it_was(cx: &mut gpui::TestAppContext) {
         use crate::review::repo::tests::write;
@@ -5472,7 +5486,7 @@ mod tests {
             cx.update(|window, cx| {
                 tab.update(cx, |tab, cx| {
                     tab.page = page;
-                    window.focus(&tab.page_focus, cx);
+                    window.focus(&tab.focus, cx);
                     cx.notify();
                 })
             });
@@ -5500,6 +5514,18 @@ mod tests {
         cx.simulate_keystrokes("pagedown pageup");
         cx.run_until_parked();
         assert_eq!(at(cx).0, screen, "down and up again");
+
+        // A field of one line has no use for the keys.
+        cx.update(|window, cx| {
+            let find = tab.read(cx).in_conversation.input.focus_handle(cx);
+            window.focus(&find, cx)
+        });
+        cx.simulate_keystrokes("pagedown");
+        cx.run_until_parked();
+        assert_eq!(at(cx).0, screen * 2., "a screen down from the find field");
+        cx.simulate_keystrokes("pageup");
+        cx.run_until_parked();
+        assert_eq!(at(cx).0, screen, "and up again");
 
         show(Page::Compare, cx);
         show(Page::Conversation, cx);
@@ -5763,6 +5789,38 @@ mod tests {
         });
         let found = tab.read_with(cx, |tab, _| tab.in_conversation.matches.found.len());
         assert_eq!(found, 4);
+    }
+
+    /// On the comparison, Page Up and Down from anywhere in the tab give
+    /// the diff the keyboard, which it pages through itself.
+    #[gpui::test]
+    fn the_comparison_hands_page_keys_to_the_diff(cx: &mut gpui::TestAppContext) {
+        use crate::review::repo::tests::write;
+
+        let (fixture, cx) = super::super::tests::fixture(cx);
+        let lines: String = (1..=300).map(|n| format!("line {n}\n")).collect();
+        write(&fixture.repos.clone, "lib.rs", &lines);
+        let review = super::super::tests::open(&fixture, "a", cx);
+        let mcp = cx.update(|_, cx| fixture.reviews.read(cx).shared.mcp.clone());
+        let holder = Rc::new(std::cell::RefCell::new(None));
+        let keep = holder.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let tab = cx.new(|cx| ReviewTab::new(review, mcp, window, cx));
+            *keep.borrow_mut() = Some(tab.clone());
+            gpui_component::Root::new(tab, window, cx)
+        });
+        let tab = holder.borrow_mut().take().unwrap();
+        cx.run_until_parked();
+        let (focus, diff) = tab.read_with(cx, |tab, cx| {
+            (tab.focus.clone(), tab.diff.read(cx).focus_handle(cx))
+        });
+        cx.update(|window, cx| window.focus(&focus, cx));
+        cx.simulate_keystrokes("pagedown");
+        cx.run_until_parked();
+        assert!(
+            cx.update(|window, _| diff.is_focused(window)),
+            "the diff was not given the keyboard"
+        );
     }
 
     /// The search bar opens on the app's find chord, finds as it is typed

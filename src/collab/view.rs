@@ -5,9 +5,9 @@ use std::path::PathBuf;
 
 use gpui::{
     div, list, prelude::FluentBuilder as _, px, AnyElement, AnyView, App, AppContext as _, Context,
-    Entity, InteractiveElement as _, IntoElement, ListAlignment, ListOffset, ListState,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window,
+    Entity, FocusHandle, InteractiveElement as _, IntoElement, ListAlignment, ListOffset,
+    ListState, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Window,
 };
 use gpui_component::input::InputState;
 use gpui_component::scroll::{Scrollbar, ScrollbarAxis, ScrollbarMode};
@@ -17,6 +17,7 @@ use super::store::{
     self, Direction, Edits, EntryKind, Lasts, LoggedMessage, Period, Settings, Target,
 };
 use crate::extension::{AgentPicker, Host, PickerHooks, PickerRow};
+use crate::paging;
 use crate::state::AgentId;
 use crate::{theme, thread, ui};
 use gpui_component::button::{Button, ButtonVariants as _};
@@ -47,6 +48,8 @@ pub struct MessagesView {
     /// pixels: a message moves its thread to the top, and everything
     /// between there and where it was moves with it.
     list: ListState,
+    /// Held while the tab is shown, for Page Up and Page Down.
+    pub focus: FocusHandle,
 }
 
 /// What a thread's drawing depends on, by the log index it starts at.
@@ -58,7 +61,12 @@ struct Shown {
 }
 
 impl MessagesView {
-    pub fn new(agent: AgentId, host: Host, log: Vec<LoggedMessage>) -> Self {
+    pub fn new(
+        agent: AgentId,
+        host: Host,
+        log: Vec<LoggedMessage>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             agent,
             host,
@@ -69,6 +77,7 @@ impl MessagesView {
             threads: Vec::new(),
             shown: Vec::new(),
             list: ListState::new(0, ListAlignment::Top, px(200.)).measure_all(),
+            focus: cx.focus_handle(),
         }
     }
 
@@ -180,12 +189,16 @@ impl Render for MessagesView {
                         ),
                 )
         };
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(requests)
-            .child(threads)
+        paging::pages(
+            div().track_focus(&self.focus),
+            self.list.clone(),
+            cx.entity_id(),
+        )
+        .size_full()
+        .flex()
+        .flex_col()
+        .child(requests)
+        .child(threads)
     }
 }
 
@@ -512,7 +525,7 @@ mod tests {
     fn the_reader_stays_with_their_thread(cx: &mut gpui::TestAppContext) {
         let host = Host::new(gpui::WeakEntity::new_invalid());
         let log = vec![message("1", None), message("2", None), message("3", None)];
-        let view = cx.new(|_| MessagesView::new("a".into(), host, log));
+        let view = cx.new(|cx| MessagesView::new("a".into(), host, log, cx));
         view.update(cx, |view, _| {
             view.sync();
             // Threads 3, 2, 1; reading 10px into 1.
@@ -548,7 +561,7 @@ mod tests {
     #[gpui::test]
     fn the_top_follows_new_threads(cx: &mut gpui::TestAppContext) {
         let host = Host::new(gpui::WeakEntity::new_invalid());
-        let view = cx.new(|_| MessagesView::new("a".into(), host, vec![message("1", None)]));
+        let view = cx.new(|cx| MessagesView::new("a".into(), host, vec![message("1", None)], cx));
         view.update(cx, |view, _| {
             view.sync();
             view.log.push(message("2", None));

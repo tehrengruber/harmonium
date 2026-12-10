@@ -517,7 +517,7 @@ impl Host {
         &self,
         agent: &AgentId,
         title: SharedString,
-        view: AnyView,
+        view: TabView,
         window: &mut Window,
         cx: &mut App,
     ) -> Option<String> {
@@ -536,7 +536,7 @@ impl Host {
         agent: &AgentId,
         tab: &str,
         title: SharedString,
-        view: AnyView,
+        view: TabView,
         window: &mut Window,
         cx: &mut App,
     ) -> bool {

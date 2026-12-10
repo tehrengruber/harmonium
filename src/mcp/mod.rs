@@ -720,6 +720,7 @@ pub(crate) mod tests {
             env: state::Env::default(),
             terminals: Vec::new(),
             tab_order: Vec::new(),
+            panes: Vec::new(),
             env_presets: vec![ENVIRONMENT.into()],
             group: None,
             cli: Default::default(),

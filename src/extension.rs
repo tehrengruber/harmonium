@@ -670,10 +670,16 @@ mod tests {
             .split("\n}\n")
             .next()
             .unwrap();
-        let workspace: String = std::fs::read_dir(src.join("workspace"))
-            .unwrap()
-            .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
-            .collect();
+        fn sources(dir: &std::path::Path) -> String {
+            (std::fs::read_dir(dir).unwrap())
+                .map(|entry| entry.unwrap().path())
+                .map(|path| match path.is_dir() {
+                    true => sources(&path),
+                    false => std::fs::read_to_string(path).unwrap(),
+                })
+                .collect()
+        }
+        let workspace = sources(&src.join("workspace"));
         let names: Vec<&str> = host
             .split("fn ")
             .skip(1)

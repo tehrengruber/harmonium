@@ -38,8 +38,9 @@ sidebar.
 - Agents' worktrees are locked (`git worktree lock`), so a `git worktree
   prune` or `git gc` in a sandbox that can't see them leaves them alone.
 
-Each agent has its terminal plus any number of shell tabs (draggable) in its
-workdir. Sessions restart lazily when selected, resuming the previous one.
+Each agent has its terminal plus any number of shell tabs (draggable, and
+split side by side from a tab's right-click menu) in its workdir. Sessions
+restart lazily when selected, resuming the previous one.
 
 Worktrees and `state.json` live in `~/.local/share/harmonium` (macOS:
 `~/.harmonium`).
@@ -268,7 +269,7 @@ MIT, see `LICENSE`.
 ```
 src/
   main.rs         entry point, window
-  workspace/      root view: sidebar, tab bar, log panel
+  workspace/      root view: sidebar, tab bars, log panel
   dialogs.rs      spawn, agent and settings dialogs
   launch.rs       an agent's start: variables, environment, argv
   shell.rs        running bash; shell_syntax.rs reads it

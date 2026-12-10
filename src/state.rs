@@ -59,6 +59,11 @@ pub struct AgentRecord {
     /// tabs never dragged are placed by [`arrange_tabs`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tab_order: Vec<String>,
+    /// The panes its view is split into, left to right; empty for a view
+    /// that is not split. A tab in none of them is in the first. See
+    /// `workspace::panes`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub panes: Vec<PaneRecord>,
     /// Environment presets this agent is given, by id. Applied ahead of
     /// its environment — `env` above, or its preset's — in the order they
     /// appear in settings, so precedence is something you can see and not
@@ -74,6 +79,33 @@ pub struct AgentRecord {
     /// run rendered above the first header.
     #[serde(default)]
     pub group: Option<GroupId>,
+}
+
+/// Marks a tab id as one an extension opened for a file. Such a tab lasts
+/// as long as harmonium runs, so its id is never written out.
+pub const OPENED_TAB_PREFIX: &str = "opened:";
+
+/// One pane of an agent's split view.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct PaneRecord {
+    /// The ids of the tabs in it. Their order is the agent's `tab_order`.
+    #[serde(serialize_with = "lasting_tabs")]
+    pub tabs: Vec<String>,
+    /// How much of the width it takes, relative to the other panes.
+    #[serde(default = "even_share", skip_serializing_if = "is_even_share")]
+    pub share: f32,
+}
+
+fn even_share() -> f32 {
+    1.
+}
+
+fn is_even_share(share: &f32) -> bool {
+    *share == 1.
+}
+
+fn lasting_tabs<S: serde::Serializer>(tabs: &[String], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(tabs.iter().filter(|id| !id.starts_with(OPENED_TAB_PREFIX)))
 }
 
 /// The tabs `present`, in their default order, arranged by `saved`, the
@@ -2451,6 +2483,7 @@ mod tests {
                     env_presets: Vec::new(),
                     terminals: Vec::new(),
                     tab_order: Vec::new(),
+                    panes: Vec::new(),
                     group,
                     cli: Default::default(),
                     setup: Default::default(),
@@ -3651,6 +3684,7 @@ mod tests {
             env: test_env(env),
             terminals: Vec::new(),
             tab_order: Vec::new(),
+            panes: Vec::new(),
             env_presets: Vec::new(),
             group: None,
             cli: Default::default(),
@@ -3861,6 +3895,7 @@ mod tests {
             env: Env::default(),
             terminals: Vec::new(),
             tab_order: Vec::new(),
+            panes: Vec::new(),
             env_presets: Vec::new(),
             group: None,
             cli: Default::default(),
@@ -4144,6 +4179,7 @@ mod tests {
             env: Env::from_vars([var("OLD_FLAGS", "$OLD_FLAGS --more")]),
             terminals: Vec::new(),
             tab_order: Vec::new(),
+            panes: Vec::new(),
             env_presets: vec!["gpu".into(), "old".into()],
             group: None,
             cli: Default::default(),

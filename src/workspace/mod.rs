@@ -45,9 +45,11 @@ use crate::ui;
 mod drafts;
 mod log_panel;
 mod main_pane;
+mod panes;
 pub(crate) mod picker;
 mod sidebar;
 
+use panes::Place;
 pub(crate) use sidebar::init as init_filter_keys;
 #[cfg(test)]
 use sidebar::{filter_project, Filtered};
@@ -66,8 +68,7 @@ const HISTORY_AUTOSAVE: std::time::Duration = std::time::Duration::from_secs(15)
 /// with a shell tab's.
 const EXTENSION_TAB_PREFIX: &str = "ext:";
 
-/// Marks a tab id as one an extension opened with [`Workspace::open_tab`].
-const OPENED_TAB_PREFIX: &str = "opened:";
+use state::OPENED_TAB_PREFIX;
 
 const MIN_SIDEBAR_WIDTH: f32 = 180.;
 const MAX_SIDEBAR_WIDTH: f32 = 600.;
@@ -114,8 +115,9 @@ struct TabDrag {
     id: String,
 }
 
-/// gpui wants a view for the item under the pointer, but the drop is
-/// previewed by reordering the list in place, so this renders nothing.
+/// gpui wants a view for the item under the pointer, but a sidebar row's
+/// drop is previewed by reordering the list in place, so this renders
+/// nothing. A tab has [`panes::TabGhost`].
 struct DragGhost;
 
 impl Render for DragGhost {
@@ -146,10 +148,12 @@ enum DragTarget {
         from: usize,
         to: usize,
     },
+    /// A tab, into a pane's row or a pane of its own; `None` while it is
+    /// in neither, where letting go leaves it where it was.
     Tab {
         agent: AgentId,
-        from: String,
-        to: String,
+        tab: String,
+        place: Option<Place>,
     },
 }
 
@@ -262,9 +266,10 @@ pub struct Workspace {
     /// the agent id, extra shell tabs use their tab id.
     terminals: HashMap<String, Entity<TerminalView>>,
     terminal_subscriptions: HashMap<String, Subscription>,
-    /// Per agent: terminal id of the currently shown tab (defaults to the
-    /// agent id, i.e. the first tab).
-    active_tabs: HashMap<AgentId, String>,
+    /// Per agent: its tabs in the order they were last shown, the one with
+    /// the keyboard last. Each pane shows the last of its own; with none of
+    /// them here, its first. See [`Self::active_tab`].
+    recent_tabs: HashMap<AgentId, Vec<String>>,
     /// Agent terminals that have been superseded by a resume: shut down, but
     /// still rendered until the replacement emits its first output so the
     /// previous screen doesn't flash blank. Presence here *is* the "not yet
@@ -309,6 +314,11 @@ pub struct Workspace {
     status: Option<Status>,
     /// Pending drag, previewed in the list until the drop lands.
     drag_target: Option<DragTarget>,
+    /// How large the tab being dragged was drawn in its row, which it keeps
+    /// out of it.
+    dragged_tab_size: Option<gpui::Size<Pixels>>,
+    /// The divider between panes being dragged, by the pane before it.
+    resizing_panes: Option<usize>,
     /// The sidebar row the pointer is over, if any. Kept in view state
     /// rather than left to gpui's `group_hover`, because these rows *reflow*
     /// on hover — the name or the rule gives up the width the actions take —
@@ -420,7 +430,7 @@ impl Workspace {
             save_conflict: false,
             terminals: HashMap::new(),
             terminal_subscriptions: HashMap::new(),
-            active_tabs: HashMap::new(),
+            recent_tabs: HashMap::new(),
             outgoing_terminals: HashMap::new(),
             starting: HashSet::new(),
             agent_envs: HashMap::new(),
@@ -437,6 +447,8 @@ impl Workspace {
             resizing_sidebar: false,
             status: None,
             drag_target: None,
+            dragged_tab_size: None,
+            resizing_panes: None,
             hovered_row: None,
             sidebar_scroll: ScrollHandle::new(),
             filter,
@@ -575,10 +587,10 @@ impl Workspace {
     /// Where the keyboard goes while `agent_id`'s active tab is shown: its
     /// terminal, or the focus an extension's tab, or opened tab, asked for.
     fn active_focus(&self, agent_id: &AgentId, cx: &App) -> Option<gpui::FocusHandle> {
-        if let Some(view) = self.active_terminal(agent_id) {
+        if let Some(view) = self.active_terminal(agent_id, cx) {
             return Some(view.focus_handle(cx));
         }
-        let active = self.active_tabs.get(agent_id)?;
+        let active = &self.active_tab(agent_id, cx);
         if let Some(opened) = self.opened_tab(agent_id, active) {
             return opened.focus.clone();
         }
@@ -659,6 +671,8 @@ impl Workspace {
             return None;
         }
         let id = format!("{OPENED_TAB_PREFIX}{}", uuid::Uuid::new_v4());
+        let beside = self.active_tab(agent, cx);
+        self.join_pane(agent, &id, &beside);
         self.opened_tabs
             .entry(agent.clone())
             .or_default()
@@ -711,7 +725,7 @@ impl Workspace {
         if self.selected.as_ref() == Some(agent) {
             self.show_tab(agent.clone(), tab.to_string(), window, cx);
         } else {
-            self.active_tabs.insert(agent.clone(), tab.to_string());
+            self.set_active_tab(agent, tab.to_string());
             cx.notify();
         }
     }
@@ -744,18 +758,12 @@ impl Workspace {
     }
 
     fn close_opened_tab(&mut self, agent: &AgentId, tab: &str, cx: &mut Context<Self>) {
+        self.forget_tab(agent, tab, cx);
         if let Some(tabs) = self.opened_tabs.get_mut(agent) {
             tabs.retain(|opened| opened.id != tab);
             if tabs.is_empty() {
                 self.opened_tabs.remove(agent);
             }
-        }
-        if self
-            .active_tabs
-            .get(agent)
-            .is_some_and(|active| active == tab)
-        {
-            self.active_tabs.insert(agent.clone(), agent.clone());
         }
         cx.notify();
     }
@@ -1370,9 +1378,9 @@ impl Workspace {
             })
             .collect();
         self.start_agent(id, command, Vec::new(), tabs, cx);
-        self.active_tabs
-            .entry(id.clone())
-            .or_insert_with(|| id.clone());
+        if !self.has_shown_tab(id) {
+            self.set_active_tab(id, id.clone());
+        }
     }
 
     /// Spawn a shell tab, replaying any saved history file into the PTY first.
@@ -1843,7 +1851,7 @@ impl Workspace {
         let planner_settings = self.planner_settings(&form.project_path, cx);
         // Where the form is on screen, for a form that is not a draft: the
         // new agent is switched to only if the user is still there.
-        let origin = self.shown_place();
+        let origin = self.shown_place(cx);
         // Weak: escape may close the dialog while the planner runs, and a
         // dead handle is how the completion learns the error has nowhere to
         // go but the status line.
@@ -1938,7 +1946,7 @@ impl Workspace {
                     Ok(workspace) => {
                         let still_there = match done {
                             None => this.draft_spawned(&dialog),
-                            Some(_) => this.shown_place() == origin,
+                            Some(_) => this.shown_place(cx) == origin,
                         };
                         let spawned = this.finish_spawn(form, workspace, still_there, window, cx);
                         if let (Some(done), Some(spawned)) = (done, spawned) {
@@ -2068,12 +2076,14 @@ impl Workspace {
 
     /// What the main pane shows: the agent selected and its tab, or `None`
     /// on a draft.
-    fn shown_place(&self) -> Option<(AgentId, Option<String>)> {
+    fn shown_place(&self, cx: &App) -> Option<(AgentId, Option<String>)> {
         if self.shown_draft.is_some() {
             return None;
         }
         let agent = self.selected.clone()?;
-        let tab = self.active_tabs.get(&agent).cloned();
+        let tab = self
+            .has_shown_tab(&agent)
+            .then(|| self.active_tab(&agent, cx));
         Some((agent, tab))
     }
 
@@ -2151,7 +2161,7 @@ impl Workspace {
         Self::save_sections(section_saves, &id, cx);
         // A brand-new agent has nothing saved to restore.
         self.restored.insert(id.clone());
-        self.active_tabs.insert(id.clone(), id.clone());
+        self.set_active_tab(&id, id.clone());
         if show {
             self.select_agent(&id, window, cx);
         }
@@ -2161,11 +2171,13 @@ impl Workspace {
         })
     }
 
-    /// The `+` in the tab bar, and its ctrl-shift-t binding: append a
-    /// "Shell N" tab to an agent. No-op for an unknown agent.
+    /// The `+` in a tab bar, and its ctrl-shift-t binding: append a
+    /// "Shell N" tab to an agent, in the pane tab `beside` is in, or the
+    /// one with the keyboard. No-op for an unknown agent.
     fn add_next_shell_tab(
         &mut self,
         agent_id: AgentId,
+        beside: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2176,7 +2188,8 @@ impl Workspace {
         else {
             return;
         };
-        self.add_terminal_tab(agent_id, format!("Shell {next}"), window, cx);
+        let beside = beside.unwrap_or_else(|| self.active_tab(&agent_id, cx));
+        self.add_terminal_tab(agent_id, format!("Shell {next}"), Some(beside), window, cx);
     }
 
     /// ctrl-shift-t. Nothing is selected before the first agent is opened, and
@@ -2190,7 +2203,7 @@ impl Workspace {
         let Some(agent_id) = self.selected.clone() else {
             return;
         };
-        self.add_next_shell_tab(agent_id, window, cx);
+        self.add_next_shell_tab(agent_id, None, window, cx);
     }
 
     // ---- Terminal search ----
@@ -2267,7 +2280,7 @@ impl Workspace {
         if self
             .selected
             .as_ref()
-            .and_then(|id| self.active_terminal(id))
+            .and_then(|id| self.active_terminal(id, cx))
             .is_none()
         {
             self.show_error("No terminal to search", cx);
@@ -2329,7 +2342,7 @@ impl Workspace {
         let Some(view) = self
             .selected
             .clone()
-            .and_then(|id| self.active_terminal(&id))
+            .and_then(|id| self.active_terminal(&id, cx))
             .cloned()
         else {
             return;
@@ -2367,6 +2380,7 @@ impl Workspace {
         &mut self,
         agent_id: AgentId,
         name: String,
+        beside: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2394,7 +2408,10 @@ impl Workspace {
                 cwd: None,
             });
         }
-        self.active_tabs.insert(agent_id.clone(), tab_id.clone());
+        if let Some(beside) = beside {
+            self.join_pane(&agent_id, &tab_id, &beside);
+        }
+        self.set_active_tab(&agent_id, tab_id.clone());
         self.select_agent(&agent_id, window, cx);
         self.persist(cx);
     }
@@ -2411,12 +2428,10 @@ impl Workspace {
         self.terminal_subscriptions.remove(&tab_id);
         // The rename would outlive the tab it was opened on otherwise.
         self.inline_edit = None;
+        self.forget_tab(&agent_id, &tab_id, cx);
         if let Some(record) = self.state.agent_mut(&agent_id) {
             record.terminals.retain(|t| t.id != tab_id);
             record.tab_order.retain(|id| *id != tab_id);
-        }
-        if self.active_tabs.get(&agent_id) == Some(&tab_id) {
-            self.active_tabs.insert(agent_id.clone(), agent_id.clone());
         }
         self.persist(cx);
         cx.notify();
@@ -2485,7 +2500,7 @@ impl Workspace {
                 if self
                     .pending_focus
                     .as_ref()
-                    .is_some_and(|pending| self.active_terminal(&pending.agent).is_some())
+                    .is_some_and(|pending| self.active_terminal(&pending.agent, cx).is_some())
                 {
                     if let Some(pending) = self.pending_focus.take() {
                         pending.ready.send(()).ok();
@@ -2595,7 +2610,7 @@ impl Workspace {
         log::info(format!("agent {}: {how} `{resume}`", record.name));
         self.start_agent(&id, Some(resume), Vec::new(), Vec::new(), cx);
         self.restored.insert(id.clone());
-        self.active_tabs.insert(id.clone(), id.clone());
+        self.set_active_tab(&id, id.clone());
         cx.notify();
     }
 
@@ -2624,7 +2639,7 @@ impl Workspace {
                 terminal.update(cx, |terminal, _| terminal.discard_history());
             }
         }
-        self.active_tabs.remove(id);
+        self.recent_tabs.remove(id);
         self.restored.remove(id);
         self.store_activity(id, None, cx);
         self.auto_answers.remove(id);
@@ -2737,12 +2752,8 @@ impl Workspace {
         Ok(())
     }
 
-    fn active_terminal(&self, agent_id: &str) -> Option<&Entity<TerminalView>> {
-        let tab_id = self
-            .active_tabs
-            .get(agent_id)
-            .map_or(agent_id, String::as_str);
-        self.terminals.get(tab_id)
+    fn active_terminal(&self, agent_id: &str, cx: &App) -> Option<&Entity<TerminalView>> {
+        self.terminals.get(&self.active_tab(agent_id, cx))
     }
 
     /// Unfold whatever is hiding an agent's row — its project, its group — so
@@ -2784,7 +2795,8 @@ impl Workspace {
         self.shown_draft = None;
         self.before_draft = None;
         self.inline_edit = None;
-        if let Some(tab) = self.active_tabs.get(&id).cloned() {
+        if self.has_shown_tab(&id) {
+            let tab = self.active_tab(&id, cx);
             self.mark_tab_seen(&id, &tab);
         }
         if self.reveal_agent(&id) {
@@ -2821,7 +2833,7 @@ impl Workspace {
                 if !this.focus_handle.is_focused(window) {
                     return;
                 }
-                if let Some(view) = this.active_terminal(&id) {
+                if let Some(view) = this.active_terminal(&id, cx) {
                     window.focus(&view.focus_handle(cx), cx);
                 }
             })
@@ -2873,7 +2885,7 @@ impl Workspace {
             self.open_extension_view(&agent_id, kind, window, cx);
         }
         self.mark_tab_seen(&agent_id, &tab_id);
-        self.active_tabs.insert(agent_id.clone(), tab_id);
+        self.set_active_tab(&agent_id, tab_id);
         self.inline_edit = None;
         // A contributed tab without a focus of its own: typing must not go
         // on into the terminal that is no longer on screen.
@@ -3176,6 +3188,7 @@ fn new_agent_record(
         env_presets,
         terminals: Vec::new(),
         tab_order: Vec::new(),
+        panes: Vec::new(),
         group: None,
     };
     record.set_runs(runs);
@@ -3207,8 +3220,12 @@ impl Render for Workspace {
         // preview showed where the item would land, so commit it rather than
         // snapping back.
         if self.drag_target.is_some() && !cx.has_active_drag() {
-            self.apply_drag_target(cx);
+            self.apply_drag_target(window, cx);
         }
+        if !cx.has_active_drag() {
+            self.finish_resize(cx);
+        }
+        self.ready_shown_tabs(window, cx);
 
         // Scale rem-based sizes (text_sm/text_xs etc.) with the base font
         // size; at the default size this yields the standard 16px rem.
@@ -3227,6 +3244,13 @@ impl Render for Workspace {
             .bg(theme::surface())
             .text_size(theme::ui_font_size(cx))
             .font_family(theme::ui_font().family.clone())
+            // Before whatever has the keyboard: a terminal would take the
+            // escape that gives up on a dragged tab.
+            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" && this.cancel_tab_drag(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .on_action(cx.listener(Self::new_terminal_tab))
             .on_action(cx.listener(Self::new_task))
             .on_action(cx.listener(Self::search_terminal))
@@ -3989,6 +4013,7 @@ mod tests {
             env: state::Env::default(),
             terminals,
             tab_order: Vec::new(),
+            panes: Vec::new(),
             env_presets: Vec::new(),
             group: None,
             cli: Default::default(),
@@ -4086,6 +4111,7 @@ mod tests {
                 env: state::Env::default(),
                 terminals: Vec::new(),
                 tab_order: Vec::new(),
+                panes: Vec::new(),
                 env_presets: Vec::new(),
                 group: None,
                 cli: Default::default(),
@@ -5084,7 +5110,10 @@ mod tests {
     struct Focused(gpui::FocusHandle);
     impl Render for Focused {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div().size_full().track_focus(&self.0)
+            div()
+                .size_full()
+                .track_focus(&self.0)
+                .debug_selector(|| "notes-view".into())
         }
     }
     impl Extension for Notes {
@@ -5193,7 +5222,17 @@ mod tests {
             })
         };
 
-        workspace.update(cx, |this, cx| this.move_tab(&a1, "ext:notes", "t1", cx));
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.move_tab(
+                    &a1,
+                    "ext:notes",
+                    Place::Bar { pane: 0, index: 1 },
+                    window,
+                    cx,
+                )
+            })
+        });
         assert_eq!(order(cx), ["ext:notes", "t1", "t2"]);
         cx.run_until_parked();
         let xs = ["tab:agent", "tab:ext:notes", "tab:t1", "tab:t2"]
@@ -5204,7 +5243,11 @@ mod tests {
         // back where it was.
         shown.set(false);
         assert_eq!(order(cx), ["t1", "t2"]);
-        workspace.update(cx, |this, cx| this.move_tab(&a1, "t2", "t1", cx));
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.move_tab(&a1, "t2", Place::Bar { pane: 0, index: 1 }, window, cx)
+            })
+        });
         shown.set(true);
         assert_eq!(order(cx), ["ext:notes", "t2", "t1"]);
 
@@ -5221,6 +5264,421 @@ mod tests {
                 });
         });
         assert_eq!(order(cx), ["ext:notes", "t2", "t3", "t1"]);
+    }
+
+    /// A tab split off goes into a pane of its own, beside the first.
+    /// Dragged, it leaves its row for the pointer, carried at its size,
+    /// and snaps into the other pane's row, where letting go leaves it; the
+    /// pane it emptied goes.
+    #[gpui::test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "debug selectors are only recorded in debug builds"
+    )]
+    fn a_tab_split_off_is_dragged_back_into_the_other_panes_row(cx: &mut gpui::TestAppContext) {
+        let (workspace, cx) = one_agent(cx);
+        workspace.update(cx, |this, _| {
+            this.unspawned_terminals = Some(Vec::new());
+            this.state.agent_mut("a1").unwrap().terminals = ["t1", "t2"]
+                .map(|id| TerminalTabRecord {
+                    id: id.into(),
+                    name: id.into(),
+                    cwd: None,
+                })
+                .into();
+        });
+        let a1 = "a1".to_string();
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.select_agent(&a1, window, cx);
+                this.split_tab(&a1, "t2", true, window, cx);
+            })
+        });
+        cx.run_until_parked();
+        let drawn = |cx: &mut gpui::VisualTestContext, what: &'static str| cx.debug_bounds(what);
+        let panes = |cx: &mut gpui::VisualTestContext| {
+            workspace.read_with(cx, |this, _| this.state.agent("a1").unwrap().panes.clone())
+        };
+        assert_eq!(panes(cx).len(), 2);
+        let (t1, t2) = (drawn(cx, "tab:t1").unwrap(), drawn(cx, "tab:t2").unwrap());
+        let first = drawn(cx, "pane-content-0")
+            .expect("the first pane")
+            .center();
+        let own = drawn(cx, "pane-content-1")
+            .expect("the second pane")
+            .center();
+        assert!(t2.origin.x > t1.right(), "not beside: {t1:?} {t2:?}");
+        assert!(
+            drawn(cx, "focused-pane:1").is_some(),
+            "the keyboard went with it"
+        );
+
+        let modifiers = gpui::Modifiers::default();
+        let held = |cx: &mut gpui::VisualTestContext, at: gpui::Point<Pixels>| {
+            cx.simulate_mouse_move(at, gpui::MouseButton::Left, modifiers);
+            cx.run_until_parked();
+        };
+        cx.simulate_mouse_down(t2.center(), gpui::MouseButton::Left, modifiers);
+        held(cx, t2.center() + gpui::point(px(4.), px(0.)));
+        // Well below every row, in the middle of its own pane: nowhere.
+        held(cx, own);
+        assert!(drawn(cx, "tab:t2").is_none(), "still in its row");
+        let ghost = drawn(cx, "tab-ghost").expect("the tab at the pointer");
+        assert_eq!(ghost.size, t2.size);
+        // In the middle of the other: into it, at the end of its row.
+        held(cx, first);
+        assert!(
+            drawn(cx, "into-pane").is_some(),
+            "where it goes is not shown"
+        );
+        assert!(drawn(cx, "tab:t2").unwrap().origin.x > t1.right() - px(1.));
+
+        // Over the right half of t1: into the first row, after it.
+        let over = gpui::point(t1.center().x + t1.size.width / 4., t1.center().y);
+        held(cx, over);
+        assert!(drawn(cx, "tab-ghost").is_none(), "drawn twice");
+        let previewed = drawn(cx, "tab:t2").expect("snapped into the row");
+        assert!(previewed.origin.x >= t1.right() - px(1.));
+        assert_eq!(panes(cx).len(), 2, "the preview wrote to state");
+
+        cx.simulate_mouse_up(over, gpui::MouseButton::Left, modifiers);
+        cx.run_until_parked();
+        assert!(panes(cx).is_empty(), "the emptied pane stayed");
+        let order = workspace.read_with(cx, |this, cx| {
+            this.tab_order(this.state.agent("a1").unwrap(), cx)
+        });
+        assert_eq!(order, ["t1", "t2"]);
+
+        // Dropped on a pane's right edge: a pane of its own there.
+        let t1 = drawn(cx, "tab:t1").unwrap();
+        let content = drawn(cx, "pane-content-0").expect("the pane's content");
+        let edge = gpui::point(content.right() - px(10.), content.center().y);
+        cx.simulate_mouse_down(t1.center(), gpui::MouseButton::Left, modifiers);
+        held(cx, t1.center() + gpui::point(px(4.), px(0.)));
+        held(cx, edge);
+        assert!(
+            drawn(cx, "split-right").is_some(),
+            "where it goes is not shown"
+        );
+        assert!(drawn(cx, "tab-ghost").is_some());
+        cx.simulate_mouse_up(edge, gpui::MouseButton::Left, modifiers);
+        cx.run_until_parked();
+        let tabs: Vec<Vec<String>> = panes(cx).into_iter().map(|pane| pane.tabs).collect();
+        assert_eq!(tabs, [vec!["a1", "t2"], vec!["t1"]]);
+        assert!(drawn(cx, "tab:t1").unwrap().origin.x > drawn(cx, "tab:t2").unwrap().right());
+    }
+
+    /// `a1` with the shells t1 and t2 and the Notes tab, its view split as
+    /// `panes` says, opened as it would be after a restart.
+    fn split_agent<'a>(
+        cx: &'a mut gpui::TestAppContext,
+        panes: &[&[&str]],
+    ) -> (
+        Entity<Workspace>,
+        std::rc::Rc<std::cell::Cell<bool>>,
+        &'a mut gpui::VisualTestContext,
+    ) {
+        let (workspace, cx) = one_agent(cx);
+        let shown = std::rc::Rc::new(std::cell::Cell::new(true));
+        workspace.update(cx, |this, _| {
+            this.register_extension(Notes {
+                shown: shown.clone(),
+            });
+            this.unspawned_terminals = Some(Vec::new());
+            let record = this.state.agent_mut("a1").unwrap();
+            record.terminals = ["t1", "t2"]
+                .map(|id| TerminalTabRecord {
+                    id: id.into(),
+                    name: id.into(),
+                    cwd: None,
+                })
+                .into();
+            record.panes = (panes.iter())
+                .map(|tabs| state::PaneRecord {
+                    tabs: tabs.iter().map(|id| id.to_string()).collect(),
+                    share: 1.,
+                })
+                .collect();
+        });
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| this.select_agent(&"a1".into(), window, cx))
+        });
+        cx.run_until_parked();
+        (workspace, shown, cx)
+    }
+
+    /// Each pane shows a tab, opened if it is an extension's, and a tab
+    /// moved, wherever to, is shown with the keyboard. The keyboard stays
+    /// in a pane whose tab closes, and what is added goes where it is.
+    #[gpui::test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "debug selectors are only recorded in debug builds"
+    )]
+    fn every_pane_shows_a_tab_and_the_keyboard_follows_what_is_moved(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (workspace, _shown, cx) = split_agent(cx, &[&["a1", "t1", "t2"], &["ext:notes"]]);
+        let a1 = "a1".to_string();
+        let drawn = |cx: &mut gpui::VisualTestContext, what: &'static str| cx.debug_bounds(what);
+        assert!(
+            drawn(cx, "notes-view").is_some(),
+            "a pane shows a tab never clicked"
+        );
+        assert!(drawn(cx, "focused-pane:0").is_some());
+        let active = |cx: &mut gpui::VisualTestContext| {
+            workspace.read_with(cx, |this, cx| this.active_tab(&a1, cx))
+        };
+        let pane_of = |cx: &mut gpui::VisualTestContext, tab: &str| {
+            workspace.read_with(cx, |this, cx| {
+                this.panes(this.state.agent("a1").unwrap(), cx).pane_of(tab)
+            })
+        };
+        let move_tab = |cx: &mut gpui::VisualTestContext, tab: &'static str, place| {
+            cx.update(|window, cx| {
+                workspace.update(cx, |this, cx| this.move_tab(&a1, tab, place, window, cx))
+            });
+            cx.run_until_parked();
+        };
+
+        // Into the other pane, and into the pane with the keyboard.
+        move_tab(cx, "t2", Place::Bar { pane: 1, index: 0 });
+        assert_eq!(active(cx), "t2");
+        assert!(drawn(cx, "focused-pane:1").is_some());
+        assert!(drawn(cx, "notes-view").is_none(), "t2 is not what it shows");
+        move_tab(cx, "t1", Place::Bar { pane: 1, index: 9 });
+        assert_eq!(active(cx), "t1");
+
+        // Its tab closed, the keyboard stays in the pane.
+        workspace.update(cx, |this, cx| {
+            this.remove_terminal_tab(a1.clone(), "t1".into(), cx)
+        });
+        assert_eq!(active(cx), "t2");
+
+        // "+" in a pane adds the shell there, and a file opened goes to the
+        // pane with the keyboard, then leaves no trace.
+        cx.run_until_parked();
+        let add = drawn(cx, "add-terminal-tab:1").expect("the second pane's +");
+        cx.simulate_click(add.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        let shell = active(cx);
+        assert_eq!(pane_of(cx, &shell), Some(1));
+        let opened = cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                let view = cx.new(|_| Blank).into();
+                let view = extension::TabView { view, focus: None };
+                this.open_tab(&a1, "f.png".into(), view, window, cx)
+            })
+        });
+        let opened = opened.expect("a tab");
+        assert_eq!(pane_of(cx, &opened), Some(1));
+        let saved = |cx: &mut gpui::VisualTestContext| {
+            workspace.read_with(cx, |this, _| {
+                serde_json::to_string(&this.state.agent("a1").unwrap().panes).unwrap()
+            })
+        };
+        assert!(!saved(cx).contains(OPENED_TAB_PREFIX), "{}", saved(cx));
+        workspace.update(cx, |this, cx| this.close_opened_tab(&a1, &opened, cx));
+        let kept = workspace.read_with(cx, |this, _| this.state.agent("a1").unwrap().panes.clone());
+        assert!(kept.iter().all(|pane| !pane.tabs.contains(&opened)));
+
+        // The pane's last tabs closed, the view is whole again.
+        for tab in ["ext:notes", "t2", &shell] {
+            let tab = tab.to_string();
+            move_tab_owned(&workspace, cx, &tab);
+        }
+        assert!(workspace.read_with(cx, |this, _| this
+            .state
+            .agent("a1")
+            .unwrap()
+            .panes
+            .is_empty()));
+        assert!(drawn(cx, "pane-content-1").is_none());
+    }
+
+    /// Move `a1`'s tab `tab` to the end of its first pane.
+    fn move_tab_owned(workspace: &Entity<Workspace>, cx: &mut gpui::VisualTestContext, tab: &str) {
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                let place = Place::Bar {
+                    pane: 0,
+                    index: usize::MAX,
+                };
+                this.move_tab(&"a1".into(), tab, place, window, cx)
+            })
+        });
+        cx.run_until_parked();
+    }
+
+    /// An extension's tab alone in a pane takes the pane with it while it
+    /// is hidden, and the keyboard goes to a tab that is there.
+    #[gpui::test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "debug selectors are only recorded in debug builds"
+    )]
+    fn a_hidden_tab_takes_its_pane_and_not_the_keyboard_with_it(cx: &mut gpui::TestAppContext) {
+        let (workspace, shown, cx) = split_agent(cx, &[&["a1", "t1", "t2"], &["ext:notes"]]);
+        let a1 = "a1".to_string();
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.show_tab(a1.clone(), "ext:notes".into(), window, cx)
+            })
+        });
+        shown.set(false);
+        workspace.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("pane-content-1").is_none());
+        let active = workspace.read_with(cx, |this, cx| this.active_tab(&a1, cx));
+        assert_eq!(active, "a1");
+
+        shown.set(true);
+        workspace.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("pane-content-1").is_some(),
+            "it came back alone"
+        );
+        assert!(cx.debug_bounds("notes-view").is_some());
+    }
+
+    /// A tab brought into a row lands beside the tab it is over, on the
+    /// side of the half it is over, and escape gives up on the drag.
+    #[gpui::test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "debug selectors are only recorded in debug builds"
+    )]
+    fn a_tab_entering_a_row_lands_where_the_pointer_is(cx: &mut gpui::TestAppContext) {
+        let (workspace, _shown, cx) = split_agent(cx, &[&["a1", "t1", "t2"], &["ext:notes"]]);
+        let drawn = |cx: &mut gpui::VisualTestContext, what: &'static str| {
+            cx.debug_bounds(what)
+                .unwrap_or_else(|| panic!("{what} not drawn"))
+        };
+        let (t1, t2, notes) = (
+            drawn(cx, "tab:t1"),
+            drawn(cx, "tab:t2"),
+            drawn(cx, "tab:ext:notes"),
+        );
+        let modifiers = gpui::Modifiers::default();
+        let held = |cx: &mut gpui::VisualTestContext, at: gpui::Point<Pixels>| {
+            cx.simulate_mouse_move(at, gpui::MouseButton::Left, modifiers);
+            cx.run_until_parked();
+        };
+        cx.simulate_mouse_down(notes.center(), gpui::MouseButton::Left, modifiers);
+        held(cx, notes.center() + gpui::point(px(4.), px(0.)));
+        // Straight onto the right half of t1, which is not the row's last.
+        held(cx, gpui::point(t1.right() - px(3.), t1.center().y));
+        let at = drawn(cx, "tab:ext:notes").origin.x;
+        assert!(
+            at >= t1.right() - px(1.) && at < drawn(cx, "tab:t2").origin.x,
+            "not after t1"
+        );
+        assert!(
+            t2.origin.x < drawn(cx, "tab:t2").origin.x,
+            "t2 did not make room"
+        );
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!cx.update(|_, cx| cx.has_active_drag()), "still dragging");
+        assert_eq!(
+            drawn(cx, "tab:ext:notes").origin.x,
+            notes.origin.x,
+            "not put back"
+        );
+        let panes = workspace.read_with(cx, |this, _| this.state.agent("a1").unwrap().panes.len());
+        assert_eq!(panes, 2);
+    }
+
+    /// Splitting a lone tab opens a new shell beside it. Dragging the
+    /// divider between panes resizes them, and the widths are kept.
+    #[gpui::test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "debug selectors are only recorded in debug builds"
+    )]
+    fn splitting_a_lone_tab_opens_a_shell_and_the_divider_resizes_the_panes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (workspace, cx) = one_agent(cx);
+        workspace.update(cx, |this, _| this.unspawned_terminals = Some(Vec::new()));
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| this.select_agent(&"a1".into(), window, cx))
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.split_tab(&"a1".into(), "a1", true, window, cx)
+            })
+        });
+        cx.run_until_parked();
+        let shell = workspace.read_with(cx, |this, cx| this.active_tab("a1", cx));
+        assert_ne!(shell, "a1", "no shell was opened");
+        let tabs = workspace.read_with(cx, |this, cx| {
+            this.panes(this.state.agent("a1").unwrap(), cx)
+                .tabs()
+                .to_vec()
+        });
+        assert_eq!(tabs, [vec!["a1".to_string()], vec![shell]]);
+
+        let width = |cx: &mut gpui::VisualTestContext, pane: &'static str| {
+            cx.debug_bounds(pane).expect(pane).size.width
+        };
+        let before = width(cx, "pane-content-0");
+        assert!(
+            (before - width(cx, "pane-content-1")).abs() < px(1.),
+            "not even"
+        );
+        let divider = cx.debug_bounds("pane-divider:0").expect("the divider");
+        let modifiers = gpui::Modifiers::default();
+        cx.simulate_mouse_down(divider.center(), gpui::MouseButton::Left, modifiers);
+        for dx in [4., 100.] {
+            let at = divider.center() + gpui::point(px(dx), px(0.));
+            cx.simulate_mouse_move(at, gpui::MouseButton::Left, modifiers);
+            cx.run_until_parked();
+        }
+        let at = divider.center() + gpui::point(px(100.), px(0.));
+        cx.simulate_mouse_up(at, gpui::MouseButton::Left, modifiers);
+        cx.run_until_parked();
+        let after = width(cx, "pane-content-0");
+        assert!(
+            (after - before - px(100.)).abs() < px(1.),
+            "{before:?} to {after:?}"
+        );
+        let shares = workspace.read_with(cx, |this, _| {
+            let panes = &this.state.agent("a1").unwrap().panes;
+            panes.iter().map(|pane| pane.share).collect::<Vec<_>>()
+        });
+        assert!(shares[0] > shares[1], "not kept: {shares:?}");
+    }
+
+    /// Let go of a tab away from every row and edge, and nothing moves.
+    #[gpui::test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "debug selectors are only recorded in debug builds"
+    )]
+    fn a_tab_let_go_nowhere_stays_where_it_was(cx: &mut gpui::TestAppContext) {
+        let (workspace, _shown, cx) = split_agent(cx, &[&["a1", "t1"], &["t2", "ext:notes"]]);
+        let before = workspace.read_with(cx, |this, _| this.state.agent("a1").unwrap().clone());
+        let t1 = cx.debug_bounds("tab:t1").unwrap();
+        let content = cx.debug_bounds("pane-content-0").unwrap();
+        let modifiers = gpui::Modifiers::default();
+        cx.simulate_mouse_down(t1.center(), gpui::MouseButton::Left, modifiers);
+        for at in [t1.center() + gpui::point(px(4.), px(0.)), content.center()] {
+            cx.simulate_mouse_move(at, gpui::MouseButton::Left, modifiers);
+            cx.run_until_parked();
+        }
+        cx.simulate_mouse_up(content.center(), gpui::MouseButton::Left, modifiers);
+        cx.run_until_parked();
+        workspace.read_with(cx, |this, _| {
+            let after = this.state.agent("a1").unwrap();
+            assert_eq!(after.panes, before.panes);
+            assert_eq!(after.tab_order, before.tab_order);
+            assert!(this.drag_target.is_none());
+        });
+        assert!(cx.debug_bounds("tab:t1").is_some());
     }
 
     #[gpui::test]
@@ -5285,7 +5743,7 @@ mod tests {
                 "the agent is not selected"
             );
             assert_eq!(
-                this.active_tabs[&a1],
+                this.active_tab(&a1, cx),
                 format!("{EXTENSION_TAB_PREFIX}notes")
             );
             assert!(this.extension_view(&a1, "notes", cx).is_some());
@@ -5415,23 +5873,23 @@ mod tests {
         let first = open(cx, &a1).expect("a tab");
         let second = open(cx, &a1).expect("another tab");
         assert_ne!(first, second);
-        workspace.read_with(cx, |this, _| {
+        workspace.read_with(cx, |this, cx| {
             assert_eq!(this.selected.as_ref(), Some(&a2), "the user was taken away");
-            assert_eq!(this.active_tabs[&a1], second);
+            assert_eq!(this.active_tab(&a1, cx), second);
             assert_eq!(this.opened_tabs[&a1].len(), 2);
         });
 
         // Replaced in place: same tab, new view, shown again.
         workspace.update(cx, |this, _| {
-            this.active_tabs.insert(a1.clone(), a1.clone());
+            this.set_active_tab(&a1, a1.clone());
         });
         let replaced = cx.update(|window, cx| {
             let view = cx.new(|_| Blank).into();
             host.replace_tab(&a1, &first, "new.png".into(), view, window, cx)
         });
         assert!(replaced);
-        workspace.read_with(cx, |this, _| {
-            assert_eq!(this.active_tabs[&a1], first);
+        workspace.read_with(cx, |this, cx| {
+            assert_eq!(this.active_tab(&a1, cx), first);
             assert_eq!(this.opened_tabs[&a1].len(), 2, "replacing opened another");
             assert_eq!(
                 this.opened_tab(&a1, &first).unwrap().title.as_ref(),
@@ -5484,13 +5942,13 @@ mod tests {
         });
 
         workspace.update(cx, |this, _| {
-            this.active_tabs.insert(a1.clone(), second.clone());
+            this.set_active_tab(&a1, second.clone());
         });
 
-        // Closing the one shown falls back to the session.
+        // Closing the one shown falls back to the one shown before it.
         workspace.update(cx, |this, cx| this.close_opened_tab(&a1, &second, cx));
-        workspace.read_with(cx, |this, _| {
-            assert_eq!(this.active_tabs[&a1], a1);
+        workspace.read_with(cx, |this, cx| {
+            assert_eq!(this.active_tab(&a1, cx), first);
             assert!(this.opened_tab(&a1, &first).is_some());
             assert!(this.opened_tab(&a1, &second).is_none());
         });
@@ -7085,7 +7543,7 @@ mod tests {
 
         cx.update(|window, cx| {
             workspace.update(cx, |this, cx| {
-                this.add_next_shell_tab("a1".into(), window, cx)
+                this.add_next_shell_tab("a1".into(), None, window, cx)
             })
         });
         cx.run_until_parked();
@@ -7234,6 +7692,7 @@ mod tests {
             env: state::Env::default(),
             terminals: Vec::new(),
             tab_order: Vec::new(),
+            panes: Vec::new(),
             env_presets: Vec::new(),
             group: group.map(str::to_string),
             cli: Default::default(),

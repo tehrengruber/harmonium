@@ -44,15 +44,11 @@ impl Workspace {
         items.insert(to, item);
     }
 
-    /// A drag only tracks the axis it moves along: leaving the row sideways —
-    /// out of the sidebar, or below the tab bar — should not stop the list
-    /// from following the pointer.
+    /// A drag only tracks the axis it moves along: leaving the row sideways,
+    /// out of the sidebar, should not stop the list from following the
+    /// pointer.
     pub(super) fn spans_row(bounds: Bounds<Pixels>, position: Point<Pixels>) -> bool {
         position.y >= bounds.origin.y && position.y < bounds.origin.y + bounds.size.height
-    }
-
-    pub(super) fn spans_column(bounds: Bounds<Pixels>, position: Point<Pixels>) -> bool {
-        position.x >= bounds.origin.x && position.x < bounds.origin.x + bounds.size.width
     }
 
     /// A row/tab claims the drag once the pointer is past its middle, rather
@@ -93,7 +89,11 @@ impl Workspace {
     /// Commit the previewed move. The preview is authoritative: once the list
     /// has reordered on screen the row under the pointer is the dragged item
     /// itself, so recomputing from the drop target would be a no-op.
-    pub(super) fn apply_drag_target(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(super) fn apply_drag_target(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(target) = self.drag_target.clone() else {
             return false;
         };
@@ -106,7 +106,17 @@ impl Workspace {
                 group,
             } => self.move_agent(project_index, &from, to.as_ref(), group, cx),
             DragTarget::Group { project, from, to } => self.move_group(project, from, to, cx),
-            DragTarget::Tab { agent, from, to } => self.move_tab(&agent, &from, &to, cx),
+            DragTarget::Tab {
+                agent,
+                tab,
+                place: Some(place),
+            } => self.move_tab(&agent, &tab, place, window, cx),
+            // Let go nowhere: it stays where it was.
+            DragTarget::Tab { place: None, .. } => {
+                self.drag_target = None;
+                self.dragged_tab_size = None;
+                cx.notify();
+            }
         }
         true
     }
@@ -425,38 +435,6 @@ impl Workspace {
             }),
             _ => None,
         }
-    }
-
-    /// Move tab `from` to where `to` is shown, among the tabs after the
-    /// agent's own.
-    pub(super) fn move_tab(
-        &mut self,
-        agent: &AgentId,
-        from: &str,
-        to: &str,
-        cx: &mut Context<Self>,
-    ) {
-        self.drag_target = None;
-        let Some(mut order) = self
-            .state
-            .agent(agent)
-            .map(|record| self.tab_order(record, cx))
-        else {
-            return;
-        };
-        let index = |id: &str| order.iter().position(|tab| tab == id);
-        let (Some(from), Some(to)) = (index(from), index(to)) else {
-            return;
-        };
-        Self::reorder(&mut order, from, to);
-        let Some(record) = self.state.agent_mut(agent) else {
-            return;
-        };
-        // Extension tabs missing just now keep their places among the rest.
-        state::place_missing_tabs(&mut order, &record.tab_order);
-        record.tab_order = order;
-        self.persist(cx);
-        cx.notify();
     }
 
     /// Empty the filter and put the keyboard back in it, which is where
@@ -999,8 +977,8 @@ impl Workspace {
                     );
                 },
             ))
-            .on_drop(cx.listener(move |this, drag: &ProjectDrag, _, cx| {
-                if !this.apply_drag_target(cx) {
+            .on_drop(cx.listener(move |this, drag: &ProjectDrag, window, cx| {
+                if !this.apply_drag_target(window, cx) {
                     this.move_project(drag.index, project_index, cx);
                 }
             }))
@@ -1179,8 +1157,8 @@ impl Workspace {
             }))
             .on_drop(cx.listener({
                 let target = agent.id.clone();
-                move |this, drag: &AgentDrag, _, cx| {
-                    if this.apply_drag_target(cx) {
+                move |this, drag: &AgentDrag, window, cx| {
+                    if this.apply_drag_target(window, cx) {
                         return;
                     }
                     if drag.project != project_index {
@@ -1388,8 +1366,8 @@ impl Workspace {
                     );
                 },
             ))
-            .on_drop(cx.listener(move |this, drag: &GroupDrag, _, cx| {
-                if this.apply_drag_target(cx) {
+            .on_drop(cx.listener(move |this, drag: &GroupDrag, window, cx| {
+                if this.apply_drag_target(window, cx) {
                     return;
                 }
                 if drag.project == project_index {
@@ -1421,8 +1399,8 @@ impl Workspace {
             }))
             .on_drop(cx.listener({
                 let id = id.clone();
-                move |this, drag: &AgentDrag, _, cx| {
-                    if this.apply_drag_target(cx) {
+                move |this, drag: &AgentDrag, window, cx| {
+                    if this.apply_drag_target(window, cx) {
                         return;
                     }
                     if drag.project == project_index {

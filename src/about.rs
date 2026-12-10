@@ -7,8 +7,8 @@ use std::sync::LazyLock;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, svg, AnyElement, Context, ElementId, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
+    div, AnyElement, Context, ElementId, InteractiveElement as _, IntoElement, ParentElement as _,
+    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
 };
 
 use crate::theme;
@@ -162,18 +162,7 @@ impl AboutPage {
             .cursor_pointer()
             .hover(|s| s.bg(theme::hover_bg()))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle(row, cx)))
-            .child(
-                svg()
-                    .path(if open {
-                        "icons/chevron-down.svg"
-                    } else {
-                        "icons/chevron-right.svg"
-                    })
-                    .size_3()
-                    .flex_none()
-                    .mt_1()
-                    .text_color(theme::fg_dim()),
-            )
+            .child(crate::ui::fold_chevron(open).mt_1())
             .child(div().min_w_0().text_color(theme::fg()).child(label.into()))
             .children(detail.map(|detail| div().text_color(theme::fg_dim()).child(detail)))
             .into_any_element()

@@ -741,7 +741,11 @@ impl Workspace {
                             this.persist(cx);
                             cx.notify();
                         }))
-                        .child("▸"),
+                        .group("expand-sidebar")
+                        .child(
+                            crate::ui::chevron(crate::ui::Chevron::Right)
+                                .group_hover("expand-sidebar", |s| s.text_color(theme::fg())),
+                        ),
                 )
                 .into_any_element();
         }
@@ -877,7 +881,13 @@ impl Workspace {
                                     this.persist(cx);
                                     cx.notify();
                                 }))
-                                .child("◂"),
+                                .group("collapse-sidebar")
+                                .child(
+                                    crate::ui::chevron(crate::ui::Chevron::Left)
+                                        .group_hover("collapse-sidebar", |s| {
+                                            s.text_color(theme::fg())
+                                        }),
+                                ),
                         ),
                     )
                     .child(
@@ -1003,10 +1013,11 @@ impl Workspace {
             }))
             .child(
                 div()
-                    .text_color(theme::fg_dim())
-                    .text_sm()
                     .w_4()
-                    .child(if expanded { "▾" } else { "▸" }),
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .child(crate::ui::fold_chevron(expanded)),
             )
             .child(Self::row_label(project.name.clone(), theme::fg()))
             .when(is_hovered, |row| {
@@ -1432,9 +1443,9 @@ impl Workspace {
                 div()
                     .w_4()
                     .flex_none()
-                    .text_color(theme::fg_dim())
-                    .text_xs()
-                    .child(if expanded { "▾" } else { "▸" }),
+                    .flex()
+                    .items_center()
+                    .child(crate::ui::fold_chevron(expanded)),
             )
             .child(Self::group_label(&name, cx))
             .child(Self::group_rule(cx))

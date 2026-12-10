@@ -116,6 +116,11 @@ pub struct Thread {
     /// How many of the agent's messages the user has seen.
     #[serde(default)]
     pub seen: usize,
+    /// When the user deleted it, if they did: kept, to be restored, but
+    /// out of the conversation, of what is sent and of what the agent is
+    /// shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -131,6 +136,9 @@ pub struct Message {
     /// The user's: code suggested in place of the lines the thread is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggestion: Option<String>,
+    /// When the user deleted it, if they did; as a deleted thread is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted: Option<u64>,
 }
 
 impl Message {
@@ -141,7 +149,7 @@ impl Message {
 
     /// A draft still to be sent, which can be edited.
     pub fn unsent(&self) -> bool {
-        self.by == By::Draft && !self.sent_now
+        self.by == By::Draft && !self.sent_now && self.deleted.is_none()
     }
 }
 
@@ -171,7 +179,21 @@ impl Thread {
     /// they count again once it is reopened. What was sent at once is part
     /// of it all the same.
     pub fn writing(&self, message: &Message) -> bool {
-        message.by == By::Draft && (message.sent_now || !self.resolved)
+        message.by == By::Draft
+            && (message.sent_now || !self.resolved)
+            && self.deleted.is_none()
+            && message.deleted.is_none()
+    }
+
+    /// Whether anything of it is left to show: it is not deleted, and
+    /// not every message in it is.
+    pub fn shown(&self) -> bool {
+        self.deleted.is_none() && self.messages.iter().any(|m| m.deleted.is_none())
+    }
+
+    /// Whether anything of it was deleted: the thread, or a message in it.
+    pub fn has_deleted(&self) -> bool {
+        self.deleted.is_some() || self.messages.iter().any(|m| m.deleted.is_some())
     }
 
     /// Whether the agent knows the thread: it was asked in it, or sent it
@@ -184,6 +206,7 @@ impl Thread {
     /// the last the agent has, and the thread is open.
     pub fn awaits_answer(&self) -> bool {
         !self.resolved
+            && self.deleted.is_none()
             && self
                 .messages
                 .iter()
@@ -378,7 +401,7 @@ impl Review {
     pub fn open_thread_at(&self, target: &Target) -> Option<ThreadId> {
         self.threads
             .iter()
-            .find(|thread| !thread.resolved && thread.target == *target)
+            .find(|thread| !thread.resolved && thread.deleted.is_none() && thread.target == *target)
             .map(|thread| thread.id)
     }
 
@@ -415,7 +438,11 @@ impl Review {
 
     /// How many of the agent's messages the user has not seen.
     pub fn unseen(&self) -> usize {
-        self.threads.iter().map(Thread::unseen).sum()
+        self.threads
+            .iter()
+            .filter(|thread| thread.deleted.is_none())
+            .map(Thread::unseen)
+            .sum()
     }
 
     /// The user writes on what the review shows now: the current code, and
@@ -445,6 +472,7 @@ impl Review {
             written: now,
             sent_now,
             suggestion,
+            deleted: None,
         }
     }
 
@@ -462,6 +490,7 @@ impl Review {
             messages: Vec::new(),
             resolved: false,
             seen: 0,
+            deleted: None,
         });
         id
     }
@@ -576,14 +605,34 @@ impl Review {
         Ok(())
     }
 
-    pub fn delete_draft(&mut self, id: ThreadId, index: usize) -> Result<()> {
-        let thread = self.thread_mut(id)?;
-        if !thread.messages.get(index).is_some_and(Message::unsent) {
-            bail!("no such draft");
-        }
-        thread.messages.remove(index);
-        self.drop_empty(id);
+    /// Delete thread `id`, as the user may: it is kept, to be restored.
+    pub fn delete_thread(&mut self, id: ThreadId, now: u64) -> Result<()> {
+        self.thread_mut(id)?.deleted.get_or_insert(now);
         Ok(())
+    }
+
+    pub fn restore_thread(&mut self, id: ThreadId) -> Result<()> {
+        self.thread_mut(id)?.deleted = None;
+        Ok(())
+    }
+
+    /// Delete message `index` of thread `id`, whoever wrote it, sent or
+    /// not: it is kept, to be restored. A draft deleted is not sent.
+    pub fn delete_message(&mut self, id: ThreadId, index: usize, now: u64) -> Result<()> {
+        self.message_mut(id, index)?.deleted.get_or_insert(now);
+        Ok(())
+    }
+
+    pub fn restore_message(&mut self, id: ThreadId, index: usize) -> Result<()> {
+        self.message_mut(id, index)?.deleted = None;
+        Ok(())
+    }
+
+    fn message_mut(&mut self, id: ThreadId, index: usize) -> Result<&mut Message> {
+        self.thread_mut(id)?
+            .messages
+            .get_mut(index)
+            .context("no such message")
     }
 
     /// Resolve thread `id`, as either side may. A new message leaves it so.
@@ -611,6 +660,9 @@ impl Review {
         if !thread.known_to_agent() {
             bail!("there is no thread {} in your reviews", id.0);
         }
+        if thread.deleted.is_some() {
+            bail!("the user deleted thread {}", id.0);
+        }
         Ok(thread)
     }
 
@@ -625,6 +677,7 @@ impl Review {
             written: now,
             sent_now: false,
             suggestion: None,
+            deleted: None,
         });
         Ok(())
     }
@@ -735,7 +788,7 @@ impl Review {
         files.extend(
             self.threads
                 .iter()
-                .filter(|thread| !thread.resolved)
+                .filter(|thread| !thread.resolved && thread.shown())
                 .filter_map(|thread| match &thread.target {
                     Target::Lines { path, .. } | Target::File { path } => Some(path.clone()),
                     Target::Overall => None,
@@ -1136,7 +1189,7 @@ mod tests {
     }
 
     #[test]
-    fn comments_in_one_place_are_one_thread_and_drafts_can_be_edited_and_deleted() {
+    fn comments_in_one_place_are_one_thread_and_drafts_can_be_edited() {
         let mut review = compared();
         let thread = review.comment(lines(2), "one", None, 0).unwrap();
         assert_eq!(review.comment(lines(2), "two", None, 1).unwrap(), thread);
@@ -1145,13 +1198,59 @@ mod tests {
         review.edit_draft(thread, 0, "ONE", None).unwrap();
         assert!(review.edit_draft(thread, 0, "", None).is_err());
         assert!(review.edit_draft(thread, 5, "x", None).is_err());
-        review.delete_draft(thread, 1).unwrap();
-        assert!(review.delete_draft(thread, 2).is_err());
         let bodies: Vec<_> = review.drafts().map(|(_, _, m)| m.body.as_str()).collect();
-        assert_eq!(bodies, ["ONE", "three"]);
-        review.delete_draft(thread, 0).unwrap();
-        review.delete_draft(thread, 0).unwrap();
-        assert!(review.threads.is_empty(), "an empty thread goes");
+        assert_eq!(bodies, ["ONE", "two", "three"]);
+    }
+
+    #[test]
+    fn a_deleted_draft_is_not_sent_until_restored() {
+        let mut review = compared();
+        let thread = review.comment(lines(2), "one", None, 0).unwrap();
+        review.reply(thread, "two", None, 1).unwrap();
+        review.delete_message(thread, 1, 5).unwrap();
+        assert!(review.delete_message(thread, 7, 5).is_err());
+        assert!(
+            review.edit_draft(thread, 1, "TWO", None).is_err(),
+            "not editable"
+        );
+        let bodies: Vec<_> = review.drafts().map(|(_, _, m)| m.body.as_str()).collect();
+        assert_eq!(bodies, ["one"]);
+        review.restore_message(thread, 1).unwrap();
+        assert_eq!(review.drafts().count(), 2);
+    }
+
+    #[test]
+    fn a_deleted_thread_is_kept_out_of_the_review_and_from_the_agent() {
+        let mut review = compared();
+        let asked = review
+            .ask_in(Asking::Target(lines(1)), "why?", None)
+            .unwrap();
+        review.asked(asked, "why?", None, 1).unwrap();
+        review.reply(asked, "and?", None, 2).unwrap();
+        review.agent_reply(asked, "because".into(), 3).unwrap();
+        review.delete_thread(asked, 4).unwrap();
+        assert!(!review.thread(asked).unwrap().shown());
+        assert!(!review.has_drafts());
+        assert!(!review.thread(asked).unwrap().awaits_answer());
+        assert_eq!(review.unseen(), 0);
+        assert!(review.files_in_full().is_empty());
+        assert!(review.agent_reply(asked, "more".into(), 5).is_err());
+        assert!(review.agent_resolve(asked).is_err());
+        let again = review.comment(lines(1), "anew", None, 6).unwrap();
+        assert_ne!(again, asked, "a new thread in its place");
+        review.restore_thread(asked).unwrap();
+        assert!(review.thread(asked).unwrap().shown());
+        assert_eq!(review.drafts().count(), 2);
+        assert_eq!(review.unseen(), 1);
+    }
+
+    #[test]
+    fn a_thread_with_every_message_deleted_is_not_shown() {
+        let mut review = compared();
+        let thread = review.comment(lines(2), "one", None, 0).unwrap();
+        review.delete_message(thread, 0, 1).unwrap();
+        let thread = review.thread(thread).unwrap();
+        assert!(!thread.shown() && thread.has_deleted());
     }
 
     #[test]
@@ -1665,6 +1764,7 @@ mod tests {
             messages: Vec::new(),
             resolved: true,
             seen: 0,
+            deleted: None,
         });
         let kept: Vec<_> = review.kept().into_iter().map(|id| id.0).collect();
         // 1: the review's from and its thread's; 2: its to; 4: the base;

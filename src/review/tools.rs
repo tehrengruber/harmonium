@@ -360,12 +360,12 @@ pub fn threads(review: &Review, all: bool) -> Value {
     let listed: Vec<Value> = review
         .threads
         .iter()
-        .filter(|thread| thread.known_to_agent() && (all || !thread.resolved))
+        .filter(|thread| thread.known_to_agent() && thread.shown() && (all || !thread.resolved))
         .map(|thread| {
             let messages: Vec<Value> = thread
                 .messages
                 .iter()
-                .filter(|message| message.delivered())
+                .filter(|message| message.delivered() && message.deleted.is_none())
                 .map(|message| {
                     let from = match (message.by, message.sent_now) {
                         (By::Agent, _) => "you".to_string(),

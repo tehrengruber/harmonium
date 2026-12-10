@@ -138,8 +138,9 @@ pub struct ReviewTab {
     /// The diffs drawn inside cards, by thread and kind, with the text each
     /// was made from.
     snippets: HashMap<(ThreadId, String), (String, Snippet)>,
-    /// The draft whose delete waits to be confirmed.
-    deleting: Option<(ThreadId, usize)>,
+    /// The Deleted sections unfolded: under Conversation (`None`), and in
+    /// each past review. They are folded until unfolded by hand.
+    deleted_open: HashSet<Option<ReviewId>>,
     /// The notes closed, by their text: one comes back when what it says
     /// changes.
     closed_notes: HashSet<SharedString>,
@@ -546,7 +547,7 @@ impl ReviewTab {
             editor: None,
             replies: HashMap::new(),
             snippets: HashMap::new(),
-            deleting: None,
+            deleted_open: HashSet::new(),
             thread_folds: HashMap::new(),
             message_folds: HashSet::new(),
             in_conversation: ConversationFind {
@@ -1174,6 +1175,9 @@ impl ReviewTab {
             quote: quote.cloned(),
             live: false,
             resolved: thread.resolved,
+            deletable: false,
+            restorable: false,
+            deleted: thread.deleted.is_some(),
             folded: self.folded_thread(card, thread),
             unseen: 0,
             outdated: None,
@@ -1464,8 +1468,9 @@ impl ReviewTab {
                 .flex()
                 .gap_2()
                 .text_color(theme::fg_dim())
+                .items_center()
                 .hover(|s| s.bg(theme::hover_bg()))
-                .child(if folded { "▸" } else { "▾" })
+                .child(ui::fold_chevron(!folded))
                 .child(div().text_color(theme::fg()).child(header.title))
                 .when_some(header.tag, |row, (tag, color)| {
                     row.child(div().text_color(color).child(tag))
@@ -1491,10 +1496,26 @@ impl ReviewTab {
         }
         for (thread, shown) in threads {
             let card_id = SharedString::from(format!("past-{}-{}", id.0, thread.id.0));
-            let card = self.card(&card_id, thread, shown, quotes.get(&thread.id));
+            let card = Card {
+                deletable: true,
+                ..self.card(&card_id, thread, shown, quotes.get(&thread.id))
+            };
             self.keep_texts(&card_id, &card, cx);
             body = body.child(thread_card(drawn, &card_id, &card, false));
         }
+        // What was deleted of it, folded away under its own heading.
+        let deleted = deleted_in_section(review, id);
+        let open = self.deleted_open.contains(&Some(id));
+        let list_of = DeletedList {
+            count: deleted_count(deleted.iter().map(|(thread, shown)| (*thread, shown.len()))),
+            open,
+            cards: deleted
+                .iter()
+                .map(|(thread, _)| past_deleted_card(id, thread.id))
+                .filter(|_| open)
+                .collect(),
+        };
+        body = body.children(deleted_section(drawn, &list_of, Some(id), cx));
         list = list.child(body);
         list
     }
@@ -1837,7 +1858,7 @@ impl ReviewTab {
             review
                 .threads
                 .iter()
-                .filter(|thread| !thread.resolved)
+                .filter(|thread| !thread.resolved && thread.shown())
                 .filter(|thread| !beside_diff || !detached.contains(&thread.id))
                 .filter(|thread| thread.target.path().is_some_and(on))
                 .count()
@@ -1900,21 +1921,13 @@ impl ReviewTab {
                     .text_sm();
                 let item = ListItem::new(ix).px_2().py_0();
                 if entry.is_folder() {
-                    row = row
-                        .child(
-                            div()
-                                .w_3()
-                                .flex_none()
-                                .text_color(theme::fg_dim())
-                                .child(if entry.is_expanded() { "▾" } else { "▸" }),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(theme::fg_dim())
-                                .child(entry.item().label.clone()),
-                        );
+                    row = row.child(ui::fold_chevron(entry.is_expanded())).child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(theme::fg_dim())
+                            .child(entry.item().label.clone()),
+                    );
                     return item.child(row);
                 }
                 let read_here = marked.as_ref() == Some(&id);
@@ -2257,6 +2270,26 @@ fn icon_button(
         .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(what).build(window, cx))
 }
 
+/// An [`icon_button`] showing the svg at `path`, dim until hovered, then
+/// `hover_tint` as a glyph's would be. An svg takes no colour from what
+/// holds it, so it is tinted itself, following the button's hover.
+fn svg_icon_button(
+    id: SharedString,
+    what: &'static str,
+    path: &'static str,
+    hover_tint: gpui::Hsla,
+) -> Stateful<Div> {
+    icon_button(id.clone(), what, theme::fg_dim(), hover_tint)
+        .group(id.clone())
+        .child(
+            gpui::svg()
+                .path(path)
+                .size_3()
+                .text_color(theme::fg_dim())
+                .group_hover(id, move |s| s.text_color(hover_tint)),
+        )
+}
+
 /// What the file tree says of a file.
 struct FileRow {
     status: DiffFileStatus,
@@ -2299,6 +2332,12 @@ struct Card {
     /// not in a list of what was or will be sent.
     live: bool,
     resolved: bool,
+    /// Its thread and messages can be deleted: shown as the user said them.
+    deletable: bool,
+    /// It is in a Deleted section: what of it was deleted can be restored.
+    restorable: bool,
+    /// The thread itself was deleted, not only messages in it.
+    deleted: bool,
     /// Shown as its heading alone.
     folded: bool,
     unseen: usize,
@@ -2346,8 +2385,6 @@ struct Drawn {
     cannot_ask: Option<&'static str>,
     /// What the diff is drawn on, and so every thread outside it too.
     ground: gpui::Hsla,
-    /// The draft whose delete waits to be confirmed.
-    deleting: Option<(ThreadId, usize)>,
     message_folds: HashSet<(ThreadId, usize)>,
     /// Threads with a comment sent at once on its way or unanswered.
     asked: HashMap<ThreadId, Asked>,
@@ -2466,7 +2503,7 @@ impl ReviewTab {
                 let Some(thread) = review.thread(*id) else {
                     continue;
                 };
-                if thread.resolved || matches!(anchor, Anchor::Outdated { .. }) {
+                if thread.resolved || !thread.shown() || matches!(anchor, Anchor::Outdated { .. }) {
                     continue;
                 }
                 let drafting = thread.messages.iter().any(|m| m.by == By::Draft);
@@ -2483,22 +2520,16 @@ impl ReviewTab {
                     continue;
                 }
                 let card_id = SharedString::from(format!("thread-{}", id.0));
-                let messages = thread
-                    .messages
-                    .iter()
-                    .cloned()
-                    .enumerate()
-                    .map(|(index, message)| (index, message, false))
-                    .collect();
                 // In the diff, where it is answered: the code is around it.
                 let card = Card {
                     live: true,
+                    deletable: true,
                     unseen: thread.unseen(),
                     outdated: match anchor {
                         Anchor::Outdated { reason, change, .. } => Some((*reason, change.clone())),
                         _ => None,
                     },
-                    ..self.card(&card_id, thread, messages, None)
+                    ..self.card(&card_id, thread, not_deleted(thread), None)
                 };
                 push(
                     &mut annotations,
@@ -2530,8 +2561,9 @@ impl ReviewTab {
         }
 
         // Every thread, on the Conversation page: the open ones, then those
-        // resolved.
+        // resolved; then what was deleted, under its own fold.
         let mut conversation: Vec<(SharedString, bool)> = Vec::new();
+        let mut deleted_cards: Vec<SharedString> = Vec::new();
         if self.page == Page::Conversation {
             let anchors: HashMap<ThreadId, &Anchor> = shown
                 .iter()
@@ -2540,15 +2572,9 @@ impl ReviewTab {
             let filter = self.conversation_files.filter_text(cx);
             for thread in conversation_order(&review, &filter) {
                 let card_id = conversation_card(thread.id);
-                let messages = thread
-                    .messages
-                    .iter()
-                    .cloned()
-                    .enumerate()
-                    .map(|(index, message)| (index, message, false))
-                    .collect();
                 let card = Card {
                     live: true,
+                    deletable: true,
                     unseen: thread.unseen(),
                     goes_to: in_comparison(&self.files, anchors.get(&thread.id).copied()).is_some(),
                     outdated: match anchors.get(&thread.id) {
@@ -2557,10 +2583,25 @@ impl ReviewTab {
                         }
                         _ => None,
                     },
-                    ..self.card(&card_id, thread, messages, None)
+                    ..self.card(&card_id, thread, not_deleted(thread), None)
                 };
                 cards.insert(card_id.clone(), card);
                 conversation.push((card_id, thread.resolved));
+            }
+            if self.deleted_open.contains(&None) {
+                for thread in review.threads.iter().filter(|t| t.has_deleted()) {
+                    if !on_filtered(thread, &filter) {
+                        continue;
+                    }
+                    let card_id =
+                        SharedString::from(format!("conversation-deleted-{}", thread.id.0));
+                    let card = Card {
+                        restorable: true,
+                        ..self.card(&card_id, thread, deleted_of(thread), None)
+                    };
+                    cards.insert(card_id.clone(), card);
+                    deleted_cards.push(card_id);
+                }
             }
         }
 
@@ -2612,7 +2653,11 @@ impl ReviewTab {
             Page::Past => self
                 .open_sections(&review)
                 .into_iter()
-                .flat_map(|id| section(&review, id).0)
+                .flat_map(|id| {
+                    let (threads, _) = section(&review, id);
+                    let deleted = deleted_in_section(&review, id);
+                    threads.into_iter().chain(deleted)
+                })
                 .map(|(thread, _)| thread)
                 .collect(),
             Page::Conversation => review.threads.iter().collect(),
@@ -2669,9 +2714,25 @@ impl ReviewTab {
             }
         }
         self.snippets = kept;
+        // The past reviews' Deleted sections unfolded, with their quotes.
+        if self.page == Page::Past {
+            for id in self.open_sections(&review) {
+                if !self.deleted_open.contains(&Some(id)) {
+                    continue;
+                }
+                for (thread, shown) in deleted_in_section(&review, id) {
+                    let card_id = past_deleted_card(id, thread.id);
+                    let card = Card {
+                        restorable: true,
+                        ..self.card(&card_id, thread, shown, listed_quotes.get(&thread.id))
+                    };
+                    cards.insert(card_id, card);
+                }
+            }
+        }
         // A thread in the conversation shows the lines it is on: no code is
         // around it there. An outdated one shows them as it was commented on.
-        for (id, _) in &conversation {
+        for id in conversation.iter().map(|(id, _)| id).chain(&deleted_cards) {
             if let Some(card) = cards.get_mut(id).filter(|card| card.outdated.is_none()) {
                 card.quote = listed_quotes.get(&card.thread).cloned();
             }
@@ -2702,7 +2763,6 @@ impl ReviewTab {
             replies,
             suggested,
             cannot_ask,
-            deleting: self.deleting,
             message_folds: self.message_folds.clone(),
             ground: cx.theme().background,
             asked,
@@ -2718,8 +2778,15 @@ impl ReviewTab {
             }),
         });
 
-        let open_threads = review.threads.iter().filter(|t| !t.resolved).count();
-        let unseen = review.threads.iter().any(|t| t.unseen() > 0);
+        let open_threads = review
+            .threads
+            .iter()
+            .filter(|t| !t.resolved && t.shown())
+            .count();
+        let unseen = review
+            .threads
+            .iter()
+            .any(|t| t.unseen() > 0 && t.deleted.is_none());
         // The pages' tabs run edge to edge under the agent's, as a row of
         // the same kind; what is under them sits close, with little room
         // around it.
@@ -2783,8 +2850,20 @@ impl ReviewTab {
         let mut column = div().flex_1().min_h_0().flex().flex_col().gap_1().pt_1();
 
         if self.page == Page::Conversation {
-            let filtered = !self.conversation_files.filter_text(cx).is_empty();
-            let list = conversation_page(&drawn, &conversation, filtered)
+            let filter_now = self.conversation_files.filter_text(cx);
+            let filtered = !filter_now.is_empty();
+            let deleted = DeletedList {
+                count: deleted_count(
+                    review
+                        .threads
+                        .iter()
+                        .filter(|t| t.has_deleted() && on_filtered(t, &filter_now))
+                        .map(|t| (t, deleted_of(t).len())),
+                ),
+                open: self.deleted_open.contains(&None),
+                cards: deleted_cards,
+            };
+            let list = conversation_page(&drawn, &conversation, &deleted, filtered, cx)
                 .track_scroll(&self.conversation_scroll)
                 .into_any_element();
             let content = column
@@ -2935,7 +3014,7 @@ impl ReviewTab {
                         let n = review
                             .threads
                             .iter()
-                            .filter(|thread| !thread.resolved)
+                            .filter(|thread| !thread.resolved && thread.shown())
                             .filter(on_file)
                             .count();
                         (file.path().clone(), n)
@@ -3244,7 +3323,14 @@ impl ReviewTab {
                                 this.filtered(side, cx);
                                 cx.notify();
                             }))
-                            .child("◂"),
+                            .items_center()
+                            .group(SharedString::from(format!("{id}-hide")))
+                            .child(
+                                ui::chevron(ui::Chevron::Left)
+                                    .group_hover(SharedString::from(format!("{id}-hide")), |s| {
+                                        s.text_color(theme::fg())
+                                    }),
+                            ),
                     )
                     .child(div().flex_1())
                     .child({
@@ -3328,6 +3414,7 @@ fn commented_paths(review: &Review) -> BTreeSet<&str> {
     review
         .threads
         .iter()
+        .filter(|thread| thread.shown())
         .filter_map(|thread| thread.target.path())
         .collect()
 }
@@ -3348,7 +3435,7 @@ fn conversation_order<'a>(review: &'a Review, filter: &str) -> Vec<&'a Thread> {
     let mut threads: Vec<&Thread> = review
         .threads
         .iter()
-        .filter(|thread| on_filtered(thread, filter))
+        .filter(|thread| thread.shown() && on_filtered(thread, filter))
         .collect();
     threads.sort_by_key(|thread| thread.resolved);
     threads
@@ -3394,7 +3481,8 @@ fn in_messages(review: &Review, query: &str, match_case: bool, filter: &str) -> 
                 .iter()
                 .enumerate()
                 .filter(|(_, message)| {
-                    has(&message.body) || message.suggestion.as_deref().is_some_and(has)
+                    message.deleted.is_none()
+                        && (has(&message.body) || message.suggestion.as_deref().is_some_and(has))
                 })
                 .map(move |(index, _)| InMessage {
                     at: (thread.id, index),
@@ -3451,11 +3539,13 @@ fn mark_found(row: Div, at: (ThreadId, usize), marks: &FoundMarks) -> Div {
 }
 
 /// Every thread, as `conversation` lists them by card: the open ones,
-/// then under a label those resolved.
+/// then under a label those resolved; then what was deleted.
 fn conversation_page(
     drawn: &Rc<Drawn>,
     conversation: &[(SharedString, bool)],
+    deleted: &DeletedList,
     filtered: bool,
+    cx: &mut Context<ReviewTab>,
 ) -> Stateful<Div> {
     let mut list = div()
         .id("conversation")
@@ -3467,7 +3557,7 @@ fn conversation_page(
         .flex_col()
         .gap_2();
     if conversation.is_empty() {
-        return list.child(div().text_color(theme::fg_dim()).child(if filtered {
+        list = list.child(div().text_color(theme::fg_dim()).child(if filtered {
             "No thread is on a file the filter matches."
         } else {
             "No comment has been written yet."
@@ -3481,7 +3571,109 @@ fn conversation_page(
         }
         list = list.child(draw(drawn, id, false));
     }
-    list
+    list.children(deleted_section(drawn, deleted, None, cx))
+}
+
+/// What a Deleted section lists: how much was deleted, whether it is
+/// unfolded, and its cards when it is.
+struct DeletedList {
+    /// The threads deleted, and the messages deleted in the rest.
+    count: (usize, usize),
+    open: bool,
+    cards: Vec<SharedString>,
+}
+
+/// How many threads of `deleted` were deleted, and how many messages in
+/// the others, each as a Deleted section shows it.
+fn deleted_count<'a>(deleted: impl IntoIterator<Item = (&'a Thread, usize)>) -> (usize, usize) {
+    deleted.into_iter().fold(
+        (0, 0),
+        |(threads, messages), (thread, shown)| match thread.deleted {
+            Some(_) => (threads + 1, messages),
+            None => (threads, messages + shown),
+        },
+    )
+}
+
+/// The Deleted section of the Conversation page (`review` none) or of a
+/// past review: a heading that folds it, then its cards. Nothing when
+/// nothing was deleted.
+fn deleted_section(
+    drawn: &Rc<Drawn>,
+    deleted: &DeletedList,
+    review: Option<ReviewId>,
+    cx: &mut Context<ReviewTab>,
+) -> Option<Div> {
+    let count = match deleted.count {
+        (0, 0) => return None,
+        (1, 0) => "1 thread".to_string(),
+        (0, 1) => "1 message".to_string(),
+        (threads, 0) => format!("{threads} threads"),
+        (0, messages) => format!("{messages} messages"),
+        (threads, messages) => format!(
+            "{threads} thread{}, {messages} message{}",
+            if threads == 1 { "" } else { "s" },
+            if messages == 1 { "" } else { "s" },
+        ),
+    };
+    let key = match review {
+        None => "deleted-fold".to_string(),
+        Some(id) => format!("deleted-fold-{}", id.0),
+    };
+    let open = deleted.open;
+    let heading = ui::control(SharedString::from(key.clone()))
+        .debug_selector(|| key)
+        .flex()
+        .gap_2()
+        .text_color(theme::fg_dim())
+        .items_center()
+        .hover(|s| s.bg(theme::hover_bg()))
+        .child(ui::fold_chevron(open))
+        .child("Deleted")
+        .child(count)
+        .on_click(cx.listener(move |this, _, _, cx| {
+            if !this.deleted_open.remove(&review) {
+                this.deleted_open.insert(review);
+            }
+            cx.notify();
+        }));
+    let mut section = div().flex().flex_col().gap_2().child(heading);
+    if open {
+        for id in &deleted.cards {
+            section = section.child(draw(drawn, id, false));
+        }
+    }
+    Some(section)
+}
+
+/// The card `thread` is drawn as in past review `review`'s Deleted section.
+fn past_deleted_card(review: ReviewId, thread: ThreadId) -> SharedString {
+    SharedString::from(format!("past-deleted-{}-{}", review.0, thread.0))
+}
+
+/// The messages of `thread` not deleted, as a card shows them.
+fn not_deleted(thread: &Thread) -> Vec<(usize, Message, bool)> {
+    thread
+        .messages
+        .iter()
+        .cloned()
+        .enumerate()
+        .filter(|(_, message)| message.deleted.is_none())
+        .map(|(index, message)| (index, message, false))
+        .collect()
+}
+
+/// What a Deleted section shows of `thread`: all of a thread deleted, else
+/// the messages deleted in it.
+fn deleted_of(thread: &Thread) -> Vec<(usize, Message, bool)> {
+    thread
+        .messages
+        .iter()
+        .cloned()
+        .enumerate()
+        .filter(|(_, message)| thread.deleted.is_some() || message.deleted.is_some())
+        .map(|(index, message)| (index, message, false))
+        .collect()
 }
 
 /// The threads no longer on the code compared: shown under Conversation
@@ -3499,24 +3691,59 @@ fn detached(shown: Option<&Shown>) -> HashSet<ThreadId> {
 /// of those are its own: from its first message on, with the agent's
 /// answers, up to the next review's.
 fn section(review: &Review, id: ReviewId) -> (Vec<(&Thread, Vec<(usize, Message, bool)>)>, usize) {
-    let ours = |_: &Thread, message: &Message| message.by == By::Review(id);
     let mut count = 0;
-    let threads = review
-        .threads
-        .iter()
-        .filter_map(|thread| {
-            let start = thread.messages.iter().position(|m| ours(thread, m))?;
-            let shown: Vec<(usize, Message, bool)> = thread.messages[start..]
-                .iter()
-                .take_while(|m| ours(thread, m) || m.by == By::Agent)
-                .enumerate()
-                .map(|(at, message)| (start + at, message.clone(), false))
+    let threads = in_section(review, id)
+        .filter(|(thread, _)| thread.deleted.is_none())
+        .filter_map(|(thread, shown)| {
+            let shown: Vec<_> = shown
+                .into_iter()
+                .filter(|(_, message, _)| message.deleted.is_none())
                 .collect();
-            count += shown.iter().filter(|(_, m, _)| ours(thread, m)).count();
-            Some((thread, shown))
+            count += shown
+                .iter()
+                .filter(|(_, m, _)| m.by == By::Review(id))
+                .count();
+            (!shown.is_empty()).then_some((thread, shown))
         })
         .collect();
     (threads, count)
+}
+
+/// What review `id` showed of each thread and was deleted since: all of
+/// a thread deleted, else the messages deleted in it.
+fn deleted_in_section(
+    review: &Review,
+    id: ReviewId,
+) -> Vec<(&Thread, Vec<(usize, Message, bool)>)> {
+    in_section(review, id)
+        .filter_map(|(thread, shown)| {
+            let shown: Vec<_> = shown
+                .into_iter()
+                .filter(|(_, message, _)| thread.deleted.is_some() || message.deleted.is_some())
+                .collect();
+            (!shown.is_empty()).then_some((thread, shown))
+        })
+        .collect()
+}
+
+/// Every thread review `id` has messages in, deleted or not, with what it
+/// shows of it: from its first message on, with the agent's answers, up
+/// to the next review's.
+fn in_section(
+    review: &Review,
+    id: ReviewId,
+) -> impl Iterator<Item = (&Thread, Vec<(usize, Message, bool)>)> {
+    let ours = move |message: &Message| message.by == By::Review(id);
+    review.threads.iter().filter_map(move |thread| {
+        let start = thread.messages.iter().position(ours)?;
+        let shown = thread.messages[start..]
+            .iter()
+            .take_while(|m| ours(m) || m.by == By::Agent)
+            .enumerate()
+            .map(|(at, message)| (start + at, message.clone(), false))
+            .collect();
+        Some((thread, shown))
+    })
 }
 
 fn no_changes(review: &Review, shown: &Shown) -> String {
@@ -4177,6 +4404,9 @@ fn thread_card(drawn: &Rc<Drawn>, id: &str, card: &Card, in_diff: bool) -> AnyEl
     if card.resolved {
         heading = heading.child("resolved");
     }
+    if card.restorable && card.deleted {
+        heading = heading.child(div().text_color(theme::error()).child("deleted"));
+    }
     if let Some((reason, _)) = &card.outdated {
         heading = heading.child(div().text_color(theme::warn()).child(match reason {
             Outdated::Changed => "outdated: the lines changed",
@@ -4247,10 +4477,47 @@ fn thread_card(drawn: &Rc<Drawn>, id: &str, card: &Card, in_diff: bool) -> AnyEl
             )
         }
     };
+    // Deleted, or brought back from where it was deleted to.
+    if card.restorable && card.deleted {
+        let restore = tab(drawn);
+        heading = heading.child(
+            button(SharedString::from(format!("{id}-restore")))
+                .debug_selector(|| format!("{id}-restore"))
+                .child("Restore thread")
+                .on_click(move |_, _, cx| {
+                    restore
+                        .update(cx, |this, cx| {
+                            this.review
+                                .update(cx, |review, cx| review.restore_thread(thread, cx));
+                        })
+                        .ok();
+                }),
+        );
+    } else if card.deletable {
+        let delete = tab(drawn);
+        heading = heading.child(
+            svg_icon_button(
+                SharedString::from(format!("{id}-delete")),
+                "Delete thread",
+                "icons/trash.svg",
+                theme::error(),
+            )
+            .debug_selector(|| format!("{id}-delete"))
+            .on_click(move |_, _, cx| {
+                delete
+                    .update(cx, |this, cx| {
+                        this.review
+                            .update(cx, |review, cx| review.delete_thread(thread, cx));
+                    })
+                    .ok();
+            }),
+        );
+    }
     heading = heading.when(card.live && card.folded, |heading| {
         heading.child(answering(""))
     });
-    let mark = if card.messages.iter().any(|(_, message, _)| message.unsent()) {
+    let drafting = card.messages.iter().any(|(_, message, _)| message.unsent());
+    let mark = if drafting && !card.restorable {
         theme::accent()
     } else {
         theme::border()
@@ -4289,122 +4556,113 @@ fn thread_card(drawn: &Rc<Drawn>, id: &str, card: &Card, in_diff: bool) -> AnyEl
         }
         let message_folded = drawn.message_folds.contains(&(thread, index));
         let fold = tab(drawn);
-        let mut by = thread::author(
-            said_by(message),
-            if message.by == By::Agent {
-                theme::accent()
-            } else {
-                theme::fg_dim()
-            },
-        )
-        .child(
-            icon_button(
-                SharedString::from(format!("{id}-{index}-fold")),
-                if message_folded {
-                    "Expand message"
-                } else {
-                    "Collapse message"
-                },
-                theme::fg_dim(),
-                theme::fg(),
-            )
-            .child(if message_folded { "▸" } else { "▾" })
-            .on_click(move |_, _, cx| {
-                fold.update(cx, |this, cx| {
-                    if !this.message_folds.remove(&(thread, index)) {
-                        this.message_folds.insert((thread, index));
-                    }
-                    this.in_conversation
-                        .unfolded_message
-                        .take_if(|at| *at == (thread, index));
-                    cx.notify();
-                })
-                .ok();
-            }),
-        );
-        if card.live && message.unsent() && drawn.deleting == Some((thread, index)) {
-            // A draft is gone once deleted: asked first, in its place.
-            let (confirm, keep) = (tab(drawn), tab(drawn));
-            by = by
-                .child(div().text_color(theme::fg()).child("Delete this draft?"))
+        // Folded by the arrow first, as a thread is by its heading's.
+        let mut by = div().flex().items_center().gap_2().text_xs().child(
+            div()
+                .flex()
+                .items_center()
+                .gap_0p5()
                 .child(
-                    button(SharedString::from(format!("{id}-{index}-confirm")))
-                        .text_color(theme::error())
-                        .child("Delete")
-                        .on_click(move |_, _, cx| {
-                            confirm
-                                .update(cx, |this, cx| {
-                                    this.deleting = None;
-                                    this.review.update(cx, |review, cx| {
-                                        review.delete_draft(thread, index, cx)
-                                    });
-                                })
-                                .ok();
-                        }),
-                )
-                .child(
-                    button(SharedString::from(format!("{id}-{index}-keep")))
-                        .child("Keep")
-                        .on_click(move |_, _, cx| {
-                            keep.update(cx, |this, cx| {
-                                this.deleting = None;
-                                cx.notify();
-                            })
-                            .ok();
-                        }),
-                );
-        } else if card.live && message.unsent() {
-            let (edit, delete) = (tab(drawn), tab(drawn));
-            let body = message.body.clone();
-            let suggestion = message.suggestion.clone();
-            by = by
-                .child(
-                    icon_button(
-                        SharedString::from(format!("{id}-{index}-edit")),
-                        "Edit draft",
-                        theme::fg_dim(),
-                        theme::fg_dim(),
+                    svg_icon_button(
+                        SharedString::from(format!("{id}-{index}-fold")),
+                        if message_folded {
+                            "Expand message"
+                        } else {
+                            "Collapse message"
+                        },
+                        if message_folded {
+                            "icons/chevron-right.svg"
+                        } else {
+                            "icons/chevron-down.svg"
+                        },
+                        theme::fg(),
                     )
-                    // The sidebar's own: an svg takes no colour from its
-                    // parent, so it is given its own.
-                    .child(
-                        gpui::svg()
-                            .path("icons/pencil.svg")
-                            .size_3()
-                            .text_color(theme::fg_dim()),
-                    )
-                    .on_click(move |_, window, cx| {
-                        let body = body.clone();
-                        let suggestion = suggestion.clone();
-                        edit.update(cx, |this, cx| {
-                            this.start(
-                                Writing::Edit(thread, index),
-                                &body,
-                                suggestion.as_deref(),
-                                window,
-                                cx,
-                            )
+                    .on_click(move |_, _, cx| {
+                        fold.update(cx, |this, cx| {
+                            if !this.message_folds.remove(&(thread, index)) {
+                                this.message_folds.insert((thread, index));
+                            }
+                            this.in_conversation
+                                .unfolded_message
+                                .take_if(|at| *at == (thread, index));
+                            cx.notify();
                         })
                         .ok();
                     }),
                 )
+                .child(thread::author(
+                    said_by(message),
+                    if message.by == By::Agent {
+                        theme::accent()
+                    } else {
+                        theme::fg_dim()
+                    },
+                )),
+        );
+        if card.live && message.unsent() {
+            let edit = tab(drawn);
+            let body = message.body.clone();
+            let suggestion = message.suggestion.clone();
+            by = by.child(
+                svg_icon_button(
+                    SharedString::from(format!("{id}-{index}-edit")),
+                    "Edit draft",
+                    "icons/pencil.svg",
+                    theme::fg(),
+                )
+                .on_click(move |_, window, cx| {
+                    let body = body.clone();
+                    let suggestion = suggestion.clone();
+                    edit.update(cx, |this, cx| {
+                        this.start(
+                            Writing::Edit(thread, index),
+                            &body,
+                            suggestion.as_deref(),
+                            window,
+                            cx,
+                        )
+                    })
+                    .ok();
+                }),
+            );
+        }
+        if card.restorable && message.deleted.is_some() {
+            let restore = tab(drawn);
+            by = by
+                .child(div().text_color(theme::error()).child("deleted"))
                 .child(
-                    icon_button(
-                        SharedString::from(format!("{id}-{index}-delete")),
-                        "Delete draft",
-                        theme::fg_dim(),
-                        theme::error(),
-                    )
-                    .child("×")
-                    .on_click(move |_, _, cx| {
-                        delete
-                            .update(cx, |this, cx| {
-                                this.deleting = Some((thread, index));
-                                cx.notify();
-                            })
-                            .ok();
-                    }),
+                    button(SharedString::from(format!("{id}-{index}-restore")))
+                        .debug_selector(|| format!("{id}-{index}-restore"))
+                        .child("Restore")
+                        .on_click(move |_, _, cx| {
+                            restore
+                                .update(cx, |this, cx| {
+                                    this.review.update(cx, |review, cx| {
+                                        review.restore_message(thread, index, cx)
+                                    });
+                                })
+                                .ok();
+                        }),
                 );
+        } else if card.deletable {
+            let delete = tab(drawn);
+            by = by.child(
+                svg_icon_button(
+                    SharedString::from(format!("{id}-{index}-delete")),
+                    "Delete message",
+                    "icons/trash.svg",
+                    theme::error(),
+                )
+                .debug_selector(|| format!("{id}-{index}-delete"))
+                .on_click(move |_, _, cx| {
+                    delete
+                        .update(cx, |this, cx| {
+                            this.review
+                                .update(cx, |review, cx| review.delete_message(thread, index, cx));
+                        })
+                        .ok();
+                }),
+            );
         }
         let row = thread::message(
             by,
@@ -5868,6 +6126,82 @@ mod tests {
         });
         let found = tab.read_with(cx, |tab, _| tab.in_conversation.matches.found.len());
         assert_eq!(found, 4);
+    }
+
+    /// A thread or a message deleted under Conversation leaves it for a
+    /// Deleted section, folded until unfolded, where it is restored.
+    #[gpui::test]
+    fn deleted_threads_and_messages_are_restored_from_their_section(cx: &mut gpui::TestAppContext) {
+        use crate::review::store::Target;
+
+        let (fixture, cx) = super::super::tests::fixture(cx);
+        let review = super::super::tests::open(&fixture, "a", cx);
+        cx.update(|_, cx| {
+            review.update(cx, |review, cx| {
+                review.comment(Target::Overall, "Keep me.".into(), None, cx);
+                review.comment(
+                    Target::File {
+                        path: "lib.rs".into(),
+                    },
+                    "Delete me.".into(),
+                    None,
+                    cx,
+                );
+            })
+        });
+        cx.run_until_parked();
+        let mcp = cx.update(|_, cx| fixture.reviews.read(cx).shared.mcp.clone());
+        let holder = Rc::new(std::cell::RefCell::new(None));
+        let keep = holder.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let tab = cx.new(|cx| ReviewTab::new(review, mcp, window, cx));
+            *keep.borrow_mut() = Some(tab.clone());
+            gpui_component::Root::new(tab, window, cx)
+        });
+        let tab = holder.borrow_mut().take().unwrap();
+        cx.update(|_, cx| {
+            tab.update(cx, |tab, cx| {
+                tab.page = Page::Conversation;
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        let click = |selector: &'static str, cx: &mut gpui::VisualTestContext| {
+            let at = cx.debug_bounds(selector).expect(selector).center();
+            cx.simulate_click(at, gpui::Modifiers::none());
+            cx.run_until_parked();
+        };
+        assert!(cx.debug_bounds("conversation-2").is_some(), "drawn");
+        assert!(cx.debug_bounds("deleted-fold").is_none(), "nothing deleted");
+
+        click("conversation-2-delete", cx);
+        click("conversation-1-0-delete", cx);
+        assert!(
+            cx.debug_bounds("conversation-1").is_none(),
+            "nothing left of it"
+        );
+        assert!(cx.debug_bounds("conversation-2").is_none());
+        assert!(
+            cx.debug_bounds("conversation-deleted-2").is_none(),
+            "folded"
+        );
+        let drafts = tab.read_with(cx, |tab, cx| {
+            tab.review
+                .read(cx)
+                .review
+                .as_ref()
+                .unwrap()
+                .drafts()
+                .count()
+        });
+        assert_eq!(drafts, 0, "nothing deleted is sent");
+
+        click("deleted-fold", cx);
+        click("conversation-deleted-2-restore", cx);
+        click("conversation-deleted-1-0-restore", cx);
+        assert!(cx.debug_bounds("conversation-1").is_some());
+        assert!(cx.debug_bounds("conversation-2").is_some());
+        assert!(cx.debug_bounds("deleted-fold").is_none(), "nothing deleted");
     }
 
     /// On the comparison, Page Up and Down from anywhere in the tab give

@@ -44,7 +44,7 @@ pub fn heading(
     folded: bool,
     toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
-    let title = title.into();
+    let (title, id) = (title.into(), id.into());
     div()
         .flex()
         .items_center()
@@ -53,13 +53,18 @@ pub fn heading(
         .text_color(theme::fg_dim())
         .child(
             div()
-                .id(id.into())
+                .id(id.clone())
+                .group(id.clone())
                 .flex()
+                .items_center()
                 .gap_1()
                 .cursor_pointer()
                 .text_color(theme::fg())
                 .hover(|s| s.text_color(theme::accent()))
-                .child(if folded { "▸" } else { "▾" })
+                .child(
+                    crate::ui::fold_chevron(!folded)
+                        .group_hover(id, |s| s.text_color(theme::accent())),
+                )
                 .when(!title.is_empty(), |toggle| toggle.child(title))
                 .on_click(toggle),
         )

@@ -129,7 +129,8 @@ diff, **Find** in a file's title just that file. Send the review as
 outdated comments are listed under Conversation, whose field (`ctrl-f`)
 finds text in its messages, unfolding a thread to show a match. Its file
 sidebar, filtered apart from the diff's, narrows the threads to a file;
-a file title's *N unresolved threads* opens it filtered to that file.
+a file title's *N unresolved threads* opens it filtered to that file. A
+thread's location, unless outdated, goes back to its lines in the diff.
 
 ## Presets and environments
 

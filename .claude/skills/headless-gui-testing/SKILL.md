@@ -58,14 +58,15 @@ minutes of work thrown away when the session ends.
 ## One-time setup (pacman)
 
 ```bash
-# Toolchain + GPUI build deps
+# Toolchain + GPUI build deps; `cargo test` needs jq too (the agents'
+# hook setup scripts run it)
 sudo pacman -S --noconfirm --needed rust base-devel cmake clang pkgconf git \
   fontconfig freetype2 libxkbcommon libxkbcommon-x11 wayland wayland-protocols \
   vulkan-headers vulkan-icd-loader libx11 libxcb xcb-util xcb-util-keysyms \
-  xcb-util-wm xcb-util-image mesa alsa-lib openssl zstd
+  xcb-util-wm xcb-util-image mesa alsa-lib openssl zstd jq
 
 # Headless display + testing tools + a real font
-sudo pacman -S --noconfirm --needed vulkan-swrast sway grim wtype jq ttf-dejavu
+sudo pacman -S --noconfirm --needed vulkan-swrast sway grim wtype ttf-dejavu
 
 # sway ships with a file capability that this container refuses to exec
 sudo setcap -r /usr/bin/sway

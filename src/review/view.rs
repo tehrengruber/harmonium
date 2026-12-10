@@ -6,10 +6,10 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, point, px, rems, AnyElement, App, AppContext as _, ClickEvent, Context, Div, Entity,
-    FocusHandle, Focusable as _, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent,
-    MouseDownEvent, ParentElement as _, Render, ScrollHandle, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window,
+    div, point, px, rems, AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Div,
+    Entity, FocusHandle, Focusable as _, FontWeight, InteractiveElement as _, IntoElement,
+    KeyDownEvent, MouseDownEvent, ParentElement as _, Pixels, Render, ScrollHandle, SharedString,
+    Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window,
 };
 use gpui_component::button::Button;
 use gpui_component::diff::{
@@ -83,6 +83,12 @@ pub struct ReviewTab {
     conversation_scroll: ScrollHandle,
     past_scroll: ScrollHandle,
     submit_scroll: ScrollHandle,
+    /// The thread last written in on another page: the Conversation page,
+    /// drawn next, is held with its end at the bottom.
+    written_in: Option<ThreadId>,
+    /// The thread the Conversation page is held at, while `aim` holds it.
+    held: Option<ThreadId>,
+    aim: Option<Aim>,
     /// The messages' text, parsed, so a page is as tall as it was when
     /// its tab is shown again, and stays where it was scrolled to.
     texts: thread::Texts,
@@ -535,6 +541,9 @@ impl ReviewTab {
             conversation_scroll: ScrollHandle::default(),
             past_scroll: ScrollHandle::default(),
             submit_scroll: ScrollHandle::default(),
+            written_in: None,
+            held: None,
+            aim: None,
             texts: thread::Texts::default(),
             page_focus: cx.focus_handle(),
             focus: cx.focus_handle(),
@@ -1798,6 +1807,11 @@ impl ReviewTab {
             return;
         }
         self.drop_editor(which);
+        if let (Writing::Reply(id) | Writing::Edit(id, _), false) =
+            (&what, self.page == Page::Conversation)
+        {
+            self.written_in = Some(*id);
+        }
         self.review.update(cx, |review, cx| match (what, ask) {
             (Writing::New { target, .. }, true) => {
                 review.ask(Asking::Target(target), body, suggestion, cx)
@@ -2451,6 +2465,10 @@ impl ReviewTab {
     }
 
     fn page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        // Held only while it is on screen: left, it is not gone back to.
+        if self.page != Page::Conversation {
+            self.aim = None;
+        }
         self.offer_points(window, cx);
         self.file_searches(window, cx);
         let agent = self.review.read(cx);
@@ -2863,7 +2881,25 @@ impl ReviewTab {
                 open: self.deleted_open.contains(&None),
                 cards: deleted_cards,
             };
-            let list = conversation_page(&drawn, &conversation, &deleted, filtered, cx)
+            if let Some(id) = self.written_in.take() {
+                self.held = Some(id);
+                self.aim = Some(Aim::new(Align::End));
+            }
+            let held = self.held.map(conversation_card);
+            // A thread the filter hides is not waited for.
+            if !held.is_some_and(|card| conversation.iter().any(|(id, _)| *id == card)) {
+                self.aim = None;
+            }
+            if self.aim.is_none() {
+                self.held = None;
+            }
+            let held = self.held.zip(self.aim).map(|(id, aim)| Held {
+                card: conversation_card(id),
+                aim,
+                tab: cx.entity().downgrade(),
+                scroll: self.conversation_scroll.clone(),
+            });
+            let list = conversation_page(&drawn, &conversation, &deleted, filtered, held, cx)
                 .track_scroll(&self.conversation_scroll)
                 .into_any_element();
             let content = column
@@ -3538,13 +3574,102 @@ fn mark_found(row: Div, at: (ThreadId, usize), marks: &FoundMarks) -> Div {
     row.child(measure)
 }
 
+/// How the Conversation page is held at what was gone to (see
+/// [`held_at`]). It is held there as the page is laid out anew, as when a
+/// long text's parse comes in, until the user scrolls.
+#[derive(Clone, Copy, Debug)]
+struct Aim {
+    align: Align,
+    /// Where the page was last scrolled to, to hold it; only to tell that
+    /// the user scrolled: found anywhere else, it was moved by them.
+    scrolled_to: Option<gpui::Point<Pixels>>,
+}
+
+impl Aim {
+    fn new(align: Align) -> Self {
+        Self {
+            align,
+            scrolled_to: None,
+        }
+    }
+}
+
+/// Where on the page what was gone to is held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Align {
+    /// Its bottom, however tall: the end of a thread just written in.
+    End,
+}
+
+/// `element`, what the page `scroll` moves is held at as `aim` says, `tab`
+/// keeping where it is held: where it is is known only once laid out, so
+/// the page is moved to it each time it is drawn, until the user scrolls it.
+fn held_at(element: Div, mut aim: Aim, tab: WeakEntity<ReviewTab>, scroll: &ScrollHandle) -> Div {
+    let scroll = scroll.clone();
+    let measure = gpui::canvas(
+        move |bounds, window, cx| {
+            let offset = scroll.offset();
+            let held = if aim.scrolled_to.is_some_and(|at| at != offset) {
+                None
+            } else {
+                let moved = match aim.align {
+                    Align::End => end_at_bottom(bounds, &scroll),
+                };
+                if moved {
+                    // This frame was laid out where the page was: drawn
+                    // again where it is now. A refresh while drawing does
+                    // nothing.
+                    let tab = tab.clone();
+                    window.on_next_frame(move |_, cx| {
+                        tab.update(cx, |_, cx| cx.notify()).ok();
+                    });
+                }
+                aim.scrolled_to = Some(scroll.offset());
+                Some(aim)
+            };
+            tab.update(cx, |tab, _| tab.aim = held).ok();
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full();
+    element.relative().child(measure)
+}
+
+/// Scroll the page `scroll` moves so `bounds` ends at its bottom, as far
+/// as it scrolls; whether that moved it.
+fn end_at_bottom(bounds: Bounds<Pixels>, scroll: &ScrollHandle) -> bool {
+    let offset = scroll.offset();
+    let y = (offset.y + scroll.bounds().bottom() - bounds.bottom())
+        .min(px(0.))
+        .max(-scroll.max_offset().y);
+    if y == offset.y {
+        return false;
+    }
+    scroll.set_offset(point(offset.x, y));
+    true
+}
+
+/// The card the Conversation page is held with its end at the bottom, how,
+/// and the page's scroll.
+struct Held {
+    card: SharedString,
+    aim: Aim,
+    tab: WeakEntity<ReviewTab>,
+    scroll: ScrollHandle,
+}
+
 /// Every thread, as `conversation` lists them by card: the open ones,
-/// then under a label those resolved; then what was deleted.
+/// then under a label those resolved, `held`'s end at the page's bottom;
+/// then what was deleted.
 fn conversation_page(
     drawn: &Rc<Drawn>,
     conversation: &[(SharedString, bool)],
     deleted: &DeletedList,
     filtered: bool,
+    mut held: Option<Held>,
     cx: &mut Context<ReviewTab>,
 ) -> Stateful<Div> {
     let mut list = div()
@@ -3569,7 +3694,13 @@ fn conversation_page(
             list = list.child(label("Resolved"));
             resolved_label = true;
         }
-        list = list.child(draw(drawn, id, false));
+        let card = draw(drawn, id, false);
+        list = list.child(match held.take_if(|held| held.card == *id) {
+            Some(held) => {
+                held_at(div().child(card), held.aim, held.tab, &held.scroll).into_any_element()
+            }
+            None => card,
+        });
     }
     list.children(deleted_section(drawn, deleted, None, cx))
 }
@@ -6248,6 +6379,133 @@ mod tests {
             cx.update(|window, _| diff.is_focused(window)),
             "the diff was not given the keyboard"
         );
+    }
+
+    /// A reply written in a thread on the comparison shows, the next time
+    /// the Conversation page is, with the thread's end at the page's bottom,
+    /// wherever the page was scrolled to; one written under Conversation
+    /// moves nothing.
+    #[gpui::test]
+    fn a_reply_on_the_comparison_ends_the_conversation(cx: &mut gpui::TestAppContext) {
+        use crate::review::repo::tests::write;
+        use crate::review::store::{Side, Target};
+
+        let (fixture, cx) = super::super::tests::fixture(cx);
+        let lines: String = (1..=30).map(|n| format!("line {n}\n")).collect();
+        write(&fixture.repos.clone, "lib.rs", &lines);
+        let review = super::super::tests::open(&fixture, "a", cx);
+        let to = review.read_with(cx, |review, _| review.shown.as_ref().unwrap().to);
+        cx.update(|_, cx| {
+            review.update(cx, |review, cx| {
+                for line in 1..=30 {
+                    let target = Target::Lines {
+                        state: to,
+                        side: Side::New,
+                        path: "lib.rs".into(),
+                        start: line,
+                        end: line,
+                        removed: None,
+                    };
+                    // Over 4 KiB, parsed in the background: laid out short at first.
+                    let text = format!("Comment {line}: {}", "word ".repeat(1000));
+                    review.comment(target, text, None, cx);
+                }
+            })
+        });
+        cx.run_until_parked();
+        let threads: Vec<ThreadId> = review.read_with(cx, |review, _| {
+            (review.review.as_ref().unwrap().threads.iter())
+                .map(|thread| thread.id)
+                .collect()
+        });
+
+        let mcp = cx.update(|_, cx| fixture.reviews.read(cx).shared.mcp.clone());
+        let holder = Rc::new(std::cell::RefCell::new(None));
+        let keep = holder.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let tab = cx.new(|cx| ReviewTab::new(review, mcp, window, cx));
+            *keep.borrow_mut() = Some(tab.clone());
+            gpui_component::Root::new(tab, window, cx)
+        });
+        let tab = holder.borrow_mut().take().unwrap();
+        let show = |page: Page, cx: &mut gpui::VisualTestContext| {
+            tab.update(cx, |tab, cx| {
+                tab.page = page;
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        let reply = |thread: ThreadId, cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                tab.update(cx, |tab, cx| {
+                    // Long, and Markdown: laid out short until it is parsed.
+                    let text = format!("# Reply\n\n{}\n\n- a\n- b\n", "word ".repeat(1200));
+                    let editor = tab.new_editor(Writing::Reply(thread), &text, None, window, cx);
+                    tab.replies.insert(thread, editor);
+                    tab.save(Which::Reply(thread), false, cx);
+                })
+            });
+            cx.run_until_parked();
+        };
+        let scroll = |cx: &mut gpui::VisualTestContext| {
+            tab.read_with(cx, |tab, _| {
+                let scroll = &tab.conversation_scroll;
+                (scroll.offset().y, scroll.bounds(), scroll.max_offset().y)
+            })
+        };
+        let card_bottom = |thread: ThreadId, cx: &mut gpui::VisualTestContext| {
+            let card: &'static str = conversation_card(thread).to_string().leak();
+            cx.debug_bounds(card).expect("the thread drawn").bottom()
+        };
+
+        // Down the page from the top, the threads above never drawn before:
+        // their messages are laid out short until parsed.
+        reply(threads[20], cx);
+        show(Page::Conversation, cx);
+        let (offset, view, max) = scroll(cx);
+        assert!(max > view.size.height * 4., "{max:?} to scroll");
+        assert!(offset < px(0.), "scrolled down");
+        let bottom = card_bottom(threads[20], cx);
+        assert!(
+            (bottom - view.bottom()).abs() < px(1.),
+            "{bottom:?} at {view:?}"
+        );
+
+        // Up the page from its end.
+        tab.update(cx, |tab, cx| {
+            let max = tab.conversation_scroll.max_offset().y;
+            tab.conversation_scroll.set_offset(point(px(0.), -max));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        show(Page::Compare, cx);
+        reply(threads[5], cx);
+        show(Page::Conversation, cx);
+        let (offset, view, max) = scroll(cx);
+        assert!(offset > -max, "scrolled up");
+        let bottom = card_bottom(threads[5], cx);
+        assert!(
+            (bottom - view.bottom()).abs() < px(1.),
+            "{bottom:?} at {view:?}"
+        );
+
+        // Only until the user scrolls: the page stays where it is scrolled
+        // to after.
+        tab.update(cx, |tab, cx| {
+            tab.conversation_scroll.set_offset(point(px(0.), px(0.)));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(scroll(cx).0, px(0.), "scrolled away by the user");
+        show(Page::Compare, cx);
+        show(Page::Conversation, cx);
+        assert_eq!(scroll(cx).0, px(0.), "where it was left");
+
+        // Written under Conversation, the reply is where it is read.
+        reply(threads[20], cx);
+        show(Page::Compare, cx);
+        show(Page::Conversation, cx);
+        assert_eq!(scroll(cx).0, px(0.), "not moved");
     }
 
     /// A thread's location, clicked under Conversation, goes to its lines

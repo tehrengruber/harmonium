@@ -41,14 +41,6 @@ pub struct Parent {
     pub name: String,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-pub struct Grant {
-    pub from: AgentId,
-    pub to: AgentId,
-    /// Seconds since the epoch.
-    pub at: u64,
-}
-
 /// One end of a [`Link`]: a single agent, or all agents in a group or
 /// project, including agents added to it later.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -94,10 +86,14 @@ pub enum Direction {
     Both,
 }
 
-/// How long something stays allowed, counted from when it was picked.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+/// How long something stays allowed, counted from when it was picked;
+/// ordered from what allows least to what allows most, 0 hours aside.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum Period {
+    /// Until one message has gone each way it lets: see
+    /// [`Store::take_permission`].
+    Once,
     Hours(u64),
     Always,
 }
@@ -131,34 +127,60 @@ impl Key {
     }
 }
 
-/// Which ends of a [`Link`] may message the other.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum Ways {
-    /// Each may message the other.
-    Both,
-    /// Only this end may message the other.
-    From(Target),
-}
-
-/// A standing permission between the two ends of its [`Key`]: one or both
-/// may message the other without the user being asked.
+/// How long one end of a [`Link`] may message the other.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-pub struct Link {
-    pub ways: Ways,
+pub struct Way {
     #[serde(default)]
     pub lasts: Lasts,
     /// When it was last picked or changed; seconds since the epoch.
     pub since: u64,
 }
 
+/// A standing permission between the two ends of its [`Key`], `a` and
+/// `b`: an end with a [`Way`] may message the other without the user being
+/// asked, for as long as its way says.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Link {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_a: Option<Way>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_b: Option<Way>,
+}
+
 impl Link {
-    /// Whether the end `from` may message the other.
-    pub fn lets(&self, from: &Target) -> bool {
-        match &self.ways {
-            Ways::Both => true,
-            Ways::From(sender) => sender == from,
+    /// How long the end `from` of `key`, this link's, may message the
+    /// other, if it may.
+    pub fn way(&self, key: &Key, from: &Target) -> Option<&Way> {
+        if *from == key.0 {
+            self.from_a.as_ref()
+        } else if *from == key.1 {
+            self.from_b.as_ref()
+        } else {
+            None
         }
+    }
+
+    /// Whether the end `from` of `key` may message the other.
+    pub fn lets(&self, key: &Key, from: &Target) -> bool {
+        self.way(key, from).is_some()
+    }
+
+    /// Lets the end `from` of `key` message the other as `way` says, or not
+    /// at all.
+    pub fn set(&mut self, key: &Key, from: &Target, way: Option<Way>) {
+        if *from == key.0 {
+            self.from_a = way;
+        } else if *from == key.1 {
+            self.from_b = way;
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.from_a.is_none() && self.from_b.is_none()
+    }
+
+    fn ways_mut(&mut self) -> impl Iterator<Item = &mut Way> {
+        self.from_a.iter_mut().chain(self.from_b.iter_mut())
     }
 }
 
@@ -241,9 +263,9 @@ impl<'a> Links<'a> {
         .unwrap_or_else(|| self.default_period())
     }
 
-    /// How long `link` lets `from` message `to`.
-    fn period(self, link: &Link, from: &Target, to: &Target) -> Period {
-        match (link.lasts, project_setting(link, from, to)) {
+    /// How long `way` lets `from` message `to`.
+    fn period(self, way: &Way, from: &Target, to: &Target) -> Period {
+        match (way.lasts, project_setting(way.lasts, from, to)) {
             (_, Some((agent, project))) => self.project_period(agent, project),
             (Lasts::For(period), None) => period,
             // Between two groups or projects: never stored.
@@ -251,20 +273,58 @@ impl<'a> Links<'a> {
         }
     }
 
+    /// Whether `way` still lets `from` message `to` at `now`.
+    fn lives(self, way: &Way, from: &Target, to: &Target, now: u64) -> bool {
+        match self.period(way, from, to) {
+            Period::Hours(hours) => now < way.since.saturating_add(hours.saturating_mul(3600)),
+            Period::Once | Period::Always => true,
+        }
+    }
+
+    /// How much `way` lets `from` message `to`, to compare: one message is
+    /// least, then a period ending later, and always most.
+    fn reach(self, way: &Way, from: &Target, to: &Target) -> (u8, u64) {
+        match self.period(way, from, to) {
+            Period::Once => (0, 0),
+            Period::Hours(hours) => (1, way.since.saturating_add(hours.saturating_mul(3600))),
+            Period::Always => (2, 0),
+        }
+    }
+
     /// Whether `link` lets `from` message `to` at `now`: it goes that way
     /// and has not run out.
     fn lets(self, link: &Link, from: &Target, to: &Target, now: u64) -> bool {
-        let live = match self.period(link, from, to) {
-            Period::Hours(hours) => now < link.since.saturating_add(hours.saturating_mul(3600)),
-            Period::Always => true,
-        };
-        link.lets(from) && live
+        link.way(&Key::new(from, to), from)
+            .is_some_and(|way| self.lives(way, from, to, now))
     }
 
     /// Whether `from` may message `to` by the link between the two.
     fn allows(self, from: &Target, to: &Target, now: u64) -> bool {
         self.link(&Key::new(from, to))
             .is_some_and(|link| self.lets(link, from, to, now))
+    }
+
+    /// The links by which `from` may message `to`, each with the end it
+    /// goes from and for how long: see [`Self::permitted`].
+    fn permitting(self, from: &Member, to: &Member, now: u64) -> Vec<(Key, Target, Period)> {
+        let receivers = to.ends();
+        let mut found = Vec::new();
+        for sender in from.ends() {
+            for receiver in &receivers {
+                let key = Key::new(&sender, receiver);
+                let Some(link) = self.link(&key) else {
+                    continue;
+                };
+                let Some(way) = link.way(&key, &sender) else {
+                    continue;
+                };
+                if self.lives(way, &sender, receiver, now) {
+                    let period = self.period(way, &sender, receiver);
+                    found.push((key, sender.clone(), period));
+                }
+            }
+        }
+        found
     }
 
     /// Whether `from` may message `to` without the user being asked: a
@@ -298,7 +358,7 @@ impl<'a> Links<'a> {
             .edits
             .is_some_and(|edits| edits.links.contains_key(&key))
         {
-            return direction(link.lets(me), link.lets(target));
+            return direction(link.lets(&key, me), link.lets(&key, target));
         }
         direction(
             self.lets(link, me, target, now),
@@ -306,10 +366,20 @@ impl<'a> Links<'a> {
         )
     }
 
-    /// How long the link between `me` and `target` lasts, if it is picked.
-    pub fn lasts(self, me: &Target, target: &Target, now: u64) -> Option<Lasts> {
-        self.picked(me, target, now)?;
-        self.link(&Key::new(me, target)).map(|link| link.lasts)
+    /// How long the link between `me` and `target` lets each message the
+    /// other, `me` first, the ways it is picked.
+    pub fn lasts(self, me: &Target, target: &Target, now: u64) -> Option<[Option<Lasts>; 2]> {
+        let picked = self.picked(me, target, now)?;
+        let key = Key::new(me, target);
+        let link = self.link(&key)?;
+        let lasts = |from: &Target, on: bool| {
+            on.then(|| link.way(&key, from).map(|way| way.lasts))
+                .flatten()
+        };
+        Some([
+            lasts(me, picked != Direction::From),
+            lasts(target, picked != Direction::To),
+        ])
     }
 
     /// Whether `link` lets either end message the other at `now`.
@@ -319,19 +389,20 @@ impl<'a> Links<'a> {
     }
 }
 
-/// Whose project period `link` takes from `from` to `to`, if it takes one:
+/// Whose project period a way lasting `lasts` takes from `from` to `to`, if
+/// it takes one:
 /// when it lasts as the project's, and always to or from a whole project.
 /// It is the sending agent's for the receiver's project, or, sent by a
 /// group or project, the receiving agent's for the sender's.
 fn project_setting<'t>(
-    link: &Link,
+    lasts: Lasts,
     from: &'t Target,
     to: &'t Target,
 ) -> Option<(&'t str, &'t Path)> {
     let whole_project = [from, to]
         .into_iter()
         .any(|end| matches!(end, Target::Project { .. }));
-    if link.lasts != Lasts::Project && !whole_project {
+    if lasts != Lasts::Project && !whole_project {
         return None;
     }
     match (from, to) {
@@ -383,7 +454,8 @@ impl Edits {
 
     /// Sets the link between the agent `me` and `target` to let messages go
     /// `direction`, starting now, or removes it if it already does: both
-    /// ways, whichever form picked either.
+    /// ways, whichever form picked either. A way it had keeps how long it
+    /// lasts; one added lasts as the other way did.
     pub fn toggle(
         &mut self,
         store: &Store,
@@ -394,19 +466,39 @@ impl Edits {
     ) {
         let links = self.over(store);
         let key = Key::new(me, target);
-        let link = (links.picked(me, target, now) != Some(direction)).then(|| Link {
-            ways: match direction {
-                Direction::To => Ways::From(me.clone()),
-                Direction::From => Ways::From(target.clone()),
-                Direction::Both => Ways::Both,
-            },
-            lasts: links.link(&key).map_or(Lasts::Project, |link| link.lasts),
-            since: now,
+        let link = (links.picked(me, target, now) != Some(direction)).then(|| {
+            let had = links.link(&key);
+            let lasts_of = |end: &Target| {
+                had.and_then(|link| link.way(&key, end))
+                    .map(|way| way.lasts)
+            };
+            let other = lasts_of(me).or(lasts_of(target)).unwrap_or_default();
+            let mut link = Link::default();
+            for (end, on) in [
+                (me, direction != Direction::From),
+                (target, direction != Direction::To),
+            ] {
+                let lasts = lasts_of(end).unwrap_or(other);
+                link.set(&key, end, on.then_some(Way { lasts, since: now }));
+            }
+            link
         });
         self.set_link(store, key, link);
     }
 
-    /// Has the link between `me` and `target` last `lasts`, starting now.
+    /// Takes away the way of the link between `me` and `target` that goes
+    /// from `from`, one of the two.
+    pub fn remove_way(&mut self, store: &Store, me: &Target, target: &Target, from: &Target) {
+        let key = Key::new(me, target);
+        if let Some(link) = self.over(store).link(&key) {
+            let mut link = link.clone();
+            link.set(&key, from, None);
+            self.set_link(store, key, (!link.is_empty()).then_some(link));
+        }
+    }
+
+    /// Has each way of the link between `me` and `target` last `lasts`,
+    /// starting now.
     pub fn set_lasts(
         &mut self,
         store: &Store,
@@ -417,17 +509,16 @@ impl Edits {
     ) {
         let key = Key::new(me, target);
         if let Some(link) = self.over(store).link(&key) {
-            let link = Link {
-                lasts,
-                since: now,
-                ..link.clone()
-            };
+            let mut link = link.clone();
+            for way in link.ways_mut() {
+                *way = Way { lasts, since: now };
+            }
             self.set_link(store, key, Some(link));
         }
     }
 
     /// Has `agent`'s links with `project` last `period`, starting now: the
-    /// link with the project itself, and those of `agent`'s, still allowed,
+    /// ways with the project itself, and those of `agent`'s, still allowed,
     /// that last as the project's.
     pub fn set_project_period(
         &mut self,
@@ -440,20 +531,29 @@ impl Edits {
         let links = self.over(store);
         let restarted: Vec<(Key, Link)> = links
             .all()
-            .filter(|(key, link)| {
+            .filter_map(|(key, link)| {
                 let [a, b] = key.ends();
-                let ours =
-                    |from, to| project_setting(link, from, to) == Some((agent.as_str(), project));
-                (ours(a, b) || ours(b, a)) && links.live(key, link, now)
-            })
-            .map(|(key, link)| {
-                (
-                    key.clone(),
-                    Link {
-                        since: now,
-                        ..link.clone()
-                    },
-                )
+                let mut restarted = link.clone();
+                let mut any = false;
+                for (from, to) in [(a, b), (b, a)] {
+                    let Some(way) = link.way(key, from) else {
+                        continue;
+                    };
+                    let ours =
+                        project_setting(way.lasts, from, to) == Some((agent.as_str(), project));
+                    if ours && links.lives(way, from, to, now) {
+                        restarted.set(
+                            key,
+                            from,
+                            Some(Way {
+                                since: now,
+                                ..way.clone()
+                            }),
+                        );
+                        any = true;
+                    }
+                }
+                any.then(|| (key.clone(), restarted))
             })
             .collect();
         let kept = store
@@ -537,7 +637,6 @@ impl Store {
 #[serde(default)]
 pub struct Store {
     pub settings: Settings,
-    pub grants: Vec<Grant>,
     pub parents: HashMap<AgentId, Parent>,
     /// Who may message whom without the user being asked, across all
     /// agents and projects: one link per pair of ends.
@@ -549,7 +648,7 @@ pub struct Store {
 /// Saves [`Store::permissions`] as a list, since JSON object keys can only
 /// be strings.
 mod saved_links {
-    use super::{HashMap, Key, Link, Target, Ways};
+    use super::{HashMap, Key, Lasts, Link, Target, Way};
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
     #[derive(Serialize, Deserialize)]
@@ -558,6 +657,48 @@ mod saved_links {
         b: Target,
         #[serde(flatten)]
         link: Link,
+        /// As saved before each way lasted on its own: the ways, all
+        /// lasting `lasts` from `since`.
+        #[serde(default, skip_serializing)]
+        ways: Option<OldWays>,
+        #[serde(default, skip_serializing)]
+        lasts: Lasts,
+        #[serde(default, skip_serializing)]
+        since: u64,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum OldWays {
+        Both,
+        From(Target),
+    }
+
+    impl Entry {
+        fn link(self) -> (Key, Link) {
+            let key = Key::new(&self.a, &self.b);
+            let mut link = self.link;
+            // Saved with the ends the other way round from the key.
+            if key.0 != self.a {
+                std::mem::swap(&mut link.from_a, &mut link.from_b);
+            }
+            let old = Way {
+                lasts: self.lasts,
+                since: self.since,
+            };
+            match self.ways {
+                Some(OldWays::Both) => {
+                    link.set(&key, &self.a, Some(old.clone()));
+                    link.set(&key, &self.b, Some(old));
+                }
+                // From neither end, it lets nothing.
+                Some(OldWays::From(sender)) if sender == self.a || sender == self.b => {
+                    link.set(&key, &sender, Some(old));
+                }
+                Some(OldWays::From(_)) | None => {}
+            }
+            (key, link)
+        }
     }
 
     pub fn serialize<S: Serializer>(links: &HashMap<Key, Link>, to: S) -> Result<S::Ok, S::Error> {
@@ -565,27 +706,26 @@ mod saved_links {
             a: a.clone(),
             b: b.clone(),
             link: link.clone(),
+            ways: None,
+            lasts: Lasts::default(),
+            since: 0,
         }))
     }
 
-    /// Permissions saved in an older format are dropped, with a note in the
-    /// log; the rest of the store still loads.
+    /// Permissions saved in a format no longer read are dropped, with a
+    /// note in the log; the rest of the store still loads.
     pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<HashMap<Key, Link>, D::Error> {
         let value = serde_json::Value::deserialize(from)?;
         match serde_json::from_value::<Vec<Entry>>(value) {
             // What the form could not have made is dropped: a link without
-            // an agent end, or from neither end.
+            // an agent end, or that lets neither end message the other.
             Ok(entries) => Ok(entries
                 .into_iter()
-                .filter(|Entry { a, b, link }| {
-                    let agent = |end: &Target| matches!(end, Target::Agent { .. });
-                    let from_end = match &link.ways {
-                        Ways::Both => true,
-                        Ways::From(sender) => sender == a || sender == b,
-                    };
-                    (agent(a) || agent(b)) && from_end
+                .map(Entry::link)
+                .filter(|(key, link)| {
+                    let agent = |end: &&Target| matches!(end, Target::Agent { .. });
+                    key.ends().iter().any(agent) && !link.is_empty()
                 })
-                .map(|entry| (Key::new(&entry.a, &entry.b), entry.link))
                 .collect()),
             Err(error) => {
                 crate::log::error(format!(
@@ -651,28 +791,89 @@ impl Store {
         crate::fsutil::write_atomic(path, text.as_bytes(), None)
     }
 
-    pub fn allowed(&self, from: &str, to: &str, now: u64) -> bool {
-        let lasts = self.settings.ask_again_hours * 3600;
-        self.grants
-            .iter()
-            .any(|grant| grant.from == from && grant.to == to && now < grant.at + lasts)
-    }
-
-    pub fn allow(&mut self, from: &str, to: &str, now: u64) {
-        self.grants
-            .retain(|grant| !(grant.from == from && grant.to == to));
-        if self.settings.ask_again_hours > 0 {
-            self.grants.push(Grant {
-                from: from.into(),
-                to: to.into(),
-                at: now,
-            });
+    /// Has the link between the agent `from`, whose message the user
+    /// allowed, and the agent `to` let messages go `direction`, seen from
+    /// `from`, for `lasts`, starting now. A way that `direction` leaves out
+    /// is kept as it is, and so is the way back where it already allows
+    /// more. The message allowed is the first that goes from `from`: for
+    /// one message that way, it is used up.
+    pub fn allow(
+        &mut self,
+        from: &Target,
+        to: &Target,
+        direction: Direction,
+        lasts: Lasts,
+        now: u64,
+    ) {
+        let links = self.links();
+        let key = Key::new(from, to);
+        let mut link = Link::default();
+        if let Some(had) = links.link(&key) {
+            for (a, b) in [(from, to), (to, from)] {
+                if links.lets(had, a, b, now) {
+                    link.set(&key, a, had.way(&key, a).cloned());
+                }
+            }
+        }
+        let new = Way { lasts, since: now };
+        if direction != Direction::From {
+            link.set(&key, from, Some(new.clone()));
+        }
+        let allows_more = link
+            .way(&key, to)
+            .is_some_and(|back| links.reach(back, to, from) > links.reach(&new, to, from));
+        if direction != Direction::To && !allows_more {
+            link.set(&key, to, Some(new));
+        }
+        let once = link
+            .way(&key, from)
+            .is_some_and(|way| links.period(way, from, to) == Period::Once);
+        if once {
+            link.set(&key, from, None);
+        }
+        // Nothing is kept of a way that lasts no time.
+        for (a, b) in [(from, to), (to, from)] {
+            if !links.lets(&link, a, b, now) {
+                link.set(&key, a, None);
+            }
+        }
+        if link.is_empty() {
+            self.permissions.remove(&key);
+        } else {
+            self.permissions.insert(key, link);
         }
     }
 
+    /// Whether `from` may send `to` a message without the user being asked,
+    /// as [`Links::permitted`]: `None` if not. A way that lets it for one
+    /// message only is used up when no other lets it, and handed back for
+    /// [`Used::give_back`] to undo should the message not arrive.
+    pub fn take_permission(
+        &mut self,
+        from: &Member,
+        to: &Member,
+        now: u64,
+    ) -> Option<Option<Used>> {
+        let permitting = self.links().permitting(from, to, now);
+        if permitting
+            .iter()
+            .any(|(_, _, period)| *period != Period::Once)
+        {
+            return Some(None);
+        }
+        let (key, sender, _) = permitting.into_iter().next()?;
+        let before = self.permissions.get(&key)?.clone();
+        let mut after = before.clone();
+        after.set(&key, &sender, None);
+        let after = (!after.is_empty()).then_some(after);
+        match &after {
+            Some(link) => self.permissions.insert(key.clone(), link.clone()),
+            None => self.permissions.remove(&key),
+        };
+        Some(Some(Used { key, before, after }))
+    }
+
     pub fn forget(&mut self, agent: &str) {
-        self.grants
-            .retain(|grant| grant.from != agent && grant.to != agent);
         self.parents.remove(agent);
         self.permissions
             .retain(|key, _| !key.ends().into_iter().any(|end| end.is_agent(agent)));
@@ -697,6 +898,23 @@ impl Store {
         let is_group = |end: &Target| matches!(end, Target::Group { id, .. } if id == group);
         self.permissions
             .retain(|key, _| !key.ends().into_iter().any(is_group));
+    }
+}
+
+/// A way for one message, used up by [`Store::take_permission`].
+#[derive(Debug)]
+pub struct Used {
+    key: Key,
+    before: Link,
+    after: Option<Link>,
+}
+
+impl Used {
+    /// Puts the link back as it was, unless it was changed since.
+    pub fn give_back(self, store: &mut Store) {
+        if store.permissions.get(&self.key) == self.after.as_ref() {
+            store.permissions.insert(self.key, self.before);
+        }
     }
 }
 
@@ -802,7 +1020,7 @@ mod tests {
     use super::*;
 
     /// A store that will not parse is kept, beside a fresh one, so the
-    /// grants in it are still there to recover.
+    /// permissions in it are still there to recover.
     #[test]
     fn an_unreadable_store_is_moved_aside_not_overwritten() {
         let dir = std::env::temp_dir().join(format!("harmonium-store-{}", std::process::id()));
@@ -817,13 +1035,77 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Allowing a message leaves a link, which the agents' forms show,
+    /// lasting as the setting says, the ways picked.
     #[test]
-    fn a_grant_lasts_as_long_as_the_setting_says() {
+    fn allowing_a_message_lasts_as_the_setting_says() {
+        let (a, b) = (member("a", "/p", None), member("b", "/q", None));
+        for (direction, back) in [(Direction::Both, true), (Direction::To, false)] {
+            let mut store = Store::default();
+            store.allow(&a.agent, &b.agent, direction, Lasts::Project, 1000);
+            assert_eq!(
+                store.links().picked(&a.agent, &b.agent, 1000),
+                Some(direction)
+            );
+            assert!(permitted(&store, &a, &b, 1000 + 23 * 3600));
+            assert!(!permitted(&store, &a, &b, 1000 + 24 * 3600));
+            assert_eq!(permitted(&store, &b, &a, 1000), back);
+        }
+    }
+
+    /// Allowing sets the way from the sender as picked, and the way back
+    /// too where it does not already allow more; each lasts on its own.
+    #[test]
+    fn allowing_keeps_the_way_back_where_it_allows_more() {
+        let (a, b) = (agent("a", "/p"), agent("b", "/q"));
+        let way = |lasts, since| Some(Way { lasts, since });
+        let allowed = |back: Lasts, direction, lasts| {
+            let mut store = Store::default();
+            let_message(&mut store, b.clone(), a.clone(), back);
+            store.allow(&a, &b, direction, lasts, 2000);
+            let link = store.permissions[&Key::new(&a, &b)].clone();
+            let key = Key::new(&a, &b);
+            (link.way(&key, &a).cloned(), link.way(&key, &b).cloned())
+        };
+        let (once, always) = (Lasts::For(Period::Once), Lasts::For(Period::Always));
+        // The one message from a is the one allowed.
+        let kept = (None, way(hours(48), 1000));
+        assert_eq!(allowed(hours(48), Direction::To, once), kept);
+        assert_eq!(allowed(hours(48), Direction::Both, once), kept);
+        let project = Lasts::Project;
+        assert_eq!(
+            allowed(hours(48), Direction::Both, project),
+            (way(project, 2000), way(hours(48), 1000)),
+            "48 hours from 1000 end after 24 from 2000"
+        );
+        assert_eq!(
+            allowed(hours(48), Direction::Both, always),
+            (way(always, 2000), way(always, 2000))
+        );
+        assert_eq!(
+            allowed(hours(1), Direction::Both, project),
+            (way(project, 2000), way(project, 2000))
+        );
+        assert_eq!(
+            allowed(always, Direction::To, hours(1)),
+            (way(hours(1), 2000), way(always, 1000)),
+            "a way not picked is kept"
+        );
+    }
+
+    /// One message allowed is the one sent: only the way back is kept.
+    #[test]
+    fn allowing_one_message_keeps_only_the_one_back() {
+        let (a, b) = (agent("a", "/p"), agent("b", "/q"));
+        let once = Lasts::For(Period::Once);
         let mut store = Store::default();
-        store.allow("a", "b", 1000);
-        assert!(store.allowed("a", "b", 1000 + 23 * 3600));
-        assert!(!store.allowed("a", "b", 1000 + 24 * 3600));
-        assert!(!store.allowed("b", "a", 1000), "a grant is one way");
+        store.allow(&a, &b, Direction::To, once, 1000);
+        assert!(store.permissions.is_empty());
+        store.allow(&a, &b, Direction::Both, once, 1000);
+        let link = &store.permissions[&Key::new(&a, &b)];
+        let key = Key::new(&a, &b);
+        assert_eq!(link.way(&key, &a), None);
+        assert_eq!(link.way(&key, &b).map(|way| way.lasts), Some(once));
     }
 
     fn member(id: &str, project: &str, group: Option<&str>) -> Member {
@@ -855,21 +1137,13 @@ mod tests {
         Lasts::For(Period::Hours(hours))
     }
 
-    /// Lets `from` message `to` in `store`, lasting `lasts`; both ways if
-    /// `to` may already message `from`.
+    /// Lets `from` message `to` in `store`, lasting `lasts` from 1000,
+    /// keeping the way back.
     fn let_message(store: &mut Store, from: Target, to: Target, lasts: Lasts) {
         let key = Key::new(&from, &to);
-        match store.permissions.get_mut(&key) {
-            Some(link) => link.ways = Ways::Both,
-            None => {
-                let link = Link {
-                    ways: Ways::From(from),
-                    lasts,
-                    since: 1000,
-                };
-                store.permissions.insert(key, link);
-            }
-        }
+        let way = Way { lasts, since: 1000 };
+        let link = store.permissions.entry(key.clone()).or_default();
+        link.set(&key, &from, Some(way));
     }
 
     fn permitted(store: &Store, from: &Member, to: &Member, now: u64) -> bool {
@@ -1073,7 +1347,30 @@ mod tests {
         edits.toggle(&store, &a, &b, Direction::To, 1000);
         let links = edits.over(&store);
         assert_eq!(links.picked(&a, &b, 1000), Some(Direction::To));
-        assert_eq!(links.lasts(&a, &b, 1000), Some(Lasts::Project));
+        assert_eq!(
+            links.lasts(&a, &b, 1000),
+            Some([Some(Lasts::Project), None])
+        );
+    }
+
+    /// Removing the way back in a form keeps the way there, and changes
+    /// nothing until the form is saved.
+    #[test]
+    fn removing_the_way_back_waits_for_the_save() {
+        let mut store = Store::default();
+        let (a, b) = (agent("a", "/p"), agent("b", "/q"));
+        let_message(&mut store, a.clone(), b.clone(), hours(24));
+        let_message(&mut store, b.clone(), a.clone(), Lasts::For(Period::Once));
+        let mut edits = Edits::default();
+        edits.remove_way(&store, &a, &b, &b);
+        assert_eq!(edits.over(&store).picked(&a, &b, 1000), Some(Direction::To));
+        assert_eq!(store.links().picked(&a, &b, 1000), Some(Direction::Both));
+        store.apply(&edits, |_| true);
+        assert_eq!(store.links().picked(&a, &b, 1000), Some(Direction::To));
+        let mut edits = Edits::default();
+        edits.remove_way(&store, &a, &b, &a);
+        store.apply(&edits, |_| true);
+        assert!(store.permissions.is_empty());
     }
 
     /// Changing a project's period restarts the links that take it, but
@@ -1085,7 +1382,12 @@ mod tests {
         let_message(&mut store, a.clone(), b.clone(), Lasts::Project);
         let_message(&mut store, a.clone(), c.clone(), Lasts::Project);
         let now = 2 * 24 * 3600;
-        store.permissions.get_mut(&Key::new(&a, &b)).unwrap().since = now - 3600;
+        let way = Way {
+            lasts: Lasts::Project,
+            since: now - 3600,
+        };
+        let link = store.permissions.get_mut(&Key::new(&a, &b)).unwrap();
+        link.set(&Key::new(&a, &b), &a, Some(way));
         let mut edits = Edits::default();
         edits.set_project_period(&store, &"a".into(), Path::new("/q"), Period::Hours(1), now);
         let links = edits.over(&store);
@@ -1160,21 +1462,32 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("collab-store-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("state.json");
-        let link = |a: Target, b: Target, ways: Ways, since: u64| serde_json::json!({"a": a, "b": b, "ways": ways, "lasts": "project", "since": since});
-        let (a, b) = (agent("a", "/p"), agent("b", "/p"));
+        // As saved before each way lasted on its own, and after.
+        let old = |a: &Target, b: &Target, ways, since: u64| serde_json::json!({"a": a, "b": b, "ways": ways, "lasts": "project", "since": since});
+        let (a, b, c) = (agent("a", "/p"), agent("b", "/p"), agent("c", "/p"));
+        let both = serde_json::json!("both");
+        let from_x = serde_json::json!({ "from": agent("x", "/p") });
+        let way = serde_json::json!({ "lasts": "project", "since": now() });
         let entries = [
-            link(a.clone(), b.clone(), Ways::Both, now()),
-            link(a.clone(), b.clone(), Ways::From(agent("x", "/p")), now()),
-            link(project("/p"), project("/q"), Ways::Both, now()),
-            link(a.clone(), project("/q"), Ways::Both, 0),
+            old(&a, &b, both.clone(), now()),
+            old(&a, &c, from_x, now()),
+            old(&project("/p"), &project("/q"), both.clone(), now()),
+            old(&a, &project("/q"), both, 0),
+            serde_json::json!({ "a": c, "b": b, "from_b": way }),
+            serde_json::json!({ "a": b, "b": project("/q"), "from_a": { "lasts": "project", "since": 0 } }),
         ];
         let saved = serde_json::json!({ "permissions": entries });
         std::fs::write(&path, saved.to_string()).unwrap();
         let store = Store::load(&path);
         let _ = std::fs::remove_dir_all(dir);
-        let kept: Vec<&Key> = store.permissions.keys().collect();
-        assert_eq!(kept, [&Key::new(&a, &b)]);
-        assert_eq!(store.permissions[&Key::new(&a, &b)].ways, Ways::Both);
+        let mut kept: Vec<&Key> = store.permissions.keys().collect();
+        kept.sort_by_key(|key| key.ends()[0].clone());
+        assert_eq!(kept, [&Key::new(&a, &b), &Key::new(&b, &c)]);
+        let ab = &store.permissions[&Key::new(&a, &b)];
+        assert!(ab.lets(&Key::new(&a, &b), &a) && ab.lets(&Key::new(&a, &b), &b));
+        let bc = &store.permissions[&Key::new(&b, &c)];
+        let key = Key::new(&b, &c);
+        assert!(bc.lets(&key, &b) && !bc.lets(&key, &c));
     }
 
     #[test]
@@ -1235,23 +1548,61 @@ mod tests {
         assert_eq!(left, [&Key::new(&agent("a", "/p"), &group("/q", "h"))]);
     }
 
+    /// A link for one message lets one message go each way it goes, and
+    /// one that lasts lets more without using it up.
+    #[test]
+    fn a_link_for_one_message_is_used_up_each_way() {
+        let mut store = Store::default();
+        let (a, b) = (member("a", "/p", None), member("b", "/q", None));
+        let once = Lasts::For(Period::Once);
+        let_message(&mut store, a.agent.clone(), b.agent.clone(), once);
+        let_message(&mut store, b.agent.clone(), a.agent.clone(), once);
+        let used = store.take_permission(&a, &b, 1000).unwrap().unwrap();
+        assert!(store.take_permission(&a, &b, 1000).is_none(), "used up");
+        used.give_back(&mut store);
+        assert!(store.take_permission(&a, &b, 1000).is_some(), "given back");
+        assert!(
+            store.take_permission(&b, &a, 1_000_000).is_some(),
+            "b's way"
+        );
+        assert!(store.permissions.is_empty());
+
+        let_message(&mut store, a.agent.clone(), b.agent.clone(), once);
+        let_message(&mut store, a.agent.clone(), project("/q"), hours(1));
+        assert!(matches!(store.take_permission(&a, &b, 1000), Some(None)));
+        assert_eq!(store.permissions.len(), 2, "the lasting one let it");
+    }
+
+    #[test]
+    fn allowing_where_links_last_one_message_keeps_none() {
+        let mut store = Store::default();
+        store
+            .project_periods
+            .insert("a".into(), [("/q".into(), Period::Once)].into());
+        let (a, b) = (agent("a", "/p"), agent("b", "/q"));
+        store.allow(&a, &b, Direction::To, Lasts::Project, 1000);
+        assert!(store.permissions.is_empty());
+    }
+
     #[test]
     fn zero_hours_asks_every_time() {
         let mut store = Store::default();
         store.settings.ask_again_hours = 0;
-        store.allow("a", "b", 1000);
-        assert!(!store.allowed("a", "b", 1000));
+        let (a, b) = (agent("a", "/p"), agent("b", "/p"));
+        store.allow(&a, &b, Direction::Both, Lasts::Project, 1000);
+        assert!(store.permissions.is_empty());
     }
 
     #[test]
-    fn forgetting_an_agent_drops_its_grants_both_ways() {
+    fn forgetting_an_agent_drops_what_it_was_allowed_both_ways() {
         let mut store = Store::default();
-        store.allow("a", "b", 1);
-        store.allow("b", "c", 1);
-        store.allow("c", "a", 1);
+        let (a, b, c) = (agent("a", "/p"), agent("b", "/p"), agent("c", "/p"));
+        store.allow(&a, &b, Direction::To, hours(1), 1);
+        store.allow(&b, &c, Direction::To, hours(1), 1);
+        store.allow(&c, &a, Direction::To, hours(1), 1);
         store.forget("a");
-        assert_eq!(store.grants.len(), 1);
-        assert_eq!(store.grants[0].from, "b");
+        let left: Vec<&Key> = store.permissions.keys().collect();
+        assert_eq!(left, [&Key::new(&b, &c)]);
     }
 
     #[test]

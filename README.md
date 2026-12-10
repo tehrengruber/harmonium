@@ -134,7 +134,8 @@ sidebar, filtered apart from the diff's, narrows the threads to a file;
 a file title's *N unresolved threads* opens it filtered to that file. A
 thread's location, unless outdated, goes back to its lines in the diff;
 after a reply in the diff, Conversation next opens with that thread's end
-at the bottom. Threads and messages can be deleted; they stay in a folded
+at the bottom. A thread's *N new* goes to the oldest of the agent's new
+messages, at the bottom, and marks them seen. Threads and messages can be deleted; they stay in a folded
 **Deleted** section, hidden from the agent, until restored.
 
 ## Presets and environments

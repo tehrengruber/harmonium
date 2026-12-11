@@ -124,25 +124,24 @@ unified, files collapsible); the arrows on a fold show more lines around a
 change, **Expand** in a file's title all of it. **From** picks what it is
 compared from: the PR base (only with a pull request; here or on origin,
 whichever the branch is more up to date with), the default branch, the
-upstream, `HEAD`, a past review, or any branch or typed ref. Without a
-pull request, the default branch is the base. A branch's merge icon
-compares from the latest commit it shares with the agent's branch instead
-of its tip; it is on by default for the PR base and the default branch.
-Select lines to comment,
-optionally with a suggested change; `ctrl-enter` adds a comment to the review,
-`ctrl-shift-enter` sends it now. `ctrl-f` (or **Find**) searches the whole
-diff, **Find** in a file's title just that file. Send the review as
-*approve*, *request changes* or *comment*. Threads, past reviews and
-outdated comments are listed under Conversation, whose field (`ctrl-f`)
-finds text in its messages, unfolding a thread to show a match. Its file
-sidebar, filtered apart from the diff's, narrows the threads to a file;
-a file title's *N unresolved threads* opens it filtered to that file. A
-thread's location, unless outdated, goes back to its lines in the diff;
-after a reply in the diff, Conversation next opens with that thread's end
-at the bottom. A thread's *N new* shows the agent's new messages from
-the oldest, with what came before above, and marks them seen. Threads and
-messages can be deleted; they stay in a folded **Deleted** section, hidden
-from the agent, until restored.
+upstream, `HEAD`, a past review, or any branch or typed ref. Without a pull
+request, the default branch is the base. A branch's merge icon compares
+from the latest commit it shares with the agent's branch instead of its
+tip; it is on by default for the PR base and the default branch. Select
+lines to comment, optionally with a suggested change; `ctrl-enter` adds a
+comment to the review, `ctrl-shift-enter` sends it now. `ctrl-f` (or
+**Find**) searches the whole diff, **Find** in a file's title just that
+file. Send the review as *approve*, *request changes* or *comment*.
+Threads, past reviews and outdated comments are listed under Conversation,
+whose field (`ctrl-f`) finds text in its messages, unfolding a thread to
+show a match. Its file sidebar, filtered apart from the diff's, narrows the
+threads to a file; a file title's *N unresolved threads* opens it filtered
+to that file. A thread's location, unless outdated, goes back to its lines
+in the diff; after a reply in the diff, Conversation next opens with that
+thread's end at the bottom. A thread's *N new* shows the agent's new
+messages from the oldest, with what came before above, and marks them seen.
+Threads and messages can be deleted; they stay in a folded **Deleted**
+section, hidden from the agent, until restored.
 
 ## Presets and environments
 

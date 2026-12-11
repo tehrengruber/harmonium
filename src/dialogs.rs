@@ -1875,19 +1875,12 @@ impl AgentDialog {
             .collect();
         let preset = cx.new(|cx| PresetSelect::new(SearchableVec::from(options), None, window, cx));
         let env = cx.new(|cx| EnvEditor::new("Env", &[], window, cx));
-        subscriptions.push(cx.subscribe(
+        subscriptions.push(cx.subscribe_in(
             &preset,
-            |this: &mut Self, _, event: &SelectEvent<SearchableVec<PresetOption>>, cx| {
+            window,
+            |this: &mut Self, _, event: &SelectEvent<SearchableVec<PresetOption>>, window, cx| {
                 let SelectEvent::Confirm(row) = event;
-                this.picked = *row;
-                // An agent following a preset switches with the pick: there
-                // is nothing of its own to overwrite. One with its own
-                // command only remembers it — the Use button is what gives
-                // that up, so picking the wrong entry costs nothing.
-                if this.linked.is_some() {
-                    this.use_preset(cx);
-                }
-                cx.notify();
+                this.pick_preset(*row, window, cx);
             },
         ));
         Self {
@@ -1958,10 +1951,67 @@ impl AgentDialog {
         cx.notify();
     }
 
+    /// Follow the preset in `row` of the dropdown. An agent already following
+    /// one switches at once, having nothing of its own to lose; one with a
+    /// command or environment of its own is asked first, since they are
+    /// dropped and nothing in the dialog brings them back.
+    fn pick_preset(&mut self, row: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let previous = self.picked;
+        self.picked = row;
+        let Some(preset) = row.and_then(|row| self.presets.get(row)) else {
+            return;
+        };
+        if self.linked.is_some() || !self.has_own_run(cx) {
+            self.use_preset(cx);
+            return;
+        }
+        confirm(
+            format!("Follow “{}”?", preset.name),
+            Some(
+                "This agent's own command and environment are dropped, and it \
+                 runs the preset from then on. Cancel on Edit agent still \
+                 keeps them."
+                    .into(),
+            ),
+            "Use preset",
+            None,
+            move |this: &mut Self, answer, window, cx| {
+                if answer.confirmed {
+                    this.use_preset(cx);
+                } else {
+                    this.keep_own_run(previous, window, cx);
+                }
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Whether the command or environment fields hold anything to lose.
+    fn has_own_run(&self, cx: &App) -> bool {
+        !self.command.read(cx).value().trim().is_empty()
+            || !self.env.read(cx).value(cx).vars().is_empty()
+    }
+
+    /// Put the dropdown back to what it showed before a pick that was
+    /// declined, so it does not name a preset the agent does not follow.
+    fn keep_own_run(
+        &mut self,
+        previous: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.picked = previous;
+        self.preset.update(cx, |select, cx| {
+            select.set_selected_value(&previous.unwrap_or(usize::MAX), window, cx)
+        });
+        cx.notify();
+    }
+
     /// Make the agent follow the picked preset, and tick the environments
     /// that preset extends. Whatever command and environment of its own it
     /// had are given up — Save is still what makes that stick.
-    pub(crate) fn use_preset(&mut self, cx: &mut Context<Self>) {
+    fn use_preset(&mut self, cx: &mut Context<Self>) {
         let Some(preset) = self.picked.and_then(|row| self.presets.get(row)) else {
             return;
         };
@@ -2127,27 +2177,13 @@ impl Render for AgentDialog {
                             .items_center()
                             .gap_2()
                             .child(setting_label(""))
-                            .child(select)
-                            .child(
-                                ui::control("agent-use-preset")
-                                    .flex_none()
-                                    .px_3()
-                                    .border_color(theme::border())
-                                    .text_color(if self.picked.is_some() {
-                                        theme::fg()
-                                    } else {
-                                        theme::fg_dim()
-                                    })
-                                    .hover(|s| s.bg(theme::hover_bg()))
-                                    .on_click(cx.listener(|this, _, _, cx| this.use_preset(cx)))
-                                    .child("Use"),
-                            ),
+                            .child(select),
                     )
                     .children(self.render_env_presets(cx))
                     .child(self.env.clone());
                 crate::platform::keys::label(
                     "Long commands wrap; enter adds a line and secondary-enter saves. \
-                     Using a preset drops this command and environment, and the \
+                     Picking a preset drops this command and environment, and the \
                      agent follows the preset from then on. An extended \
                      environment is applied ahead of this one. Changes take \
                      effect the next time this agent's session starts.",
@@ -5338,9 +5374,9 @@ mod tests {
         assert_eq!(click("env-preset:2", cx), ["1"]);
     }
 
-    /// Use, on an agent with a command of its own, makes it follow the
-    /// preset — by id, not by copying what the preset says now — and the
-    /// command and environment it had are given up with it.
+    /// Picking a preset, on an agent with a command of its own, asks, and
+    /// agreeing makes it follow the preset — by id, not by copying what the preset says now —
+    /// and the command and environment it had are given up with it.
     #[gpui::test]
     fn using_a_preset_makes_the_agent_follow_it(cx: &mut gpui::TestAppContext) {
         let (dialog, cx) = agent_over(cx, site_presets());
@@ -5359,18 +5395,22 @@ mod tests {
             );
         });
 
-        // Picking alone changes nothing — the button is what gives the
-        // agent's own command up. Emitted through the select rather than set
-        // on the dialog, so the handler that decides how much a pick does is
-        // the one under test.
+        // Picking asks before the agent's own command is dropped. Emitted
+        // through the select rather than set on the dialog, so the handler
+        // that decides what a pick does is the one under test.
         let select = dialog.read_with(cx, |dialog, _| dialog.preset.clone());
         select.update(cx, |_, cx| {
             cx.emit(SelectEvent::<SearchableVec<PresetOption>>::Confirm(Some(0)))
         });
         cx.run_until_parked();
+        assert!(
+            cx.update(|window, cx| window.has_active_dialog(cx)),
+            "the command was dropped without asking"
+        );
         let untouched = dialog.read_with(cx, |dialog, cx| dialog.values(cx));
         assert_eq!(untouched.runs, own("claude", "KEEP=me"));
 
+        // Agreeing is what switches it.
         dialog.update(cx, |dialog, cx| dialog.use_preset(cx));
         let used = dialog.read_with(cx, |dialog, cx| dialog.values(cx));
         assert_eq!(used.runs, Runs::Preset("site gpu".into()));

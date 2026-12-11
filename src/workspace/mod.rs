@@ -19,8 +19,8 @@ use gpui_component::WindowExt as _;
 
 use crate::dialogs::{self, FirstFocus as _};
 use crate::dialogs::{
-    AgentDialog, AgentEvent, NewAgentEvent, NewAgentForm, SearchDialog, SearchEvent, SettingsEvent,
-    SettingsValues, SettingsView,
+    AgentDialog, AgentEvent, NewAgentEvent, NewAgentForm, Placement, SearchDialog, SearchEvent,
+    SettingsEvent, SettingsValues, SettingsView,
 };
 use crate::extension::{
     self, Activity, AgentInfo, AgentTabKind, Extension, ProjectInfo, ProvidedEnvironment,
@@ -935,30 +935,14 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyView {
-        let offered = Self::offered_to_forms(cx);
-        let last_used = self.last_spawned_preset(&request.project_path);
-        let agent = state::new_agent_id();
-        let form = extension::AgentForm {
-            project_path: request.project_path.clone(),
-            agent: agent.clone(),
-            group: None,
-        };
-        let sections = self.form_sections(&form, window, cx);
-        let dialog = cx.new(|cx| {
-            let mut dialog = NewAgentForm::new(
-                request.project_path.clone(),
-                None,
-                last_used.as_ref(),
-                &self.state.settings,
-                offered,
-                window,
-                cx,
-            );
-            dialog.prefill(&request, window, cx);
-            dialog.agent = agent;
-            dialog.sections = sections;
-            dialog
-        });
+        let dialog = self.new_task_form(
+            request.project_path.clone(),
+            None,
+            Placement::Card,
+            window,
+            cx,
+        );
+        dialog.update(cx, |dialog, cx| dialog.prefill(&request, window, cx));
         // Shared by both ways out: a spawn that fails to plan leaves the form
         // up for another try, so the answer is only taken once it is final.
         let done = std::rc::Rc::new(std::cell::RefCell::new(Some(done)));

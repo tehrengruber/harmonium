@@ -496,6 +496,8 @@ struct DialogBody {
     /// The scroller's handle when the dialog needs it too; kept by the
     /// body itself otherwise.
     scroll: Option<ScrollHandle>,
+    /// See [`DialogBody::unbounded`].
+    unbounded: bool,
     children: Vec<AnyElement>,
 }
 
@@ -505,6 +507,7 @@ fn dialog_body(id: &'static str, width: DialogWidth) -> DialogBody {
         width,
         wheel_scrolls_body: false,
         scroll: None,
+        unbounded: false,
         children: Vec::new(),
     }
 }
@@ -522,6 +525,13 @@ impl DialogBody {
 
     fn track_scroll(mut self, scroll: &ScrollHandle) -> Self {
         self.scroll = Some(scroll.clone());
+        self
+    }
+
+    /// As tall as its rows, with no scroller: for a form placed in a view
+    /// that scrolls, where a second scroller inside it hid what did not fit.
+    fn unbounded(mut self, unbounded: bool) -> Self {
+        self.unbounded = unbounded;
         self
     }
 }
@@ -582,6 +592,16 @@ impl ParentElement for DialogBody {
 
 impl RenderOnce for DialogBody {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        if self.unbounded {
+            return div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .min_w(min_content_width(self.width, cx))
+                .children(self.children)
+                .debug_selector(|| "dialog-body".into())
+                .into_any_element();
+        }
         // Keyed on the body's own id, so the offset survives a re-render and
         // each dialog scrolls separately.
         let scroll = self.scroll.unwrap_or_else(|| {
@@ -643,6 +663,7 @@ impl RenderOnce for DialogBody {
                             .mode(ScrollbarMode::Always),
                     ),
             )
+            .into_any_element()
     }
 }
 
@@ -1019,15 +1040,26 @@ pub struct NewAgentForm {
     attached: Vec<EnvId>,
     /// Replaces the title, for a form opened on someone else's behalf.
     heading: Option<String>,
-    /// Drawn as a page of the main pane — a draft in the sidebar — rather
-    /// than as a dialog's content.
-    pub in_pane: bool,
+    /// Where the form is drawn.
+    pub placement: Placement,
     /// What extensions add to the form.
     pub sections: Vec<FormSection>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<NewAgentEvent> for NewAgentForm {}
+
+/// Where a [`NewAgentForm`] is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Placement {
+    /// A dialog's content.
+    Dialog,
+    /// A page of the main pane: a draft in the sidebar.
+    Page,
+    /// Laid out as the page is, in a view that scrolls it with what else it
+    /// shows: an agent's request in the messages tab.
+    Card,
+}
 
 impl NewAgentForm {
     /// `offered` are the environments to tick, which may be more than the
@@ -1154,7 +1186,7 @@ impl NewAgentForm {
             offered,
             attached,
             heading: None,
-            in_pane: false,
+            placement: Placement::Dialog,
             sections: Vec::new(),
             preset,
             // Always Auto, never the last choice: forcing a workspace is a
@@ -1450,8 +1482,9 @@ impl FirstFocus for NewAgentForm {
 
 impl Render for NewAgentForm {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut panel =
-            dialog_body("new-agent-body", NEW_AGENT_WIDTH).child(ui::field(&self.input));
+        let mut panel = dialog_body("new-agent-body", NEW_AGENT_WIDTH)
+            .unbounded(self.placement == Placement::Card)
+            .child(ui::field(&self.input));
 
         // Preset selector.
         // Same gap the settings dialog sets between a label and its chips,
@@ -1580,7 +1613,8 @@ impl Render for NewAgentForm {
         panel = panel.child(self.render_fetch(cx));
         if let Some(error) = &self.error {
             // Not closable: it says why the last try failed, until the next.
-            let note = ui::error_note("new-agent-error", error.clone());
+            let note = ui::error_note("new-agent-error", error.clone())
+                .debug_selector(|| "new-agent-error".into());
             panel = panel.child(if self.ignorable {
                 note.child(
                     ui::button("new-agent-ignore")
@@ -1603,11 +1637,11 @@ impl Render for NewAgentForm {
         // Title above, buttons below, the fields between them scrolling: the
         // task field alone grows to twelve rows, and at a large font size
         // that is more than a short window has.
-        let frame = if self.in_pane {
+        let frame = match self.placement {
             // A page of its own, laid out like a page of the settings: the
             // same padding, the title at the same size. Where it spawns is
             // the sidebar entry's place, so the title does not repeat it.
-            div()
+            Placement::Page => div()
                 .key_context(FORM_CONTEXT)
                 .flex()
                 .flex_col()
@@ -1615,16 +1649,32 @@ impl Render for NewAgentForm {
                 .size_full()
                 .p_4()
                 .debug_selector(|| "new-agent-page".into())
-                .child(div().text_lg().text_color(theme::fg()).child("New task"))
-        } else {
-            dialog_frame(window).child(
+                .child(div().text_lg().text_color(theme::fg()).child("New task")),
+            // The page as tall as it is, in the card that pads it, under the
+            // title saying who asks.
+            Placement::Card => div()
+                .key_context(FORM_CONTEXT)
+                .flex()
+                .flex_col()
+                .gap_2()
+                .debug_selector(|| "new-agent-card".into())
+                .child(
+                    div()
+                        .text_lg()
+                        .text_color(theme::fg())
+                        .child(ui::selectable(
+                            "new-agent-heading",
+                            self.heading.clone().unwrap_or_else(|| "New task".into()),
+                        )),
+                ),
+            Placement::Dialog => dialog_frame(window).child(
                 div().text_color(theme::fg()).child(ui::selectable(
                     "new-agent-heading",
                     self.heading
                         .clone()
                         .unwrap_or_else(|| "New agent — describe the task".into()),
                 )),
-            )
+            ),
         };
         let frame = frame
             .on_action(cx.listener(|_, _: &Submit, _, cx| cx.emit(NewAgentEvent::Spawn)))
@@ -1632,7 +1682,11 @@ impl Render for NewAgentForm {
 
         frame.child(dialog_buttons_with(
             "Spawn",
-            if self.in_pane { "Discard" } else { "Cancel" },
+            if self.placement == Placement::Page {
+                "Discard"
+            } else {
+                "Cancel"
+            },
             // Beside the buttons rather than in their place, so the form
             // can still be discarded while the planner runs.
             self.planning.then(|| {
@@ -6672,7 +6726,9 @@ mod tests {
                         window,
                         cx,
                     );
-                    form.in_pane = in_pane;
+                    if in_pane {
+                        form.placement = Placement::Page;
+                    }
                     form
                 });
                 let host = cx.new(|_| FormHost);

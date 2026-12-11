@@ -54,35 +54,7 @@ impl Workspace {
             }
             self.persist(cx);
         }
-        let offered = Self::offered_to_forms(cx);
-        let last_used = self.last_spawned_preset(&project_path);
-        let agent = crate::state::new_agent_id();
-        let sections = self.form_sections(
-            &extension::AgentForm {
-                project_path: project_path.clone(),
-                agent: agent.clone(),
-                group: group.clone(),
-            },
-            window,
-            cx,
-        );
-        let form = cx.new(|cx| {
-            let settings = &self.state.settings;
-            let last_used = last_used.as_ref();
-            let mut form = NewAgentForm::new(
-                project_path,
-                group,
-                last_used,
-                settings,
-                offered,
-                window,
-                cx,
-            );
-            form.in_pane = true;
-            form.agent = agent;
-            form.sections = sections;
-            form
-        });
+        let form = self.new_task_form(project_path, group, Placement::Page, window, cx);
         let id = self.next_draft;
         self.next_draft += 1;
         let subscription =
@@ -100,6 +72,47 @@ impl Workspace {
             _subscription: subscription,
         });
         self.show_draft(id, window, cx);
+    }
+
+    /// The form a new task is described in, with what the project last
+    /// spawned picked and the extensions' sections: the draft's page, and
+    /// the card of an agent's request for one.
+    pub(super) fn new_task_form(
+        &mut self,
+        project_path: PathBuf,
+        group: Option<String>,
+        placement: Placement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<NewAgentForm> {
+        let offered = Self::offered_to_forms(cx);
+        let last_used = self.last_spawned_preset(&project_path);
+        let agent = crate::state::new_agent_id();
+        let sections = self.form_sections(
+            &extension::AgentForm {
+                project_path: project_path.clone(),
+                agent: agent.clone(),
+                group: group.clone(),
+            },
+            window,
+            cx,
+        );
+        cx.new(|cx| {
+            let settings = &self.state.settings;
+            let mut form = NewAgentForm::new(
+                project_path,
+                group,
+                last_used.as_ref(),
+                settings,
+                offered,
+                window,
+                cx,
+            );
+            form.placement = placement;
+            form.agent = agent;
+            form.sections = sections;
+            form
+        })
     }
 
     /// ctrl-shift-n: a new task where the user is — in the selected agent's

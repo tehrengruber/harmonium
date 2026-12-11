@@ -128,22 +128,26 @@ impl Render for MessagesView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync();
         // What waits on the user is held above the threads rather than
-        // scrolled with them: each card may shrink to what the tab has room
-        // for, and the request inside scrolls its own body, so its buttons
-        // are always on screen however long what it shows is.
+        // scrolled with them. Each card is as tall as what it shows: a form
+        // that scrolled inside a card shrunk to the tab hid what it said
+        // below its fields, such as why a spawn failed. The cards scroll
+        // together instead, when they are taller than the tab.
         let requests = div()
+            .id("collab-requests")
             .flex()
             .flex_col()
             .min_h_0()
+            .overflow_y_scroll()
             .gap_1()
             .px_2()
             .when(!self.requests.is_empty(), |requests| requests.pt_1())
             .children(self.requests.iter().map(|request| {
                 div()
                     .id(("collab-request", request.key as usize))
+                    .debug_selector(|| "collab-request".into())
                     .flex()
                     .flex_col()
-                    .min_h_0()
+                    .flex_none()
                     .p_2()
                     .rounded(theme::CORNER_RADIUS)
                     .border_1()
@@ -470,6 +474,84 @@ mod tests {
             rejected: false,
             kind: EntryKind::Message,
         }
+    }
+
+    /// A spawn request's form is drawn whole, its error under the task
+    /// included, in a tab too short for it: the requests scroll together,
+    /// not the form inside its card.
+    #[gpui::test]
+    fn a_spawn_form_keeps_its_height_and_its_error_in_a_short_tab(cx: &mut gpui::TestAppContext) {
+        use crate::dialogs::{NewAgentForm, Offered, Placement};
+        use crate::state::SettingsRecord;
+
+        struct ShortTab(Entity<MessagesView>);
+        impl Render for ShortTab {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .h(px(200.))
+                    .flex()
+                    .flex_col()
+                    .debug_selector(|| "short-tab".into())
+                    .child(self.0.clone())
+            }
+        }
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::dialogs::init(cx);
+        });
+        let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let keep = holder.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let form = cx.new(|cx| {
+                let mut form = NewAgentForm::new(
+                    "/repo".into(),
+                    None,
+                    None,
+                    &SettingsRecord::default(),
+                    Offered::fixed(Vec::new(), Vec::new()),
+                    window,
+                    cx,
+                );
+                form.placement = Placement::Card;
+                form
+            });
+            let view = cx.new(|cx| {
+                let mut view = MessagesView::new(
+                    "a".into(),
+                    Host::new(gpui::WeakEntity::new_invalid()),
+                    Vec::new(),
+                    cx,
+                );
+                view.requests.push(Request {
+                    key: 0,
+                    view: form.clone().into(),
+                });
+                view
+            });
+            *keep.borrow_mut() = Some(form);
+            let tab = cx.new(|_| ShortTab(view));
+            gpui_component::Root::new(gpui::AnyView::from(tab), window, cx)
+        });
+        let form = holder.borrow().clone().expect("the form was built");
+        form.update(cx, |form, cx| {
+            form.fail("planner: usage limit reached".into(), false, cx)
+        });
+        cx.run_until_parked();
+        let tab = cx.debug_bounds("short-tab").expect("the tab is drawn");
+        let card = cx
+            .debug_bounds("collab-request")
+            .expect("the card is drawn");
+        let error = cx
+            .debug_bounds("new-agent-error")
+            .expect("the error is drawn");
+        assert!(
+            card.bottom() > tab.bottom(),
+            "the card {card:?} keeps the form's height in a tab {tab:?} too short for it"
+        );
+        assert!(
+            card.top() <= error.top() && error.bottom() <= card.bottom(),
+            "the error {error:?} is laid out in the card {card:?}, not scrolled away in it"
+        );
     }
 
     #[test]

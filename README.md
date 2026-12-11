@@ -122,8 +122,13 @@ already shows every session, has focus: harmonium's window is
 The **Review** tab of an agent shows its diff against its base (split or
 unified, files collapsible); the arrows on a fold show more lines around a
 change, **Expand** in a file's title all of it. **From** picks what it is
-compared from: the PR base, the default branch, the upstream, `HEAD`, a
-past review, or any branch or typed ref. Select lines to comment,
+compared from: the PR base (only with a pull request; here or on origin,
+whichever the branch is more up to date with), the default branch, the
+upstream, `HEAD`, a past review, or any branch or typed ref. Without a
+pull request, the default branch is the base. A branch's merge icon
+compares from the latest commit it shares with the agent's branch instead
+of its tip; it is on by default for the PR base and the default branch.
+Select lines to comment,
 optionally with a suggested change; `ctrl-enter` adds a comment to the review,
 `ctrl-shift-enter` sends it now. `ctrl-f` (or **Find**) searches the whole
 diff, **Find** in a file's title just that file. Send the review as

@@ -29,6 +29,15 @@ pub enum Base {
     Ref(String),
 }
 
+impl Base {
+    /// Whether it is measured from the latest commit the branch shares
+    /// with it unless the user says otherwise: the bases a branch is
+    /// usually merged into.
+    pub fn common_by_default(&self) -> bool {
+        matches!(self, Base::PullRequest | Base::DefaultBranch)
+    }
+}
+
 /// A [`Base`], found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedBase {
@@ -39,14 +48,17 @@ pub struct ResolvedBase {
     pub note: Option<String>,
 }
 
-/// Find `base` for the branch checked out in `workdir`. A branch is
-/// measured from where it forked, so commits made on the other side since
-/// are not counted as its own; with `fetch`, from where it forked from
-/// `origin`'s copy as it is now.
+/// Find `base` for the branch checked out in `workdir`. With `common`, a
+/// branch is measured from where it forked, so commits made on the other
+/// side since are not counted as its own; without, from the base as it is.
+/// With `fetch`, `origin`'s copy is brought up to date first.
+/// `pull_request` is what [`pull_request_base`] found.
 pub fn resolve_base(
     workdir: &Path,
     base: &Base,
+    common: bool,
     default_branch: &str,
+    pull_request: &Result<String>,
     fetch: bool,
 ) -> Result<ResolvedBase> {
     let repo = open(workdir)?;
@@ -62,17 +74,17 @@ pub fn resolve_base(
             let commit = commit_of(&repo, reference)
                 .with_context(|| format!("`{reference}` is not a commit here"))?;
             return Ok(ResolvedBase {
-                commit: merge_base(&repo, commit)?.to_string(),
+                commit: measured(&repo, commit, common)?.to_string(),
                 label: reference.clone(),
                 note: None,
             });
         }
-        Base::Upstream => return forked_from_upstream(workdir, fetch),
+        Base::Upstream => return forked_from_upstream(workdir, common, fetch),
         Base::DefaultBranch => default_branch.to_string(),
-        Base::PullRequest => match pull_request_base(workdir) {
-            Ok(branch) => branch,
+        Base::PullRequest => match pull_request {
+            Ok(branch) => return newest_fork(workdir, branch, common, fetch),
             Err(error) => {
-                let mut found = forked_from(workdir, default_branch, fetch)?;
+                let mut found = forked_from(workdir, default_branch, common, fetch)?;
                 let instead = format!("{error:#}; comparing against {default_branch} instead");
                 found.note = Some(match found.note {
                     Some(more) => format!("{instead}. Also, {more}"),
@@ -82,17 +94,18 @@ pub fn resolve_base(
             }
         },
     };
-    forked_from(workdir, &branch, fetch)
+    forked_from(workdir, &branch, common, fetch)
 }
 
 /// Where the branch forked from `branch`: the local branch of that name,
 /// or without one `origin`'s copy, brought up to date first with `fetch`.
-fn forked_from(workdir: &Path, branch: &str, fetch: bool) -> Result<ResolvedBase> {
+fn forked_from(workdir: &Path, branch: &str, common: bool, fetch: bool) -> Result<ResolvedBase> {
     // The branch as it is here: what the user means by `main`, whatever
     // origin has since.
     let repo = open(workdir)?;
     if commit_of(&repo, &format!("refs/heads/{branch}")).is_ok() {
-        let commit = merge_base(&repo, commit_of(&repo, &format!("refs/heads/{branch}"))?)?;
+        let tip = commit_of(&repo, &format!("refs/heads/{branch}"))?;
+        let commit = measured(&repo, tip, common)?;
         return Ok(ResolvedBase {
             commit: commit.to_string(),
             label: branch.to_string(),
@@ -115,10 +128,69 @@ fn forked_from(workdir: &Path, branch: &str, fetch: bool) -> Result<ResolvedBase
     let commit = commit_of(&repo, &remote)
         .with_context(|| format!("there is no branch {branch} here or on origin"))?;
     Ok(ResolvedBase {
-        commit: merge_base(&repo, commit)?.to_string(),
+        commit: measured(&repo, commit, common)?.to_string(),
         label: remote,
         note,
     })
+}
+
+/// The newest commit the branch shares with `branch`, here or on
+/// `origin` (fetched first with `fetch`): the pull request's changes alone,
+/// whichever copy of its base the branch was last brought up to date with.
+/// Without `common`, the newer of the two copies as they are.
+fn newest_fork(workdir: &Path, branch: &str, common: bool, fetch: bool) -> Result<ResolvedBase> {
+    let mut note = None;
+    if fetch && open(workdir)?.find_remote("origin").is_ok() {
+        if let Err(error) = git(workdir, &["fetch", "--quiet", "origin", branch]) {
+            note = Some(format!(
+                "could not fetch {branch} from origin, so this compares against the copy from \
+                 the last fetch: {error:#}"
+            ));
+        }
+    }
+    // Opened after the fetch, which has just moved refs.
+    let repo = open(workdir)?;
+    let remote = format!("origin/{branch}");
+    let forks = [
+        (format!("refs/heads/{branch}"), branch.to_string()),
+        (format!("refs/remotes/{remote}"), remote),
+    ]
+    .into_iter()
+    .filter_map(|(full, label)| {
+        let fork = measured(&repo, commit_of(&repo, &full).ok()?, common).ok()?;
+        Some((fork, label))
+    });
+    let mut newest: Option<(git2::Oid, String)> = None;
+    for (fork, label) in forks {
+        newest = Some(match newest {
+            // On a tie, the copy here: the one listed first.
+            Some(found) if !newer(&repo, fork, found.0)? => found,
+            _ => (fork, label),
+        });
+    }
+    let (fork, label) =
+        newest.with_context(|| format!("there is no branch {branch} here or on origin"))?;
+    Ok(ResolvedBase {
+        commit: fork.to_string(),
+        label,
+        note,
+    })
+}
+
+/// Whether `commit` comes after `than`: descends from it, or, on sides
+/// apart, was committed later.
+fn newer(repo: &Repository, commit: git2::Oid, than: git2::Oid) -> Result<bool> {
+    if commit == than {
+        return Ok(false);
+    }
+    if repo.graph_descendant_of(commit, than)? {
+        return Ok(true);
+    }
+    if repo.graph_descendant_of(than, commit)? {
+        return Ok(false);
+    }
+    let time = |oid| -> Result<i64> { Ok(repo.find_commit(oid)?.time().seconds()) };
+    Ok(time(commit)? > time(than)?)
 }
 
 /// The branch the branch checked out in `workdir` tracks, as people say
@@ -155,9 +227,10 @@ fn upstream_ref(repo: &Repository) -> Result<(String, String)> {
     Ok((full, short))
 }
 
-/// Where the branch forked from the branch it tracks, brought up to date
-/// first with `fetch` when that is a remote's.
-fn forked_from_upstream(workdir: &Path, fetch: bool) -> Result<ResolvedBase> {
+/// Where the branch forked from the branch it tracks, or without `common`
+/// that branch as it is; brought up to date first with `fetch` when it is
+/// a remote's.
+fn forked_from_upstream(workdir: &Path, common: bool, fetch: bool) -> Result<ResolvedBase> {
     let repo = open(workdir)?;
     let (full, short) = upstream_ref(&repo)?;
     let mut note = None;
@@ -180,7 +253,7 @@ fn forked_from_upstream(workdir: &Path, fetch: bool) -> Result<ResolvedBase> {
     let commit = commit_of(&repo, &full)
         .with_context(|| format!("the upstream {short} is not here; fetch it first"))?;
     Ok(ResolvedBase {
-        commit: merge_base(&repo, commit)?.to_string(),
+        commit: measured(&repo, commit, common)?.to_string(),
         label: short,
         note,
     })
@@ -209,7 +282,7 @@ pub fn branches(workdir: &Path) -> Vec<String> {
 }
 
 /// The base branch of the pull request for the branch checked out.
-fn pull_request_base(workdir: &Path) -> Result<String> {
+pub fn pull_request_base(workdir: &Path) -> Result<String> {
     let out = Command::new("gh")
         .args(["pr", "view", "--json", "baseRefName"])
         .current_dir(workdir)
@@ -237,6 +310,15 @@ pub(super) fn open(workdir: &Path) -> Result<Repository> {
 /// The commit `reference` names: anything `git rev-parse` understands.
 pub(super) fn commit_of(repo: &Repository, reference: &str) -> Result<git2::Oid> {
     Ok(repo.revparse_single(reference)?.peel_to_commit()?.id())
+}
+
+/// `commit`, or with `common` where `HEAD` and it part.
+fn measured(repo: &Repository, commit: git2::Oid, common: bool) -> Result<git2::Oid> {
+    if common {
+        merge_base(repo, commit)
+    } else {
+        Ok(commit)
+    }
 }
 
 /// Where `HEAD` and `commit` part.
@@ -401,15 +483,28 @@ pub(super) mod tests {
         run(dir, &["config", "gc.auto", "0"]);
     }
 
+    /// What gh says on a branch without a pull request, or without gh.
+    pub fn no_pull_request() -> Result<String> {
+        Err(anyhow!("no pull request found for this branch"))
+    }
+
     fn resolve(clone: &Path, base: &Base, fetch: bool) -> ResolvedBase {
-        resolve_base(clone, base, "main", fetch).unwrap()
+        resolve_base(clone, base, true, "main", &no_pull_request(), fetch).unwrap()
     }
 
     #[test]
     fn the_upstream_is_fetched_and_measured_from_where_the_branch_forked() {
         let repos = Repos::new();
         assert_eq!(upstream(&repos.clone), None, "feature tracks nothing yet");
-        let err = resolve_base(&repos.clone, &Base::Upstream, "main", false).unwrap_err();
+        let err = resolve_base(
+            &repos.clone,
+            &Base::Upstream,
+            true,
+            "main",
+            &no_pull_request(),
+            false,
+        )
+        .unwrap_err();
         assert!(format!("{err:#}").contains("no upstream"), "{err:#}");
 
         run(&repos.clone, &["branch", "--quiet", "-u", "origin/main"]);
@@ -515,9 +610,83 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_pull_request_is_measured_from_the_newest_commit_its_base_shares() {
+        let repos = Repos::new();
+        let pull_request = Ok("main".to_string());
+        let pr_base = |fetch| {
+            resolve_base(
+                &repos.clone,
+                &Base::PullRequest,
+                true,
+                "main",
+                &pull_request,
+                fetch,
+            )
+            .unwrap()
+        };
+        // main here is left behind while the branch takes in origin's.
+        repos.upstream("theirs.rs", "theirs\n");
+        run(
+            &repos.clone,
+            &["pull", "--quiet", "--rebase", "origin", "main"],
+        );
+        let pulled = run(&repos.clone, &["rev-parse", "HEAD"]).trim().to_string();
+        write(&repos.clone, "mine.rs", "mine\n");
+        commit_all(&repos.clone, "mine");
+        let found = pr_base(true);
+        assert_eq!(
+            (found.label.as_str(), found.commit),
+            ("origin/main", pulled)
+        );
+
+        // Then main here moves on past origin's, and the branch with it.
+        run(&repos.clone, &["checkout", "--quiet", "main"]);
+        run(
+            &repos.clone,
+            &["merge", "--quiet", "--ff-only", "origin/main"],
+        );
+        write(&repos.clone, "local.rs", "local\n");
+        commit_all(&repos.clone, "local");
+        let local = run(&repos.clone, &["rev-parse", "HEAD"]).trim().to_string();
+        run(&repos.clone, &["checkout", "--quiet", "feature"]);
+        run(&repos.clone, &["rebase", "--quiet", "main"]);
+        let found = pr_base(false);
+        assert_eq!((found.label.as_str(), found.commit), ("main", local));
+    }
+
+    #[test]
+    fn without_the_latest_common_commit_a_base_is_taken_as_it_is() {
+        let repos = Repos::new();
+        let forked = run(&repos.clone, &["rev-parse", "HEAD"]).trim().to_string();
+        write(&repos.clone, "mine.rs", "mine\n");
+        commit_all(&repos.clone, "mine");
+        repos.upstream("theirs.rs", "theirs\n");
+        run(&repos.clone, &["fetch", "--quiet", "origin"]);
+        let theirs = run(&repos.clone, &["rev-parse", "origin/main"])
+            .trim()
+            .to_string();
+        let found = |base: &Base, common| {
+            resolve_base(
+                &repos.clone,
+                base,
+                common,
+                "main",
+                &Ok("main".to_string()),
+                false,
+            )
+            .unwrap()
+        };
+        let branch = Base::Ref("origin/main".into());
+        assert_eq!(found(&branch, true).commit, forked);
+        assert_eq!(found(&branch, false).commit, theirs);
+        // The pull request's base as it is: the newer copy, origin's.
+        let pr = found(&Base::PullRequest, false);
+        assert_eq!((pr.label.as_str(), pr.commit), ("origin/main", theirs));
+        assert_eq!(found(&Base::PullRequest, true).commit, forked);
+    }
+
+    #[test]
     fn without_a_pull_request_the_default_branch_is_used_and_said() {
-        // origin is a local path: no GitHub host, so no pull request — and
-        // the same when gh is not installed at all.
         let repos = Repos::new();
         let found = resolve(&repos.clone, &Base::PullRequest, false);
         assert_eq!(found.label, "main");
@@ -549,8 +718,15 @@ pub(super) mod tests {
             (from_marker.commit, from_marker.label),
             (marker, "marker".into())
         );
-        let error =
-            resolve_base(clone, &Base::Ref("no-such-thing".into()), "main", false).unwrap_err();
+        let error = resolve_base(
+            clone,
+            &Base::Ref("no-such-thing".into()),
+            true,
+            "main",
+            &no_pull_request(),
+            false,
+        )
+        .unwrap_err();
         assert!(format!("{error:#}").contains("no-such-thing"));
     }
 

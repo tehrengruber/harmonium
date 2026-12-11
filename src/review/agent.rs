@@ -16,7 +16,7 @@ use super::diff::{self, Diff};
 use super::message;
 use super::repo::{self, Base};
 use super::state::{self, State, StateId};
-use super::store::{self, Asking, Review, Target, ThreadId, Verdict, View};
+use super::store::{self, Asking, Point, Review, Target, ThreadId, Verdict, View};
 use super::tools::{self, Request, FROM};
 use crate::extension::{Activity, AgentInfo, Host};
 use crate::mcp::protocol::ChannelMessage;
@@ -84,6 +84,9 @@ pub struct AgentReview {
     pub default_branch: Option<String>,
     /// The branch the agent's branch tracks, as of the last refresh.
     pub upstream: Option<String>,
+    /// The base branch of the agent's pull request, as of the last
+    /// refresh. None without one, or when gh could not say.
+    pub pull_request: Option<String>,
     /// The branches the base can be picked from, as of the last refresh.
     pub branches: Vec<String>,
     pub busy: bool,
@@ -158,6 +161,7 @@ enum Done {
         refreshed: store::Refreshed,
         shown: Option<Shown>,
         upstream: Option<String>,
+        pull_request: Option<String>,
         branches: Vec<String>,
     },
     Shown(Option<Shown>),
@@ -187,6 +191,7 @@ impl AgentReview {
             sending: false,
             default_branch: None,
             upstream: None,
+            pull_request: None,
             branches: Vec::new(),
             busy: false,
             pending: Pending::default(),
@@ -351,56 +356,64 @@ impl AgentReview {
         let agent = self.agent.clone();
         let workdir = info.workdir.clone();
         let generation = self.generation;
-        let work: Box<dyn FnOnce() -> Result<Done> + Send> = if let Some((request, reply)) =
-            self.pending.captures.pop_front()
-        {
-            Box::new(move || {
-                let refreshed = store::capture(&review, &workdir, &agent)?;
-                let answer =
-                    tools::answer(&request, &review, Some(refreshed.current), &workdir, &agent)
-                        .map_err(|error| format!("{error:#}"));
-                let mut after = review;
-                after.apply(refreshed.clone());
-                let shown = show(&after, &workdir, &agent)?;
-                Ok(Done::Captured {
-                    refreshed,
-                    shown,
-                    reply,
-                    answer,
+        let work: Box<dyn FnOnce() -> Result<Done> + Send> =
+            if let Some((request, reply)) = self.pending.captures.pop_front() {
+                Box::new(move || {
+                    let refreshed = store::capture(&review, &workdir, &agent)?;
+                    let answer =
+                        tools::answer(&request, &review, Some(refreshed.current), &workdir, &agent)
+                            .map_err(|error| format!("{error:#}"));
+                    let mut after = review;
+                    after.apply(refreshed.clone());
+                    let shown = show(&after, &workdir, &agent)?;
+                    Ok(Done::Captured {
+                        refreshed,
+                        shown,
+                        reply,
+                        answer,
+                    })
                 })
-            })
-        } else if self.pending.refresh {
-            self.pending.refresh = false;
-            self.pending.show = false;
-            let default_branch = self
-                .shared
-                .host
-                .projects(cx)
-                .into_iter()
-                .find(|project| project.path == info.project_path)
-                .map(|project| project.default_branch)
-                .unwrap_or_else(|| "main".into());
-            self.default_branch = Some(default_branch.clone());
-            Box::new(move || {
-                let refreshed = store::refresh(&review, &workdir, &agent, &default_branch, true)?;
-                let mut after = review;
-                after.apply(refreshed.clone());
-                let shown = show(&after, &workdir, &agent)?;
-                let upstream = repo::upstream(&workdir);
-                let branches = repo::branches(&workdir);
-                Ok(Done::Refreshed {
-                    refreshed,
-                    shown,
-                    upstream,
-                    branches,
+            } else if self.pending.refresh {
+                self.pending.refresh = false;
+                self.pending.show = false;
+                let default_branch = self
+                    .shared
+                    .host
+                    .projects(cx)
+                    .into_iter()
+                    .find(|project| project.path == info.project_path)
+                    .map(|project| project.default_branch)
+                    .unwrap_or_else(|| "main".into());
+                self.default_branch = Some(default_branch.clone());
+                Box::new(move || {
+                    let pull_request = repo::pull_request_base(&workdir);
+                    let refreshed = store::refresh(
+                        &review,
+                        &workdir,
+                        &agent,
+                        &default_branch,
+                        &pull_request,
+                        true,
+                    )?;
+                    let mut after = review;
+                    after.apply(refreshed.clone());
+                    let shown = show(&after, &workdir, &agent)?;
+                    let upstream = repo::upstream(&workdir);
+                    let branches = repo::branches(&workdir);
+                    Ok(Done::Refreshed {
+                        refreshed,
+                        shown,
+                        upstream,
+                        pull_request: pull_request.ok(),
+                        branches,
+                    })
                 })
-            })
-        } else if self.pending.show {
-            self.pending.show = false;
-            Box::new(move || Ok(Done::Shown(show(&review, &workdir, &agent)?)))
-        } else {
-            return;
-        };
+            } else if self.pending.show {
+                self.pending.show = false;
+                Box::new(move || Ok(Done::Shown(show(&review, &workdir, &agent)?)))
+            } else {
+                return;
+            };
         self.busy = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -423,9 +436,11 @@ impl AgentReview {
                         refreshed,
                         shown,
                         upstream,
+                        pull_request,
                         branches,
                     } => {
                         self.upstream = upstream;
+                        self.pull_request = pull_request;
                         self.branches = branches;
                         // The base's trouble, and any ref compared at that
                         // is not a commit, together.
@@ -491,14 +506,30 @@ impl AgentReview {
         self.shared.host.notify(cx);
     }
 
-    pub fn set_base(&mut self, base: Base, cx: &mut Context<Self>) {
+    /// Compare from `base`, from the latest commit the branch shares with
+    /// it when `common`.
+    pub fn compare_from_base(&mut self, base: Base, common: bool, cx: &mut Context<Self>) {
+        let Some(review) = &self.review else {
+            return;
+        };
+        let mut view = review.view.clone();
+        view.from = Point::Base;
+        // What it is compared to has to come after it.
+        if review.order(&view.to) <= review.order(&view.from) {
+            view.to = Point::Current;
+        }
+        self.set_view(view, cx);
+        self.set_base(base, common, cx);
+    }
+
+    fn set_base(&mut self, base: Base, common: bool, cx: &mut Context<Self>) {
         let Some(review) = &mut self.review else {
             return;
         };
-        if review.base.base == base {
+        if review.base.base == base && review.base.common() == common {
             return;
         }
-        review.set_base(base);
+        review.set_base(base, common);
         self.generation += 1;
         self.save();
         self.pending.refresh = true;

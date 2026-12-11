@@ -474,24 +474,27 @@ impl ReviewTab {
                 let SelectEvent::Confirm(Some(choice)) = event else {
                     return;
                 };
-                let (point, base) = match choice.clone() {
-                    Start::Base(base) => (Point::Base, Some(base)),
-                    Start::Point(point) => (point, None),
-                };
-                this.review.update(cx, |review, cx| {
-                    let Some(mut view) = review.review.as_ref().map(|r| r.view.clone()) else {
-                        return;
-                    };
-                    view.from = point;
-                    // What it is compared to has to come after it.
-                    let order =
-                        |point: &Point| review.review.as_ref().map_or(0, |r| r.order(point));
-                    if order(&view.to) <= order(&view.from) {
-                        view.to = Point::Current;
+                this.review.update(cx, |review, cx| match choice.clone() {
+                    Start::Base(base) => {
+                        // Measured as its row shows it.
+                        let Some(common) = review.review.as_ref().map(|r| shown_common(r, &base))
+                        else {
+                            return;
+                        };
+                        review.compare_from_base(base, common, cx);
                     }
-                    review.set_view(view, cx);
-                    if let Some(base) = base {
-                        review.set_base(base, cx);
+                    Start::Point(point) => {
+                        let Some(mut view) = review.review.as_ref().map(|r| r.view.clone()) else {
+                            return;
+                        };
+                        view.from = point;
+                        // What it is compared to has to come after it.
+                        let order =
+                            |point: &Point| review.review.as_ref().map_or(0, |r| r.order(point));
+                        if order(&view.to) <= order(&view.from) {
+                            view.to = Point::Current;
+                        }
+                        review.set_view(view, cx);
                     }
                 });
             }),
@@ -1574,15 +1577,17 @@ impl ReviewTab {
                 review,
                 agent.default_branch.as_deref(),
                 agent.upstream.as_deref(),
+                agent.pull_request.as_deref(),
                 &agent.branches,
-            ),
+            )
+            .owned_by(self.review.downgrade()),
             to_points(review),
             review.view.clone(),
         ));
         if offered == self.offered {
             return;
         }
-        let from = start_of(review);
+        let from = start_of(review, agent.pull_request.is_some());
         let Some((from_list, to_list, view)) = offered.clone() else {
             return;
         };
@@ -2036,7 +2041,7 @@ impl ReviewTab {
                         Select::new(&self.from)
                             .small()
                             .cleanable(false)
-                            .menu_width(px(320.))
+                            .menu_width(px(FROM_MENU_WIDTH))
                             .menu_max_h(FROM_MENU_HEIGHT),
                     ),
             )
@@ -4080,11 +4085,23 @@ pub enum Start {
     Point(Point),
 }
 
-/// What the From box shows picked.
-fn start_of(review: &Review) -> Start {
-    match &review.view.from {
-        Point::Base => Start::Base(review.base.base.clone()),
-        point => Start::Point(point.clone()),
+/// What the From box shows picked. Without a pull request, its base is
+/// the default branch, as the base is then found.
+fn start_of(review: &Review, pull_request: bool) -> Start {
+    match (&review.view.from, &review.base.base) {
+        (Point::Base, Base::PullRequest) if !pull_request => Start::Base(Base::DefaultBranch),
+        (Point::Base, base) => Start::Base(base.clone()),
+        (point, _) => Start::Point(point.clone()),
+    }
+}
+
+/// Whether `base` is measured from the latest common commit as the From
+/// box shows it: as picked when it is the base, else as by default.
+fn shown_common(review: &Review, base: &Base) -> bool {
+    if review.base.base == *base {
+        review.base.common()
+    } else {
+        base.common_by_default()
     }
 }
 
@@ -4093,16 +4110,36 @@ fn start_of(review: &Review) -> Start {
 #[derive(Clone, Debug, PartialEq)]
 pub struct FromOption {
     label: SharedString,
-    hint: Option<&'static str>,
+    hint: Option<SharedString>,
     start: Start,
+    /// For a branch: whether it is measured from the latest commit it
+    /// shares with the agent's, which its button turns on and off.
+    common: Option<bool>,
+    /// Whose base the button sets.
+    owner: Option<WeakEntity<AgentReview>>,
 }
 
 impl FromOption {
-    fn base(label: impl Into<SharedString>, hint: Option<&'static str>, base: Base) -> Self {
+    fn base(label: impl Into<SharedString>, hint: Option<SharedString>, base: Base) -> Self {
         Self {
             label: label.into(),
             hint,
             start: Start::Base(base),
+            common: None,
+            owner: None,
+        }
+    }
+
+    /// A branch, which can be measured from the latest common commit.
+    fn branch(
+        review: &Review,
+        label: impl Into<SharedString>,
+        hint: Option<SharedString>,
+        base: Base,
+    ) -> Self {
+        Self {
+            common: Some(shown_common(review, &base)),
+            ..Self::base(label, hint, base)
         }
     }
 
@@ -4111,7 +4148,40 @@ impl FromOption {
             label: point_label(review, &point).into(),
             hint: None,
             start: Start::Point(point),
+            common: None,
+            owner: None,
         }
+    }
+
+    /// The button that measures it from the latest common commit, or as
+    /// it is: lit when on. Pressing it picks the branch too.
+    fn common_button(&self) -> Option<Stateful<Div>> {
+        let (Some(on), Start::Base(base)) = (self.common, &self.start) else {
+            return None;
+        };
+        let owner = self.owner.clone();
+        let base = base.clone();
+        let tint = if on { theme::accent() } else { theme::fg_dim() };
+        let id: SharedString = format!("common-{}", self.label).into();
+        Some(
+            icon_button(id, "Latest common commit", tint, theme::fg())
+                .ml_auto()
+                .mr_1()
+                .child(
+                    gpui::svg()
+                        .path("icons/git-merge.svg")
+                        .size_3()
+                        .text_color(tint),
+                )
+                .on_click(move |_, _, cx| {
+                    // Not a click on the row, which would pick it as it is.
+                    cx.stop_propagation();
+                    if let Some(owner) = owner.as_ref().and_then(WeakEntity::upgrade) {
+                        let base = base.clone();
+                        owner.update(cx, |review, cx| review.compare_from_base(base, !on, cx));
+                    }
+                }),
+        )
     }
 }
 
@@ -4123,10 +4193,20 @@ impl SelectItem for FromOption {
     }
 
     fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        div().flex().gap_2().child(self.label.clone()).children(
-            self.hint
-                .map(|hint| div().text_color(theme::fg_dim()).child(hint)),
-        )
+        div()
+            .flex()
+            .w(px(FROM_ROW_WIDTH))
+            .items_center()
+            .gap_2()
+            .child(div().flex_none().child(self.label.clone()))
+            .children(self.hint.clone().map(|hint| {
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(theme::fg_dim())
+                    .child(hint)
+            }))
+            .children(self.common_button())
     }
 
     fn value(&self) -> &Self::Value {
@@ -4148,33 +4228,49 @@ pub struct FromList {
 }
 
 impl FromList {
-    /// What is picked is offered too, even a ref that is no branch.
+    /// What is picked is offered too, even a ref that is no branch. The
+    /// pull request's base only when there is one: `pull_request`, the
+    /// branch it goes into.
     pub fn new(
         review: &Review,
         default_branch: Option<&str>,
         upstream: Option<&str>,
+        pull_request: Option<&str>,
         branches: &[String],
     ) -> Self {
         let base = &review.base.base;
-        let mut favorites = vec![
-            FromOption::base("PR base", None, Base::PullRequest),
-            FromOption::base(
-                default_branch.unwrap_or("Default branch"),
-                Some("default branch"),
-                Base::DefaultBranch,
-            ),
-        ];
+        let mut favorites = Vec::new();
+        if let Some(branch) = pull_request {
+            // As found, when it is the base: the copy here or origin's.
+            let label = match (base, &review.base.resolved) {
+                (Base::PullRequest, Some(resolved)) => resolved.label.clone(),
+                _ => branch.to_string(),
+            };
+            favorites.push(FromOption::branch(
+                review,
+                "PR base",
+                Some(label.into()),
+                Base::PullRequest,
+            ));
+        }
+        favorites.push(FromOption::branch(
+            review,
+            default_branch.unwrap_or("Default branch"),
+            Some("default branch".into()),
+            Base::DefaultBranch,
+        ));
         // Kept while picked, though the branch no longer tracks one.
         if upstream.is_some() || *base == Base::Upstream {
-            favorites.push(FromOption::base(
+            favorites.push(FromOption::branch(
+                review,
                 upstream.unwrap_or("Upstream"),
-                Some("upstream"),
+                Some("upstream".into()),
                 Base::Upstream,
             ));
         }
         favorites.push(FromOption::base(
             "HEAD",
-            Some("uncommitted changes"),
+            Some("uncommitted changes".into()),
             Base::Head,
         ));
 
@@ -4205,14 +4301,19 @@ impl FromList {
             .iter()
             .filter(|branch| Some(branch.as_str()) != upstream)
             .filter(|branch| Some(*branch) != default_here.as_ref())
-            .map(|branch| FromOption::base(branch.clone(), None, Base::Ref(branch.clone())))
+            .map(|branch| {
+                FromOption::branch(review, branch.clone(), None, Base::Ref(branch.clone()))
+            })
             .collect();
         if let Base::Ref(name) = base {
             if !rest
                 .iter()
                 .any(|option| option.start == Start::Base(base.clone()))
             {
-                rest.insert(0, FromOption::base(name.clone(), Some("ref"), base.clone()));
+                rest.insert(
+                    0,
+                    FromOption::base(name.clone(), Some("ref".into()), base.clone()),
+                );
             }
         }
         // A ref compared from as it is, not as a base: set by an agent.
@@ -4224,6 +4325,14 @@ impl FromList {
             shown: all.clone(),
             all,
         }
+    }
+
+    /// With buttons that set `owner`'s base.
+    pub fn owned_by(mut self, owner: WeakEntity<AgentReview>) -> Self {
+        for option in self.all.iter_mut().chain(&mut self.shown).flatten() {
+            option.owner = Some(owner.clone());
+        }
+        self
     }
 
     /// Narrowed to what `query` names, then `query` itself as a ref unless
@@ -4245,7 +4354,7 @@ impl FromList {
         if !query.is_empty() && !named {
             self.shown[BRANCHES].push(FromOption::base(
                 query.to_string(),
-                Some("ref"),
+                Some("ref".into()),
                 Base::Ref(query.to_string()),
             ));
         }
@@ -4323,6 +4432,14 @@ type FromSelect = SelectState<FromList>;
 /// Ten rows of the From box, its search field aside: a row is the small
 /// size's line and padding, and the list is padded 4px above and below.
 const FROM_MENU_HEIGHT: gpui::Rems = gpui::Rems(10. * 1.6875 + 0.5);
+
+const FROM_MENU_WIDTH: f32 = 320.;
+
+/// What a row of the From box holds, its tick aside: the menu less the
+/// row's padding, the tick and the gap before it, and the list's border.
+/// The select sizes a row's content to fit it, so a row that is to put
+/// something at its end says how wide it is.
+const FROM_ROW_WIDTH: f32 = FROM_MENU_WIDTH - 2. * 8. - 12. - 4. - 2. * 4.;
 
 /// Put what `id` draws at `place`: a thread's `card`, or the editor.
 fn push(
@@ -5818,7 +5935,13 @@ mod tests {
     fn from_offers_the_usual_bases_then_the_reviews_then_each_other_branch_once() {
         let review = reviewed(2);
         let all = branches(&["feature", "main", "origin/feature", "origin/main", "x"]);
-        let list = FromList::new(&review, Some("main"), Some("origin/main"), &all);
+        let list = FromList::new(
+            &review,
+            Some("main"),
+            Some("origin/main"),
+            Some("main"),
+            &all,
+        );
         assert_eq!(
             from_titles(&list),
             [
@@ -5827,23 +5950,102 @@ mod tests {
                 vec!["feature", "origin/feature", "x"]
             ]
         );
-        // Without a main here, the default branch is origin's.
+        // Without a main here, the default branch is origin's; without a
+        // pull request, no PR base.
+        let review = Review::default();
         let list = FromList::new(
-            &Review::default(),
+            &review,
             Some("main"),
+            None,
             None,
             &branches(&["feature", "origin/main"]),
         );
         assert_eq!(
             from_titles(&list),
-            [vec!["PR base", "main", "HEAD"], vec![], vec!["feature"]]
+            [vec!["main", "HEAD"], vec![], vec!["feature"]]
         );
+        // The PR base it is set to is the default branch then, and shown so.
+        assert_eq!(review.base.base, Base::PullRequest);
+        let picked = start_of(&review, false);
+        assert_eq!(picked, Start::Base(Base::DefaultBranch));
+        assert!(list.position(&picked).is_some());
+    }
+
+    #[test]
+    fn the_pr_base_says_which_copy_of_its_branch_it_is() {
+        let mut review = reviewed(0);
+        let hint = |review: &Review| {
+            let list = FromList::new(review, Some("main"), None, Some("main"), &[]);
+            list.all[0][0].hint.clone().map(|hint| hint.to_string())
+        };
+        // Not found yet: the branch the pull request goes into.
+        assert_eq!(hint(&review).as_deref(), Some("main"));
+        review.base.resolved = Some(crate::review::store::ResolvedBase {
+            state: StateId(1),
+            label: "origin/main".into(),
+            note: None,
+        });
+        assert_eq!(hint(&review).as_deref(), Some("origin/main"));
+        // Another base's label is not the PR base's.
+        review.base.base = Base::DefaultBranch;
+        assert_eq!(hint(&review).as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn branches_can_be_measured_from_the_latest_common_commit_head_and_reviews_not() {
+        let mut review = reviewed(1);
+        review.base.base = Base::Ref("v1.2".into());
+        let all = branches(&["feature", "main", "origin/main"]);
+        let list = FromList::new(
+            &review,
+            Some("main"),
+            Some("origin/main"),
+            Some("main"),
+            &all,
+        );
+        let common: Vec<(String, Option<bool>)> = list
+            .all
+            .iter()
+            .flatten()
+            .map(|option| (option.label.to_string(), option.common))
+            .collect();
+        let expected = [
+            ("PR base", Some(true)),
+            ("main", Some(true)),
+            ("origin/main", Some(false)),
+            ("HEAD", None),
+            ("Last review (Review 1)", None),
+            ("Review 1", None),
+            // Typed, so taken as it is.
+            ("v1.2", None),
+            ("feature", Some(false)),
+        ];
+        let expected: Vec<(String, Option<bool>)> = expected
+            .into_iter()
+            .map(|(label, common)| (label.to_string(), common))
+            .collect();
+        assert_eq!(common, expected);
+
+        // As picked, when it is the base.
+        review.set_base(Base::DefaultBranch, false);
+        let list = FromList::new(&review, Some("main"), None, None, &all);
+        assert_eq!(list.all[0][0].common, Some(false));
+        review.set_base(Base::Ref("feature".into()), true);
+        let list = FromList::new(&review, Some("main"), None, None, &all);
+        let feature = list.all[BRANCHES].iter().find(|o| o.label == "feature");
+        assert_eq!(feature.unwrap().common, Some(true));
     }
 
     #[test]
     fn from_starts_with_the_first_match_where_a_search_highlights() {
         let review = reviewed(1);
-        let mut list = FromList::new(&review, Some("main"), None, &branches(&["feature", "main"]));
+        let mut list = FromList::new(
+            &review,
+            Some("main"),
+            None,
+            Some("main"),
+            &branches(&["feature", "main"]),
+        );
         let first = |list: &FromList| {
             list.item(IndexPath::default())
                 .map(|option| option.label.to_string())
@@ -5865,18 +6067,27 @@ mod tests {
     fn from_shows_the_base_compared_from_and_otherwise_the_point() {
         let mut review = reviewed(1);
         review.base.base = Base::Upstream;
-        assert_eq!(start_of(&review), Start::Base(Base::Upstream));
+        assert_eq!(start_of(&review, true), Start::Base(Base::Upstream));
         review.view.from = Point::Review(ReviewId(1));
-        assert_eq!(start_of(&review), Start::Point(Point::Review(ReviewId(1))));
+        assert_eq!(
+            start_of(&review, true),
+            Start::Point(Point::Review(ReviewId(1)))
+        );
     }
 
     #[test]
     fn from_keeps_a_picked_ref_and_offers_what_is_typed() {
         let mut review = reviewed(1);
         review.base.base = Base::Ref("v1.2".into());
-        let mut list = FromList::new(&review, Some("main"), None, &branches(&["feature", "main"]));
+        let mut list = FromList::new(
+            &review,
+            Some("main"),
+            None,
+            Some("main"),
+            &branches(&["feature", "main"]),
+        );
         assert_eq!(from_titles(&list)[BRANCHES], ["v1.2", "feature"]);
-        let picked = start_of(&review);
+        let picked = start_of(&review, true);
         assert_eq!(list.position(&picked).map(|ix| ix.section), Some(BRANCHES));
 
         list.search("fea");
@@ -6049,6 +6260,7 @@ mod tests {
             &review,
             Some("main"),
             None,
+            Some("main"),
             &branches(&["flaky", "json-output", "main"]),
         );
         let holder = Rc::new(std::cell::RefCell::new(None));

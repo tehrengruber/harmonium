@@ -500,7 +500,7 @@ fn file(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::review::repo::tests::{commit_all, write, Repos};
+    use crate::review::repo::tests::{commit_all, no_pull_request, write, Repos};
     use crate::review::repo::Base;
     use crate::review::store::{self, Side};
 
@@ -509,9 +509,17 @@ mod tests {
     /// A review whose base is HEAD and whose code changed `lib.rs`.
     fn reviewed(repos: &Repos) -> Review {
         let mut review = Review::default();
-        review.set_base(Base::Head);
+        review.set_base(Base::Head, false);
         write(&repos.clone, "lib.rs", "one\nTWO\nthree\n");
-        let refreshed = store::refresh(&review, &repos.clone, AGENT, "main", false).unwrap();
+        let refreshed = store::refresh(
+            &review,
+            &repos.clone,
+            AGENT,
+            "main",
+            &no_pull_request(),
+            false,
+        )
+        .unwrap();
         review.apply(refreshed);
         review
     }
@@ -626,10 +634,18 @@ mod tests {
         write(&repos.clone, "other.rs", "x\n");
         commit_all(&repos.clone, "other");
         let mut review = Review::default();
-        review.set_base(Base::Head);
+        review.set_base(Base::Head, false);
         write(&repos.clone, "lib.rs", "one\nTWO\nthree\n");
         write(&repos.clone, "other.rs", "y\n");
-        let refreshed = store::refresh(&review, &repos.clone, AGENT, "main", false).unwrap();
+        let refreshed = store::refresh(
+            &review,
+            &repos.clone,
+            AGENT,
+            "main",
+            &no_pull_request(),
+            false,
+        )
+        .unwrap();
         review.apply(refreshed);
 
         let patch = ask(

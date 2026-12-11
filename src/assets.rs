@@ -15,6 +15,10 @@ const ICONS: &[(&str, &[u8])] = &[
         "icons/trash.svg",
         include_bytes!("../assets/icons/trash.svg"),
     ),
+    (
+        "icons/git-merge.svg",
+        include_bytes!("../assets/icons/git-merge.svg"),
+    ),
     // gpui-component asks the *app* for its icons — the crate ships none —
     // so a checkbox without this draws its box and no tick.
     (

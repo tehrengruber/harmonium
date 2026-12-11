@@ -44,9 +44,21 @@ pub struct Review {
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct BaseChoice {
     pub base: Base,
+    /// Whether it is measured from the latest commit the branch shares
+    /// with it; unset, as [`Base::common_by_default`] says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub common: Option<bool>,
     /// As of the last refresh; `None` before one, or when `base` could not
     /// be found.
     pub resolved: Option<ResolvedBase>,
+}
+
+impl BaseChoice {
+    /// Whether the base is measured from the latest commit the branch
+    /// shares with it.
+    pub fn common(&self) -> bool {
+        self.common.unwrap_or_else(|| self.base.common_by_default())
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -811,10 +823,13 @@ impl Review {
 
     /// Pick another base. What the old one was found to be no longer says
     /// anything; the next refresh finds the new one.
-    pub fn set_base(&mut self, base: Base) {
-        if self.base.base != base {
+    /// Pick `base`, from the latest commit the branch shares with it when
+    /// `common`.
+    pub fn set_base(&mut self, base: Base, common: bool) {
+        if self.base.base != base || self.base.common() != common {
             self.base = BaseChoice {
                 base,
+                common: Some(common),
                 resolved: None,
             };
         }
@@ -848,7 +863,7 @@ impl Review {
     pub fn apply(&mut self, refreshed: Refreshed) {
         self.next_state = self.next_state.max(refreshed.next_state);
         self.current = Some(refreshed.current);
-        if self.base.base == refreshed.base {
+        if self.base.base == refreshed.base && self.base.common() == refreshed.common {
             self.base.resolved = refreshed.resolved;
         }
         // Only the refs the view still compares at; those picked since are
@@ -886,8 +901,9 @@ fn said(target: &Target, body: &str, suggestion: Option<&str>) -> Result<()> {
 /// What a refresh found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refreshed {
-    /// The base that was looked for.
+    /// The base that was looked for, and how it was measured.
     pub base: Base,
+    pub common: bool,
     pub resolved: Option<ResolvedBase>,
     /// Why there is none, when there is none.
     pub base_error: Option<String>,
@@ -903,14 +919,21 @@ pub struct Refreshed {
 /// states it no longer names, find the base, capture the code. Blocking,
 /// and for one agent never two at a time, [`capture`] included: the states
 /// one takes are not in the review the other started from.
+/// `pull_request` is what [`repo::pull_request_base`] found.
 pub fn refresh(
     review: &Review,
     workdir: &Path,
     agent: &str,
     default_branch: &str,
+    pull_request: &Result<String>,
     fetch: bool,
 ) -> Result<Refreshed> {
-    update(review, workdir, agent, Some((default_branch, fetch)))
+    update(
+        review,
+        workdir,
+        agent,
+        Some((default_branch, pull_request, fetch)),
+    )
 }
 
 /// [`refresh`] the code only, the base left as it was: nothing fetched.
@@ -922,7 +945,7 @@ fn update(
     review: &Review,
     workdir: &Path,
     agent: &str,
-    base: Option<(&str, bool)>,
+    base: Option<(&str, &Result<String>, bool)>,
 ) -> Result<Refreshed> {
     let repo = repo::open(workdir)?;
     state::collect(&repo, agent, &review.kept())?;
@@ -935,10 +958,12 @@ fn update(
     };
 
     let found = match base {
-        Some((default_branch, fetch)) => Some(repo::resolve_base(
+        Some((default_branch, pull_request, fetch)) => Some(repo::resolve_base(
             workdir,
             &review.base.base,
+            review.base.common(),
             default_branch,
+            pull_request,
             fetch,
         )),
         None => None,
@@ -996,6 +1021,7 @@ fn update(
     let current = state::capture(&repo, agent, take(), previous.as_ref())?.id;
     Ok(Refreshed {
         base: review.base.base.clone(),
+        common: review.base.common(),
         resolved,
         base_error,
         refs,
@@ -1065,7 +1091,7 @@ pub fn load_state(workdir: &Path, agent: &str, id: StateId) -> Result<state::Sta
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::review::repo::tests::{commit_all, run, write, Dir, Repos};
+    use crate::review::repo::tests::{commit_all, no_pull_request, run, write, Dir, Repos};
 
     /// What the agent did since review `id` was sent.
     fn since(id: ReviewId) -> View {
@@ -1093,6 +1119,7 @@ mod tests {
         Review {
             base: BaseChoice {
                 base: Base::Head,
+                common: None,
                 resolved: Some(ResolvedBase {
                     state: StateId(1),
                     label: "HEAD".into(),
@@ -1115,7 +1142,15 @@ mod tests {
     }
 
     fn refreshed(review: &mut Review, repos: &Repos) -> Refreshed {
-        let refreshed = refresh(review, &repos.clone, AGENT, "main", false).unwrap();
+        let refreshed = refresh(
+            review,
+            &repos.clone,
+            AGENT,
+            "main",
+            &no_pull_request(),
+            false,
+        )
+        .unwrap();
         review.apply(refreshed.clone());
         refreshed
     }
@@ -1143,6 +1178,7 @@ mod tests {
         let dir = Dir::new();
         let mut review = compared();
         review.base.base = Base::Ref("v1.2".into());
+        review.base.common = Some(true);
         draft(&mut review, "first");
         send(&mut review, 20).unwrap();
         draft(&mut review, "second");
@@ -1152,6 +1188,22 @@ mod tests {
         review.set_view(since(ReviewId(1))).unwrap();
         save(&dir.0, AGENT, &review).unwrap();
         assert_eq!(load(&dir.0, AGENT).unwrap(), Some(review));
+    }
+
+    #[test]
+    fn a_base_saved_before_it_said_how_it_is_measured_is_measured_as_by_default() {
+        let old = |kind| {
+            serde_json::from_value::<BaseChoice>(serde_json::json!({"base": {"kind": kind}}))
+                .unwrap()
+        };
+        assert!(old("pull_request").common());
+        assert!(old("default_branch").common());
+        assert!(!old("upstream").common());
+        let mut review = Review::default();
+        review.set_base(Base::PullRequest, false);
+        let saved = serde_json::to_value(&review.base).unwrap();
+        let loaded: BaseChoice = serde_json::from_value(saved).unwrap();
+        assert!(!loaded.common());
     }
 
     #[test]
@@ -1568,7 +1620,7 @@ mod tests {
     fn capturing_takes_the_code_and_leaves_the_base_alone() {
         let repos = Repos::new();
         let mut review = Review::default();
-        review.set_base(Base::Head);
+        review.set_base(Base::Head, false);
         refreshed(&mut review, &repos);
         let base = review.base.resolved.clone();
         write(&repos.clone, "lib.rs", "captured\n");
@@ -1720,7 +1772,7 @@ mod tests {
     fn a_ref_compared_at_is_its_commit_as_it_is() {
         let repos = Repos::new();
         let mut review = Review::default();
-        review.set_base(Base::Head);
+        review.set_base(Base::Head, false);
         let first = run(&repos.clone, &["rev-parse", "HEAD"]).trim().to_string();
         write(&repos.clone, "lib.rs", "moved\n");
         commit_all(&repos.clone, "moved");
@@ -1774,9 +1826,9 @@ mod tests {
     #[test]
     fn picking_another_base_forgets_what_the_old_one_was() {
         let mut review = compared();
-        review.set_base(Base::Head);
+        review.set_base(Base::Head, false);
         assert!(review.base.resolved.is_some(), "the same base");
-        review.set_base(Base::DefaultBranch);
+        review.set_base(Base::DefaultBranch, true);
         assert_eq!(review.base.base, Base::DefaultBranch);
         assert!(review.base.resolved.is_none());
     }
@@ -1808,6 +1860,7 @@ mod tests {
         let mut review = compared();
         let refreshed = Refreshed {
             base: Base::Head,
+            common: false,
             resolved: Some(ResolvedBase {
                 state: StateId(7),
                 label: "HEAD".into(),
@@ -1819,7 +1872,7 @@ mod tests {
             current: StateId(8),
             next_state: 9,
         };
-        review.set_base(Base::DefaultBranch);
+        review.set_base(Base::DefaultBranch, true);
         review.next_state = 12;
         review.apply(refreshed);
         assert_eq!(review.current, Some(StateId(8)));
@@ -1831,7 +1884,7 @@ mod tests {
     fn a_refresh_captures_the_base_and_the_code_and_reuses_what_did_not_change() {
         let repos = Repos::new();
         let mut review = Review::default();
-        review.set_base(Base::DefaultBranch);
+        review.set_base(Base::DefaultBranch, true);
         write(&repos.clone, "lib.rs", "one\nTWO\nthree\n");
 
         let first = refreshed(&mut review, &repos);
@@ -1862,7 +1915,7 @@ mod tests {
     fn a_state_a_comment_was_written_on_outlives_refreshes() {
         let repos = Repos::new();
         let mut review = Review::default();
-        review.set_base(Base::Head);
+        review.set_base(Base::Head, false);
         write(&repos.clone, "lib.rs", "one\nTWO\nthree\n");
         refreshed(&mut review, &repos);
         let commented = review.current.unwrap();
@@ -1893,7 +1946,7 @@ mod tests {
     fn a_base_that_moves_is_captured_again() {
         let repos = Repos::new();
         let mut review = Review::default();
-        review.set_base(Base::Head);
+        review.set_base(Base::Head, false);
         refreshed(&mut review, &repos);
         let before = review.base.resolved.clone().unwrap().state;
         write(&repos.clone, "lib.rs", "committed\n");
@@ -1912,7 +1965,7 @@ mod tests {
     fn a_base_that_cannot_be_found_is_reported_and_the_code_still_captured() {
         let repos = Repos::new();
         let mut review = Review::default();
-        review.set_base(Base::Ref("no-such-ref".into()));
+        review.set_base(Base::Ref("no-such-ref".into()), false);
         let refreshed = refreshed(&mut review, &repos);
         assert!(refreshed.base_error.unwrap().contains("no-such-ref"));
         assert!(review.base.resolved.is_none());
@@ -1924,7 +1977,7 @@ mod tests {
         let repos = Repos::new();
         let dir = Dir::new();
         let mut review = Review::default();
-        review.set_base(Base::Head);
+        review.set_base(Base::Head, false);
         refreshed(&mut review, &repos);
         save(&dir.0, AGENT, &review).unwrap();
 

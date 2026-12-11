@@ -3579,8 +3579,12 @@ fn mark_found(row: Div, at: (ThreadId, usize), marks: &FoundMarks) -> Div {
     } else {
         row
     };
+    // The oldest new message is held with the rest of its thread, by the
+    // thread's card.
     match marks.held {
-        Some((held, aim)) if held == at => held_at(row, aim, marks.tab.clone(), &marks.scroll),
+        Some((held, aim)) if held == at && aim.align != Align::Start => {
+            held_at(row, aim, marks.tab.clone(), &marks.scroll)
+        }
         _ => row,
     }
 }
@@ -3613,7 +3617,8 @@ enum Align {
     /// Its top, a line down, if it is not shown whole: a match.
     Top,
     /// Its bottom, with what came before it above; its top if it is taller
-    /// than the page: the oldest new message, read from its start.
+    /// than the page: a thread from its oldest new message to its end,
+    /// read from that message.
     Start,
 }
 
@@ -4739,15 +4744,35 @@ fn thread_card(drawn: &Rc<Drawn>, id: &str, card: &Card, in_diff: bool) -> AnyEl
         .messages
         .last()
         .is_some_and(|(index, ..)| editing == Some(Writing::Edit(thread, *index)));
+    // From its oldest new message, gone to, to its end, the thread is held
+    // on the page as one: what is new first, then what came before.
+    let new_from = drawn
+        .found
+        .as_ref()
+        .and_then(|marks| Some((marks, marks.held?)))
+        .filter(|(_, ((at, _), aim))| *at == thread && aim.align == Align::Start)
+        .map(|(marks, ((_, index), aim))| (index, aim, marks));
+    let mut new: Option<Div> = None;
+    let add = |card_box: Div, new: &mut Option<Div>, child: AnyElement| match new.take() {
+        Some(tail) => {
+            *new = Some(tail.child(child));
+            card_box
+        }
+        None => card_box.child(child),
+    };
     for (index, message, dim) in &card.messages {
         let (index, dim) = (*index, *dim);
+        if new_from.is_some_and(|(from, ..)| from == index) {
+            new = Some(div().flex().flex_col().gap_1());
+        }
         if editing == Some(Writing::Edit(thread, index)) {
-            card_box = card_box.child(match (&drawn.editor, editing_last && card.live) {
+            let child = match (&drawn.editor, editing_last && card.live) {
                 (Some(parts), true) => {
                     editor_of(drawn, parts, Some(answering("").into_any_element()))
                 }
                 _ => editor(drawn),
-            });
+            };
+            card_box = add(card_box, &mut new, child);
             continue;
         }
         let message_folded = drawn.message_folds.contains(&(thread, index));
@@ -4870,18 +4895,18 @@ fn thread_card(drawn: &Rc<Drawn>, id: &str, card: &Card, in_diff: bool) -> AnyEl
             dim,
         )
         .debug_selector(|| format!("{id}-message-{index}"));
-        card_box = card_box
-            .child(match &drawn.found {
-                Some(marks) => mark_found(row, (thread, index), marks),
-                None => row,
-            })
-            .when_some(
-                drawn
-                    .suggested
-                    .get(&(thread, index))
-                    .filter(|_| !message_folded),
-                |card, snippet| card.child(small_diff(snippet, drawn.row_height)),
-            );
+        let row = match &drawn.found {
+            Some(marks) => mark_found(row, (thread, index), marks),
+            None => row,
+        };
+        card_box = add(card_box, &mut new, row.into_any_element());
+        if let Some(snippet) = drawn
+            .suggested
+            .get(&(thread, index))
+            .filter(|_| !message_folded)
+        {
+            card_box = add(card_box, &mut new, small_diff(snippet, drawn.row_height));
+        }
     }
     // Answered last, after all there is to read; by the last message's
     // editor while it is edited.
@@ -4891,14 +4916,14 @@ fn thread_card(drawn: &Rc<Drawn>, id: &str, card: &Card, in_diff: bool) -> AnyEl
             .get(&thread)
             .filter(|_| card.live && !card.resolved)
         {
-            card_box = card_box.child(editor_of(
-                drawn,
-                reply,
-                Some(answering("").into_any_element()),
-            ));
+            let reply = editor_of(drawn, reply, Some(answering("").into_any_element()));
+            card_box = add(card_box, &mut new, reply);
         } else if card.live {
-            card_box = card_box.child(answering(""));
+            card_box = add(card_box, &mut new, answering("").into_any_element());
         }
+    }
+    if let (Some(new), Some((_, aim, marks))) = (new, new_from) {
+        card_box = card_box.child(held_at(new, aim, marks.tab.clone(), &marks.scroll));
     }
     card_box.into_any_element()
 }
@@ -6716,10 +6741,14 @@ mod tests {
         assert!(cx.debug_bounds(reply).is_some(), "the reply is gone");
     }
 
-    /// A thread's new messages, clicked under Conversation, go to the
-    /// oldest of them, and are seen.
-    #[gpui::test]
-    fn new_messages_clicked_go_to_the_oldest(cx: &mut gpui::TestAppContext) {
+    /// A thread whose new messages, `new`, the agent wrote after a long
+    /// answer the user has read, under Conversation; its "N new" clicked,
+    /// then `check`ed with the tab and the thread.
+    fn click_new(
+        cx: &mut gpui::TestAppContext,
+        new: &[&str],
+        check: impl FnOnce(&mut gpui::VisualTestContext, &Entity<ReviewTab>, ThreadId),
+    ) {
         use crate::review::repo::tests::write;
         use crate::review::store::{Asking, Side, Target};
 
@@ -6729,10 +6758,6 @@ mod tests {
         let to = review.read_with(cx, |review, _| review.shown.as_ref().unwrap().to);
         // Long, so the new messages are well below the first screen.
         let long = "paragraph\n\n".repeat(100);
-        // Past what is parsed at once: laid out short until its parse,
-        // in the background, comes in.
-        let first = "word ".repeat(1000);
-        assert!(first.len() > 4096);
         let thread = cx.update(|_, cx| {
             review.update(cx, |review, cx| {
                 let target = Target::Lines {
@@ -6748,8 +6773,9 @@ mod tests {
                 ours.asked(id, &long, None, 1).unwrap();
                 ours.agent_reply(id, long.clone(), 2).unwrap();
                 ours.mark_seen(id).unwrap();
-                for (now, text) in [(3, first.as_str()), (4, &long), (5, "The last.")] {
-                    ours.agent_reply(id, text.to_string(), now).unwrap();
+                for (now, text) in new.iter().enumerate() {
+                    ours.agent_reply(id, text.to_string(), 3 + now as u64)
+                        .unwrap();
                 }
                 cx.notify();
                 id
@@ -6775,44 +6801,88 @@ mod tests {
         cx.run_until_parked();
         let card = conversation_card(thread);
         let first_new: &'static str = format!("{card}-message-2").leak();
-        let shown = |cx: &mut gpui::VisualTestContext| {
-            let view = tab.read_with(cx, |tab, _| tab.conversation_scroll.bounds());
-            cx.debug_bounds(first_new)
-                .is_some_and(|at| at.top() >= view.top() && at.bottom() <= view.bottom())
-        };
-        assert!(!shown(cx), "below the first screen");
+        let view = tab.read_with(cx, |tab, _| tab.conversation_scroll.bounds());
+        let below = cx
+            .debug_bounds(first_new)
+            .is_none_or(|at| at.top() >= view.bottom());
+        assert!(below, "below the first screen");
 
-        let new: &'static str = format!("{card}-seen").leak();
-        let at = cx.debug_bounds(new).expect("its new messages").center();
+        let seen: &'static str = format!("{card}-seen").leak();
+        let at = cx.debug_bounds(seen).expect("its new messages").center();
         cx.simulate_click(at, gpui::Modifiers::none());
         cx.run_until_parked();
-        assert!(shown(cx), "gone to the oldest new message");
-        let (view, max) = tab.read_with(cx, |tab, _| {
-            let scroll = &tab.conversation_scroll;
-            (scroll.bounds(), scroll.max_offset().y)
-        });
-        let at = cx.debug_bounds(first_new).unwrap();
-        assert!(
-            (view.bottom() - at.bottom()).abs() < px(1.),
-            "{at:?} ends at the bottom of {view:?}"
-        );
-        assert!(max > px(0.));
-
-        // Scrolled by the user, it is no longer held there.
-        cx.update(|_, cx| {
-            tab.update(cx, |tab, _| tab.conversation_scroll.page(false));
-            tab.update(cx, |_, cx| cx.notify());
-        });
-        cx.run_until_parked();
-        let held = tab.read_with(cx, |tab, _| tab.aim.is_some());
-        assert!(!held, "held after the user scrolled");
-        assert!(!shown(cx), "moved back to it");
         let unseen = tab.read_with(cx, |tab, cx| {
             let review = tab.review.read(cx).review.clone().unwrap();
             review.unseen()
         });
         assert_eq!(unseen, 0, "seen");
-        assert!(cx.debug_bounds(new).is_none());
+        assert!(cx.debug_bounds(seen).is_none());
+        check(cx, &tab, thread);
+    }
+
+    /// Past what is parsed at once: laid out short until its parse, in the
+    /// background, comes in.
+    fn over_4_kib() -> String {
+        let text = "word ".repeat(1000);
+        assert!(text.len() > 4096);
+        text
+    }
+
+    /// New messages that fit on the page, clicked, show whole, the thread's
+    /// end at the page's bottom, what came before above; until the user
+    /// scrolls.
+    #[gpui::test]
+    fn new_messages_clicked_end_their_thread_at_the_bottom(cx: &mut gpui::TestAppContext) {
+        let first = over_4_kib();
+        click_new(cx, &[&first, "The last."], |cx, tab, thread| {
+            let view = tab.read_with(cx, |tab, _| tab.conversation_scroll.bounds());
+            let card = conversation_card(thread);
+            let first_new: &'static str = format!("{card}-message-2").leak();
+            let at = cx
+                .debug_bounds(first_new)
+                .expect("the oldest new message drawn");
+            assert!(at.top() >= view.top(), "{at:?} starts in {view:?}");
+            let reply: &'static str = format!("reply-{}", thread.0).leak();
+            let end = cx.debug_bounds(reply).expect("the thread's end drawn");
+            assert!(
+                (view.bottom() - end.bottom()).abs() < px(1.),
+                "{end:?} ends at the bottom of {view:?}"
+            );
+
+            cx.update(|_, cx| {
+                tab.update(cx, |tab, _| tab.conversation_scroll.page(false));
+                tab.update(cx, |_, cx| cx.notify());
+            });
+            cx.run_until_parked();
+            assert!(
+                tab.read_with(cx, |tab, _| tab.aim.is_none()),
+                "held after a scroll"
+            );
+            let end = cx.debug_bounds(reply);
+            assert!(
+                end.is_none_or(|end| end.bottom() > view.bottom() + px(1.)),
+                "moved back to it"
+            );
+        });
+    }
+
+    /// New messages taller than the page, clicked, start at the oldest of
+    /// them, at the page's top.
+    #[gpui::test]
+    fn new_messages_clicked_start_at_the_oldest_if_too_tall(cx: &mut gpui::TestAppContext) {
+        let first = over_4_kib();
+        let long = "paragraph\n\n".repeat(100);
+        click_new(cx, &[&first, &long, "The last."], |cx, tab, thread| {
+            let view = tab.read_with(cx, |tab, _| tab.conversation_scroll.bounds());
+            let first_new: &'static str = format!("{}-message-2", conversation_card(thread)).leak();
+            let at = cx
+                .debug_bounds(first_new)
+                .expect("the oldest new message drawn");
+            assert!(
+                (at.top() - view.top()).abs() < px(1.),
+                "{at:?} starts at the top of {view:?}"
+            );
+        });
     }
 
     /// The search bar opens on the app's find chord, finds as it is typed

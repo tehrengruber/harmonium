@@ -156,7 +156,8 @@ presets** adds the ones missing from your list.
   and agents and presets can tick several. Later ones win; the agent's own
   Env wins over all. Drag to reorder.
 - Agents **follow** their preset: edits reach them on next start.
-  **Customize** detaches an agent.
+  **Customize** detaches an agent; picking a preset, once confirmed,
+  attaches it again.
 - Settings → **Spawn with** picks the preset the dialog opens on (default:
   the one last used in that project). One marked **Never preselect** —
   say, one that may be unsafe — is never opened on; it runs only when

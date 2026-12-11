@@ -4245,21 +4245,28 @@ impl FromList {
             ));
         }
     }
+
+    /// The sections with rows, as the list sees them: the list highlights
+    /// its first section's first row as a search narrows it, so enter picks
+    /// the first match even when nothing among the usual bases is one.
+    fn sections(&self) -> impl Iterator<Item = &Vec<FromOption>> {
+        self.shown.iter().filter(|section| !section.is_empty())
+    }
 }
 
 impl SelectDelegate for FromList {
     type Item = FromOption;
 
     fn sections_count(&self, _: &App) -> usize {
-        self.shown.len()
+        self.sections().count()
     }
 
     fn items_count(&self, section: usize) -> usize {
-        self.shown.get(section).map_or(0, Vec::len)
+        self.sections().nth(section).map_or(0, Vec::len)
     }
 
     fn item(&self, ix: IndexPath) -> Option<&Self::Item> {
-        self.shown.get(ix.section)?.get(ix.row)
+        self.sections().nth(ix.section)?.get(ix.row)
     }
 
     fn position<V>(&self, value: &V) -> Option<IndexPath>
@@ -4267,13 +4274,10 @@ impl SelectDelegate for FromList {
         Self::Item: SelectItem<Value = V>,
         V: PartialEq,
     {
-        self.shown
-            .iter()
-            .enumerate()
-            .find_map(|(section, options)| {
-                let row = options.iter().position(|option| option.value() == value)?;
-                Some(IndexPath::default().section(section).row(row))
-            })
+        self.sections().enumerate().find_map(|(section, options)| {
+            let row = options.iter().position(|option| option.value() == value)?;
+            Some(IndexPath::default().section(section).row(row))
+        })
     }
 
     fn perform_search(&mut self, query: &str, _: &mut Window, _: &mut App) -> gpui::Task<()> {
@@ -4281,18 +4285,17 @@ impl SelectDelegate for FromList {
         gpui::Task::ready(())
     }
 
-    /// The line between a section and those shown above it, as its header.
+    /// The line between a section and the one above it, as its header.
     /// The list gives every header the height the first one's has, which
     /// is none, so the line is drawn over the edge of the rows, taking no
-    /// room. A section without rows is not shown, header and all.
+    /// room.
     fn render_section_header(
         &self,
         section: usize,
         _: &mut Window,
         _: &mut App,
     ) -> Option<AnyElement> {
-        let above = self.shown[..section].iter().any(|shown| !shown.is_empty());
-        above.then(|| {
+        (section > 0).then(|| {
             div()
                 .h_0()
                 .relative()
@@ -5813,6 +5816,27 @@ mod tests {
     }
 
     #[test]
+    fn from_starts_with_the_first_match_where_a_search_highlights() {
+        let review = reviewed(1);
+        let mut list = FromList::new(&review, Some("main"), None, &branches(&["feature", "main"]));
+        let first = |list: &FromList| {
+            list.item(IndexPath::default())
+                .map(|option| option.label.to_string())
+        };
+        assert_eq!(first(&list).as_deref(), Some("PR base"));
+        list.search("fea");
+        assert_eq!(first(&list).as_deref(), Some("feature"));
+        list.search("review");
+        assert_eq!(first(&list).as_deref(), Some("Last review (Review 1)"));
+        let picked = Start::Base(Base::Ref("review".into()));
+        assert_eq!(
+            list.position(&picked),
+            Some(IndexPath::default().section(1).row(0)),
+            "sections counted as shown"
+        );
+    }
+
+    #[test]
     fn from_shows_the_base_compared_from_and_otherwise_the_point() {
         let mut review = reviewed(1);
         review.base.base = Base::Upstream;
@@ -5981,6 +6005,54 @@ mod tests {
     /// page is shown, long messages and all, and moves a screen at a time
     /// on Page Up and Down: with the keyboard where harmonium puts it as it
     /// shows the tab, and in the find field.
+    #[gpui::test]
+    fn enter_in_the_from_search_picks_the_first_match(cx: &mut gpui::TestAppContext) {
+        struct Page(Entity<FromSelect>);
+        impl Render for Page {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(
+                    div()
+                        .w(px(300.))
+                        .debug_selector(|| "from".into())
+                        .child(Select::new(&self.0).menu_max_h(FROM_MENU_HEIGHT)),
+                )
+            }
+        }
+        cx.update(gpui_component::init);
+        let review = reviewed(1);
+        let list = FromList::new(
+            &review,
+            Some("main"),
+            None,
+            &branches(&["flaky", "json-output", "main"]),
+        );
+        let holder = Rc::new(std::cell::RefCell::new(None));
+        let keep = holder.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let select = cx.new(|cx| {
+                FromSelect::new(list, Some(IndexPath::default()), window, cx).searchable(true)
+            });
+            *keep.borrow_mut() = Some(select.clone());
+            let page = cx.new(|_| Page(select));
+            gpui_component::Root::new(page, window, cx)
+        });
+        let select = holder.borrow_mut().take().unwrap();
+        cx.run_until_parked();
+        let at = cx.debug_bounds("from").unwrap().center();
+        cx.simulate_click(at, gpui::Modifiers::none());
+        cx.run_until_parked();
+        cx.simulate_input("json");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let picked = select.read_with(cx, |select, _| select.selected_value().cloned());
+        assert_eq!(
+            picked,
+            Some(Start::Base(Base::Ref("json-output".into()))),
+            "no usual base matches, the branch is first"
+        );
+    }
+
     #[gpui::test]
     fn the_conversation_scrolls_by_page_and_stays_where_it_was(cx: &mut gpui::TestAppContext) {
         use crate::review::repo::tests::write;

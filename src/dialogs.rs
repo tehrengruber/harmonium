@@ -729,6 +729,7 @@ fn dialog_buttons_focused<V: 'static>(
             // but the same height, so the button row and the chip rows above
             // it are the same run of controls.
             ui::control("dialog-cancel")
+                .debug_selector(|| "dialog-cancel".into())
                 .px_3()
                 .text_color(theme::fg_dim())
                 .hover(|s| s.bg(theme::hover_bg()))
@@ -737,6 +738,7 @@ fn dialog_buttons_focused<V: 'static>(
         )
         .child(
             ui::control("dialog-submit")
+                .debug_selector(|| "dialog-submit".into())
                 .px_3()
                 .bg(theme::accent())
                 .border_color(theme::accent())
@@ -847,6 +849,34 @@ pub fn confirm<V: 'static>(
     cx: &mut Context<V>,
 ) -> Entity<ConfirmDialog> {
     let dialog = cx.new(|cx| ConfirmDialog::new(question, detail, confirm_label, checkbox, cx));
+    ask(dialog, answered, window, cx)
+}
+
+/// [`confirm`] with a third button, `alternative`, beside Cancel: Save,
+/// Don't save, Cancel. The answer's `alternative` says it was pressed.
+pub fn confirm_or<V: 'static>(
+    question: impl Into<SharedString>,
+    detail: Option<SharedString>,
+    confirm_label: &'static str,
+    alternative: &'static str,
+    answered: impl Fn(&mut V, ConfirmAnswer, &mut Window, &mut Context<V>) + 'static,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) -> Entity<ConfirmDialog> {
+    let dialog = cx.new(|cx| {
+        let mut dialog = ConfirmDialog::new(question, detail, confirm_label, None, cx);
+        dialog.alternative = Some(alternative);
+        dialog
+    });
+    ask(dialog, answered, window, cx)
+}
+
+fn ask<V: 'static>(
+    dialog: Entity<ConfirmDialog>,
+    answered: impl Fn(&mut V, ConfirmAnswer, &mut Window, &mut Context<V>) + 'static,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) -> Entity<ConfirmDialog> {
     cx.subscribe_in(&dialog, window, move |this, dialog, event, window, cx| {
         // Read before the dialog is popped, and off the dialog rather than
         // the event: the tick is state it holds, not something the press
@@ -2420,6 +2450,9 @@ pub enum ConfirmEvent {
 pub struct ConfirmAnswer {
     pub confirmed: bool,
     pub checked: bool,
+    /// Not confirmed, but the third button pressed rather than Cancel — for
+    /// the dialogs that have one (see [`confirm_or`]).
+    pub alternative: bool,
 }
 
 /// A yes/no in front of something that cannot be undone. It only asks — the
@@ -2435,6 +2468,10 @@ pub struct ConfirmDialog {
     /// what it is; the caller reads the state back with the answer.
     checkbox: Option<&'static str>,
     checked: bool,
+    /// A third button's label, beside Cancel: another way not to confirm,
+    /// which the answer tells apart from cancelling.
+    alternative: Option<&'static str>,
+    chose_alternative: bool,
     /// More to pick before answering, between the detail and the buttons,
     /// held and read back by the caller.
     extra: Option<AnyView>,
@@ -2459,6 +2496,8 @@ impl ConfirmDialog {
             confirm_label,
             checkbox,
             checked: false,
+            alternative: None,
+            chose_alternative: false,
             extra: None,
             focus_handle: cx.focus_handle(),
             confirm_focus: cx.focus_handle().tab_index(0).tab_stop(true),
@@ -2486,6 +2525,7 @@ impl ConfirmDialog {
         ConfirmAnswer {
             confirmed,
             checked: self.checked,
+            alternative: !confirmed && self.chose_alternative,
         }
     }
 }
@@ -2542,7 +2582,20 @@ impl Render for ConfirmDialog {
                 self.confirm_label,
                 "Cancel",
                 Some(&self.confirm_focus),
-                None,
+                self.alternative.map(|label| {
+                    // Leaves as Cancel does, remembered as this button.
+                    ui::control("dialog-alternative")
+                        .debug_selector(|| "dialog-alternative".into())
+                        .px_3()
+                        .text_color(theme::fg_dim())
+                        .hover(|s| s.bg(theme::hover_bg()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.chose_alternative = true;
+                            cx.emit(ConfirmEvent::Cancel);
+                        }))
+                        .child(label)
+                        .into_any_element()
+                }),
                 cx,
                 |_, _, cx| cx.emit(ConfirmEvent::Cancel),
                 |_, _, cx| cx.emit(ConfirmEvent::Confirm),

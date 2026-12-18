@@ -22,6 +22,7 @@
 
 mod bridge;
 mod files;
+mod hooks;
 // Shared with the app, which includes the same file; see its docs.
 #[path = "../../mcp/protocol.rs"]
 mod protocol;
@@ -33,10 +34,17 @@ use std::process::ExitCode;
 
 const USAGE: &str =
     "usage: harmonium-mcp [--agent <id>] [--token <token>] [--socket <path>] [--tools-only]
+       harmonium-mcp --before-edit [<file>] [--agent <id>] [--token <token>] [--socket <path>]
+       harmonium-mcp --unsaved-notice [--agent <id>] [--token <token>] [--socket <path>]
 Each of the first three left out is taken from $HARMONIUM_TASK_AGENT_ID, the
 file at $HARMONIUM_MCP_TOKEN_FILE and $HARMONIUM_MCP_SOCKET.
 --tools-only: serve the tools, but take no messages for the agent, for a
-client that does not show channel messages; something else takes them.";
+client that does not show channel messages; something else takes them.
+--before-edit: ask harmonium whether the agent may edit <file> (without one,
+the file in claude's hook input on stdin), for a hook to run before an edit
+tool: exits 2, saying why, when the user wants it left alone.
+--unsaved-notice: print harmonium's note on the files the user has unsaved
+edits of, for a hook to add to a turn as it starts; nothing when there are none.";
 
 #[derive(Debug, PartialEq)]
 struct Args {
@@ -96,7 +104,17 @@ fn parse_args(
 }
 
 fn main() -> ExitCode {
-    let args = match parse_args(std::env::args().skip(1), |name| std::env::var(name).ok()) {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // `--before-edit`, and the file after it unless a flag comes next.
+    let before_edit = (args.first().map(String::as_str) == Some("--before-edit")).then(|| {
+        args.remove(0);
+        (args.first().is_some_and(|next| !next.starts_with("--"))).then(|| args.remove(0))
+    });
+    let unsaved_notice = args.first().map(String::as_str) == Some("--unsaved-notice");
+    if unsaved_notice {
+        args.remove(0);
+    }
+    let args = match parse_args(args.into_iter(), |name| std::env::var(name).ok()) {
         Ok(args) => args,
         Err(message) => {
             eprintln!("{message}");
@@ -113,6 +131,17 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if let Some(path) = before_edit {
+        return runtime.block_on(hooks::before_edit(
+            args.agent,
+            args.token,
+            args.socket,
+            path,
+        ));
+    }
+    if unsaved_notice {
+        return runtime.block_on(hooks::unsaved_notice(args.agent, args.token, args.socket));
+    }
     match runtime.block_on(run(args)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

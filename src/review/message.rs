@@ -683,7 +683,7 @@ fn quote_said(path: &str, code: &[String], picked: Option<&str>) -> String {
 /// middle. Nothing for no code.
 fn quote(path: &str, code: &[String]) -> String {
     let lines: Vec<&str> = code.iter().map(String::as_str).collect();
-    cut(language(path), &lines)
+    cut(crate::language::of(path), &lines)
 }
 
 /// `lines` fenced as `language`, long ones cut in the middle. Nothing for
@@ -723,35 +723,6 @@ fn fenced(language: &str, lines: &[&str]) -> String {
     out += &fence;
     out += "\n";
     out
-}
-
-pub(super) fn language(path: &str) -> &'static str {
-    let extension = Path::new(path)
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .unwrap_or_default();
-    match extension {
-        "rs" => "rust",
-        "py" => "python",
-        "js" | "mjs" | "cjs" => "javascript",
-        "ts" | "tsx" => "typescript",
-        "go" => "go",
-        "c" | "h" => "c",
-        "cc" | "cpp" | "cxx" | "hpp" | "hh" => "cpp",
-        "java" => "java",
-        "kt" => "kotlin",
-        "rb" => "ruby",
-        "sh" | "bash" => "bash",
-        "toml" => "toml",
-        "json" => "json",
-        "yaml" | "yml" => "yaml",
-        "md" => "markdown",
-        "html" => "html",
-        "css" => "css",
-        "sql" => "sql",
-        "nix" => "nix",
-        _ => "",
-    }
 }
 
 /// Seconds since the epoch as `2026-12-05 14:02 UTC`: no timezone database

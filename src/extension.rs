@@ -75,6 +75,13 @@ pub trait Extension: 'static {
         Vec::new()
     }
 
+    /// How this extension opens an agent's file in a tab of the agent's,
+    /// for [`Host::open_file`]. Asked once, when it is registered; the last
+    /// extension to offer one is the one used.
+    fn file_opener(&self) -> Option<FileOpener> {
+        None
+    }
+
     fn agent_row(&self, _agent: &AgentId, _cx: &App) -> RowDecoration {
         RowDecoration::default()
     }
@@ -220,6 +227,9 @@ pub type TabOpenFn = Box<dyn Fn(&AgentId, &mut Window, &mut App) -> TabView>;
 pub struct TabView {
     pub view: AnyView,
     pub focus: Option<FocusHandle>,
+    /// For a view that can hold edits not saved yet: its tab is marked
+    /// while it does, and closing it asks first.
+    pub edits: Option<TabEdits>,
 }
 
 impl<V: Render> From<Entity<V>> for TabView {
@@ -227,7 +237,69 @@ impl<V: Render> From<Entity<V>> for TabView {
         Self {
             view: view.into(),
             focus: None,
+            edits: None,
         }
+    }
+}
+
+/// A tab's view that can hold edits not saved yet.
+pub trait Unsaved: Render {
+    fn unsaved(&self, cx: &App) -> bool;
+
+    /// Save the edits. `done` hears, once, whether they are saved; when
+    /// not, the view shows why.
+    fn save(&mut self, done: SaveDone, window: &mut Window, cx: &mut gpui::Context<Self>);
+}
+
+pub type SaveDone = Box<dyn FnOnce(bool, &mut App)>;
+
+/// Opens the file at a path relative to the agent's working directory in a
+/// tab of the agent's; `OpenDone` hears whether it did, and if not why.
+pub type FileOpener = Rc<dyn Fn(&AgentInfo, String, OpenDone, &mut Window, &mut App)>;
+
+pub type OpenDone = Box<dyn FnOnce(Result<(), String>, &mut App)>;
+
+type SaveFn = Rc<dyn Fn(SaveDone, &mut Window, &mut App)>;
+type ObserveFn = Rc<dyn Fn(Box<dyn Fn(&mut App)>, &mut App) -> Subscription>;
+
+/// An [`Unsaved`] view, as harmonium holds it beside the tab.
+#[derive(Clone)]
+pub struct TabEdits {
+    unsaved: Rc<dyn Fn(&App) -> bool>,
+    save: SaveFn,
+    observe: ObserveFn,
+}
+
+impl TabEdits {
+    pub fn of<V: Unsaved>(view: &Entity<V>) -> Self {
+        let (reads, saves, observed) = (view.downgrade(), view.downgrade(), view.downgrade());
+        Self {
+            unsaved: Rc::new(move |cx| {
+                (reads.upgrade()).is_some_and(|view| view.read(cx).unsaved(cx))
+            }),
+            save: Rc::new(move |done, window, cx| match saves.upgrade() {
+                Some(view) => view.update(cx, |view, cx| view.save(done, window, cx)),
+                None => done(false, cx),
+            }),
+            observe: Rc::new(move |changed, cx| match observed.upgrade() {
+                Some(view) => cx.observe(&view, move |_, cx| changed(cx)),
+                None => Subscription::new(|| {}),
+            }),
+        }
+    }
+
+    pub fn unsaved(&self, cx: &App) -> bool {
+        (self.unsaved)(cx)
+    }
+
+    pub fn save(&self, done: SaveDone, window: &mut Window, cx: &mut App) {
+        (self.save)(done, window, cx)
+    }
+
+    /// Call `changed` whenever the view may have changed, for as long as
+    /// the subscription is kept.
+    pub fn observe(&self, changed: impl Fn(&mut App) + 'static, cx: &mut App) -> Subscription {
+        (self.observe)(Box::new(changed), cx)
     }
 }
 
@@ -544,6 +616,33 @@ impl Host {
             workspace.replace_tab(agent, tab, title, view, window, cx)
         })
         .unwrap_or(false)
+    }
+
+    /// Open the agent's file at `path`, relative to its working directory,
+    /// in a tab of its own, for the user to read or edit; `done` hears, once
+    /// and never from inside this call, whether it was opened, and if not
+    /// why — a file that is not text, for one.
+    pub fn open_file(
+        &self,
+        agent: &AgentId,
+        path: String,
+        done: OpenDone,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        match self.workspace.upgrade() {
+            Some(workspace) => workspace.update(cx, |workspace, cx| {
+                workspace.open_file(agent, path, done, window, cx)
+            }),
+            None => cx.defer(move |cx| done(Err("harmonium is closing".into()), cx)),
+        }
+    }
+
+    /// Whether [`Self::open_file`] can open anything: an extension that
+    /// opens files is built in.
+    pub fn opens_files(&self, cx: &App) -> bool {
+        self.read(cx, |workspace, _| workspace.opens_files())
+            .unwrap_or(false)
     }
 
     /// The spawn dialog's form as a view to place anywhere. Submitting it

@@ -230,6 +230,8 @@ impl Workspace {
                 }
             })
             .map(|draft| draft.id)
+            // Newest first, like the agents they spawn.
+            .rev()
             .collect()
     }
 

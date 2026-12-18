@@ -22,7 +22,8 @@ a name: an existing branch or PR in a worktree, a new branch off the default
 branch, or the project's own checkout. The spawn dialog can force the choice
 (**Workspace**: Auto / New worktree / Repository root) and a **Base branch**.
 `+` on a project, or `ctrl-shift-n`, opens the task form as a draft in the
-sidebar.
+sidebar. New tasks go to the top of the project, or of the group they are
+spawned from.
 
 - **Fetch first** (on by default) fetches a remote — `origin` unless you
   pick another — and refuses to branch from a base that is behind it;

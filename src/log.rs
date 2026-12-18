@@ -7,7 +7,6 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Oldest entries are dropped once the buffer grows past this.
 const CAPACITY: usize = 500;
@@ -20,7 +19,7 @@ pub enum Level {
 
 #[derive(Clone)]
 pub struct Entry {
-    /// `HH:MM:SS`, UTC — see [`timestamp`].
+    /// `HH:MM:SS`, local time — see [`timestamp`].
     pub time: String,
     pub level: Level,
     pub message: String,
@@ -75,15 +74,8 @@ pub fn clear() {
     VERSION.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Wall clock as `HH:MM:SS`. UTC, because turning epoch seconds into local
-/// time needs a timezone database and no dependency here is worth that for a
-/// debug panel. Shared with the restart rule drawn in a terminal, which says
-/// UTC on it for that reason.
+/// Wall clock as `HH:MM:SS` on the machine's own timezone, through
+/// [`crate::clock`]. Shared with the restart rule drawn in a terminal.
 pub fn timestamp() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|since| since.as_secs())
-        .unwrap_or(0);
-    let day = secs % 86_400;
-    format!("{:02}:{:02}:{:02}", day / 3600, (day % 3600) / 60, day % 60)
+    crate::clock::hhmmss(crate::clock::now())
 }

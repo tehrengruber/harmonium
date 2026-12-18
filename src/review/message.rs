@@ -269,7 +269,7 @@ pub fn render(
         out,
         "Line numbers are state {}: taken {}, {head}{uncommitted}.",
         sent.to.0,
-        utc(to.taken)
+        crate::clock::datetime(to.taken)
     );
     out += match sent.verdict {
         Some(Verdict::Approve) => {
@@ -753,29 +753,6 @@ pub(super) fn language(path: &str) -> &'static str {
         _ => "",
     }
 }
-
-/// Seconds since the epoch as `2026-12-05 14:02 UTC`: no timezone database
-/// here to say local time.
-pub(super) fn utc(secs: u64) -> String {
-    let days = (secs / 86_400) as i64;
-    let day = secs % 86_400;
-    // Howard Hinnant's days-to-civil.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    format!(
-        "{y:04}-{m:02}-{d:02} {:02}:{:02} UTC",
-        day / 3600,
-        (day % 3600) / 60
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -850,13 +827,16 @@ mod tests {
             &[Anchor::Overall],
             &state(2, true),
         );
+        // The state's stamp is shown on the machine's own clock, so the
+        // expected text is built with that clock rather than written out.
         assert!(
-            text.starts_with(
+            text.starts_with(&format!(
                 "# Review 1\n\n\
                  From Till (@till). Compares state 1 (the base, origin/main) with state 2.\n\
-                 Line numbers are state 2: taken 2025-12-05 14:02 UTC, HEAD a1b2c3d \"parse headers\", \
-                 with uncommitted changes.\n"
-            ),
+                 Line numbers are state 2: taken {}, HEAD a1b2c3d \"parse headers\", \
+                 with uncommitted changes.\n",
+                crate::clock::datetime(1_764_943_320)
+            )),
             "{text}"
         );
         assert!(text.contains("reply_to_thread(thread, text)"), "{text}");
@@ -1182,13 +1162,6 @@ mod tests {
             "````markdown\nlet s = \"```\";\n````\n\n"
         );
         assert_eq!(quote("Makefile", &["all:".into()]), "```\nall:\n```\n\n");
-    }
-
-    #[test]
-    fn times_are_utc_dates() {
-        assert_eq!(utc(0), "1970-01-01 00:00 UTC");
-        assert_eq!(utc(951_782_400), "2000-02-29 00:00 UTC");
-        assert_eq!(utc(1_764_943_320), "2025-12-05 14:02 UTC");
     }
 
     #[test]

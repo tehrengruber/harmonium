@@ -11,9 +11,10 @@ use anyhow::{bail, Context as _, Result};
 use serde_json::{json, Value};
 
 use super::diff::diff_paths;
-use super::message::{compose, utc};
+use super::message::compose;
 use super::state::{self, entry, tree_entries, Entry, State, StateId};
 use super::store::{By, Review, ReviewId, Target, ThreadId};
+use crate::clock::datetime;
 use crate::mcp::protocol::Tool;
 
 /// Who reviews is named so in the channel messages.
@@ -376,7 +377,7 @@ pub fn threads(review: &Review, all: bool) -> Value {
                     let mut said = json!({
                         "from": from,
                         "text": message.body,
-                        "written": utc(message.written),
+                        "written": datetime(message.written),
                     });
                     if let Some(suggestion) = &message.suggestion {
                         said["suggested_code"] = json!(suggestion);
@@ -432,7 +433,7 @@ fn list(review: &Review, states: &Path) -> Value {
         }
         listed.push(json!({
             "id": id.0,
-            "taken": utc(state.taken),
+            "taken": datetime(state.taken),
             "commit": state.commit,
             "uncommitted": state.listed().next().is_some(),
             "roles": roles,
@@ -444,7 +445,7 @@ fn list(review: &Review, states: &Path) -> Value {
         .map(|sent| {
             json!({
                 "review": sent.id.0,
-                "sent": utc(sent.sent),
+                "sent": datetime(sent.sent),
                 "from": sent.from.0,
                 "to": sent.to.0,
                 "comments": review.sent_in(sent.id).map(|(_, said)| said.len()).sum::<usize>(),
@@ -624,7 +625,8 @@ mod tests {
         assert_eq!(listed["states"][1]["uncommitted"], true);
         assert_eq!(
             listed["reviews"],
-            json!([{ "review": 1, "sent": "1970-01-01 00:00 UTC", "from": 1, "to": 2, "comments": 1 }])
+            // The epoch, on whatever clock the machine keeps.
+            json!([{ "review": 1, "sent": datetime(0), "from": 1, "to": 2, "comments": 1 }])
         );
     }
 

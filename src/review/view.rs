@@ -35,12 +35,13 @@ use std::ops::Not as _;
 use super::agent::{AgentReview, Asked, Shown};
 use super::anchor::{Anchor, Outdated};
 use super::file_tree;
-use super::message::{compared_from, language, suggestion_hunk, utc};
+use super::message::{compared_from, language, suggestion_hunk};
 use super::repo::Base;
 use super::store::{
     Asking, By, Message, Point, Removed, Review, ReviewId, Side, Target, Thread, ThreadId, Verdict,
     View,
 };
+use crate::clock::datetime;
 use crate::extension::TabLabel;
 use crate::mcp::Mcp;
 use crate::paging::{PageDown, PageUp, Paged as _};
@@ -1464,7 +1465,7 @@ impl ReviewTab {
                     Verdict::RequestChanges => ("changes requested", theme::warn()),
                     Verdict::Comment => ("comments only", theme::fg_dim()),
                 }),
-                meta: format!("{} · {}", sent.reviewer, utc(sent.sent)),
+                meta: format!("{} · {}", sent.reviewer, datetime(sent.sent)),
                 lines,
                 summary: sent.summary.clone(),
             };
@@ -3939,7 +3940,7 @@ fn no_changes(review: &Review, shown: &Shown) -> String {
         "No changes from {} to {} (code as of {}).",
         point_label(review, &review.view.from).to_lowercase(),
         point_label(review, &review.view.to).to_lowercase(),
-        utc(shown.taken)
+        datetime(shown.taken)
     )
 }
 

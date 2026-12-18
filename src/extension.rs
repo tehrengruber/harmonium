@@ -220,6 +220,9 @@ pub type TabOpenFn = Box<dyn Fn(&AgentId, &mut Window, &mut App) -> TabView>;
 pub struct TabView {
     pub view: AnyView,
     pub focus: Option<FocusHandle>,
+    /// For a view that can hold edits not saved yet: its tab is marked
+    /// while it does, and closing it asks first.
+    pub edits: Option<TabEdits>,
 }
 
 impl<V: Render> From<Entity<V>> for TabView {
@@ -227,7 +230,63 @@ impl<V: Render> From<Entity<V>> for TabView {
         Self {
             view: view.into(),
             focus: None,
+            edits: None,
         }
+    }
+}
+
+/// A tab's view that can hold edits not saved yet.
+pub trait Unsaved: Render {
+    fn unsaved(&self, cx: &App) -> bool;
+
+    /// Save the edits. `done` hears, once, whether they are saved; when
+    /// not, the view shows why.
+    fn save(&mut self, done: SaveDone, window: &mut Window, cx: &mut gpui::Context<Self>);
+}
+
+pub type SaveDone = Box<dyn FnOnce(bool, &mut App)>;
+
+type SaveFn = Rc<dyn Fn(SaveDone, &mut Window, &mut App)>;
+type ObserveFn = Rc<dyn Fn(Box<dyn Fn(&mut App)>, &mut App) -> Subscription>;
+
+/// An [`Unsaved`] view, as harmonium holds it beside the tab.
+#[derive(Clone)]
+pub struct TabEdits {
+    unsaved: Rc<dyn Fn(&App) -> bool>,
+    save: SaveFn,
+    observe: ObserveFn,
+}
+
+impl TabEdits {
+    pub fn of<V: Unsaved>(view: &Entity<V>) -> Self {
+        let (reads, saves, observed) = (view.downgrade(), view.downgrade(), view.downgrade());
+        Self {
+            unsaved: Rc::new(move |cx| {
+                (reads.upgrade()).is_some_and(|view| view.read(cx).unsaved(cx))
+            }),
+            save: Rc::new(move |done, window, cx| match saves.upgrade() {
+                Some(view) => view.update(cx, |view, cx| view.save(done, window, cx)),
+                None => done(false, cx),
+            }),
+            observe: Rc::new(move |changed, cx| match observed.upgrade() {
+                Some(view) => cx.observe(&view, move |_, cx| changed(cx)),
+                None => Subscription::new(|| {}),
+            }),
+        }
+    }
+
+    pub fn unsaved(&self, cx: &App) -> bool {
+        (self.unsaved)(cx)
+    }
+
+    pub fn save(&self, done: SaveDone, window: &mut Window, cx: &mut App) {
+        (self.save)(done, window, cx)
+    }
+
+    /// Call `changed` whenever the view may have changed, for as long as
+    /// the subscription is kept.
+    pub fn observe(&self, changed: impl Fn(&mut App) + 'static, cx: &mut App) -> Subscription {
+        (self.observe)(Box::new(changed), cx)
     }
 }
 

@@ -40,22 +40,34 @@
 //!   budget and handing gpui the result.
 //!
 //! What is shown is the bytes that were checked; later changes to the file
-//! do not reach the tab.
+//! reach the tab only when the agent shows it again or the user reloads it.
+//!
+//! # Editing Markdown
+//!
+//! The user can edit a Markdown file in its tab and save it. That too goes
+//! through the agent's `harmonium-mcp` ([`Mcp::file`]), which reads and
+//! writes the file in the agent's sandbox: the app still opens no path, and
+//! can write nothing the agent could not. A save replaces the file only if
+//! it still holds what the user started from; otherwise the user picks
+//! between their text and the file's. A reread file is as untrusted as a
+//! shown one, and checked the same way ([`markdown`]).
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use base64::Engine as _;
-use gpui::{App, AppContext as _, Entity, Focusable, Image, ImageFormat, Render, Window};
+use gpui::{
+    App, AppContext as _, Entity, Focusable, Image, ImageFormat, Render, WeakEntity, Window,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::extension::{Extension, Host, TabView, WorkspaceEvent};
-use crate::mcp::protocol::{FileArg, Tool, MAX_FILE_BYTES};
-use crate::mcp::{self, Call, Mcp};
+use crate::extension::{Extension, Host, TabEdits, TabView, WorkspaceEvent};
+use crate::mcp::protocol::{FileArg, FileOp, Tool, MAX_FILE_BYTES};
+use crate::mcp::{self, Call, FileDone, Mcp};
 use crate::state::AgentId;
 
 mod image_view;
@@ -67,6 +79,10 @@ use image_view::ImageView;
 use markdown_view::MarkdownView;
 use pdf::PdfView;
 
+/// Reads and writes the file a tab shows, in its agent's sandbox: the
+/// agent's [`Mcp::file`], or a stand-in in tests.
+type Files = Rc<dyn Fn(FileOp, FileDone, &mut App)>;
+
 const INSTRUCTIONS: &str = "\
 show_file opens an image (PNG, JPEG, GIF, WebP, BMP), a PDF or a Markdown file in a harmonium \
 tab beside your session, for what is better seen than described: a screenshot, a plot. \
@@ -74,7 +90,8 @@ Pass the tab id it answers with as tab to update that tab instead of opening ano
 Draft text that needs the user's input in a Markdown file and show it, rather than in your \
 reply: a commit message, a pull request or issue, an email, a plan, a document. The user reads \
 it rendered, selects and copies from it, and answers you; revise the file and show it again \
-in the same tab.";
+in the same tab. The user can also edit a Markdown file in its tab and save it: read it again \
+before you change it yourself.";
 
 /// Larger text is refused: it is parsed and laid out in the app.
 const MAX_TEXT_BYTES: usize = 1024 * 1024;
@@ -84,13 +101,18 @@ const MAX_TEXT_BYTES: usize = 1024 * 1024;
 const MAX_SIDE: u32 = 8192;
 
 pub fn install(host: &Host, mcp: &Mcp, cx: &mut App) {
+    markdown_view::init(cx);
     let owned = Rc::new(RefCell::new(HashSet::new()));
-    let forgets = owned.clone();
+    let markdown = Rc::new(RefCell::new(HashMap::new()));
+    let (forgets, forgets_markdown) = (owned.clone(), markdown.clone());
     host.subscribe(cx, move |event, _| {
         if let WorkspaceEvent::AgentRemoved { agent } = event {
             forgets
                 .borrow_mut()
                 .retain(|(owner, _): &(AgentId, String)| owner != agent);
+            forgets_markdown
+                .borrow_mut()
+                .retain(|(owner, _): &(AgentId, String), _| owner != agent);
         }
     })
     .detach();
@@ -99,11 +121,15 @@ pub fn install(host: &Host, mcp: &Mcp, cx: &mut App) {
             host: host.clone(),
             mcp: mcp.clone(),
             owned,
+            markdown,
         }),
         cx,
     );
     host.register_extension(FileView, cx);
 }
+
+/// The Markdown views `show_file` opened, by agent and tab id.
+type MarkdownTabs = HashMap<(AgentId, String), WeakEntity<MarkdownView>>;
 
 /// Nothing to add to harmonium but the tabs the tool opens.
 struct FileView;
@@ -116,6 +142,9 @@ struct FileTools {
     /// The tabs `show_file` opened, by agent and tab id: the only ones it
     /// replaces. Some may have been closed since.
     owned: Rc<RefCell<HashSet<(AgentId, String)>>>,
+    /// Those of them showing Markdown, which the user may be editing: the
+    /// same file shown again goes into the view, rather than replacing it.
+    markdown: Rc<RefCell<MarkdownTabs>>,
 }
 
 #[derive(Deserialize)]
@@ -179,19 +208,17 @@ impl mcp::Tools for FileTools {
                 return self.mcp.answer::<()>(reply, Err(error), cx);
             }
         };
-        let (host, mcp, owned) = (self.host.clone(), self.mcp.clone(), self.owned.clone());
         let tab = params.tab;
-        let not_yours = |tab: &str| {
-            format!(
-                "there is no tab {tab} of yours from show_file: the user may have closed it. \
-                 Leave out tab to open a new one."
-            )
-        };
         if let Some(tab) = &tab {
-            if !owned.borrow().contains(&(caller.id.clone(), tab.clone())) {
+            if !self
+                .owned
+                .borrow()
+                .contains(&(caller.id.clone(), tab.clone()))
+            {
                 return self.mcp.answer::<()>(reply, Err(not_yours(tab)), cx);
             }
         }
+        let tools = self.clone_handles();
         // Off the UI thread: an image is checked whole, and a PDF's renderer
         // started on it.
         let checked = cx.background_spawn(async move { load(params.path) });
@@ -199,79 +226,137 @@ impl mcp::Tools for FileTools {
             .spawn(cx, async move |cx| {
                 let result = match checked.await {
                     Ok(shown) => cx
-                        .update(|window, cx| {
-                            let title = shown
-                                .path
-                                .rsplit('/')
-                                .find(|part| !part.is_empty())
-                                .unwrap_or(&shown.path)
-                                .to_string();
-                            let path = shown.path.clone();
-                            let (format, extent, view) = match shown.content {
-                                Content::Image {
-                                    image,
-                                    width,
-                                    height,
-                                } => {
-                                    let format = image.format.extension();
-                                    let size = (width, height);
-                                    let view = cx.new(|_| ImageView::new(path, image, size));
-                                    (format, Extent::Image { width, height }, view.into())
-                                }
-                                Content::Pdf(document) => {
-                                    let pages = document.pages();
-                                    let view =
-                                        cx.new(|cx| PdfView::new(path, document, window, cx));
-                                    ("pdf", Extent::Pdf { pages }, focused(view, cx))
-                                }
-                                Content::Markdown(text) => {
-                                    let lines = text.lines().count();
-                                    let view = cx.new(|cx| MarkdownView::new(path, text, cx));
-                                    let view = focused(view, cx);
-                                    ("markdown", Extent::Markdown { lines }, view)
-                                }
-                            };
-                            let shown_in = match tab {
-                                Some(tab) => {
-                                    if host.replace_tab(
-                                        &caller.id,
-                                        &tab,
-                                        title.into(),
-                                        view,
-                                        window,
-                                        cx,
-                                    ) {
-                                        Ok(tab)
-                                    } else {
-                                        // Closed by the user: gone for good.
-                                        owned
-                                            .borrow_mut()
-                                            .remove(&(caller.id.clone(), tab.clone()));
-                                        Err(not_yours(&tab))
-                                    }
-                                }
-                                None => host
-                                    .open_tab(&caller.id, title.into(), view, window, cx)
-                                    .inspect(|tab| {
-                                        owned.borrow_mut().insert((caller.id.clone(), tab.clone()));
-                                    })
-                                    .ok_or_else(|| {
-                                        "harmonium no longer has you as an agent".into()
-                                    }),
-                            };
-                            shown_in.map(|tab| ShowFileResult {
-                                tab,
-                                shown: shown.path,
-                                format,
-                                extent,
-                            })
-                        })
+                        .update(|window, cx| tools.show(shown, tab, &caller.id, window, cx))
                         .unwrap_or_else(|_| Err("harmonium is closing".into())),
                     Err(error) => Err(error),
                 };
-                cx.update(|_, cx| mcp.answer(reply, result, cx)).ok();
+                cx.update(|_, cx| tools.mcp.answer(reply, result, cx)).ok();
             })
             .detach();
+    }
+}
+
+fn not_yours(tab: &str) -> String {
+    format!(
+        "there is no tab {tab} of yours from show_file: the user may have closed it. \
+         Leave out tab to open a new one."
+    )
+}
+
+impl FileTools {
+    fn clone_handles(&self) -> Self {
+        Self {
+            host: self.host.clone(),
+            mcp: self.mcp.clone(),
+            owned: self.owned.clone(),
+            markdown: self.markdown.clone(),
+        }
+    }
+
+    /// Put `shown` in front of the user: in `tab`, or a new tab.
+    fn show(
+        &self,
+        shown: Loaded,
+        tab: Option<String>,
+        agent: &AgentId,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<ShowFileResult, String> {
+        let title = shown
+            .path
+            .rsplit('/')
+            .find(|part| !part.is_empty())
+            .unwrap_or(&shown.path)
+            .to_string();
+        let path = shown.path.clone();
+        let key = tab.as_ref().map(|tab| (agent.clone(), tab.clone()));
+        let editing = key.as_ref().and_then(|key| {
+            self.markdown
+                .borrow()
+                .get(key)
+                .and_then(WeakEntity::upgrade)
+        });
+        let mut markdown_view = None;
+        let (format, extent, view) = match (shown.content, editing) {
+            // The same file again: into the view, which keeps the user's
+            // place, and their edits if they have any.
+            (Content::Markdown(markdown), Some(view)) if view.read(cx).path() == path => {
+                let lines = markdown.text.lines().count();
+                view.update(cx, |view, cx| view.shown_again(markdown, window, cx));
+                markdown_view = Some(view.downgrade());
+                ("markdown", Extent::Markdown { lines }, editable(view, cx))
+            }
+            (_, Some(view)) if view.read(cx).unsaved() => {
+                return Err(format!(
+                    "the user has unsaved edits of {} in tab {}: leave out tab to show \
+                     this file in a new one",
+                    view.read(cx).path(),
+                    tab.unwrap_or_default()
+                ));
+            }
+            (
+                Content::Image {
+                    image,
+                    width,
+                    height,
+                },
+                _,
+            ) => {
+                let format = image.format.extension();
+                let size = (width, height);
+                let view = cx.new(|_| ImageView::new(path, image, size));
+                (format, Extent::Image { width, height }, view.into())
+            }
+            (Content::Pdf(document), _) => {
+                let pages = document.pages();
+                let view = cx.new(|cx| PdfView::new(path, document, window, cx));
+                ("pdf", Extent::Pdf { pages }, focused(view, cx))
+            }
+            (Content::Markdown(markdown), _) => {
+                let lines = markdown.text.lines().count();
+                let files: Files = {
+                    let (mcp, agent) = (self.mcp.clone(), agent.clone());
+                    Rc::new(move |op, done, cx| mcp.file(&agent, op, done, cx))
+                };
+                let view = cx.new(|cx| MarkdownView::new(path, markdown, files, cx));
+                markdown_view = Some(view.downgrade());
+                ("markdown", Extent::Markdown { lines }, editable(view, cx))
+            }
+        };
+        let tab = match tab {
+            Some(tab) => {
+                if !self
+                    .host
+                    .replace_tab(agent, &tab, title.into(), view, window, cx)
+                {
+                    // Closed by the user: gone for good.
+                    let key = (agent.clone(), tab.clone());
+                    self.owned.borrow_mut().remove(&key);
+                    self.markdown.borrow_mut().remove(&key);
+                    return Err(not_yours(&tab));
+                }
+                tab
+            }
+            None => {
+                let tab = self
+                    .host
+                    .open_tab(agent, title.into(), view, window, cx)
+                    .ok_or_else(|| "harmonium no longer has you as an agent".to_string())?;
+                self.owned.borrow_mut().insert((agent.clone(), tab.clone()));
+                tab
+            }
+        };
+        let key = (agent.clone(), tab.clone());
+        match markdown_view {
+            Some(view) => self.markdown.borrow_mut().insert(key, view),
+            None => self.markdown.borrow_mut().remove(&key),
+        };
+        Ok(ShowFileResult {
+            tab,
+            shown: shown.path,
+            format,
+            extent,
+        })
     }
 }
 
@@ -282,6 +367,16 @@ fn focused<V: Render + Focusable>(view: Entity<V>, cx: &App) -> TabView {
     TabView {
         focus: Some(view.focus_handle(cx)),
         view: view.into(),
+        edits: None,
+    }
+}
+
+/// [`focused`], for a view the user edits: its tab is marked while it has
+/// unsaved edits, and closing it asks first.
+fn editable(view: Entity<MarkdownView>, cx: &App) -> TabView {
+    TabView {
+        edits: Some(TabEdits::of(&view)),
+        ..focused(view, cx)
     }
 }
 
@@ -334,7 +429,51 @@ enum Content {
         height: u32,
     },
     Pdf(pdf::Document),
-    Markdown(String),
+    Markdown(Markdown),
+}
+
+/// A Markdown file as [`markdown`] checked it.
+#[derive(Clone, Debug, PartialEq)]
+struct Markdown {
+    text: String,
+    /// The bytes as they were sent, base64: what a save expects to find.
+    raw: String,
+    /// Began with a byte order mark, which `text` leaves out and a save
+    /// puts back.
+    bom: bool,
+}
+
+/// The bytes of a [`FileArg`]'s `content`, if they are not too many.
+fn decode(path: &str, content: &str) -> Result<Vec<u8>, String> {
+    // Checked here too: the sender is the agent's, and need not have.
+    if content.len() as u64 > MAX_FILE_BYTES.div_ceil(3) * 4 {
+        return Err(format!(
+            "{path} is larger than {} MiB",
+            MAX_FILE_BYTES / 1024 / 1024
+        ));
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(content)
+        .map_err(|error| format!("{path}: the content is not base64: {error}"))
+}
+
+/// `file` as Markdown, if its content is [`text`]: for a file read again,
+/// whose name was checked when it was first shown.
+fn markdown(file: &FileArg) -> Result<Markdown, String> {
+    let path = &file.path;
+    let bytes = decode(path, &file.content)?;
+    let found = kind(&bytes).map_err(|error| format!("{path}: {error}"))?;
+    if found != Kind::Markdown {
+        return Err(format!("{path}: the content is {}", found.label()));
+    }
+    checked_markdown(path, bytes, file.content.clone())
+}
+
+/// `bytes`, which [`kind`] found could be text, sent as `raw`.
+fn checked_markdown(path: &str, bytes: Vec<u8>, raw: String) -> Result<Markdown, String> {
+    let bom = bytes.starts_with("\u{feff}".as_bytes());
+    let text = text(bytes).map_err(|error| format!("{path}: {error}"))?;
+    Ok(Markdown { text, raw, bom })
 }
 
 /// What a file is shown as. Its name says which, and its content must
@@ -396,16 +535,7 @@ fn kind(bytes: &[u8]) -> Result<Kind, String> {
 fn load(file: FileArg) -> Result<Loaded, String> {
     let FileArg { path, content } = file;
     let named = Kind::named(&path).map_err(|error| format!("{path}: {error}"))?;
-    // Checked here too: the sender is the agent's, and need not have.
-    if content.len() as u64 > MAX_FILE_BYTES.div_ceil(3) * 4 {
-        return Err(format!(
-            "{path} is larger than {} MiB",
-            MAX_FILE_BYTES / 1024 / 1024
-        ));
-    }
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(content)
-        .map_err(|error| format!("{path}: the content is not base64: {error}"))?;
+    let bytes = decode(&path, &content)?;
     let found = kind(&bytes).map_err(|error| format!("{path}: {error}"))?;
     if found != named {
         return Err(format!(
@@ -414,18 +544,18 @@ fn load(file: FileArg) -> Result<Loaded, String> {
             found.label()
         ));
     }
+    if found == Kind::Markdown {
+        let markdown = checked_markdown(&path, bytes, content)?;
+        return Ok(Loaded {
+            path,
+            content: Content::Markdown(markdown),
+        });
+    }
     if found == Kind::Pdf {
         let document = pdf::open(bytes).map_err(|error| format!("{path}: {error}"))?;
         return Ok(Loaded {
             path,
             content: Content::Pdf(document),
-        });
-    }
-    if found == Kind::Markdown {
-        let text = text(bytes).map_err(|error| format!("{path}: {error}"))?;
-        return Ok(Loaded {
-            path,
-            content: Content::Markdown(text),
         });
     }
     let (format, width, height) = check(&bytes).map_err(|error| format!("{path}: {error}"))?;
@@ -545,10 +675,14 @@ mod tests {
         };
         assert_eq!((image.format, width, height), (ImageFormat::Png, 1, 1));
         let loaded = load(file("/work/draft.md", b"\xef\xbb\xbf# Draft\n")).unwrap();
-        let Content::Markdown(text) = loaded.content else {
+        let Content::Markdown(markdown) = loaded.content else {
             panic!("not text")
         };
-        assert_eq!(text, "# Draft\n", "the byte order mark is left out");
+        assert_eq!(
+            markdown.text, "# Draft\n",
+            "the byte order mark is left out"
+        );
+        assert!(markdown.bom, "and put back on a save");
         // Named like an image, but text: refused, without showing it.
         let error = load(file("/work/secret.png", b"password=hunter2\n"))
             .err()

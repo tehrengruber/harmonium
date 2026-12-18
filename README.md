@@ -64,7 +64,7 @@ and these tools:
 | --- | --- |
 | `list_agents`, `list_projects`, `send_message`, `spawn_agent` | message other agents and ask for new ones; a message an agent may not send yet, and every spawn, waits for you to allow it in the **Messages** tab |
 | `close_after_merge` | an agent closes itself once git shows its branch merged into another agent's checkout (and no PR is open) |
-| `show_file` | opens an image (PNG, JPEG, GIF, WebP, BMP), a PDF or Markdown in a tab beside the agent; Markdown is selectable, for drafts the user is to answer |
+| `show_file` | opens an image (PNG, JPEG, GIF, WebP, BMP), a PDF or Markdown in a tab beside the agent; Markdown is selectable, for drafts the user is to answer, and editable beside a live preview (Edit, Save or cmd/ctrl-S, Reload; a ● marks unsaved edits, and closing asks to save them) |
 | `get_review`, `review_*`, `reply_to_thread`, `resolve_thread` | read your review of its changes and answer in its threads |
 
 **Messaging** in the task form and the agent dialog lets an agent message
@@ -87,7 +87,9 @@ Messages and review threads render Markdown, including LaTeX math (`$…$`,
 Safety: `show_file` contents are read inside the agent's sandbox and sent as
 bytes, checked by content, which must match the file name; harmonium never
 opens a path an agent names. PDFs are rendered in a separate, resource-limited
-`harmonium-pdf` process per tab.
+`harmonium-pdf` process per tab. Saving an edited Markdown file goes through
+the agent's `harmonium-mcp` too, and only over the content the edit started
+from: a file changed meanwhile is not overwritten without asking.
 
 Nothing is added to a command behind your back: the presets name what they
 use in their commands, and your own presets do the same. Each agent adds
@@ -282,7 +284,7 @@ src/
   mcp/            the channel into each agent (extension)
   collab/         messaging and spawning (on mcp)
   review/         diff review (on mcp)
-  file_view/      show_file: images, PDFs (on mcp)
+  file_view/      show_file: images, PDFs, Markdown and its editor (on mcp)
   math/           LaTeX math in Markdown
   agent_state.rs  what each agent is doing, from its hooks
   bin/            harmonium-mcp, harmonium-pdf, harmonium-math

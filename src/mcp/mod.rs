@@ -30,7 +30,7 @@ use crate::extension::{
 use crate::log;
 use crate::state::{self, AgentId};
 
-use protocol::{AppMessage, ChannelMessage, ClientMessage, Welcome};
+use protocol::{AppMessage, ChannelMessage, ClientMessage, FileOp, FileOutcome, Welcome};
 use server::ServerEvent;
 
 pub use server::ConnId;
@@ -103,6 +103,10 @@ pub struct Reply {
 /// Hears once whether a message reached its recipient's session.
 pub type Delivered = Box<dyn FnOnce(Result<(), String>, &mut App)>;
 
+/// Hears once what came of a [`FileOp`]: the client's outcome, or why
+/// there is none. The outcome is the agent's to say, so untrusted.
+pub type FileDone = Box<dyn FnOnce(Result<FileOutcome, String>, &mut App)>;
+
 /// The handle the server's users hold.
 #[derive(Clone)]
 pub struct Mcp {
@@ -130,6 +134,14 @@ impl Mcp {
     pub fn deliver(&self, to: &AgentInfo, message: ChannelMessage, done: Delivered, cx: &mut App) {
         self.hub
             .update(cx, |hub, cx| hub.deliver(to, message, done, cx));
+    }
+
+    /// Have `agent`'s `harmonium-mcp` do `op`, in its sandbox: the app never
+    /// opens a path an agent names (see [`protocol::FileArg`]). `done`
+    /// hears how it went, once and never from inside this call; an error
+    /// when no session of the agent's is connected to do it.
+    pub fn file(&self, agent: &AgentId, op: FileOp, done: FileDone, cx: &mut App) {
+        self.hub.update(cx, |hub, cx| hub.file(agent, op, done, cx));
     }
 
     /// Whether `agent`'s session has the server up and listening: a message
@@ -198,6 +210,8 @@ fn new(host: &Host, paths: Paths, cx: &mut App) -> (Mcp, McpExtension) {
         unconfirmed: HashMap::new(),
         providers: Vec::new(),
         tool_owners: HashMap::new(),
+        files: HashMap::new(),
+        next_file: 1,
     });
     let forgets = hub.clone();
     host.subscribe(cx, move |event, cx| {
@@ -426,6 +440,8 @@ struct Conn {
     ready: bool,
     /// Answers each message with whether it reached the agent.
     confirms: bool,
+    /// Answers [`AppMessage::FileRequest`]s.
+    files: bool,
 }
 
 struct Hub {
@@ -440,6 +456,9 @@ struct Hub {
     providers: Vec<Rc<dyn Tools>>,
     /// Which provider serves each tool, by name, as they were registered.
     tool_owners: HashMap<String, Rc<dyn Tools>>,
+    /// File requests sent, by connection and id, until they are answered.
+    files: HashMap<(ConnId, u64), FileDone>,
+    next_file: u64,
 }
 
 impl Hub {
@@ -489,6 +508,7 @@ impl Hub {
                         writer,
                         ready: false,
                         confirms: false,
+                        files: false,
                     },
                 );
             }
@@ -506,7 +526,14 @@ impl Hub {
     ) {
         let agent = self.conns.get(&conn).and_then(|conn| conn.agent.clone());
         match (message, agent) {
-            (ClientMessage::Hello { agent, token }, None) => {
+            (
+                ClientMessage::Hello {
+                    agent,
+                    token,
+                    files,
+                },
+                None,
+            ) => {
                 if self.tokens.borrow().get(&agent) != Some(&token) {
                     log::error(format!(
                         "mcp: connection {conn} has no valid token for agent {agent}"
@@ -516,6 +543,7 @@ impl Hub {
                 }
                 if let Some(conn) = self.conns.get_mut(&conn) {
                     conn.agent = Some(agent);
+                    conn.files = files;
                 }
                 self.send(conn, AppMessage::Welcome(self.welcome()));
             }
@@ -543,6 +571,14 @@ impl Hub {
             }
             (ClientMessage::Request { id, method, params }, Some(agent)) => {
                 self.call(agent, Reply { conn, id }, method, params, window, cx);
+            }
+            (ClientMessage::FileResponse { id, outcome }, Some(_)) => {
+                let Some(done) = self.files.remove(&(conn, id)) else {
+                    return log::error(format!(
+                        "mcp: connection {conn} answered file request {id}, which it was not sent"
+                    ));
+                };
+                cx.defer(move |cx| done(Ok(outcome), cx));
             }
             (_, _) => {
                 log::error(format!("mcp: connection {conn}: out of order"));
@@ -580,6 +616,7 @@ impl Hub {
             return;
         };
         let unconfirmed = self.unconfirmed.remove(&conn).unwrap_or_default();
+        self.fail_files(|(of, _)| *of == conn, "the agent's session went away", cx);
         if let Some(agent) = closed.agent {
             if closed.ready {
                 cx.notify();
@@ -626,6 +663,60 @@ impl Hub {
         let host = self.host.clone();
         let agent = to.id.clone();
         cx.defer(move |cx| host.ensure_running(&agent, cx));
+    }
+
+    fn file(&mut self, agent: &AgentId, op: FileOp, done: FileDone, cx: &mut Context<Self>) {
+        // The newest: an older one may be a session on its way out.
+        let Some(conn) = self
+            .conns
+            .iter()
+            .filter(|(_, conn)| conn.files && conn.agent.as_ref() == Some(agent))
+            .map(|(id, _)| *id)
+            .max()
+        else {
+            let error = "the agent's session is not connected to harmonium, or was started \
+                         before harmonium could save files: start or restart it, then try again";
+            cx.defer(move |cx| done(Err(error.into()), cx));
+            return;
+        };
+        let id = self.next_file;
+        self.next_file += 1;
+        self.send(conn, AppMessage::FileRequest { id, op });
+        self.files.insert((conn, id), done);
+        cx.spawn(async move |hub, cx| {
+            cx.background_executor()
+                .timer(protocol::REQUEST_TIMEOUT)
+                .await;
+            hub.update(cx, |hub, cx| {
+                hub.fail_files(
+                    |key| *key == (conn, id),
+                    "the agent's session did not answer",
+                    cx,
+                )
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Give up on the file requests `which` picks, with `error`.
+    fn fail_files(
+        &mut self,
+        which: impl Fn(&(ConnId, u64)) -> bool,
+        error: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let keys: Vec<_> = self
+            .files
+            .keys()
+            .filter(|key| which(key))
+            .copied()
+            .collect();
+        for key in keys {
+            if let Some(done) = self.files.remove(&key) {
+                cx.defer(move |cx| done(Err(error.into()), cx));
+            }
+        }
     }
 
     fn listening(&self, agent: &AgentId) -> bool {
@@ -842,6 +933,7 @@ pub(crate) mod tests {
             let hello = ClientMessage::Hello {
                 agent: agent.into(),
                 token: token.into(),
+                files: true,
             };
             self.event(
                 ServerEvent::Received {
@@ -1134,6 +1226,82 @@ pub(crate) mod tests {
         assert!(matches!(second.try_recv(), Ok(AppMessage::Message(m)) if m.text == "hello"));
         confirm(&fixture, 2, None, cx);
         assert_eq!(*outcome.borrow(), Some(Ok(())));
+    }
+
+    fn file(
+        fixture: &Fixture,
+        agent: &str,
+        cx: &mut VisualTestContext,
+    ) -> Rc<RefCell<Option<Result<FileOutcome, String>>>> {
+        let outcome = Rc::new(RefCell::new(None));
+        let heard = outcome.clone();
+        let mcp = fixture.mcp.clone();
+        let op = FileOp::Read {
+            path: "/repos/p/a.md".into(),
+        };
+        cx.update(|_, cx| {
+            mcp.file(
+                &agent.to_string(),
+                op,
+                Box::new(move |result, _| *heard.borrow_mut() = Some(result)),
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        outcome
+    }
+
+    /// A file is read or written by the agent's own `harmonium-mcp`, the
+    /// newest that says it can, and never by a plugin that does not.
+    #[gpui::test]
+    fn a_file_request_goes_to_the_agents_server_and_comes_back(cx: &mut TestAppContext) {
+        let (fixture, cx) = with_echo(cx);
+        let server = fixture.connect(2, "b", "t-b", cx);
+        // Newer, but a plugin, whose hello does not say `files`.
+        let plugin = fixture.connect(4, "b", "t-b", cx);
+        fixture.mcp.hub.update(cx, |hub, _| {
+            hub.conns.get_mut(&4).expect("connected").files = false;
+        });
+        let _other = fixture.connect(3, "a", "t-a", cx);
+
+        let outcome = file(&fixture, "b", cx);
+        let Ok(AppMessage::FileRequest { id, op }) = server.try_recv() else {
+            panic!("not asked");
+        };
+        assert!(matches!(op, FileOp::Read { path } if path == "/repos/p/a.md"));
+        assert!(plugin.try_recv().is_err(), "asked the plugin");
+        assert_eq!(*outcome.borrow(), None);
+        let written = ClientMessage::FileResponse {
+            id,
+            outcome: FileOutcome::Written,
+        };
+        // Only the connection asked can answer.
+        fixture.event(
+            ServerEvent::Received {
+                conn: 3,
+                message: written.clone(),
+            },
+            cx,
+        );
+        assert_eq!(*outcome.borrow(), None, "answered by another agent");
+        fixture.event(
+            ServerEvent::Received {
+                conn: 2,
+                message: written,
+            },
+            cx,
+        );
+        assert_eq!(*outcome.borrow(), Some(Ok(FileOutcome::Written)));
+
+        let outcome = file(&fixture, "b", cx);
+        fixture.close(2, cx);
+        assert_eq!(
+            *outcome.borrow(),
+            Some(Err("the agent's session went away".into()))
+        );
+        let outcome = file(&fixture, "b", cx);
+        let error = outcome.borrow().clone().expect("answered").unwrap_err();
+        assert!(error.contains("not connected"), "{error}");
     }
 
     #[gpui::test]

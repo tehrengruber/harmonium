@@ -6,6 +6,7 @@
 //! connection lives in a background task that keeps trying, and tool calls
 //! made while it is down fail with an error the agent can read.
 
+use crate::files;
 use crate::protocol::{AppMessage, ChannelMessage, ClientMessage, Welcome};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -67,8 +68,12 @@ impl Bridge {
                 welcome: watch::channel(None).0,
             }),
         };
-        let hello = serde_json::to_string(&ClientMessage::Hello { agent, token })
-            .expect("hello serializes");
+        let hello = serde_json::to_string(&ClientMessage::Hello {
+            agent,
+            token,
+            files: true,
+        })
+        .expect("hello serializes");
         tokio::spawn(bridge.clone().run(hello, inbox_tx));
         (bridge, inbox_rx)
     }
@@ -189,6 +194,7 @@ impl Bridge {
         }
 
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let answers = tx.clone();
         *self.inner.writer.lock().unwrap() = Some(tx);
         self.inner.connected.send_replace(true);
 
@@ -238,6 +244,22 @@ impl Bridge {
                     }
                     Ok(AppMessage::Message(message)) => {
                         let _ = inbox.send(message);
+                    }
+                    Ok(AppMessage::FileRequest { id, op }) => {
+                        // Off this loop: a file on a slow disk must not hold
+                        // up the answers to tool calls.
+                        let answers = answers.clone();
+                        tokio::spawn(async move {
+                            let outcome = tokio::task::spawn_blocking(move || files::serve(op))
+                                .await
+                                .unwrap_or_else(|error| crate::protocol::FileOutcome::Failed {
+                                    error: format!("harmonium-mcp failed: {error}"),
+                                });
+                            let response = ClientMessage::FileResponse { id, outcome };
+                            if let Ok(line) = serde_json::to_string(&response) {
+                                let _ = answers.send(line);
+                            }
+                        });
                     }
                     Err(e) => eprintln!("harmonium-mcp: ignoring unreadable line from app: {e}"),
                 }

@@ -107,6 +107,8 @@ pub type Delivered = Box<dyn FnOnce(Result<(), String>, &mut App)>;
 /// there is none. The outcome is the agent's to say, so untrusted.
 pub type FileDone = Box<dyn FnOnce(Result<FileOutcome, String>, &mut App)>;
 
+type FileListener = Rc<dyn Fn(&AgentId, &str, &mut App)>;
+
 /// The handle the server's users hold.
 #[derive(Clone)]
 pub struct Mcp {
@@ -138,10 +140,37 @@ impl Mcp {
 
     /// Have `agent`'s `harmonium-mcp` do `op`, in its sandbox: the app never
     /// opens a path an agent names (see [`protocol::FileArg`]). `done`
-    /// hears how it went, once and never from inside this call; an error
-    /// when no session of the agent's is connected to do it.
+    /// hears how it went, once and never from inside this call. An agent
+    /// whose session is not up is started, as for a message, and asked
+    /// once it is.
     pub fn file(&self, agent: &AgentId, op: FileOp, done: FileDone, cx: &mut App) {
         self.hub.update(cx, |hub, cx| hub.file(agent, op, done, cx));
+    }
+
+    /// Have `agent`'s `harmonium-mcp` watch `paths`, and no others, and say
+    /// when one of them changes on disk: to whatever
+    /// [`Self::on_file_changed`] registered.
+    pub fn watch(&self, agent: &AgentId, paths: Vec<String>, cx: &mut App) {
+        self.hub.update(cx, |hub, _| hub.watch(agent, paths));
+    }
+
+    /// Call `changed` with the agent and the file whenever a file it
+    /// [watches](Self::watch) changes on disk.
+    pub fn on_file_changed(
+        &self,
+        changed: impl Fn(&AgentId, &str, &mut App) + 'static,
+        cx: &mut App,
+    ) {
+        self.hub
+            .update(cx, |hub, _| hub.file_listeners.push(Rc::new(changed)));
+    }
+
+    /// Answer `method` with `tools`, whose [`Tools::call`] gets it, without
+    /// offering it as a tool: for what an agent's own hooks ask, through
+    /// `harmonium-mcp`, rather than its model.
+    pub fn register_internal(&self, method: &str, tools: Rc<dyn Tools>, cx: &mut App) {
+        self.hub
+            .update(cx, |hub, _| hub.internal.insert(method.into(), tools));
     }
 
     /// Whether `agent`'s session has the server up and listening: a message
@@ -211,6 +240,10 @@ fn new(host: &Host, paths: Paths, cx: &mut App) -> (Mcp, McpExtension) {
         providers: Vec::new(),
         tool_owners: HashMap::new(),
         files: HashMap::new(),
+        waiting_files: HashMap::new(),
+        watched: HashMap::new(),
+        file_listeners: Vec::new(),
+        internal: HashMap::new(),
         next_file: 1,
     });
     let forgets = hub.clone();
@@ -458,6 +491,13 @@ struct Hub {
     tool_owners: HashMap<String, Rc<dyn Tools>>,
     /// File requests sent, by connection and id, until they are answered.
     files: HashMap<(ConnId, u64), FileDone>,
+    /// File requests waiting for their agent's session to come up, by id.
+    waiting_files: HashMap<AgentId, Vec<(u64, FileOp, FileDone)>>,
+    /// The files each agent's server watches.
+    watched: HashMap<AgentId, Vec<String>>,
+    file_listeners: Vec<FileListener>,
+    /// Methods answered that are not offered as tools, by name.
+    internal: HashMap<String, Rc<dyn Tools>>,
     next_file: u64,
 }
 
@@ -542,10 +582,20 @@ impl Hub {
                     return;
                 }
                 if let Some(conn) = self.conns.get_mut(&conn) {
-                    conn.agent = Some(agent);
+                    conn.agent = Some(agent.clone());
                     conn.files = files;
                 }
                 self.send(conn, AppMessage::Welcome(self.welcome()));
+                if files {
+                    if let Some(paths) = self.watched.get(&agent).filter(|paths| !paths.is_empty())
+                    {
+                        let paths = paths.clone();
+                        self.send(conn, AppMessage::Watch { paths });
+                    }
+                    for (id, op, done) in self.waiting_files.remove(&agent).unwrap_or_default() {
+                        self.send_file(conn, id, op, done, cx);
+                    }
+                }
             }
             (ClientMessage::Ready { confirms }, Some(agent)) => {
                 if let Some(conn) = self.conns.get_mut(&conn) {
@@ -571,6 +621,14 @@ impl Hub {
             }
             (ClientMessage::Request { id, method, params }, Some(agent)) => {
                 self.call(agent, Reply { conn, id }, method, params, window, cx);
+            }
+            (ClientMessage::FileChanged { path }, Some(agent)) => {
+                let listeners = self.file_listeners.clone();
+                cx.defer(move |cx| {
+                    for listener in listeners {
+                        listener(&agent, &path, cx);
+                    }
+                });
             }
             (ClientMessage::FileResponse { id, outcome }, Some(_)) => {
                 let Some(done) = self.files.remove(&(conn, id)) else {
@@ -598,7 +656,8 @@ impl Hub {
         let Some(caller) = self.host.agent(&agent, cx) else {
             return self.answer::<()>(reply, Err("this agent is no longer in harmonium".into()));
         };
-        let Some(provider) = self.tool_owners.get(&tool).cloned() else {
+        let owner = (self.internal.get(&tool)).or_else(|| self.tool_owners.get(&tool));
+        let Some(provider) = owner.cloned() else {
             return self.answer::<()>(reply, Err(format!("unknown tool: {tool}")));
         };
         let call = Call {
@@ -665,22 +724,84 @@ impl Hub {
         cx.defer(move |cx| host.ensure_running(&agent, cx));
     }
 
-    fn file(&mut self, agent: &AgentId, op: FileOp, done: FileDone, cx: &mut Context<Self>) {
-        // The newest: an older one may be a session on its way out.
-        let Some(conn) = self
-            .conns
+    fn watch(&mut self, agent: &AgentId, paths: Vec<String>) {
+        if self.watched.get(agent) == Some(&paths) {
+            return;
+        }
+        if let Some(conn) = self.file_conn(agent) {
+            self.send(
+                conn,
+                AppMessage::Watch {
+                    paths: paths.clone(),
+                },
+            );
+        }
+        self.watched.insert(agent.clone(), paths);
+    }
+
+    /// The connection `agent`'s files are read and written over: the
+    /// newest that can, an older one may be a session on its way out.
+    fn file_conn(&self, agent: &AgentId) -> Option<ConnId> {
+        self.conns
             .iter()
             .filter(|(_, conn)| conn.files && conn.agent.as_ref() == Some(agent))
             .map(|(id, _)| *id)
             .max()
-        else {
-            let error = "the agent's session is not connected to harmonium, or was started \
-                         before harmonium could save files: start or restart it, then try again";
-            cx.defer(move |cx| done(Err(error.into()), cx));
-            return;
-        };
+    }
+
+    fn file(&mut self, agent: &AgentId, op: FileOp, done: FileDone, cx: &mut Context<Self>) {
         let id = self.next_file;
         self.next_file += 1;
+        if let Some(conn) = self.file_conn(agent) {
+            return self.send_file(conn, id, op, done, cx);
+        }
+        let Some(info) = self.host.agent(agent, cx).filter(takes_part) else {
+            let error = format!(
+                "the agent does not have the {ENVIRONMENT} environment, through which \
+                 harmonium reads and writes its files"
+            );
+            cx.defer(move |cx| done(Err(error), cx));
+            return;
+        };
+        // Started, as for a message, and asked once its server is up.
+        self.waiting_files
+            .entry(info.id.clone())
+            .or_default()
+            .push((id, op, done));
+        let (host, waiting) = (self.host.clone(), info.id);
+        cx.defer({
+            let agent = waiting.clone();
+            move |cx| host.ensure_running(&agent, cx)
+        });
+        cx.spawn(async move |hub, cx| {
+            cx.background_executor()
+                .timer(protocol::REQUEST_TIMEOUT)
+                .await;
+            hub.update(cx, |hub, cx| {
+                let Some(queue) = hub.waiting_files.get_mut(&waiting) else {
+                    return;
+                };
+                let Some(index) = queue.iter().position(|(queued, ..)| *queued == id) else {
+                    return;
+                };
+                let (_, _, done) = queue.remove(index);
+                let error = "the agent's session did not come up, or was started before \
+                             harmonium could read and write files: restart it, then try again";
+                cx.defer(move |cx| done(Err(error.into()), cx));
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn send_file(
+        &mut self,
+        conn: ConnId,
+        id: u64,
+        op: FileOp,
+        done: FileDone,
+        cx: &mut Context<Self>,
+    ) {
         self.send(conn, AppMessage::FileRequest { id, op });
         self.files.insert((conn, id), done);
         cx.spawn(async move |hub, cx| {
@@ -784,6 +905,10 @@ impl Hub {
         for (_, done) in waiting {
             cx.defer(move |cx| done(Err("the agent was removed".into()), cx));
         }
+        for (_, _, done) in self.waiting_files.remove(agent).unwrap_or_default() {
+            cx.defer(move |cx| done(Err("the agent was removed".into()), cx));
+        }
+        self.watched.remove(agent);
         self.tokens.borrow_mut().remove(agent);
         let _ = std::fs::remove_file(self.paths.config(agent));
         let _ = std::fs::remove_dir_all(self.paths.share(agent));
@@ -958,6 +1083,19 @@ pub(crate) mod tests {
                 method: method.into(),
                 params: Some(params),
             };
+            self.event(ServerEvent::Received { conn, message }, cx);
+        }
+
+        /// Answer the file request `id` sent over `conn`, as
+        /// `harmonium-mcp` would.
+        pub fn answer_file(
+            &self,
+            conn: ConnId,
+            id: u64,
+            outcome: FileOutcome,
+            cx: &mut VisualTestContext,
+        ) {
+            let message = ClientMessage::FileResponse { id, outcome };
             self.event(ServerEvent::Received { conn, message }, cx);
         }
 
@@ -1252,7 +1390,8 @@ pub(crate) mod tests {
     }
 
     /// A file is read or written by the agent's own `harmonium-mcp`, the
-    /// newest that says it can, and never by a plugin that does not.
+    /// newest that says it can, and never by a plugin that does not; with
+    /// none, once the agent's session is up.
     #[gpui::test]
     fn a_file_request_goes_to_the_agents_server_and_comes_back(cx: &mut TestAppContext) {
         let (fixture, cx) = with_echo(cx);
@@ -1299,9 +1438,79 @@ pub(crate) mod tests {
             *outcome.borrow(),
             Some(Err("the agent's session went away".into()))
         );
+        // No session: started, and asked once its server is up.
         let outcome = file(&fixture, "b", cx);
-        let error = outcome.borrow().clone().expect("answered").unwrap_err();
-        assert!(error.contains("not connected"), "{error}");
+        assert_eq!(*outcome.borrow(), None);
+        fixture.workspace.read_with(cx, |workspace, _| {
+            let started = workspace.unspawned_terminals.as_deref().unwrap_or_default();
+            assert!(started.contains(&"b".to_string()), "not started");
+        });
+        // Started with a token of its own.
+        let token = fixture.mcp.hub.read_with(cx, |hub, _| {
+            hub.tokens.borrow().get("b").cloned().expect("a token")
+        });
+        let again = fixture.connect(5, "b", &token, cx);
+        let next = again.try_recv();
+        assert!(
+            matches!(next, Ok(AppMessage::FileRequest { .. })),
+            "{next:?}"
+        );
+    }
+
+    /// The files an agent's server watches go to it on every connection and
+    /// whenever they change; what it says changed reaches the listeners.
+    #[gpui::test]
+    fn watched_files_are_named_to_the_server_and_changes_heard(cx: &mut TestAppContext) {
+        let (fixture, cx) = with_echo(cx);
+        let heard = Rc::new(RefCell::new(Vec::new()));
+        let hears = heard.clone();
+        let mcp = fixture.mcp.clone();
+        cx.update(|_, cx| {
+            mcp.on_file_changed(
+                move |agent, path, _| hears.borrow_mut().push((agent.clone(), path.to_string())),
+                cx,
+            );
+            mcp.watch(&"a".to_string(), vec!["/w/a.md".into()], cx);
+        });
+        let server = fixture.connect(1, "a", "t-a", cx);
+        let watched = |paths: &[&str]| AppMessage::Watch {
+            paths: paths.iter().map(|path| path.to_string()).collect(),
+        };
+        assert_eq!(server.try_recv().ok(), Some(watched(&["/w/a.md"])));
+        cx.update(|_, cx| mcp.watch(&"a".to_string(), vec!["/w/b.md".into()], cx));
+        assert_eq!(server.try_recv().ok(), Some(watched(&["/w/b.md"])));
+        cx.update(|_, cx| mcp.watch(&"a".to_string(), vec!["/w/b.md".into()], cx));
+        assert!(server.try_recv().is_err(), "named again unchanged");
+        let changed = ClientMessage::FileChanged {
+            path: "/w/b.md".into(),
+        };
+        fixture.event(
+            ServerEvent::Received {
+                conn: 1,
+                message: changed,
+            },
+            cx,
+        );
+        assert_eq!(*heard.borrow(), [("a".to_string(), "/w/b.md".to_string())]);
+    }
+
+    /// A method registered as internal is answered, but not offered to the
+    /// model as a tool.
+    #[gpui::test]
+    fn an_internal_method_is_answered_but_not_offered(cx: &mut TestAppContext) {
+        let (fixture, cx) = Fixture::new(vec![record("a")], cx);
+        let mcp = fixture.mcp.clone();
+        cx.update(|_, cx| {
+            cx.set_global(EchoMcp(mcp.clone()));
+            mcp.register_internal("echo", Rc::new(Echo), cx);
+        });
+        let received = fixture.hello(1, "a", "t-a", cx);
+        let Ok(AppMessage::Welcome(welcome)) = received.try_recv() else {
+            panic!("no welcome");
+        };
+        assert!(welcome.tools.is_empty(), "{:?}", welcome.tools);
+        fixture.call(1, 3, "echo", serde_json::json!({"x": 1}), cx);
+        assert_eq!(response(&received), (3, Ok(serde_json::json!({"x": 1}))));
     }
 
     #[gpui::test]

@@ -20,6 +20,7 @@
 //! Nothing but MCP may be written to stdout; diagnostics go to stderr, which
 //! claude keeps in its MCP log.
 
+mod before_edit;
 mod bridge;
 mod files;
 // Shared with the app, which includes the same file; see its docs.
@@ -33,10 +34,14 @@ use std::process::ExitCode;
 
 const USAGE: &str =
     "usage: harmonium-mcp [--agent <id>] [--token <token>] [--socket <path>] [--tools-only]
+       harmonium-mcp --before-edit [<file>] [--agent <id>] [--token <token>] [--socket <path>]
 Each of the first three left out is taken from $HARMONIUM_TASK_AGENT_ID, the
 file at $HARMONIUM_MCP_TOKEN_FILE and $HARMONIUM_MCP_SOCKET.
 --tools-only: serve the tools, but take no messages for the agent, for a
-client that does not show channel messages; something else takes them.";
+client that does not show channel messages; something else takes them.
+--before-edit: ask harmonium whether the agent may edit <file> (without one,
+the file in claude's hook input on stdin), for a hook to run before an edit
+tool: exits 2, saying why, when the user wants it left alone.";
 
 #[derive(Debug, PartialEq)]
 struct Args {
@@ -96,7 +101,13 @@ fn parse_args(
 }
 
 fn main() -> ExitCode {
-    let args = match parse_args(std::env::args().skip(1), |name| std::env::var(name).ok()) {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // `--before-edit`, and the file after it unless a flag comes next.
+    let before_edit = (args.first().map(String::as_str) == Some("--before-edit")).then(|| {
+        args.remove(0);
+        (args.first().is_some_and(|next| !next.starts_with("--"))).then(|| args.remove(0))
+    });
+    let args = match parse_args(args.into_iter(), |name| std::env::var(name).ok()) {
         Ok(args) => args,
         Err(message) => {
             eprintln!("{message}");
@@ -113,6 +124,9 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if let Some(path) = before_edit {
+        return runtime.block_on(before_edit::run(args.agent, args.token, args.socket, path));
+    }
     match runtime.block_on(run(args)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

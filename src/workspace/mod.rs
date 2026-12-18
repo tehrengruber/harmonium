@@ -359,6 +359,8 @@ pub struct Workspace {
     extensions: Vec<Box<dyn Extension>>,
     /// The tabs extensions give agents, in the order they were registered.
     extension_tab_kinds: Vec<AgentTabKind>,
+    /// What opens an agent's file in a tab, if an extension does.
+    file_opener: Option<extension::FileOpener>,
     /// The views of extension tabs opened so far, by agent and tab kind.
     /// Kept until the agent is removed.
     extension_views: HashMap<(AgentId, SharedString), crate::extension::TabView>,
@@ -468,6 +470,7 @@ impl Workspace {
             history_task: None,
             extensions: Vec::new(),
             extension_tab_kinds: Vec::new(),
+            file_opener: None,
             extension_views: HashMap::new(),
             opened_tabs: HashMap::new(),
             activities: HashMap::new(),
@@ -509,6 +512,9 @@ impl Workspace {
             }
         }
         self.extension_tab_kinds.extend(extension.agent_tab_kinds());
+        if let Some(opener) = extension.file_opener() {
+            self.file_opener = Some(opener);
+        }
         self.extensions.push(Box::new(extension));
     }
 
@@ -692,6 +698,34 @@ impl Workspace {
             });
         self.reveal_opened_tab(agent, &id, window, cx);
         Some(id)
+    }
+
+    /// See [`crate::extension::Host::open_file`].
+    pub(crate) fn open_file(
+        &mut self,
+        agent: &AgentId,
+        path: String,
+        done: extension::OpenDone,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let opened = match (self.file_opener.clone(), self.agent(agent, cx)) {
+            (None, _) => Err("files cannot be opened: harmonium was built without file_view"),
+            (_, None) => Err("the agent is gone"),
+            (Some(opener), Some(info)) => Ok((opener, info)),
+        };
+        match opened {
+            // After this update: the opener reaches back through the Host.
+            Ok((opener, info)) => {
+                window.defer(cx, move |window, cx| opener(&info, path, done, window, cx))
+            }
+            Err(error) => cx.defer(move |cx| done(Err(error.into()), cx)),
+        }
+    }
+
+    /// See [`crate::extension::Host::opens_files`].
+    pub(crate) fn opens_files(&self) -> bool {
+        self.file_opener.is_some()
     }
 
     /// See [`crate::extension::Host::replace_tab`].
@@ -6029,7 +6063,7 @@ mod tests {
         let (draft, tab) = open(false, cx);
         assert_eq!(title(&tab, cx).as_deref(), Some("plan.md"));
         edit(&draft, cx);
-        assert_eq!(title(&tab, cx).as_deref(), Some("plan.md \u{25cf}"));
+        assert_eq!(title(&tab, cx).as_deref(), Some("\u{25cf} plan.md"));
         click(format!("close:{tab}"), cx);
         assert!(title(&tab, cx).is_some(), "closed without asking");
         click("dialog-cancel".into(), cx);

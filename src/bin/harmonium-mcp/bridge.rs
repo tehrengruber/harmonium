@@ -27,6 +27,9 @@ const MAX_BACKOFF: Duration = Duration::from_secs(5);
 /// fail on the first connect still running.
 pub const CONNECT_GRACE: Duration = Duration::from_secs(2);
 
+/// How often the files the app has open are looked at for changes.
+const WATCH_EVERY: Duration = Duration::from_secs(1);
+
 type Reply = Result<Value, String>;
 
 #[derive(Clone)]
@@ -195,6 +198,11 @@ impl Bridge {
 
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         let answers = tx.clone();
+        let changes = tx.clone();
+        // The files the app has open, for this connection: it names them
+        // again on the next.
+        let watched = Arc::new(Mutex::new(files::Watched::default()));
+        let looked_at = watched.clone();
         *self.inner.writer.lock().unwrap() = Some(tx);
         self.inner.connected.send_replace(true);
 
@@ -245,6 +253,9 @@ impl Bridge {
                     Ok(AppMessage::Message(message)) => {
                         let _ = inbox.send(message);
                     }
+                    Ok(AppMessage::Watch { paths }) => {
+                        looked_at.lock().unwrap().set(paths);
+                    }
                     Ok(AppMessage::FileRequest { id, op }) => {
                         // Off this loop: a file on a slow disk must not hold
                         // up the answers to tool calls.
@@ -265,9 +276,28 @@ impl Bridge {
                 }
             }
         };
+        let watching = async {
+            let mut every = tokio::time::interval(WATCH_EVERY);
+            loop {
+                every.tick().await;
+                let watched = watched.clone();
+                let changed =
+                    tokio::task::spawn_blocking(move || watched.lock().unwrap().changed())
+                        .await
+                        .unwrap_or_default();
+                for path in changed {
+                    let line = serde_json::to_string(&ClientMessage::FileChanged { path })
+                        .expect("serializes");
+                    if changes.send(line).is_err() {
+                        return;
+                    }
+                }
+            }
+        };
         tokio::select! {
             _ = writing => {}
             _ = reading => {}
+            _ = watching => {}
         }
 
         self.inner.connected.send_replace(false);

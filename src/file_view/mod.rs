@@ -42,15 +42,27 @@
 //! What is shown is the bytes that were checked; later changes to the file
 //! reach the tab only when the agent shows it again or the user reloads it.
 //!
-//! # Editing Markdown
+//! # Opening and editing files
 //!
-//! The user can edit a Markdown file in its tab and save it. That too goes
-//! through the agent's `harmonium-mcp` ([`Mcp::file`]), which reads and
+//! The user can open any of an agent's files ([`Host::open_file`], from the
+//! review), edit text and Markdown in its tab and save it. Opening is not
+//! an exception to the first rule: the path is the user's pick, and is read
+//! like every other, by the agent's `harmonium-mcp`. Only what [`opened`]
+//! lets through is shown: what `show_file` shows, and other text. Saving goes
+//! through it too ([`Mcp::file`]), which reads and
 //! writes the file in the agent's sandbox: the app still opens no path, and
 //! can write nothing the agent could not. A save replaces the file only if
 //! it still holds what the user started from; otherwise the user picks
 //! between their text and the file's. A reread file is as untrusted as a
-//! shown one, and checked the same way ([`markdown`]).
+//! shown one, and checked the same way ([`text_file`]).
+//!
+//! The agent's `harmonium-mcp` watches the files of its text tabs and says
+//! when one changes on disk ([`Mcp::watch`]): a tab without edits shows it
+//! at once, one with edits puts the choice to the user then, not only at
+//! the next save. And an agent's hooks ask before its edit tools write a
+//! file ([`BEFORE_EDIT`]): with edits of it not saved, the user picks in
+//! its tab whether the agent goes ahead, waits for a save, or stops. A
+//! shell command writing the file asks nothing; the watch catches it.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -60,24 +72,27 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use gpui::{
-    App, AppContext as _, Entity, Focusable, Image, ImageFormat, Render, WeakEntity, Window,
+    AnyWindowHandle, App, AppContext as _, Entity, Focusable, Image, ImageFormat, Render,
+    WeakEntity, Window,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::extension::{Extension, Host, TabEdits, TabView, WorkspaceEvent};
-use crate::mcp::protocol::{FileArg, FileOp, Tool, MAX_FILE_BYTES};
+use crate::extension::{
+    AgentInfo, Extension, FileOpener, Host, OpenDone, TabEdits, TabView, WorkspaceEvent,
+};
+use crate::mcp::protocol::{FileArg, FileOp, FileOutcome, Tool, MAX_FILE_BYTES};
 use crate::mcp::{self, Call, FileDone, Mcp};
 use crate::state::AgentId;
 
 mod image_view;
-mod markdown_view;
 mod pdf;
 mod pdf_protocol;
+mod text_file;
 
 use image_view::ImageView;
-use markdown_view::MarkdownView;
 use pdf::PdfView;
+use text_file::TextFileView;
 
 /// Reads and writes the file a tab shows, in its agent's sandbox: the
 /// agent's [`Mcp::file`], or a stand-in in tests.
@@ -90,8 +105,9 @@ Pass the tab id it answers with as tab to update that tab instead of opening ano
 Draft text that needs the user's input in a Markdown file and show it, rather than in your \
 reply: a commit message, a pull request or issue, an email, a plan, a document. The user reads \
 it rendered, selects and copies from it, and answers you; revise the file and show it again \
-in the same tab. The user can also edit a Markdown file in its tab and save it: read it again \
-before you change it yourself.";
+in the same tab. The user can also open your files in harmonium, edit and save them: read a \
+file again before you change it yourself. When an edit of yours is refused because the user has \
+unsaved edits of the file, do not change it some other way: ask the user.";
 
 /// Larger text is refused: it is parsed and laid out in the app.
 const MAX_TEXT_BYTES: usize = 1024 * 1024;
@@ -101,40 +117,75 @@ const MAX_TEXT_BYTES: usize = 1024 * 1024;
 const MAX_SIDE: u32 = 8192;
 
 pub fn install(host: &Host, mcp: &Mcp, cx: &mut App) {
-    markdown_view::init(cx);
+    text_file::init(cx);
     let owned = Rc::new(RefCell::new(HashSet::new()));
-    let markdown = Rc::new(RefCell::new(HashMap::new()));
-    let (forgets, forgets_markdown) = (owned.clone(), markdown.clone());
+    let texts = Rc::new(RefCell::new(HashMap::new()));
+    let (forgets, forgets_texts) = (owned.clone(), texts.clone());
     host.subscribe(cx, move |event, _| {
         if let WorkspaceEvent::AgentRemoved { agent } = event {
             forgets
                 .borrow_mut()
                 .retain(|(owner, _): &(AgentId, String)| owner != agent);
-            forgets_markdown
+            forgets_texts
                 .borrow_mut()
                 .retain(|(owner, _): &(AgentId, String), _| owner != agent);
         }
     })
     .detach();
-    mcp.register(
-        Rc::new(FileTools {
-            host: host.clone(),
-            mcp: mcp.clone(),
-            owned,
-            markdown,
-        }),
+    let tools = FileTools {
+        host: host.clone(),
+        mcp: mcp.clone(),
+        owned,
+        texts,
+        window: Rc::default(),
+    };
+    let opens = tools.clone_handles();
+    // A file open for the user changed on disk: shown as it is now, or,
+    // with the user's edits, the choice between the two.
+    let changes = tools.clone_handles();
+    mcp.on_file_changed(
+        move |agent, path, cx| {
+            let Some(window) = *changes.window.borrow() else {
+                return;
+            };
+            for (_, view) in changes.views_of(agent, path, cx) {
+                window
+                    .update(cx, |_, window, cx| {
+                        view.update(cx, |view, cx| view.changed_on_disk(window, cx))
+                    })
+                    .ok();
+            }
+        },
         cx,
     );
-    host.register_extension(FileView, cx);
+    let asks = BeforeEdit {
+        tools: tools.clone_handles(),
+    };
+    mcp.register_internal(BEFORE_EDIT, Rc::new(asks), cx);
+    mcp.register(Rc::new(tools), cx);
+    host.register_extension(
+        FileView {
+            opener: Rc::new(move |agent, path, done, window, cx| {
+                opens.open(agent, path, done, window, cx)
+            }),
+        },
+        cx,
+    );
 }
 
-/// The Markdown views `show_file` opened, by agent and tab id.
-type MarkdownTabs = HashMap<(AgentId, String), WeakEntity<MarkdownView>>;
+/// The text views opened, by agent and tab id.
+type TextTabs = HashMap<(AgentId, String), WeakEntity<TextFileView>>;
 
-/// Nothing to add to harmonium but the tabs the tool opens.
-struct FileView;
+/// The tabs the tool opens, and the files the user opens.
+struct FileView {
+    opener: FileOpener,
+}
 
-impl Extension for FileView {}
+impl Extension for FileView {
+    fn file_opener(&self) -> Option<FileOpener> {
+        Some(self.opener.clone())
+    }
+}
 
 struct FileTools {
     host: Host,
@@ -142,9 +193,65 @@ struct FileTools {
     /// The tabs `show_file` opened, by agent and tab id: the only ones it
     /// replaces. Some may have been closed since.
     owned: Rc<RefCell<HashSet<(AgentId, String)>>>,
-    /// Those of them showing Markdown, which the user may be editing: the
-    /// same file shown again goes into the view, rather than replacing it.
-    markdown: Rc<RefCell<MarkdownTabs>>,
+    /// Those of them showing text, which the user may be editing: the same
+    /// file shown or opened again goes into the view, rather than
+    /// replacing it. The agent's `harmonium-mcp` watches their files.
+    texts: Rc<RefCell<TextTabs>>,
+    /// The window the tabs are in, as last shown in: where a change on
+    /// disk is shown from outside any update.
+    window: Rc<RefCell<Option<AnyWindowHandle>>>,
+}
+
+/// What `harmonium-mcp --before-edit` asks, from an agent's hook, before its
+/// edit tool writes a file: see [`BeforeEdit`].
+const BEFORE_EDIT: &str = "before_edit";
+
+/// Answers [`BEFORE_EDIT`]: at once, to go ahead, unless the user has edits
+/// of the file not saved yet, who is then asked in its tab.
+struct BeforeEdit {
+    tools: FileTools,
+}
+
+#[derive(Deserialize)]
+struct BeforeEditParams {
+    /// Absolute and resolved, as the agent's sandbox names it.
+    path: String,
+}
+
+impl mcp::Tools for BeforeEdit {
+    fn instructions(&self) -> String {
+        String::new()
+    }
+
+    fn tools(&self) -> Vec<Tool> {
+        Vec::new()
+    }
+
+    fn call(&self, call: Call, window: &mut Window, cx: &mut App) {
+        let mcp = self.tools.mcp.clone();
+        let Ok(params) = serde_json::from_value::<BeforeEditParams>(call.params) else {
+            return mcp.answer(call.reply, Ok(json!({ "allow": true })), cx);
+        };
+        let agent = call.caller.id.clone();
+        let unsaved = (self.tools.views_of(&agent, &params.path, cx).into_iter())
+            .find(|(_, view)| view.read(cx).unsaved());
+        let Some((tab, view)) = unsaved else {
+            return mcp.answer(call.reply, Ok(json!({ "allow": true })), cx);
+        };
+        let reply = call.reply;
+        let answer: text_file::EditAnswer = Box::new(move |allow, reason, cx| {
+            mcp.answer(reply, Ok(json!({ "allow": allow, "reason": reason })), cx)
+        });
+        view.update(cx, |view, cx| {
+            view.ask_edit(call.caller.name.clone(), answer, cx)
+        });
+        // In front of the user, who is to answer.
+        let title = view.read(cx).title();
+        let shown = editable(view, cx);
+        self.tools
+            .host
+            .replace_tab(&agent, &tab, title.into(), shown, window, cx);
+    }
 }
 
 #[derive(Deserialize)]
@@ -249,8 +356,96 @@ impl FileTools {
             host: self.host.clone(),
             mcp: self.mcp.clone(),
             owned: self.owned.clone(),
-            markdown: self.markdown.clone(),
+            texts: self.texts.clone(),
+            window: self.window.clone(),
         }
+    }
+
+    /// The agent's text tabs showing the file at `path`, with their views.
+    fn views_of(
+        &self,
+        agent: &AgentId,
+        path: &str,
+        cx: &App,
+    ) -> Vec<(String, Entity<TextFileView>)> {
+        let texts = self.texts.borrow();
+        let views = texts
+            .iter()
+            .filter(|((owner, _), _)| owner == agent)
+            .filter_map(|((_, tab), view)| Some((tab.clone(), view.upgrade()?)));
+        views
+            .filter(|(_, view)| view.read(cx).path() == path)
+            .collect()
+    }
+
+    /// Have the agent's `harmonium-mcp` watch the files of its text tabs,
+    /// as they are now.
+    fn rewatch(&self, agent: &AgentId, cx: &mut App) {
+        let mut paths: Vec<String> = (self.texts.borrow().iter())
+            .filter(|((owner, _), _)| owner == agent)
+            .filter_map(|(_, view)| Some(view.upgrade()?.read(cx).path().to_string()))
+            .collect();
+        paths.sort();
+        paths.dedup();
+        self.mcp.watch(agent, paths, cx);
+    }
+
+    /// Open the agent's file at `path`, relative to its working directory,
+    /// for the user: read in its sandbox, and shown as [`opened`] can, in
+    /// the tab already showing it if there is one.
+    fn open(
+        &self,
+        agent: &AgentInfo,
+        path: String,
+        done: OpenDone,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Some(absolute) = agent.workdir.join(&path).to_str().map(String::from) else {
+            return done(Err(format!("{path}: only UTF-8 paths are supported")), cx);
+        };
+        let agent = agent.id.clone();
+        let (sender, read) = futures::channel::oneshot::channel();
+        let op = FileOp::Read {
+            path: absolute.clone(),
+        };
+        self.mcp.file(
+            &agent,
+            op,
+            Box::new(move |outcome, _| {
+                let _ = sender.send(outcome);
+            }),
+            cx,
+        );
+        let tools = self.clone_handles();
+        window
+            .spawn(cx, async move |cx| {
+                let outcome = (read.await).unwrap_or_else(|_| Err("harmonium is closing".into()));
+                let loaded = match outcome {
+                    Ok(FileOutcome::Read { file }) => {
+                        // Off the UI thread, as for show_file.
+                        cx.background_spawn(async move { opened(file) }).await
+                    }
+                    Ok(FileOutcome::Failed { error }) | Err(error) => Err(error),
+                    Ok(_) => Err("the agent's session answered a read with a write".into()),
+                };
+                let shown = cx
+                    .update(|window, cx| {
+                        let loaded = loaded?;
+                        // Where it is shown already, in place.
+                        let tab = (tools.texts.borrow().iter())
+                            .filter(|((owner, _), _)| *owner == agent)
+                            .find(|(_, view)| {
+                                view.upgrade()
+                                    .is_some_and(|view| view.read(cx).path() == absolute)
+                            })
+                            .map(|((_, tab), _)| tab.clone());
+                        tools.show(loaded, tab, &agent, window, cx).map(|_| ())
+                    })
+                    .unwrap_or_else(|_| Err("harmonium is closing".into()));
+                cx.update(|_, cx| done(shown, cx)).ok();
+            })
+            .detach();
     }
 
     /// Put `shown` in front of the user: in `tab`, or a new tab.
@@ -270,21 +465,22 @@ impl FileTools {
             .to_string();
         let path = shown.path.clone();
         let key = tab.as_ref().map(|tab| (agent.clone(), tab.clone()));
-        let editing = key.as_ref().and_then(|key| {
-            self.markdown
-                .borrow()
-                .get(key)
-                .and_then(WeakEntity::upgrade)
-        });
-        let mut markdown_view = None;
+        let editing = key
+            .as_ref()
+            .and_then(|key| self.texts.borrow().get(key).and_then(WeakEntity::upgrade));
+        let mut text_file = None;
+        let markdown = matches!(shown.content, Content::Markdown(_));
+        let format = if markdown { "markdown" } else { "text" };
         let (format, extent, view) = match (shown.content, editing) {
             // The same file again: into the view, which keeps the user's
             // place, and their edits if they have any.
-            (Content::Markdown(markdown), Some(view)) if view.read(cx).path() == path => {
-                let lines = markdown.text.lines().count();
-                view.update(cx, |view, cx| view.shown_again(markdown, window, cx));
-                markdown_view = Some(view.downgrade());
-                ("markdown", Extent::Markdown { lines }, editable(view, cx))
+            (Content::Markdown(text) | Content::Code(text), Some(view))
+                if view.read(cx).path() == path =>
+            {
+                let lines = text.text.lines().count();
+                view.update(cx, |view, cx| view.shown_again(text, window, cx));
+                text_file = Some(view.downgrade());
+                (format, Extent::Markdown { lines }, editable(view, cx))
             }
             (_, Some(view)) if view.read(cx).unsaved() => {
                 return Err(format!(
@@ -312,15 +508,22 @@ impl FileTools {
                 let view = cx.new(|cx| PdfView::new(path, document, window, cx));
                 ("pdf", Extent::Pdf { pages }, focused(view, cx))
             }
-            (Content::Markdown(markdown), _) => {
-                let lines = markdown.text.lines().count();
+            (Content::Markdown(text) | Content::Code(text), _) => {
+                let lines = text.text.lines().count();
                 let files: Files = {
                     let (mcp, agent) = (self.mcp.clone(), agent.clone());
                     Rc::new(move |op, done, cx| mcp.file(&agent, op, done, cx))
                 };
-                let view = cx.new(|cx| MarkdownView::new(path, markdown, files, cx));
-                markdown_view = Some(view.downgrade());
-                ("markdown", Extent::Markdown { lines }, editable(view, cx))
+                let view = cx.new(|cx| TextFileView::new(path, text, markdown, files, cx));
+                // Closed: its file no longer watched. After the release,
+                // when the view is gone from the tabs counted.
+                let (tools, owner) = (self.clone_handles(), agent.clone());
+                cx.observe_release(&view, move |_, cx| {
+                    cx.defer(move |cx| tools.rewatch(&owner, cx))
+                })
+                .detach();
+                text_file = Some(view.downgrade());
+                (format, Extent::Markdown { lines }, editable(view, cx))
             }
         };
         let tab = match tab {
@@ -332,7 +535,7 @@ impl FileTools {
                     // Closed by the user: gone for good.
                     let key = (agent.clone(), tab.clone());
                     self.owned.borrow_mut().remove(&key);
-                    self.markdown.borrow_mut().remove(&key);
+                    self.texts.borrow_mut().remove(&key);
                     return Err(not_yours(&tab));
                 }
                 tab
@@ -347,10 +550,12 @@ impl FileTools {
             }
         };
         let key = (agent.clone(), tab.clone());
-        match markdown_view {
-            Some(view) => self.markdown.borrow_mut().insert(key, view),
-            None => self.markdown.borrow_mut().remove(&key),
+        match text_file {
+            Some(view) => self.texts.borrow_mut().insert(key, view),
+            None => self.texts.borrow_mut().remove(&key),
         };
+        *self.window.borrow_mut() = Some(window.window_handle());
+        self.rewatch(agent, cx);
         Ok(ShowFileResult {
             tab,
             shown: shown.path,
@@ -373,7 +578,7 @@ fn focused<V: Render + Focusable>(view: Entity<V>, cx: &App) -> TabView {
 
 /// [`focused`], for a view the user edits: its tab is marked while it has
 /// unsaved edits, and closing it asks first.
-fn editable(view: Entity<MarkdownView>, cx: &App) -> TabView {
+fn editable(view: Entity<TextFileView>, cx: &App) -> TabView {
     TabView {
         edits: Some(TabEdits::of(&view)),
         ..focused(view, cx)
@@ -429,12 +634,15 @@ enum Content {
         height: u32,
     },
     Pdf(pdf::Document),
-    Markdown(Markdown),
+    Markdown(TextFile),
+    /// Any other text, opened by the user: edited, highlighted as its
+    /// language.
+    Code(TextFile),
 }
 
-/// A Markdown file as [`markdown`] checked it.
+/// A Markdown file as [`text_file`] checked it.
 #[derive(Clone, Debug, PartialEq)]
-struct Markdown {
+struct TextFile {
     text: String,
     /// The bytes as they were sent, base64: what a save expects to find.
     raw: String,
@@ -459,21 +667,21 @@ fn decode(path: &str, content: &str) -> Result<Vec<u8>, String> {
 
 /// `file` as Markdown, if its content is [`text`]: for a file read again,
 /// whose name was checked when it was first shown.
-fn markdown(file: &FileArg) -> Result<Markdown, String> {
+fn text_file(file: &FileArg) -> Result<TextFile, String> {
     let path = &file.path;
     let bytes = decode(path, &file.content)?;
     let found = kind(&bytes).map_err(|error| format!("{path}: {error}"))?;
     if found != Kind::Markdown {
         return Err(format!("{path}: the content is {}", found.label()));
     }
-    checked_markdown(path, bytes, file.content.clone())
+    checked_text(path, bytes, file.content.clone())
 }
 
 /// `bytes`, which [`kind`] found could be text, sent as `raw`.
-fn checked_markdown(path: &str, bytes: Vec<u8>, raw: String) -> Result<Markdown, String> {
+fn checked_text(path: &str, bytes: Vec<u8>, raw: String) -> Result<TextFile, String> {
     let bom = bytes.starts_with("\u{feff}".as_bytes());
     let text = text(bytes).map_err(|error| format!("{path}: {error}"))?;
-    Ok(Markdown { text, raw, bom })
+    Ok(TextFile { text, raw, bom })
 }
 
 /// What a file is shown as. Its name says which, and its content must
@@ -545,7 +753,7 @@ fn load(file: FileArg) -> Result<Loaded, String> {
         ));
     }
     if found == Kind::Markdown {
-        let markdown = checked_markdown(&path, bytes, content)?;
+        let markdown = checked_text(&path, bytes, content)?;
         return Ok(Loaded {
             path,
             content: Content::Markdown(markdown),
@@ -567,6 +775,30 @@ fn load(file: FileArg) -> Result<Loaded, String> {
             width,
             height,
         },
+    })
+}
+
+/// What a file the user opened is shown as: what [`load`] shows, by its
+/// name, and any other text in the editor. Otherwise why it is not shown.
+fn opened(file: FileArg) -> Result<Loaded, String> {
+    if Kind::named(&file.path).is_ok() {
+        return load(file);
+    }
+    let path = file.path.clone();
+    let cannot = |why: &str| format!("{path} cannot be opened: {why}");
+    let bytes = decode(&path, &file.content)?;
+    match kind(&bytes) {
+        Ok(Kind::Markdown) => {}
+        Ok(found) => return Err(cannot(&format!("it is {}", found.label()))),
+        Err(error) => return Err(cannot(&error)),
+    }
+    let text = checked_text(&path, bytes, file.content).map_err(|error| {
+        // Said without the path, which `cannot` puts first.
+        cannot(error.strip_prefix(&format!("{path}: ")).unwrap_or(&error))
+    })?;
+    Ok(Loaded {
+        path,
+        content: Content::Code(text),
     })
 }
 

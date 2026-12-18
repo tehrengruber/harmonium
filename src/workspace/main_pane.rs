@@ -141,7 +141,7 @@ impl Workspace {
     /// An opened tab's title, marked while its view has unsaved edits.
     pub(super) fn opened_tab_title(opened: &OpenedTab, cx: &App) -> SharedString {
         if (opened.edits.as_ref()).is_some_and(|edits| edits.unsaved(cx)) {
-            format!("{} \u{25cf}", opened.title).into()
+            format!("\u{25cf} {}", opened.title).into()
         } else {
             opened.title.clone()
         }

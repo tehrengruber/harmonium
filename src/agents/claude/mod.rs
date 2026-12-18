@@ -110,7 +110,15 @@ const PARTS: &[Part] = &[
                 r#"--socket "$HARMONIUM_MCP_SOCKET""#,
             ],
         }),
-        hooks: None,
+        hooks: Some(Hooks {
+            args: &[
+                ("server", "HARMONIUM_MCP_SERVER"),
+                ("agent", "HARMONIUM_TASK_AGENT_ID"),
+                ("socket", "HARMONIUM_MCP_SOCKET"),
+                ("token", "HARMONIUM_MCP_TOKEN_FILE"),
+            ],
+            hooks: edit_hooks,
+        }),
     },
     Part {
         environment: AGENT_STATE,
@@ -203,6 +211,29 @@ fn activity_hooks() -> Vec<Hook> {
         .collect()
 }
 
+/// The tools that write files, which ask harmonium first: the user may have
+/// edits of the file not saved yet.
+const EDIT_TOOLS: &str = "Edit|Write|MultiEdit|NotebookEdit";
+
+/// How long the hook may wait for the user to answer, in seconds: as long
+/// as `harmonium-mcp --before-edit` waits.
+const EDIT_HOOK_TIMEOUT: u64 = 15 * 60;
+
+/// The hook asking harmonium before an edit tool writes a file: see
+/// `harmonium-mcp --before-edit`. Everything it needs is in its command,
+/// as for [`activity_hooks`].
+fn edit_hooks() -> Vec<Hook> {
+    vec![Hook {
+        event: "PreToolUse",
+        matcher: Some(EDIT_TOOLS),
+        handler: serde_json::json!({"type": "command", "timeout": EDIT_HOOK_TIMEOUT}),
+        command:
+            "\"HARMONIUM_MCP_TOKEN_FILE=\" + ($token | @sh) + \" \" + ($server | @sh) \
+                  + \" --before-edit --agent \" + ($agent | @sh) + \" --socket \" + ($socket | @sh)"
+                .into(),
+    }]
+}
+
 /// The jq program adding `hooks` to a settings file. Each is appended to
 /// its event's list, so the hooks of other environments stay.
 fn jq_program(hooks: &[Hook]) -> String {
@@ -235,7 +266,9 @@ fn hooks_setup(environment: &str, hooks: &Hooks) -> String {
     let args: String = hooks
         .args
         .iter()
-        .map(|(name, var)| format!(" --arg {name} \"${var}\""))
+        // Unset, as for an agent started without the environment's own
+        // variables, is empty rather than an error under `set -u`.
+        .map(|(name, var)| format!(" --arg {name} \"${{{var}:-}}\""))
         .collect();
     format!(
         r#"# claude: the hooks for what `{environment}` provides, added to the
@@ -356,7 +389,7 @@ mod tests {
                 assert!(added.agent_only.contains(&var.name), "{}", var.name);
             }
         }
-        assert!(contribute(MCP).setup.is_empty(), "no hooks");
+        assert!(!contribute(MCP).setup.is_empty(), "the edit hook");
         assert_eq!(contribute("other"), Contribution::default());
     }
 
@@ -400,6 +433,43 @@ mod tests {
             "idle_prompt"
         );
         assert_eq!(settings["hooks"].as_object().unwrap().len(), ACTIVITY.len());
+    }
+
+    /// Before an edit tool writes, harmonium is asked, by a command that
+    /// needs nothing from the hook's own environment.
+    #[test]
+    fn an_edit_asks_harmonium_first() {
+        let dir =
+            crate::state::data_dir().join(format!("claude-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = dir.join("settings.json");
+        std::fs::write(&settings, "{}").unwrap();
+        let vars: Vec<(String, String)> = [
+            ("HARMONIUM_MCP_SERVER", "/control dir/harmonium-mcp"),
+            ("HARMONIUM_TASK_AGENT_ID", "a1"),
+            ("HARMONIUM_MCP_SOCKET", "/control dir/sock"),
+            ("HARMONIUM_MCP_TOKEN_FILE", "/control dir/agents/a1.token"),
+            (SETTINGS_VAR, settings.to_str().unwrap()),
+        ]
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .into();
+        let setup = contribute(MCP).setup;
+        crate::launch::run_setup("environment `harmonium`", &setup, &vars, &dir).unwrap();
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let hook = &written["hooks"]["PreToolUse"][0];
+        assert_eq!(hook["matcher"], EDIT_TOOLS);
+        assert_eq!(
+            hook["hooks"][0],
+            serde_json::json!({
+                "type": "command",
+                "timeout": EDIT_HOOK_TIMEOUT,
+                "command": "HARMONIUM_MCP_TOKEN_FILE='/control dir/agents/a1.token' \
+                            '/control dir/harmonium-mcp' --before-edit --agent 'a1' \
+                            --socket '/control dir/sock'",
+            })
+        );
     }
 
     /// Hooks already in the file stay: each is appended to its event's list.

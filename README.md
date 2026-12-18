@@ -64,7 +64,7 @@ and these tools:
 | --- | --- |
 | `list_agents`, `list_projects`, `send_message`, `spawn_agent` | message other agents and ask for new ones; a message an agent may not send yet, and every spawn, waits for you to allow it in the **Messages** tab |
 | `close_after_merge` | an agent closes itself once git shows its branch merged into another agent's checkout (and no PR is open) |
-| `show_file` | opens an image (PNG, JPEG, GIF, WebP, BMP), a PDF or Markdown in a tab beside the agent; Markdown is selectable, for drafts the user is to answer, and editable beside a live preview (Edit, Save or cmd/ctrl-S, Reload; a ● marks unsaved edits, and closing asks to save them) |
+| `show_file` | opens an image (PNG, JPEG, GIF, WebP, BMP), a PDF or Markdown in a tab beside the agent; Markdown is selectable, for drafts the user is to answer, and editable beside a live preview (Edit, Save or cmd/ctrl-S, Reload; a ● before the name marks unsaved edits, and closing asks to save them) |
 | `get_review`, `review_*`, `reply_to_thread`, `resolve_thread` | read your review of its changes and answer in its threads |
 
 **Messaging** in the task form and the agent dialog lets an agent message
@@ -81,15 +81,25 @@ opencode and pi show no channel: opencode's `messages` plugin and pi's
 `harmonium-mcp` runs `--tools-only` there. pi shows a message as one line,
 `ctrl+o` all of it.
 
+A file open in a tab (`show_file`, or **Open** in the review) follows the
+disk: the agent's `harmonium-mcp` watches it, and a change shows at once, or,
+with unsaved edits, as a choice between yours and the file's. Before
+claude's Edit/Write/MultiEdit/NotebookEdit or pi's edit/write change a file
+you have unsaved edits of, a hook (`harmonium-mcp --before-edit`) asks you in
+its tab: **Save mine first**, **Let it edit** or **Stop it**. opencode has
+no such hook, and a shell command writing the file asks nothing either: the
+watch catches both. With harmonium unreachable, the edit goes ahead.
+
 Messages and review threads render Markdown, including LaTeX math (`$…$`,
 `$$…$$`), typeset in a separate, resource-limited `harmonium-math` process.
 
 Safety: `show_file` contents are read inside the agent's sandbox and sent as
 bytes, checked by content, which must match the file name; harmonium never
 opens a path an agent names. PDFs are rendered in a separate, resource-limited
-`harmonium-pdf` process per tab. Saving an edited Markdown file goes through
-the agent's `harmonium-mcp` too, and only over the content the edit started
-from: a file changed meanwhile is not overwritten without asking.
+`harmonium-pdf` process per tab. Opening a file from the review, saving an
+edited one and watching it go through the agent's `harmonium-mcp` too; a
+save only replaces the content the edit started from, so a file changed
+meanwhile is not overwritten without asking.
 
 Nothing is added to a command behind your back: the presets name what they
 use in their commands, and your own presets do the same. Each agent adds
@@ -134,7 +144,10 @@ tip; it is on by default for the PR base and the default branch. Select
 lines to comment, optionally with a suggested change; `ctrl-enter` adds a
 comment to the review, `ctrl-shift-enter` sends it now. `ctrl-f` (or
 **Find**) searches the whole diff, **Find** in a file's title just that
-file. Send the review as *approve*, *request changes* or *comment*.
+file. **Open** in a file's title opens the agent's file in a tab to edit:
+code highlighted, Markdown beside a live preview (`ctrl-f` finds in it);
+images and PDFs in their viewers, anything else not text is refused with
+why. Send the review as *approve*, *request changes* or *comment*.
 Threads, past reviews and outdated comments are listed under Conversation,
 whose field (`ctrl-f`) finds text in its messages, unfolding a thread to
 show a match. Its file sidebar, filtered apart from the diff's, narrows the
@@ -284,7 +297,7 @@ src/
   mcp/            the channel into each agent (extension)
   collab/         messaging and spawning (on mcp)
   review/         diff review (on mcp)
-  file_view/      show_file: images, PDFs, Markdown and its editor (on mcp)
+  file_view/      show_file and Open: images, PDFs, text and its editor (on mcp)
   math/           LaTeX math in Markdown
   agent_state.rs  what each agent is doing, from its hooks
   bin/            harmonium-mcp, harmonium-pdf, harmonium-math

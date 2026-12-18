@@ -106,6 +106,15 @@
 //! {"type":"file_response","id":2,"outcome":"failed","error":"…"}
 //! ```
 //!
+//! It also names the files open for the user, all of them each time they
+//! change and on every new connection; the client tells it when one of
+//! them changes on disk, by whatever means:
+//!
+//! ```json
+//! {"type":"watch","paths":["/work/plan.md"]}
+//! {"type":"file_changed","path":"/work/plan.md"}
+//! ```
+//!
 //! A write replaces the file only if it still holds `expect`, or with
 //! `expect` left out, only if there is none; otherwise it answers `changed`
 //! with the file as it is (none, if it is gone), so that nobody's edits are
@@ -173,6 +182,8 @@ pub enum ClientMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         params: Option<Value>,
     },
+    /// A file [watched](AppMessage::Watch) changed on disk, or came or went.
+    FileChanged { path: String },
     /// The answer to the [`AppMessage::FileRequest`] of the same `id`.
     FileResponse {
         id: u64,
@@ -297,6 +308,9 @@ pub enum AppMessage {
         #[serde(flatten)]
         op: FileOp,
     },
+    /// The files to say [`ClientMessage::FileChanged`] for, from now on:
+    /// all of them, replacing those named before.
+    Watch { paths: Vec<String> },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -442,6 +456,21 @@ mod tests {
                 response
             );
         }
+    }
+
+    #[test]
+    fn watch_lines_have_the_documented_shape() {
+        let watch = AppMessage::Watch {
+            paths: vec!["/w/a.md".into()],
+        };
+        assert_eq!(wire(&watch), json!({"type": "watch", "paths": ["/w/a.md"]}));
+        let changed = ClientMessage::FileChanged {
+            path: "/w/a.md".into(),
+        };
+        assert_eq!(
+            wire(&changed),
+            json!({"type": "file_changed", "path": "/w/a.md"})
+        );
     }
 
     #[test]

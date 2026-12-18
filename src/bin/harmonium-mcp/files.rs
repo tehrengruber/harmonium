@@ -128,6 +128,49 @@ fn write(path: &str, content: &str, expect: Option<&str>) -> Result<FileOutcome,
     Ok(FileOutcome::Written)
 }
 
+/// The files the app has open for the user, each with what it last looked
+/// like on disk, to tell it when one changes.
+#[derive(Default)]
+pub struct Watched {
+    files: std::collections::HashMap<String, Option<Stamp>>,
+}
+
+/// What a file looks like from outside: enough to tell it was written.
+/// `None` for no file.
+type Stamp = (std::time::SystemTime, u64, u64);
+
+fn stamp(path: &str) -> Option<Stamp> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len(), meta.ino()))
+}
+
+impl Watched {
+    /// Watch `paths` from now on, and no others. A file watched already
+    /// keeps what it looked like, so a change in between is still told.
+    pub fn set(&mut self, paths: Vec<String>) {
+        let mut files = std::collections::HashMap::new();
+        for path in paths {
+            let seen = self.files.remove(&path).unwrap_or_else(|| stamp(&path));
+            files.insert(path, seen);
+        }
+        self.files = files;
+    }
+
+    /// The files that changed since this was last asked.
+    pub fn changed(&mut self) -> Vec<String> {
+        let mut changed = Vec::new();
+        for (path, seen) in &mut self.files {
+            let now = stamp(path);
+            if now != *seen {
+                *seen = now;
+                changed.push(path.clone());
+            }
+        }
+        changed
+    }
+}
+
 fn read(path: &str, workdir: &Path) -> Result<FileArg, String> {
     let target = workdir
         .join(path)
@@ -303,6 +346,28 @@ mod tests {
             expect: None,
         });
         assert!(matches!(broken, FileOutcome::Failed { error } if error.contains("base64")));
+    }
+
+    /// A change is told once, whatever made it, and so is a file coming or
+    /// going; a file no longer watched is not.
+    #[test]
+    fn a_watched_file_that_changes_is_told() {
+        let dir = Dir::new("watch");
+        let file = dir.work().join("sub/a.png");
+        let path = file.to_str().unwrap().to_string();
+        let mut watched = Watched::default();
+        watched.set(vec![path.clone()]);
+        assert!(watched.changed().is_empty(), "told without a change");
+        std::fs::write(&file, b"longer pixels").unwrap();
+        assert_eq!(watched.changed(), std::slice::from_ref(&path));
+        assert!(watched.changed().is_empty(), "told twice");
+        // Kept across a new list, so a change in between is told.
+        std::fs::remove_file(&file).unwrap();
+        watched.set(vec![path.clone()]);
+        assert_eq!(watched.changed(), std::slice::from_ref(&path));
+        watched.set(Vec::new());
+        std::fs::write(&file, b"back").unwrap();
+        assert!(watched.changed().is_empty(), "told for a file not watched");
     }
 
     #[test]

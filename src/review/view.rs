@@ -35,7 +35,7 @@ use std::ops::Not as _;
 use super::agent::{AgentReview, Asked, Shown};
 use super::anchor::{Anchor, Outdated};
 use super::file_tree;
-use super::message::{compared_from, language, suggestion_hunk, utc};
+use super::message::{compared_from, suggestion_hunk, utc};
 use super::repo::Base;
 use super::store::{
     Asking, By, Message, Point, Removed, Review, ReviewId, Side, Target, Thread, ThreadId, Verdict,
@@ -44,6 +44,7 @@ use super::store::{
 use crate::extension::TabLabel;
 use crate::mcp::Mcp;
 use crate::paging::{PageDown, PageUp, Paged as _};
+use crate::text::occurrences;
 use crate::ui::button;
 use crate::{theme, thread, ui};
 
@@ -157,6 +158,9 @@ pub struct ReviewTab {
     message_folds: HashSet<(ThreadId, usize)>,
     /// Finding text in the messages under Conversation.
     in_conversation: ConversationFind,
+    /// Why a file could not be opened in a tab, by path, until it is
+    /// opened again.
+    open_errors: HashMap<SharedString, String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -558,6 +562,7 @@ impl ReviewTab {
             deleted_open: HashSet::new(),
             thread_folds: HashMap::new(),
             message_folds: HashSet::new(),
+            open_errors: HashMap::new(),
             in_conversation: ConversationFind {
                 input: in_conversation,
                 match_case: false,
@@ -1760,7 +1765,7 @@ impl ReviewTab {
                 lines.join("\n")
             }
         };
-        Some((code, language(path)))
+        Some((code, crate::language::of(path)))
     }
 
     /// Suggest code in place of the lines the comment is on, starting from
@@ -3110,6 +3115,15 @@ impl ReviewTab {
                     })
                     .collect();
                 let on_find = tab.clone();
+                // Opening a file for the user to read or edit whole, as the
+                // agent has it now.
+                let opener = {
+                    let review = self.review.read(cx);
+                    let host = review.host().clone();
+                    (host.opens_files(cx)).then(|| (host, review.agent.clone()))
+                };
+                let open_errors = self.open_errors.clone();
+                let on_open = tab.clone();
                 // The library's header, but with a name that can be selected
                 // and copied; its own title is plain text.
                 diff = diff.render_header(move |file, _, cx| {
@@ -3270,6 +3284,35 @@ impl ReviewTab {
                                     .ok();
                             }))
                         })
+                        .when_some(
+                            opener
+                                .clone()
+                                .filter(|_| file.status() != DiffFileStatus::Deleted),
+                            |row, (host, agent)| {
+                                let (tab, opened) = (on_open.clone(), path.clone());
+                                row.child(link("Open".into()).on_click(move |_, window, cx| {
+                                    let (tab, opened) = (tab.clone(), opened.clone());
+                                    host.open_file(
+                                        &agent,
+                                        opened.to_string(),
+                                        Box::new(move |result, cx| {
+                                            tab.update(cx, |this, cx| {
+                                                match result {
+                                                    Ok(()) => this.open_errors.remove(&opened),
+                                                    Err(error) => {
+                                                        this.open_errors.insert(opened, error)
+                                                    }
+                                                };
+                                                cx.notify();
+                                            })
+                                            .ok();
+                                        }),
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                            },
+                        )
                         .when(removable, |row| {
                             row.child(link("Hide".into()).on_click(move |_, _, cx| {
                                 let path = removed.clone();
@@ -3327,6 +3370,16 @@ impl ReviewTab {
                                 .children(find)
                                 .child(about),
                         )
+                        .when_some(open_errors.get(&path).cloned(), |header, error| {
+                            header.child(
+                                div()
+                                    .w_full()
+                                    .text_xs()
+                                    .text_color(theme::error())
+                                    .whitespace_normal()
+                                    .child(error),
+                            )
+                        })
                 });
                 diff.into_any_element()
             }
@@ -5395,33 +5448,6 @@ fn find_in(files: &[DiffFile], query: &str, match_case: bool) -> Vec<Found> {
         }
     }
     found
-}
-
-/// The byte ranges of `text` where `query` is, not overlapping. Without
-/// `match_case` both are compared in lower case, which can change a
-/// character's length: each range is of the characters in `text` itself.
-fn occurrences(text: &str, query: &str, match_case: bool) -> Vec<std::ops::Range<usize>> {
-    if match_case {
-        return text
-            .match_indices(query)
-            .map(|(at, hit)| at..at + hit.len())
-            .collect();
-    }
-    let query = query.to_lowercase();
-    // `text` in lower case, and for each of its bytes the character of
-    // `text` it came from, by where that starts and ends.
-    let mut lower = String::with_capacity(text.len());
-    let mut from = Vec::with_capacity(text.len());
-    for (at, c) in text.char_indices() {
-        let before = lower.len();
-        lower.extend(c.to_lowercase());
-        from.resize(lower.len(), (at, at + c.len_utf8()));
-        debug_assert!(lower.len() > before);
-    }
-    lower
-        .match_indices(&query)
-        .map(|(at, hit)| from[at].0..from[at + hit.len() - 1].1)
-        .collect()
 }
 
 /// For each file of `patch`, by its path among `files` parsed from it, the

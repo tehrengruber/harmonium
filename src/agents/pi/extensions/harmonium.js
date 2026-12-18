@@ -9,6 +9,11 @@
 // pi shows the model for no server whose tools it declares directly: they
 // go into the system prompt as a section of their own.
 //
+// Before its edit and write tools change a file, it asks harmonium, which
+// asks the user if they have edits of that file not saved yet: see
+// `harmonium-mcp --before-edit`. The tool is blocked, saying why, only when
+// the user says so; when harmonium cannot be asked, it goes ahead.
+//
 // On screen a message is one line, sender → recipient and its first line; the
 // expand key (ctrl+o, as for tool output) shows it whole. The model always
 // reads all of it.
@@ -16,6 +21,8 @@
 // Without harmonium's environment (the planner) it does nothing.
 import { createConnection } from "node:net";
 import { readFileSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { resolve } from "node:path";
 // The legacy name, which newer pi maps to its renamed package.
 import { Box, Text, truncateToWidth, visibleWidth } from "@mariozechner/pi-tui";
 
@@ -23,6 +30,11 @@ const server = process.env.HARMONIUM_MCP_SERVER;
 const socket = process.env.HARMONIUM_MCP_SOCKET;
 const agent = process.env.HARMONIUM_TASK_AGENT_ID;
 const tokenFile = process.env.HARMONIUM_MCP_TOKEN_FILE;
+
+// How long the user may take to answer, as long as `--before-edit` waits.
+const EDIT_ASK_TIMEOUT = 16 * 60 * 1000;
+// The exit status with which `--before-edit` says to leave the file alone.
+const DENY = 2;
 
 const MIN_BACKOFF = 200;
 const MAX_BACKOFF = 5000;
@@ -39,6 +51,14 @@ export default function (pi) {
   });
 
   pi.registerMessageRenderer("harmonium", render);
+
+  pi.on("tool_call", async (event, ctx) => {
+    if (event.toolName !== "edit" && event.toolName !== "write") return;
+    const file = event.input?.path;
+    if (typeof file !== "string") return;
+    const reason = await beforeEdit(resolve(ctx.cwd ?? process.cwd(), file));
+    if (reason) return { block: true, reason };
+  });
 
   let instructions;
   pi.on("before_agent_start", (event) => {
@@ -57,6 +77,16 @@ export default function (pi) {
   pi.on("session_shutdown", () => {
     stop?.();
     stop = undefined;
+  });
+}
+
+// Why the user wants `file` left alone for now, or nothing to go ahead.
+function beforeEdit(file) {
+  return new Promise((done) => {
+    execFile(server, ["--before-edit", file], { timeout: EDIT_ASK_TIMEOUT }, (error, _, stderr) => {
+      if (error?.code !== DENY) return done(undefined);
+      done(String(stderr).trim() || `The user asked you not to change ${file} now.`);
+    });
   });
 }
 

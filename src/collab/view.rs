@@ -302,7 +302,7 @@ impl MessagesView {
                                 .when(message.rejected, |meta| {
                                     meta.child(div().text_color(theme::error()).child("rejected"))
                                 })
-                                .child(clock(message.at)),
+                                .child(crate::clock::hhmm(message.at)),
                         ),
                 );
             }
@@ -383,12 +383,6 @@ fn splices(old: &[Shown], new: &[Shown]) -> (Vec<usize>, Vec<usize>) {
         .filter(|&ix| !old.contains(&new[ix]))
         .collect();
     (removed, inserted)
-}
-
-/// `HH:MM` of epoch seconds, UTC like harmonium's log.
-fn clock(secs: u64) -> String {
-    let day = secs % 86_400;
-    format!("{:02}:{:02}", day / 3600, (day % 3600) / 60)
 }
 
 /// The collaboration part of the settings dialog.

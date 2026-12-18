@@ -14,6 +14,7 @@ mod about;
 mod agent_state;
 mod agents;
 mod assets;
+mod clock;
 #[cfg(feature = "collab")]
 mod collab;
 mod dialogs;

@@ -453,11 +453,9 @@ fn replayable_history(path: &Path) -> bool {
 /// that width, being the same tab in the same window, and a rule is the one
 /// thing that looks wrong at any other.
 ///
-/// UTC, like the log panel and for the same reason: local time needs a
-/// timezone database. It says so, rather than leaving the reader to guess
-/// which clock a bare `14:03:22` is on.
+/// The time is the machine's own, like the log panel's: see [`crate::clock`].
 pub fn restart_rule(columns: usize) -> String {
-    let label = format!(" restarted {} UTC ", log::timestamp());
+    let label = format!(" restarted {} ", log::timestamp());
     let width = columns.max(1);
     let labelled = label.chars().count() + 4 <= width;
     let rule = if labelled {

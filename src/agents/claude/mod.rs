@@ -117,7 +117,7 @@ const PARTS: &[Part] = &[
                 ("socket", "HARMONIUM_MCP_SOCKET"),
                 ("token", "HARMONIUM_MCP_TOKEN_FILE"),
             ],
-            hooks: edit_hooks,
+            hooks: file_hooks,
         }),
     },
     Part {
@@ -219,19 +219,35 @@ const EDIT_TOOLS: &str = "Edit|Write|MultiEdit|NotebookEdit";
 /// as `harmonium-mcp --before-edit` waits.
 const EDIT_HOOK_TIMEOUT: u64 = 15 * 60;
 
-/// The hook asking harmonium before an edit tool writes a file: see
-/// `harmonium-mcp --before-edit`. Everything it needs is in its command,
-/// as for [`activity_hooks`].
-fn edit_hooks() -> Vec<Hook> {
-    vec![Hook {
-        event: "PreToolUse",
-        matcher: Some(EDIT_TOOLS),
-        handler: serde_json::json!({"type": "command", "timeout": EDIT_HOOK_TIMEOUT}),
-        command:
+/// How long a turn may wait for harmonium's note, in seconds.
+const NOTICE_HOOK_TIMEOUT: u64 = 10;
+
+/// The hooks asking harmonium about the files the user has open in it,
+/// with edits not saved yet: as a prompt is sent, for a note claude adds to
+/// the turn, and before an edit tool writes a file, which the user may then
+/// stop. See `harmonium-mcp --unsaved-notice` and `--before-edit`.
+/// Everything they need is in their command, as for [`activity_hooks`].
+fn file_hooks() -> Vec<Hook> {
+    let command = |flag: &str| {
+        format!(
             "\"HARMONIUM_MCP_TOKEN_FILE=\" + ($token | @sh) + \" \" + ($server | @sh) \
-                  + \" --before-edit --agent \" + ($agent | @sh) + \" --socket \" + ($socket | @sh)"
-                .into(),
-    }]
+             + \" {flag} --agent \" + ($agent | @sh) + \" --socket \" + ($socket | @sh)"
+        )
+    };
+    vec![
+        Hook {
+            event: "UserPromptSubmit",
+            matcher: None,
+            handler: serde_json::json!({"type": "command", "timeout": NOTICE_HOOK_TIMEOUT}),
+            command: command("--unsaved-notice"),
+        },
+        Hook {
+            event: "PreToolUse",
+            matcher: Some(EDIT_TOOLS),
+            handler: serde_json::json!({"type": "command", "timeout": EDIT_HOOK_TIMEOUT}),
+            command: command("--before-edit"),
+        },
+    ]
 }
 
 /// The jq program adding `hooks` to a settings file. Each is appended to
@@ -435,8 +451,9 @@ mod tests {
         assert_eq!(settings["hooks"].as_object().unwrap().len(), ACTIVITY.len());
     }
 
-    /// Before an edit tool writes, harmonium is asked, by a command that
-    /// needs nothing from the hook's own environment.
+    /// As a prompt is sent, and before an edit tool writes, harmonium is
+    /// asked, by a command that needs nothing from the hook's own
+    /// environment.
     #[test]
     fn an_edit_asks_harmonium_first() {
         let dir =
@@ -458,6 +475,13 @@ mod tests {
         let written: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+        let notice = &written["hooks"]["UserPromptSubmit"][0]["hooks"][0];
+        assert_eq!(
+            notice["command"],
+            "HARMONIUM_MCP_TOKEN_FILE='/control dir/agents/a1.token' \
+             '/control dir/harmonium-mcp' --unsaved-notice --agent 'a1' \
+             --socket '/control dir/sock'"
+        );
         let hook = &written["hooks"]["PreToolUse"][0];
         assert_eq!(hook["matcher"], EDIT_TOOLS);
         assert_eq!(

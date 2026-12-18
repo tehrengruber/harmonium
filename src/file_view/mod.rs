@@ -59,8 +59,10 @@
 //! The agent's `harmonium-mcp` watches the files of its text tabs and says
 //! when one changes on disk ([`Mcp::watch`]): a tab without edits shows it
 //! at once, one with edits puts the choice to the user then, not only at
-//! the next save. And an agent's hooks ask before its edit tools write a
-//! file ([`BEFORE_EDIT`]): with edits of it not saved, the user picks in
+//! the next save. An agent's hooks get a note naming the files with
+//! unsaved edits as every turn starts ([`UNSAVED_NOTICE`]): on disk they are
+//! not what the user sees. And they ask before its edit tools write a file
+//! ([`BEFORE_EDIT`]): with edits of it not saved, the user picks in
 //! its tab whether the agent goes ahead, waits for a save, or stops. A
 //! shell command writing the file asks nothing; the watch catches it.
 
@@ -162,6 +164,10 @@ pub fn install(host: &Host, mcp: &Mcp, cx: &mut App) {
         tools: tools.clone_handles(),
     };
     mcp.register_internal(BEFORE_EDIT, Rc::new(asks), cx);
+    let notices = UnsavedNotice {
+        tools: tools.clone_handles(),
+    };
+    mcp.register_internal(UNSAVED_NOTICE, Rc::new(notices), cx);
     mcp.register(Rc::new(tools), cx);
     host.register_extension(
         FileView {
@@ -210,6 +216,64 @@ const BEFORE_EDIT: &str = "before_edit";
 /// of the file not saved yet, who is then asked in its tab.
 struct BeforeEdit {
     tools: FileTools,
+}
+
+/// What `harmonium-mcp --unsaved-notice` asks, from an agent's hook, as a
+/// turn starts: see [`UnsavedNotice`].
+const UNSAVED_NOTICE: &str = "unsaved_notice";
+
+/// Answers [`UNSAVED_NOTICE`] with a note for the agent naming its files the
+/// user has edits of, not saved yet, or none: what is on disk is then not
+/// what the user sees and talks about, and the agent cannot tell.
+struct UnsavedNotice {
+    tools: FileTools,
+}
+
+impl mcp::Tools for UnsavedNotice {
+    fn instructions(&self) -> String {
+        String::new()
+    }
+
+    fn tools(&self) -> Vec<Tool> {
+        Vec::new()
+    }
+
+    fn call(&self, call: Call, _window: &mut Window, cx: &mut App) {
+        let mut paths: Vec<String> = (self.tools.texts.borrow().iter())
+            .filter(|((owner, _), _)| *owner == call.caller.id)
+            .filter_map(|(_, view)| view.upgrade())
+            .filter(|view| view.read(cx).unsaved())
+            .map(|view| view.read(cx).path().to_string())
+            .collect();
+        paths.sort();
+        paths.dedup();
+        let notice = unsaved_notice(&paths, &call.caller.workdir);
+        self.tools
+            .mcp
+            .answer(call.reply, Ok(json!({ "notice": notice })), cx);
+    }
+}
+
+/// The note on the files at `paths`, named from `workdir` where they are
+/// in it; `None` for none.
+fn unsaved_notice(paths: &[String], workdir: &std::path::Path) -> Option<String> {
+    if paths.is_empty() {
+        return None;
+    }
+    let listed: String = paths
+        .iter()
+        .map(|path| {
+            let shown = std::path::Path::new(path)
+                .strip_prefix(workdir)
+                .map_or_else(|_| path.clone(), |relative| relative.display().to_string());
+            format!("\n- {shown}")
+        })
+        .collect();
+    Some(format!(
+        "[harmonium] The user has unsaved edits of these files, open in harmonium:{listed}\n\
+         What is on disk is not what the user sees and talks about. Before you read or change \
+         them, ask the user to save them."
+    ))
 }
 
 #[derive(Deserialize)]
@@ -1016,6 +1080,19 @@ mod tests {
             text,
             json!({"tab": "t1", "shown": "/work/a", "format": "markdown", "lines": 7})
         );
+    }
+
+    #[test]
+    fn the_unsaved_notice_names_the_files_from_the_agents_directory() {
+        let work = std::path::Path::new("/work");
+        assert_eq!(unsaved_notice(&[], work), None);
+        let notice = unsaved_notice(&["/work/doc/a.md".into(), "/elsewhere/b.md".into()], work)
+            .expect("a notice");
+        assert!(
+            notice.contains("\n- doc/a.md\n- /elsewhere/b.md\n"),
+            "{notice}"
+        );
+        assert!(notice.contains("ask the user to save them"), "{notice}");
     }
 
     #[test]

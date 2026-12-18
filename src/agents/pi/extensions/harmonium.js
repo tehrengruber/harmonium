@@ -9,9 +9,11 @@
 // pi shows the model for no server whose tools it declares directly: they
 // go into the system prompt as a section of their own.
 //
-// Before its edit and write tools change a file, it asks harmonium, which
-// asks the user if they have edits of that file not saved yet: see
-// `harmonium-mcp --before-edit`. The tool is blocked, saying why, only when
+// As a turn starts, it asks harmonium for a note naming the files the user
+// has unsaved edits of, and adds it to the turn: see
+// `harmonium-mcp --unsaved-notice`. Before its edit and write tools change
+// a file, it asks harmonium, which asks the user if they have edits of that
+// file not saved yet: see `harmonium-mcp --before-edit`. The tool is blocked, saying why, only when
 // the user says so; when harmonium cannot be asked, it goes ahead.
 //
 // On screen a message is one line, sender → recipient and its first line; the
@@ -31,6 +33,8 @@ const socket = process.env.HARMONIUM_MCP_SOCKET;
 const agent = process.env.HARMONIUM_TASK_AGENT_ID;
 const tokenFile = process.env.HARMONIUM_MCP_TOKEN_FILE;
 
+// How long a turn waits for the note.
+const NOTICE_TIMEOUT = 10 * 1000;
 // How long the user may take to answer, as long as `--before-edit` waits.
 const EDIT_ASK_TIMEOUT = 16 * 60 * 1000;
 // The exit status with which `--before-edit` says to leave the file alone.
@@ -51,6 +55,11 @@ export default function (pi) {
   });
 
   pi.registerMessageRenderer("harmonium", render);
+
+  pi.on("before_agent_start", async () => {
+    const notice = await unsavedNotice();
+    if (notice) return { message: { customType: "harmonium-unsaved", content: notice, display: true } };
+  });
 
   pi.on("tool_call", async (event, ctx) => {
     if (event.toolName !== "edit" && event.toolName !== "write") return;
@@ -77,6 +86,15 @@ export default function (pi) {
   pi.on("session_shutdown", () => {
     stop?.();
     stop = undefined;
+  });
+}
+
+// Harmonium's note on the files the user has unsaved edits of, or nothing.
+function unsavedNotice() {
+  return new Promise((done) => {
+    execFile(server, ["--unsaved-notice"], { timeout: NOTICE_TIMEOUT }, (error, stdout) => {
+      done(error ? undefined : String(stdout).trim() || undefined);
+    });
   });
 }
 

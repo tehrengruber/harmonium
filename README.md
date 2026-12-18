@@ -83,12 +83,14 @@ opencode and pi show no channel: opencode's `messages` plugin and pi's
 
 A file open in a tab (`show_file`, or **Open** in the review) follows the
 disk: the agent's `harmonium-mcp` watches it, and a change shows at once, or,
-with unsaved edits, as a choice between yours and the file's. Before
-claude's Edit/Write/MultiEdit/NotebookEdit or pi's edit/write change a file
-you have unsaved edits of, a hook (`harmonium-mcp --before-edit`) asks you in
-its tab: **Save mine first**, **Let it edit** or **Stop it**. opencode has
-no such hook, and a shell command writing the file asks nothing either: the
-watch catches both. With harmonium unreachable, the edit goes ahead.
+with unsaved edits, as a choice between yours and the file's. Files you
+have unsaved edits of are named to claude and pi at the start of every turn
+(`harmonium-mcp --unsaved-notice`), so they ask you to save before working on
+them. Before claude's Edit/Write/MultiEdit/NotebookEdit or pi's edit/write
+change such a file, a hook (`harmonium-mcp --before-edit`) asks you in its
+tab: **Save mine first**, **Let it edit** or **Stop it**. opencode has no such
+hooks, and a shell command writing the file asks nothing either: the watch
+catches both. With harmonium unreachable, the edit goes ahead.
 
 Messages and review threads render Markdown, including LaTeX math (`$…$`,
 `$$…$$`), typeset in a separate, resource-limited `harmonium-math` process.

@@ -629,13 +629,14 @@ impl Workspace {
             };
             // The ungrouped run comes first and carries no header:
             // ungrouped is the default state, and naming it would make
-            // every project pay for a label it never asked for.
+            // every project pay for a label it never asked for. Drafts go
+            // first, where the agent they spawn will land.
+            list.extend(drafts(None));
             list.extend(
                 rows.iter()
                     .filter(|row| row.group.is_none())
                     .map(|row| agent(row.index)),
             );
-            list.extend(drafts(None));
             let group_order = {
                 let (from, to) = match &self.drag_target {
                     Some(DragTarget::Group { project, from, to })
@@ -665,13 +666,13 @@ impl Workspace {
                     project: project_index,
                     group,
                 });
+                // Even in a folded group: it is being written, not stored.
+                list.extend(drafts(Some(&record.id)));
                 // A folded group keeps its header: it is still a drop
                 // target, and the only way back to what it holds.
                 if (view.group_open)(project, record) || filtering {
                     list.extend(members.into_iter().map(agent));
                 }
-                // Even in a folded group: it is being written, not stored.
-                list.extend(drafts(Some(&record.id)));
             }
             // An action, not content: a filtered list is something to
             // read, and this is a row that offers to change it.

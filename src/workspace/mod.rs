@@ -2115,7 +2115,7 @@ impl Workspace {
         } else {
             id
         };
-        let record = new_agent_record(id.clone(), &task, &workspace, runs, env_presets);
+        let mut record = new_agent_record(id.clone(), &task, &workspace, runs, env_presets);
         // Resolved the way every later start resolves it, so the first one
         // is not the odd one out.
         let launch = record.launch(&self.state.settings.presets);
@@ -2134,17 +2134,15 @@ impl Workspace {
             workspace.branch.as_deref().unwrap_or("the base checkout"),
             workspace.workdir.display()
         ));
-        project.agents.push(record);
-        project.expanded = true;
-        cx.emit(WorkspaceEvent::AgentAdded { agent: id.clone() });
         // Spawned from a group header: land in that group, unless it was
         // renamed or deleted while the planner was running.
-        if let Some(group) = group.filter(|id| project.group_index(id).is_some()) {
-            if let Some(agent) = project.agents.last_mut() {
-                agent.group = Some(group);
-            }
-            project.normalize_agent_order();
-        }
+        record.group = group.filter(|id| project.group_index(id).is_some());
+        // Newest first: at the top of its run. The sort is stable, so it
+        // stays first among the rows of its group.
+        project.agents.insert(0, record);
+        project.normalize_agent_order();
+        project.expanded = true;
+        cx.emit(WorkspaceEvent::AgentAdded { agent: id.clone() });
         self.persist(cx);
 
         // Whatever the status line said came before this spawn.
@@ -7677,6 +7675,71 @@ mod tests {
             assert!(this.draft_spawned(&form), "not followed once back on it");
             assert_eq!(this.shown_draft, None);
         });
+    }
+
+    /// A spawned agent lands at the top of its run: first of the ungrouped
+    /// rows, or first of its group's.
+    #[gpui::test]
+    fn a_spawned_agent_lands_at_the_top_of_its_run(cx: &mut gpui::TestAppContext) {
+        let (workspace, cx) = test_window(cx);
+        workspace.update(cx, |this, _| {
+            this.unspawned_terminals = Some(Vec::new());
+            let mut project = ProjectRecord::new(PathBuf::from("/repo"));
+            project.groups = vec![AgentGroup::new("g")];
+            project.agents = vec![
+                agent("old", None),
+                agent("old-g1", Some("g")),
+                agent("old-g2", Some("g")),
+            ];
+            project.normalize();
+            this.state.projects = vec![project];
+        });
+        let group = workspace.read_with(cx, |this, _| this.state.projects[0].groups[0].id.clone());
+        let spawn = |id: &str, group: Option<state::GroupId>, cx: &mut gpui::VisualTestContext| {
+            let form = dialogs::SpawnForm {
+                agent: id.into(),
+                project_path: PathBuf::from("/repo"),
+                task: "task".into(),
+                group,
+                picked: None,
+                workspace_mode: Default::default(),
+                base_branch: None,
+                fetch: false,
+                remote: None,
+                fast_forward: false,
+                allow_behind: false,
+                runs: state::Runs::Own {
+                    command: "true".into(),
+                    env: state::Env::default(),
+                    cli: Default::default(),
+                    setup: String::new(),
+                },
+                env_presets: Vec::new(),
+                section_saves: Vec::new(),
+            };
+            let planned = planner::Workspace {
+                workdir: PathBuf::from("/repo"),
+                branch: None,
+                agent_name: id.into(),
+            };
+            cx.update(|window, cx| {
+                workspace.update(cx, |this, cx| {
+                    this.finish_spawn(form, planned, false, window, cx);
+                })
+            });
+        };
+
+        spawn("new", None, cx);
+        spawn("new-g", Some(group), cx);
+        let order = workspace.read_with(cx, |this, _| {
+            let project = &this.state.projects[0];
+            project
+                .agents
+                .iter()
+                .map(|a| a.id.clone())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(order, ["new", "old", "new-g", "old-g1", "old-g2"]);
     }
 
     fn agent(name: &str, group: Option<&str>) -> AgentRecord {

@@ -187,6 +187,8 @@ impl Extension for ReviewExtension {
                     focus: Some(view.read(cx).focus.clone()),
                     view: view.into(),
                     edits: None,
+                    // Its own find bars are bound to the key in the tab.
+                    search: None,
                 }
             }),
         }]

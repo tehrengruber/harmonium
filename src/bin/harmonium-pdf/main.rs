@@ -5,12 +5,15 @@
 //! and talks to it as [`protocol`] describes. A document that exhausts what
 //! hayro can take — a decompression bomb, an image claiming a terabyte —
 //! ends this process, and the app shows the page as one that could not be
-//! rendered.
+//! rendered. A page whose text no search has asked for is never read out
+//! ([`text`]), and what is read stays here: an app that shows a PDF sees
+//! pixels and boxes, never the document's words.
 
 #[path = "../../capped_heap.rs"]
 mod capped_heap;
 #[path = "../../file_view/pdf_protocol.rs"]
 mod protocol;
+mod text;
 
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter};
@@ -26,7 +29,7 @@ use hayro::vello_cpu::{PixmapMut, RasterizerSettings, RenderContext, Resources, 
 use hayro::{RenderCache, RenderSettings};
 use memmap2::MmapMut;
 
-use protocol::{LoadError, Request};
+use protocol::{Job, LoadError, Request};
 
 /// The most this allocates: 1.5 GiB. Counted here because macOS refuses
 /// every memory `setrlimit`; on Linux it sits under the address-space limit,
@@ -94,7 +97,17 @@ fn run() -> io::Result<()> {
     let render_settings = RenderSettings::default();
     let mut context = RenderContext::new(1, 1);
     let mut resources = Resources::default();
-    while let Some(request) = protocol::read_request(&mut input)? {
+    // What each page's text is, once any search has needed it.
+    let mut lines: Vec<Option<Vec<text::Line>>> = pages.iter().map(|_| None).collect();
+    while let Some(job) = protocol::read_job(&mut input)? {
+        let request = match job {
+            Job::Render(request) => request,
+            Job::Search { query } => {
+                let (hits, more) = text::search(pages, &mut lines, &query);
+                protocol::write_hits(&mut output, &hits, more)?;
+                continue;
+            }
+        };
         let Request {
             page,
             width,

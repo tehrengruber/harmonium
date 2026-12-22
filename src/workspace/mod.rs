@@ -87,6 +87,9 @@ struct OpenedTab {
     /// For a view that can hold unsaved edits: the tab is marked while it
     /// does, and closing it asks first.
     edits: Option<extension::TabEdits>,
+    /// For a view with text to search: what the app's search shortcut does
+    /// while this tab is on screen.
+    search: Option<extension::TabSearch>,
     /// Redraws the tab when the view's edits come or go.
     _watch: Option<gpui::Subscription>,
 }
@@ -614,6 +617,47 @@ impl Workspace {
             .clone()
     }
 
+    /// Everything `agent_id` has on screen that can be searched: each pane's
+    /// shown tab, the one holding the keyboard first. With panes the active tab
+    /// is only one of what is on screen — a file open in the right pane stays
+    /// there while the user works in the left — so the app's search shortcut
+    /// cannot stop at the active tab and call it nothing.
+    fn searches_on_screen(
+        &self,
+        agent_id: &AgentId,
+        cx: &App,
+    ) -> Vec<(extension::TabSearch, Option<gpui::FocusHandle>)> {
+        let Some(record) = self.state.agent(agent_id) else {
+            return Vec::new();
+        };
+        let active = self.active_tab(agent_id, cx);
+        let mut shown: Vec<String> = (self.panes(record, cx).tabs().iter())
+            .filter_map(|tabs| self.pane_tab(agent_id, tabs))
+            .collect();
+        // A stable sort that keeps the keyboard's tab in front, and the rest
+        // in pane order.
+        shown.sort_by_key(|tab| tab != &active);
+        shown.dedup();
+        shown
+            .into_iter()
+            .filter_map(|tab| {
+                let (search, focus) = match self.opened_tab(agent_id, &tab) {
+                    Some(opened) => (opened.search.clone(), opened.focus.clone()),
+                    None => {
+                        let kind = tab.strip_prefix(EXTENSION_TAB_PREFIX)?;
+                        let view = self
+                            .extension_views
+                            .get(&(agent_id.clone(), SharedString::from(kind.to_string())))?;
+                        (view.search.clone(), view.focus.clone())
+                    }
+                };
+                // A tab with nothing to search — an image — and a terminal, which
+                // is not an opened tab at all, are left out.
+                Some((search?, focus))
+            })
+            .collect()
+    }
+
     /// Show `agent` with its extension tab `kind`, opening the tab's view
     /// the first time. Nothing happens for an agent that is gone or does
     /// not have the tab.
@@ -692,6 +736,7 @@ impl Workspace {
                 title,
                 _watch: Self::watch_edits(view.edits.as_ref(), cx),
                 edits: view.edits,
+                search: view.search,
                 view: view.view,
                 focus: view.focus,
                 unseen: true,
@@ -748,6 +793,7 @@ impl Workspace {
         opened.title = title;
         opened._watch = Self::watch_edits(view.edits.as_ref(), cx);
         opened.edits = view.edits;
+        opened.search = view.search;
         opened.view = view.view;
         opened.focus = view.focus;
         opened.unseen = true;
@@ -2396,14 +2442,31 @@ impl Workspace {
     }
 
     fn open_search_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Nothing to search in without a live terminal on screen.
+        // Nothing to search in without a live terminal on the tab that has the
+        // keyboard. What the other panes show may search itself: the shortcut
+        // goes to a tab the user is looking at, which answers for its own
+        // text, in preference to complaining about a terminal that is not
+        // there.
         if self
             .selected
             .as_ref()
             .and_then(|id| self.active_terminal(id, cx))
             .is_none()
         {
-            self.show_error("No terminal to search", cx);
+            let shown = self
+                .selected
+                .clone()
+                .and_then(|id| self.searches_on_screen(&id, cx).into_iter().next());
+            match shown {
+                Some((search, focus)) => {
+                    // The bar is in the tab, so the keyboard has to be too.
+                    if let Some(focus) = focus {
+                        window.focus(&focus, cx);
+                    }
+                    search.find(window, cx);
+                }
+                None => self.show_error("Nothing to search on screen", cx),
+            }
             return;
         }
         // Reopening keeps the previous query and options; only the focus and
@@ -5254,6 +5317,7 @@ mod tests {
                         view: cx.new(|_| Focused(focus.clone())).into(),
                         focus: Some(focus),
                         edits: None,
+                        search: None,
                     }
                 }),
             }]
@@ -5591,6 +5655,7 @@ mod tests {
                     view,
                     focus: None,
                     edits: None,
+                    search: None,
                 };
                 this.open_tab(&a1, "f.png".into(), view, window, cx)
             })
@@ -5949,6 +6014,7 @@ mod tests {
                 view: view.into(),
                 focus,
                 edits: None,
+                search: None,
             };
             host.open_tab(&a1, "notes.md".into(), view, window, cx)
         })
@@ -5972,6 +6038,297 @@ mod tests {
             cx.update(|window, _| filter.is_focused(window)),
             "the keyboard was taken out of the filter"
         );
+    }
+
+    gpui::actions!(searched_tab, [FindHere]);
+
+    /// A tab whose text can be searched, counting the two ways it can be
+    /// asked: its own key binding, and the workspace routing the app's
+    /// shortcut to it.
+    struct Searched {
+        focus: gpui::FocusHandle,
+        asked: usize,
+        by_key: usize,
+    }
+
+    impl Render for Searched {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .key_context("Searched")
+                .track_focus(&self.focus)
+                .on_action(cx.listener(|this, _: &FindHere, _, _| this.by_key += 1))
+                .child(format!("asked {}", self.asked))
+        }
+    }
+
+    impl extension::Searchable for Searched {
+        fn find(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+            self.asked += 1;
+            cx.notify();
+        }
+    }
+
+    /// The chord the app binds its search to, and the one a file tab binds its
+    /// find bar to, are the same keys on macOS (`cmd-f`) and differ on Linux.
+    /// A tab that has the keyboard has to answer it itself: the workspace must
+    /// not take the key to search a scrollback that is not on screen, which is
+    /// what left a user with "No terminal to search" over an open document.
+    #[gpui::test]
+    fn a_tab_holding_the_keyboard_answers_its_own_search_key(cx: &mut gpui::TestAppContext) {
+        use std::rc::Rc;
+
+        // As `main` binds the app's shortcut, and an extension then binds its
+        // own, on the same keys, for its own context.
+        cx.update(|cx| {
+            cx.bind_keys([gpui::KeyBinding::new(
+                crate::platform::keys::SEARCH_TERMINAL,
+                crate::SearchTerminal,
+                Some("!Input"),
+            )]);
+            cx.bind_keys([gpui::KeyBinding::new(
+                crate::platform::keys::FIND,
+                FindHere,
+                Some("Searched"),
+            )]);
+        });
+        let (workspace, cx) = test_window(cx);
+        workspace.update(cx, |this, _| {
+            let mut project = ProjectRecord::new(PathBuf::from("/repo"));
+            project.agents.push(agent("a1", None));
+            this.state.projects.push(project);
+            this.unspawned_terminals = Some(Vec::new());
+        });
+        let a1: AgentId = "a1".into();
+        cx.update(|window, cx| workspace.update(cx, |this, cx| this.select_agent(&a1, window, cx)));
+        let host = extension::Host::new(workspace.downgrade());
+        let kept = Rc::new(std::cell::RefCell::new(None));
+        let hold = kept.clone();
+        cx.update(|window, cx| {
+            let view = cx.new(|cx| Searched {
+                focus: cx.focus_handle(),
+                asked: 0,
+                by_key: 0,
+            });
+            *hold.borrow_mut() = Some(view.clone());
+            let tab = extension::TabView {
+                focus: Some(view.read(cx).focus.clone()),
+                search: Some(extension::TabSearch::of(&view)),
+                view: view.into(),
+                edits: None,
+            };
+            host.open_tab(&a1, "a.md".into(), tab, window, cx)
+        });
+        cx.run_until_parked();
+        let view = kept.borrow().clone().expect("the view");
+        let counts = |cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |view, _| (view.by_key, view.asked))
+        };
+
+        // The keyboard is in the tab: its own binding answers, and the
+        // workspace never sees the key.
+        cx.update(|window, cx| {
+            let focus = view.read(cx).focus.clone();
+            window.focus(&focus, cx)
+        });
+        cx.simulate_keystrokes(crate::platform::keys::FIND);
+        assert_eq!(
+            counts(cx),
+            (1, 0),
+            "the workspace took the key from the tab"
+        );
+
+        // The keyboard is elsewhere: the app's shortcut reaches the tab on
+        // screen rather than complaining about a terminal.
+        cx.update(|window, cx| {
+            let focus = workspace.read(cx).focus_handle.clone();
+            window.focus(&focus, cx)
+        });
+        cx.simulate_keystrokes(crate::platform::keys::FIND);
+        assert_eq!(counts(cx), (1, 1), "the tab on screen was not searched");
+    }
+
+    /// A search shortcut in a split: the file on screen is in the pane that
+    /// does not have the keyboard, which is what left a user with "No terminal
+    /// to search" over an open document. The workspace has to look past the
+    /// active tab to what the panes show, and a tab that does hold the keyboard
+    /// still answers the chord itself.
+    #[gpui::test]
+    fn the_search_key_reaches_a_file_in_another_pane(cx: &mut gpui::TestAppContext) {
+        use std::rc::Rc;
+
+        // The app's shortcut, and the binding a file tab puts on the same keys
+        // for its own context, as `main` and an extension install them.
+        cx.update(|cx| {
+            cx.bind_keys([gpui::KeyBinding::new(
+                crate::platform::keys::SEARCH_TERMINAL,
+                crate::SearchTerminal,
+                Some("!Input"),
+            )]);
+            cx.bind_keys([gpui::KeyBinding::new(
+                crate::platform::keys::FIND,
+                FindHere,
+                Some("Searched"),
+            )]);
+        });
+        let (workspace, cx) = one_agent(cx);
+        workspace.update(cx, |this, _| this.unspawned_terminals = Some(Vec::new()));
+        let a1: AgentId = "a1".into();
+        cx.update(|window, cx| workspace.update(cx, |this, cx| this.select_agent(&a1, window, cx)));
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| this.split_tab(&a1, "a1", true, window, cx))
+        });
+        cx.run_until_parked();
+
+        let host = extension::Host::new(workspace.downgrade());
+        let kept = Rc::new(std::cell::RefCell::new(None));
+        let hold = kept.clone();
+        let file = cx
+            .update(|window, cx| {
+                let view = cx.new(|cx| Searched {
+                    focus: cx.focus_handle(),
+                    asked: 0,
+                    by_key: 0,
+                });
+                *hold.borrow_mut() = Some(view.clone());
+                let tab = extension::TabView {
+                    focus: Some(view.read(cx).focus.clone()),
+                    search: Some(extension::TabSearch::of(&view)),
+                    view: view.into(),
+                    edits: None,
+                };
+                host.open_tab(&a1, "a.md".into(), tab, window, cx)
+            })
+            .expect("a tab");
+        cx.run_until_parked();
+        let view = kept.borrow().clone().expect("the view");
+        let counts = |cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |view, _| (view.by_key, view.asked))
+        };
+
+        // The file, and the pane that shows it, stay on screen while the
+        // keyboard goes back to the agent's own tab — which has no terminal
+        // here, as the session was never started.
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.show_tab(a1.clone(), "a1".into(), window, cx)
+            })
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |this, cx| {
+            assert_eq!(this.active_tab("a1", cx), "a1", "the keyboard moved");
+            let shown: Vec<String> = (this
+                .panes(this.state.agent("a1").unwrap(), cx)
+                .tabs()
+                .iter())
+            .filter_map(|tabs| this.pane_tab("a1", tabs))
+            .collect();
+            assert!(shown.contains(&file), "the file left the screen: {shown:?}");
+        });
+
+        // So the shortcut has to find it in the other pane, and give it the
+        // keyboard, since its bar is where the typing goes.
+        cx.simulate_keystrokes(crate::platform::keys::SEARCH_TERMINAL);
+        assert_eq!(
+            counts(cx),
+            (0, 1),
+            "the file in the other pane was not searched"
+        );
+        let focused = cx.update(|window, cx| view.read(cx).focus.is_focused(window));
+        assert!(focused, "the keyboard stayed out of the tab");
+
+        // With the keyboard in the tab, its own binding answers the same chord
+        // and the workspace never sees it.
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.show_tab(a1.clone(), file.clone(), window, cx)
+            })
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes(crate::platform::keys::SEARCH_TERMINAL);
+        assert_eq!(counts(cx), (1, 1), "the tab did not answer its own key");
+    }
+
+    /// The app's search shortcut searches the tab on screen, whatever has the
+    /// keyboard; a tab with nothing to search is what leaves the message.
+    #[gpui::test]
+    fn the_search_key_searches_what_is_on_screen(cx: &mut gpui::TestAppContext) {
+        use std::rc::Rc;
+
+        let (workspace, cx) = test_window(cx);
+        workspace.update(cx, |this, _| {
+            let mut project = ProjectRecord::new(PathBuf::from("/repo"));
+            project.agents.push(agent("a1", None));
+            this.state.projects.push(project);
+            this.unspawned_terminals = Some(Vec::new());
+        });
+        let a1: AgentId = "a1".into();
+        cx.update(|window, cx| workspace.update(cx, |this, cx| this.select_agent(&a1, window, cx)));
+        let host = extension::Host::new(workspace.downgrade());
+        let kept = Rc::new(std::cell::RefCell::new(None));
+        let hold = kept.clone();
+        let tab = cx
+            .update(|window, cx| {
+                let view = cx.new(|cx| Searched {
+                    focus: cx.focus_handle(),
+                    asked: 0,
+                    by_key: 0,
+                });
+                let (focus, search) = (
+                    Some(view.read(cx).focus.clone()),
+                    extension::TabSearch::of(&view),
+                );
+                *hold.borrow_mut() = Some(view.clone());
+                let view = extension::TabView {
+                    view: view.into(),
+                    focus,
+                    edits: None,
+                    search: Some(search),
+                };
+                host.open_tab(&a1, "a.md".into(), view, window, cx)
+            })
+            .expect("a tab");
+        cx.run_until_parked();
+        let view = kept.borrow().clone().expect("the view");
+        let asked = |cx: &mut gpui::VisualTestContext| view.read_with(cx, |view, _| view.asked);
+
+        // The keyboard is in the workspace, not the tab, and the key itself
+        // is bound in `main`: what is asked here is what the app's search
+        // shortcut does with the tab on screen.
+        let search = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| window.dispatch_action(Box::new(crate::SearchTerminal), cx));
+            cx.run_until_parked();
+        };
+        cx.update(|window, cx| {
+            let focus = workspace.read(cx).focus_handle.clone();
+            window.focus(&focus, cx)
+        });
+        search(cx);
+        assert_eq!(asked(cx), 1, "the tab on screen was not searched");
+
+        // A tab with no text to search — an image — is what leaves the
+        // message, which used to say only that no terminal was open.
+        cx.update(|window, cx| {
+            let plain = cx.new(|cx| Searched {
+                focus: cx.focus_handle(),
+                asked: 0,
+                by_key: 0,
+            });
+            let view = extension::TabView {
+                focus: Some(plain.read(cx).focus.clone()),
+                view: plain.into(),
+                edits: None,
+                search: None,
+            };
+            host.replace_tab(&a1, &tab, "b.png".into(), view, window, cx)
+        });
+        cx.run_until_parked();
+        search(cx);
+        workspace.read_with(cx, |this, _| {
+            let said = this.status.as_ref().map(|status| status.message.clone());
+            assert_eq!(said.as_deref(), Some("Nothing to search on screen"));
+        });
+        assert_eq!(asked(cx), 1, "a tab without search was asked anyway");
     }
 
     /// A view with edits of its own: `text` against what was `saved`.
@@ -6031,6 +6388,7 @@ mod tests {
                     edits: Some(extension::TabEdits::of(&draft)),
                     view: draft.clone().into(),
                     focus: None,
+                    search: None,
                 };
                 let tab = host.open_tab(&a1, "plan.md".into(), view, window, cx);
                 (draft, tab.expect("a tab"))

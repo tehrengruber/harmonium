@@ -20,7 +20,7 @@ use gpui_component::input::{Editor, EditorState, InputEvent, InputState};
 use gpui_component::text::{MarkdownExtensions, RangeHighlight, TextView, TextViewState};
 
 use super::{text_file, Files, TextFile, MAX_TEXT_BYTES};
-use crate::extension::{SaveDone, Unsaved};
+use crate::extension::{SaveDone, Searchable, Unsaved};
 use crate::mcp::protocol::{FileArg, FileOp, FileOutcome};
 use crate::{paging, theme, thread, ui};
 
@@ -307,7 +307,21 @@ impl TextFileView {
     }
 
     fn open_find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.markdown {
+        self.find_in_tab(window, cx);
+    }
+
+    /// Put a find bar in front of the user, on whatever this tab shows them:
+    /// harmonium's own over the Markdown preview, the editor's over the text
+    /// it is editing.
+    fn find_in_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing {
+            // The editor searches its own buffer, with its own bar: a second
+            // one here would only disagree with it about the text, which may
+            // have edits the preview has not taken.
+            let editor = self.editor(window, cx);
+            let focus = editor.focus_handle(cx);
+            window.focus(&focus, cx);
+            window.dispatch_action(Box::new(gpui_component::input::Search), cx);
             return;
         }
         if let Some(find) = &self.find {
@@ -675,6 +689,10 @@ impl TextFileView {
                 header.child(div().text_color(theme::fg_dim()).child(said))
             })
             .child(
+                button("text-find", "Find")
+                    .on_click(cx.listener(|this, _, window, cx| this.find_in_tab(window, cx))),
+            )
+            .child(
                 button("markdown-reload", "Reload")
                     .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
             )
@@ -764,6 +782,12 @@ impl TextFileView {
 
     fn save_action(&mut self, _: &Save, window: &mut Window, cx: &mut Context<Self>) {
         self.save(None, window, cx);
+    }
+}
+
+impl Searchable for TextFileView {
+    fn find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find_in_tab(window, cx);
     }
 }
 
@@ -1245,6 +1269,33 @@ mod tests {
         assert_eq!(found(cx).map(|(_, current)| current), Some(1));
         cx.simulate_keystrokes("escape");
         assert_eq!(found(cx), None);
+    }
+
+    /// The app's search chord is bound to the same keys as this view's own
+    /// `Find` on macOS. With both in the keymap, and the keyboard in the tab,
+    /// the tab still gets its bar: the chord must not be spent searching a
+    /// terminal that is not on screen.
+    #[gpui::test]
+    fn the_app_search_chord_does_not_shadow_the_preview(cx: &mut gpui::TestAppContext) {
+        let text = "# Alpha\n\nalpha beta\n";
+        let disk = Disk::new(text);
+        // As `main` does, before the file-view extension installs its own.
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::paging::init(cx);
+            init(cx);
+            cx.bind_keys([gpui::KeyBinding::new(
+                crate::platform::keys::SEARCH_TERMINAL,
+                crate::SearchTerminal,
+                Some("!Input"),
+            )]);
+        });
+        let (view, cx) = open(text, &disk, cx);
+        cx.update(|window, cx| window.focus(&view.read(cx).focus_handle(cx), cx));
+        cx.simulate_keystrokes(crate::platform::keys::FIND);
+        cx.run_until_parked();
+        let bar = view.read_with(cx, |view, _| view.find.is_some());
+        assert!(bar, "the app's search chord took the key from the tab");
     }
 
     /// The preview stays where it was scrolled to as its text changes, even

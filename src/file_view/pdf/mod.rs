@@ -12,6 +12,22 @@
 //!
 //! Pages are rendered at the size they are shown, on the screen's pixels, so
 //! they stay sharp at any zoom; those well out of view are let go.
+//!
+//! # Searching
+//!
+//! The same rule holds for a search ([`crate::text::occurrences`] is what the
+//! app does over text it already has; here it cannot): the document's text is
+//! read out, matched and thrown away in the renderer, which sends back the box
+//! of each match and nothing else — no words, no lengths of anything the app
+//! has to trust. [`protocol::read_hits`] bounds every box to the page it is on
+//! before it reaches here.
+//!
+//! One job at a time goes to the renderer, so a search waits behind the page
+//! being rendered, and typing while a search is running asks nothing until the
+//! answer comes back: the tab re-searches only when it has nothing in flight.
+//! What the renderer found is shown as boxes over the pages and stepped
+//! through; it keeps each page's text, so the second query is a scan rather
+//! than another read of the document.
 
 mod renderer;
 
@@ -19,19 +35,38 @@ use std::sync::{mpsc, Arc};
 
 use futures::StreamExt as _;
 use gpui::{
-    div, img, point, prelude::FluentBuilder as _, px, relative, size, AppContext as _, ClickEvent,
-    Context, Entity, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
-    ParentElement as _, Point, Render, RenderImage, ScrollHandle, SharedString, Size,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
+    actions, div, img, point, prelude::FluentBuilder as _, px, relative, size, App,
+    AppContext as _, ClickEvent, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
+    IntoElement, KeyBinding, KeyDownEvent, ParentElement as _, Point, Render, RenderImage,
+    ScrollHandle, SharedString, Size, StatefulInteractiveElement as _, Styled as _, Subscription,
+    Task, Window,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::scroll::{Scrollbar, ScrollbarAxis, ScrollbarMode};
 
-use super::pdf_protocol::{self as protocol, Request};
+use super::pdf_protocol::{self as protocol, Hit, Request};
+use crate::extension::Searchable;
 use crate::{paging, theme, ui};
 use renderer::{RenderError, Renderer};
 
 pub use protocol::MAX_PAGES;
+
+actions!(pdf_view, [Find]);
+
+/// The view's key context, where [`Find`] is bound.
+const CONTEXT: &str = "PdfView";
+
+/// At most this many matches are drawn as well as stepped to: past it the
+/// boxes cost more to lay out than they are worth.
+const MOST_DRAWN: usize = 200;
+
+pub fn init(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new(
+        crate::platform::keys::FIND,
+        Find,
+        Some(CONTEXT),
+    )]);
+}
 
 /// Whether `bytes` claim to be a PDF. Readers also take one with the header
 /// further in, but then anything mentioning it, like this file, would be
@@ -90,6 +125,32 @@ struct Page {
     failed: bool,
 }
 
+/// A match's box, in the page's points, and whether the tab is on it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Mark {
+    rect: [f32; 4],
+    current: bool,
+}
+
+/// A search of the document's text: the field, where what was found is, and
+/// which of those the tab is on.
+struct Found {
+    input: Entity<InputState>,
+    /// Every match, in reading order.
+    hits: Vec<Hit>,
+    /// There were more matches than the renderer reports.
+    more: bool,
+    current: usize,
+    /// The search could not be run: the renderer was given up on, or the
+    /// document has no text a search could read.
+    failed: bool,
+    /// A search is in flight, so nothing is asked until it answers.
+    waiting: bool,
+    /// What the search in flight, or the last answer, was for.
+    asked: SharedString,
+    _input: Subscription,
+}
+
 pub struct PdfView {
     path: String,
     pages: Vec<Page>,
@@ -105,12 +166,16 @@ pub struct PdfView {
     /// and never under the user's typing.
     shown_page: usize,
     /// To the thread that drives the renderer.
-    requests: mpsc::Sender<Request>,
+    requests: mpsc::Sender<Ask>,
     /// The page being rendered: one at a time, so a fast scroll does not
     /// queue pages long out of view.
     in_flight: Option<usize>,
     /// The renderer is given up on: no more pages come.
     stopped: bool,
+    /// A search of the text, while the bar is open.
+    found: Option<Found>,
+    /// The matches' boxes, by page, for drawing.
+    marks: Vec<Vec<Mark>>,
     _subscription: Subscription,
     _results: Task<()>,
 }
@@ -138,14 +203,17 @@ impl PdfView {
         .detach();
         let results = cx.spawn(async move |this, cx| {
             let mut results = results;
-            while let Some((request, result)) = results.next().await {
+            while let Some(reply) = results.next().await {
                 if this
-                    .update(cx, |this, cx| this.rendered(request, result, cx))
+                    .update(cx, |this, cx| this.answered(reply, cx))
                     .is_err()
                 {
-                    break;
+                    return;
                 }
             }
+            // The thread driving the renderer is gone: no answer is coming
+            // for anything it was asked, and a search would wait forever.
+            let _ = this.update(cx, |this, cx| this.given_up(cx));
         });
 
         let widest = sizes.iter().map(|size| size.width).fold(0., f32::max);
@@ -185,9 +253,30 @@ impl PdfView {
             requests,
             in_flight: None,
             stopped: !started,
+            found: None,
+            marks: Vec::new(),
             _subscription: subscription,
             _results: results,
         }
+    }
+
+    fn answered(&mut self, reply: Reply, cx: &mut Context<Self>) {
+        match reply {
+            Reply::Page(request, result) => self.rendered(request, result, cx),
+            Reply::Found(answer) => self.searched(answer, cx),
+        }
+    }
+
+    /// The renderer is done answering, however that came about: no page will
+    /// be drawn, and no search will report.
+    fn given_up(&mut self, cx: &mut Context<Self>) {
+        self.stopped = true;
+        self.in_flight = None;
+        if let Some(found) = self.found.as_mut() {
+            found.waiting = false;
+            found.failed = true;
+        }
+        cx.notify();
     }
 
     fn rendered(
@@ -271,7 +360,7 @@ impl PdfView {
                     width,
                     height,
                 };
-                if self.requests.send(request).is_err() {
+                if self.requests.send(Ask::Render(request)).is_err() {
                     self.stopped = true;
                 } else {
                     self.in_flight = Some(index);
@@ -358,34 +447,276 @@ impl PdfView {
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| action(this, cx)))
             .child(label)
     }
+
+    // ---- Searching ----
+
+    fn open_find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
+        self.find_in_tab(window, cx);
+    }
+
+    /// Show the find bar, or hand the keyboard back to the one already open.
+    fn find_in_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(found) = &self.found {
+            let focus = found.input.focus_handle(cx);
+            window.focus(&focus, cx);
+            return;
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in the document"));
+        let subscription =
+            cx.subscribe_in(
+                &input,
+                window,
+                |this, _, event: &InputEvent, _, cx| match event {
+                    InputEvent::Change => this.search(cx),
+                    InputEvent::PressEnter { shift, .. } => this.step(!shift, cx),
+                    _ => {}
+                },
+            );
+        window.focus(&input.focus_handle(cx), cx);
+        self.found = Some(Found {
+            input,
+            hits: Vec::new(),
+            more: false,
+            current: 0,
+            failed: false,
+            waiting: false,
+            asked: SharedString::default(),
+            _input: subscription,
+        });
+        cx.notify();
+    }
+
+    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.found = None;
+        self.marks = Vec::new();
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// Ask the renderer for what the bar holds, unless a search is in flight:
+    /// one job at a time reaches the process, and a queue of queries typed
+    /// and forgotten would hold the pages behind it.
+    fn search(&mut self, cx: &mut Context<Self>) {
+        let Some(found) = self.found.as_mut() else {
+            return;
+        };
+        if found.waiting {
+            return;
+        }
+        let query = ui::text(&found.input, cx).trim().to_string();
+        found.asked = query.clone().into();
+        found.current = 0;
+        found.hits = Vec::new();
+        found.more = false;
+        found.failed = false;
+        let ask = if query.is_empty() {
+            // Nothing to look for: nothing to say, and no reason to bother
+            // the renderer.
+            None
+        } else if self.stopped {
+            found.failed = true;
+            None
+        } else {
+            found.waiting = true;
+            Some(query)
+        };
+        if let Some(query) = ask {
+            if self.requests.send(Ask::Search { query }).is_err() {
+                self.stopped = true;
+                found.waiting = false;
+                found.failed = true;
+            }
+        }
+        self.set_marks(cx);
+    }
+
+    /// What a search came back with: the matches, or that there are none.
+    fn searched(&mut self, answer: Result<(Vec<Hit>, bool), RenderError>, cx: &mut Context<Self>) {
+        let typed = match self.found.as_mut() {
+            None => return,
+            Some(found) => {
+                found.waiting = false;
+                match answer {
+                    Ok((hits, more)) => {
+                        found.hits = hits;
+                        found.more = more;
+                        found.failed = false;
+                    }
+                    Err(_) => {
+                        found.hits = Vec::new();
+                        found.more = false;
+                        found.failed = true;
+                    }
+                }
+                found.current = 0;
+                ui::text(&found.input, cx).trim() != found.asked.as_str()
+            }
+        };
+        if typed {
+            // Typed with one running: ask what the bar says now.
+            self.set_marks(cx);
+            self.search(cx);
+            return;
+        }
+        self.set_marks(cx);
+        self.reveal_current();
+    }
+
+    /// On to the next match, or back to the previous one.
+    fn step(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if let Some(found) = self.found.as_mut() {
+            let count = found.hits.len();
+            if count == 0 {
+                return;
+            }
+            found.current = if forward {
+                (found.current + 1) % count
+            } else {
+                (found.current + count - 1) % count
+            };
+        }
+        self.set_marks(cx);
+        self.reveal_current();
+    }
+
+    /// Scrolled so the match the bar is on sits in the upper third of the tab.
+    fn reveal_current(&mut self) {
+        let Some(hit) = self
+            .found
+            .as_ref()
+            .and_then(|found| found.hits.get(found.current))
+            .copied()
+        else {
+            return;
+        };
+        let Some(&top) = self.page_tops().get(hit.page as usize) else {
+            return;
+        };
+        let scale = self.scale();
+        let above = self.scroll.bounds().size.height.as_f32() / 3.;
+        let y = (top + hit.rect[1] * scale - above).clamp(0., self.scroll.max_offset().y.as_f32());
+        let x = self.scroll.offset().x;
+        self.scroll.set_offset(point(x, px(-y)));
+    }
+
+    /// The boxes to draw over the pages, from what a search found.
+    fn set_marks(&mut self, cx: &mut Context<Self>) {
+        let found = match &self.found {
+            Some(found) => found,
+            None => {
+                self.marks = Vec::new();
+                cx.notify();
+                return;
+            }
+        };
+        self.marks = marks_of(&found.hits, found.current, self.pages.len());
+        cx.notify();
+    }
+
+    fn find_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let found = self.found.as_ref()?;
+        let typed = !ui::text(&found.input, cx).is_empty();
+        let count = if found.waiting {
+            "Searching…".into()
+        } else if found.failed {
+            "This document cannot be searched.".into()
+        } else if !typed {
+            String::new()
+        } else if found.hits.is_empty() {
+            "No matches".into()
+        } else if found.more {
+            format!("{} of {}+", found.current + 1, found.hits.len())
+        } else {
+            format!("{} of {}", found.current + 1, found.hits.len())
+        };
+        let step = |id: &'static str, glyph: &'static str, forward: bool| {
+            ui::button(id)
+                .debug_selector(move || id.into())
+                .text_xs()
+                .child(glyph)
+                .on_click(cx.listener(move |this, _, _, cx| this.step(forward, cx)))
+        };
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .pb_1()
+                .text_xs()
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" {
+                        this.close_find(window, cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .child(div().w_48().min_w_24().child(ui::field(&found.input)))
+                .child(step("find-previous", "\u{2191}", false))
+                .child(step("find-next", "\u{2193}", true))
+                .child(
+                    div()
+                        .min_w_20()
+                        .text_color(if found.failed || (typed && found.hits.is_empty()) {
+                            theme::error()
+                        } else {
+                            theme::fg_dim()
+                        })
+                        .child(count),
+                )
+                .child(
+                    ui::button("find-close")
+                        .debug_selector(move || "find-close".into())
+                        .text_xs()
+                        .child("\u{d7}")
+                        .on_click(cx.listener(|this, _, window, cx| this.close_find(window, cx))),
+                ),
+        )
+    }
 }
 
-/// A page the renderer was asked for, and what came of it.
-type Rendered = (Request, Result<Arc<RenderImage>, RenderError>);
+/// What the tab asks its renderer for, one at a time.
+enum Ask {
+    Render(Request),
+    Search { query: String },
+}
 
-/// Runs `renderer` on a thread of its own, since its calls block: requests
-/// in, rendered pages out. The flag is whether the thread started.
+/// What a renderer answered.
+enum Reply {
+    Page(Request, Result<Arc<RenderImage>, RenderError>),
+    Found(Result<(Vec<Hit>, bool), RenderError>),
+}
+
+/// Runs `renderer` on a thread of its own, since its calls block: jobs in,
+/// rendered pages and search answers out. The flag is whether the thread
+/// started.
 fn drive(
     mut renderer: Renderer,
 ) -> (
-    mpsc::Sender<Request>,
-    futures::channel::mpsc::UnboundedReceiver<Rendered>,
+    mpsc::Sender<Ask>,
+    futures::channel::mpsc::UnboundedReceiver<Reply>,
     bool,
 ) {
-    let (requests, incoming) = mpsc::channel::<Request>();
+    let (requests, incoming) = mpsc::channel::<Ask>();
     let (results, outgoing) = futures::channel::mpsc::unbounded();
     let started = std::thread::Builder::new()
         .name("harmonium-pdf".into())
         .spawn(move || {
             // Ends, and the renderer with it, once the tab lets go of
             // `requests`.
-            for request in incoming {
-                let result = renderer.render(request).map(|bgra| {
-                    let buffer = image::RgbaImage::from_raw(request.width, request.height, bgra)
-                        .expect("four bytes a pixel");
-                    Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]))
-                });
-                if results.unbounded_send((request, result)).is_err() {
+            for ask in incoming {
+                let reply = match ask {
+                    Ask::Render(request) => Reply::Page(
+                        request,
+                        renderer.render(request).map(|bgra| {
+                            let buffer =
+                                image::RgbaImage::from_raw(request.width, request.height, bgra)
+                                    .expect("four bytes a pixel");
+                            Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]))
+                        }),
+                    ),
+                    Ask::Search { query } => Reply::Found(renderer.search(&query)),
+                };
+                if results.unbounded_send(reply).is_err() {
                     break;
                 }
             }
@@ -397,6 +728,12 @@ fn drive(
 impl Focusable for PdfView {
     fn focus_handle(&self, _: &gpui::App) -> FocusHandle {
         self.focus.clone()
+    }
+}
+
+impl Searchable for PdfView {
+    fn find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find_in_tab(window, cx);
     }
 }
 
@@ -460,12 +797,19 @@ impl Render for PdfView {
             }))
             .child(Self::button("zoom-actual", "1:1", cx, |this, cx| {
                 this.set_zoom(Zoom::Scale(1.), cx)
-            }));
+            }))
+            .child(
+                ui::button("pdf-find")
+                    .debug_selector(move || "pdf-find".into())
+                    .text_xs()
+                    .child("Find")
+                    .on_click(cx.listener(|this, _, window, cx| this.open_find(&Find, window, cx))),
+            );
 
         let fit = self.zoom == Zoom::FitWidth;
         let scale = self.scale();
         let stopped = self.stopped;
-        let pages = self.pages.iter().map(|page| {
+        let pages = self.pages.iter().enumerate().map(|(index, page)| {
             let notice = |text: &'static str| {
                 div()
                     .size_full()
@@ -476,17 +820,38 @@ impl Render for PdfView {
                     .text_color(theme::error())
                     .child(ui::selectable("notice", text))
             };
+            // What a search found here, at the size the page is shown. The
+            // page is as wide as `size.width * scale` in either zoom mode: in
+            // `fit` the column and its padding work out at the same figure
+            // `scale` was made from.
+            let none: Vec<Mark> = Vec::new();
+            let marks = self.marks.get(index).unwrap_or(&none).iter().map(|mark| {
+                let [x0, y0, x1, y1] = mark.rect;
+                div()
+                    .absolute()
+                    .left(px(x0 * scale))
+                    .top(px(y0 * scale))
+                    .w(px((x1 - x0) * scale))
+                    .h(px((y1 - y0) * scale))
+                    .bg(if mark.current {
+                        theme::accent().alpha(0.45)
+                    } else {
+                        theme::warn().alpha(0.3)
+                    })
+            });
             // The image would take its pixel size as its own: a box around
             // it sets the size instead.
             let frame = div()
                 .flex_none()
+                .relative()
                 .bg(gpui::white())
                 .map(|frame| match &page.image {
                     Some(image) => frame.child(img(image.clone()).size_full()),
                     None if page.failed => frame.child(notice("This page could not be rendered.")),
                     None if stopped => frame.child(notice("Rendering stopped.")),
                     None => frame,
-                });
+                })
+                .children(marks);
             if fit {
                 // Laid out by proportion, so it follows the tab's width
                 // without waiting for a measurement.
@@ -514,11 +879,14 @@ impl Render for PdfView {
             self.scroll.clone(),
             cx.entity_id(),
         )
+        .key_context(CONTEXT)
+        .on_action(cx.listener(Self::open_find))
         .size_full()
         .flex()
         .flex_col()
         .bg(theme::surface())
         .child(header)
+        .children(self.find_bar(cx))
         .child(
             // The bars sit in a still box over the scroller: inside it,
             // they would be laid out in content space and slide away
@@ -638,6 +1006,32 @@ fn keep_centre(
     )
 }
 
+/// The boxes to draw for a search's matches: one list per page, in the order
+/// they are to be drawn, with the match the bar is on last so it lies over the
+/// rest. Past [`MOST_DRAWN`] matches only that one is drawn: a document that
+/// repeats a letterform on every line would otherwise put a thousand boxes in
+/// the layout of every page that comes into view.
+fn marks_of(hits: &[Hit], current: usize, pages: usize) -> Vec<Vec<Mark>> {
+    let mut marks = vec![Vec::new(); pages];
+    let every = hits.len() <= MOST_DRAWN;
+    for (index, hit) in hits.iter().enumerate() {
+        let this = index == current;
+        if !this && !every {
+            continue;
+        }
+        if let Some(page) = marks.get_mut(hit.page as usize) {
+            page.push(Mark {
+                rect: hit.rect,
+                current: this,
+            });
+        }
+    }
+    for page in &mut marks {
+        page.sort_by_key(|mark| mark.current);
+    }
+    marks
+}
+
 /// The page in view, by index: the last whose top is above the upper third
 /// of the tab, or the last page once scrolled to the end, however short.
 fn page_in_view(tops: &[f32], scrolled: f32, max_scroll: f32, viewport_height: f32) -> usize {
@@ -651,6 +1045,41 @@ fn page_in_view(tops: &[f32], scrolled: f32, max_scroll: f32, viewport_height: f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A match on page `page`, at `y` down the page.
+    fn hit(page: u32, y: f32) -> Hit {
+        Hit {
+            page,
+            rect: [10., y, 50., y + 12.],
+        }
+    }
+
+    #[test]
+    fn matches_are_drawn_on_their_own_pages() {
+        let hits = [hit(0, 20.), hit(2, 40.), hit(2, 100.)];
+        let marks = marks_of(&hits, 1, 3);
+        assert_eq!((marks[0].len(), marks[1].len(), marks[2].len()), (1, 0, 2));
+        // The match the bar is on is drawn last, over the rest of its page.
+        assert_eq!(
+            marks[2].iter().map(|mark| mark.current).collect::<Vec<_>>(),
+            [false, true]
+        );
+        assert_eq!(marks[2][1].rect, hits[1].rect);
+        // A page the search never spoke of is drawn with nothing on it, and a
+        // match on a page that is gone is left out rather than indexed past.
+        let none = marks_of(&[hit(9, 0.)], 0, 2);
+        assert!(none.iter().all(Vec::is_empty), "{none:?}");
+    }
+
+    #[test]
+    fn a_long_search_draws_only_its_current_match() {
+        let hits: Vec<Hit> = (0..=MOST_DRAWN as u32).map(|n| hit(0, n as f32)).collect();
+        let marks = marks_of(&hits, 3, 1);
+        assert_eq!(marks[0].len(), 1, "one box, not {}", hits.len());
+        assert_eq!(marks[0][0].rect, hits[3].rect);
+        // Within the limit, every one of them is drawn.
+        assert_eq!(marks_of(&hits[..MOST_DRAWN], 0, 1)[0].len(), MOST_DRAWN);
+    }
 
     #[test]
     fn a_pdf_is_told_by_its_header() {

@@ -140,6 +140,7 @@ impl Extension for CollabExtension {
                     focus: Some(view.read(cx).focus.clone()),
                     view: view.into(),
                     edits: None,
+                    search: None,
                 }
             }),
         }]

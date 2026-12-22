@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 
 use memmap2::Mmap;
 
-use crate::file_view::pdf_protocol::{self as protocol, LoadError, Loaded, Request};
+use crate::file_view::pdf_protocol::{self as protocol, Hit, Job, LoadError, Loaded, Request};
 
 /// The renderer's address space, where the system can limit it. A page at
 /// its largest takes a few hundred MB; a document that asks for more is one
@@ -86,14 +86,16 @@ impl Stopper {
 struct Process {
     input: BufWriter<ChildStdin>,
     output: BufReader<ChildStdout>,
-    /// Whether it has rendered a page: one that dies on its first is not
+    /// Whether it has answered a job: one that dies on its first is not
     /// retried.
-    rendered: bool,
+    answered: bool,
 }
 
 pub struct Renderer {
     document: Vec<u8>,
-    pages: usize,
+    /// The pages' sizes in points, which is what bounds what a search's
+    /// answer may say.
+    sizes: Vec<(f32, f32)>,
     /// Read only between a request's answer and the next request, while the
     /// renderer leaves it alone.
     shm: Mmap,
@@ -114,7 +116,7 @@ impl Renderer {
             .map_err(|error| format!("cannot render PDFs: {error}"))?;
         let mut renderer = Self {
             document,
-            pages: 0,
+            sizes: Vec::new(),
             shm,
             shm_file,
             process: None,
@@ -132,7 +134,7 @@ impl Renderer {
             }
         };
         let sizes = loaded.map_err(LoadError::message)?;
-        renderer.pages = sizes.len();
+        renderer.sizes = sizes.clone();
         renderer.process = Some(process);
         Ok((renderer, sizes))
     }
@@ -143,9 +145,48 @@ impl Renderer {
 
     /// The page, BGRA, `request.width`×`request.height` with rows packed.
     pub fn render(&mut self, request: Request) -> Result<Vec<u8>, RenderError> {
-        if !request.fits() || request.page as usize >= self.pages {
+        if !request.fits() || request.page as usize >= self.pages() {
             return Err(RenderError::Page);
         }
+        let bytes = request.bytes();
+        let rendered = self.ask(Job::Render(request), |process, _| {
+            protocol::read_rendered(&mut process.output)
+        })?;
+        if !rendered {
+            return Err(RenderError::Page);
+        }
+        Ok(self.shm[..bytes].to_vec())
+    }
+
+    /// `query` in the document's text: where its matches are, in reading
+    /// order, and whether there were more than the protocol holds. The text
+    /// itself stays in the renderer, and the boxes come back inside the pages
+    /// this has sizes for ([`protocol::read_hits`]).
+    pub fn search(&mut self, query: &str) -> Result<(Vec<Hit>, bool), RenderError> {
+        let query = query.as_bytes();
+        if query.is_empty() || query.len() > protocol::MAX_QUERY_BYTES {
+            return Err(RenderError::Page);
+        }
+        self.ask(
+            Job::Search {
+                query: query.to_vec(),
+            },
+            |process, sizes| protocol::read_hits(&mut process.output, sizes),
+        )
+    }
+
+    /// The number of pages.
+    pub fn pages(&self) -> usize {
+        self.sizes.len()
+    }
+
+    /// One job, and its answer: `read` takes it off the process once `job` is
+    /// in, and is given the page sizes to check an answer against.
+    fn ask<T>(
+        &mut self,
+        job: Job,
+        read: impl Fn(&mut Process, &[(f32, f32)]) -> io::Result<T>,
+    ) -> Result<T, RenderError> {
         loop {
             if self.stopper.stopped() {
                 return Err(RenderError::Stopped);
@@ -154,18 +195,14 @@ impl Renderer {
                 Some(process) => process,
                 None => self.restart()?,
             };
-            let fresh = !process.rendered;
-            let answer = protocol::write_request(&mut process.input, request)
-                .and_then(|()| protocol::read_rendered(&mut process.output));
-            match answer {
-                Ok(true) => {
-                    process.rendered = true;
+            let fresh = !process.answered;
+            match protocol::write_job(&mut process.input, &job)
+                .and_then(|()| read(&mut process, &self.sizes))
+            {
+                Ok(answer) => {
+                    process.answered = true;
                     self.process = Some(process);
-                    return Ok(self.shm[..request.bytes()].to_vec());
-                }
-                Ok(false) => {
-                    self.process = Some(process);
-                    return Err(RenderError::Page);
+                    return Ok(answer);
                 }
                 // It died, or said something it should not have.
                 Err(_) => {
@@ -184,7 +221,7 @@ impl Renderer {
         }
         self.restarts += 1;
         match self.spawn() {
-            Ok((process, Ok(sizes))) if sizes.len() == self.pages => Ok(process),
+            Ok((process, Ok(sizes))) if sizes == self.sizes => Ok(process),
             _ => {
                 self.stopper.end();
                 Err(RenderError::Stopped)
@@ -226,7 +263,7 @@ impl Renderer {
         let mut process = Process {
             input: BufWriter::new(input),
             output: BufReader::new(output),
-            rendered: false,
+            answered: false,
         };
         protocol::write_document(&mut process.input, &self.document)?;
         let loaded = protocol::read_loaded(&mut process.output)?;
@@ -404,5 +441,71 @@ pub(crate) mod tests {
             renderer.render(request(0, 10, 10)),
             Err(RenderError::Stopped)
         );
+    }
+
+    /// The words are found where they are drawn, and a second search reads
+    /// the text the renderer kept rather than the document again.
+    #[test]
+    fn a_search_answers_with_boxes_on_the_page() {
+        // Two lines, one at the bottom of the page and one above it, on a
+        // second page as well.
+        let lines: &[u8] = b"BT /F1 24 Tf 20 40 Td (Hello) Tj 0 30 Td (HELLO again) Tj ET";
+        let document = pdf(&[(200, 100, TEXT), (200, 100, lines)], &[], b"");
+        let (mut renderer, _) = Renderer::open(document).unwrap();
+
+        let (hits, more) = renderer.search("hello").unwrap();
+        assert!(!more);
+        assert_eq!(
+            hits.iter().map(|hit| hit.page).collect::<Vec<_>>(),
+            [0, 1, 1]
+        );
+        for hit in &hits {
+            let [x0, y0, x1, y1] = hit.rect;
+            // Drawn at 20 40 and 20 70 in PDF points, 24pt high, in a space
+            // measured from the top of the page.
+            assert!((19. ..=22.).contains(&x0), "x0 {x0}");
+            assert!(x1 > x0 && x1 <= 200., "x1 {x1}");
+            assert!(y0 >= 0. && y1 <= 100., "y {y0}..{y1}");
+            assert!(y1 - y0 > 5. && y1 - y0 < 40., "height {}", y1 - y0);
+        }
+        // The two lines of the second page are two boxes, not one tall one:
+        // the line drawn higher on the page ends above the other starts.
+        let (below, above) = (hits[1].rect, hits[2].rect);
+        assert!(
+            above[3] <= below[1] + 1.,
+            "above {above:?} is not over below {below:?}"
+        );
+
+        // The same text again, and the case goes either way.
+        assert_eq!(renderer.search("HELLO").unwrap().0, hits);
+        assert!(renderer.search("nowhere").unwrap().0.is_empty());
+        // A phrase that sits on one line is found there, though it is drawn
+        // as several glyphs, and its box grows to cover them all.
+        let (again, _) = renderer.search("hello again").unwrap();
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].page, 1);
+        let word = hits[2].rect;
+        let [x0, y0, x1, y1] = again[0].rect;
+        assert_eq!([x0, y0], [word[0], word[1]]);
+        // Further right, for the whole phrase; lower, for the "g"'s descender.
+        assert!(x1 > word[2] && y1 > word[3], "{:?} vs {:?}", again[0], word);
+        // And a phrase across two lines is on neither.
+        assert!(renderer.search("hello hello").unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn a_search_says_when_it_stops_early() {
+        let document = pdf(&[(200, 100, TEXT)], &[], b"");
+        let (mut renderer, _) = Renderer::open(document).unwrap();
+        // One letter, over a page that has it five times in one word: the cap
+        // is not reached, so nothing is claimed about more.
+        let (hits, more) = renderer.search("l").unwrap();
+        assert_eq!(hits.len(), 2);
+        assert!(!more);
+        // Nothing to look for, or more than a query is refused without asking
+        // the renderer.
+        assert_eq!(renderer.search(""), Err(RenderError::Page));
+        let long = "x".repeat(protocol::MAX_QUERY_BYTES + 1);
+        assert_eq!(renderer.search(&long), Err(RenderError::Page));
     }
 }

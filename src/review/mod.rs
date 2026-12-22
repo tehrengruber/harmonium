@@ -121,6 +121,13 @@ pub fn install(host: &Host, mcp: &Mcp, cx: &mut App) {
         view::FindInConversation,
         Some(view::CONVERSATION_CONTEXT),
     )]);
+    // What is marked in the diff, copied from anywhere in the tab: the
+    // diff's own binding is heard only while it holds the keyboard.
+    cx.bind_keys([gpui::KeyBinding::new(
+        crate::platform::keys::COPY,
+        view::CopyMarked,
+        Some(view::REVIEW_CONTEXT),
+    )]);
     host.register_extension(ReviewExtension { reviews }, cx);
 }
 

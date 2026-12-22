@@ -5,10 +5,11 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, point, px, rems, size, AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Div,
-    Entity, FocusHandle, Focusable as _, FontWeight, InteractiveElement as _, IntoElement,
-    KeyDownEvent, MouseDownEvent, ParentElement as _, Pixels, Render, ScrollHandle, SharedString,
-    Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window,
+    div, point, px, rems, size, AnyElement, App, AppContext as _, Bounds, ClickEvent,
+    ClipboardItem, Context, Div, Entity, FocusHandle, Focusable as _, FontWeight,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseDownEvent, ParentElement as _, Pixels,
+    Render, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
+    Subscription, WeakEntity, Window,
 };
 use gpui_component::button::Button;
 use gpui_component::diff::{
@@ -50,12 +51,15 @@ use crate::text::occurrences;
 use crate::ui::button;
 use crate::{theme, thread, ui};
 
-gpui::actions!(review, [FindInDiff, FindInConversation]);
+gpui::actions!(review, [FindInDiff, FindInConversation, CopyMarked]);
 
 /// The comparison page, where [`FindInDiff`] is bound.
 pub const COMPARE_CONTEXT: &str = "ReviewCompare";
 /// The Conversation page, where [`FindInConversation`] is bound.
 pub const CONVERSATION_CONTEXT: &str = "ReviewConversation";
+/// The tab as a whole, wherever its keyboard is: what the copy key of a
+/// marked piece of the diff is heard on.
+pub const REVIEW_CONTEXT: &str = "ReviewTab";
 
 /// Lines a fold's arrows unfold at a time.
 const UNFOLD: usize = 10;
@@ -1180,6 +1184,22 @@ impl ReviewTab {
         self.go_to = Some(path.clone());
         self.review
             .update(cx, |review, cx| review.add_file(path.to_string(), cx));
+    }
+
+    /// What is marked in the diff, onto the clipboard, from anywhere on the
+    /// comparison: the diff's own cmd-c is heard only while it holds the
+    /// keyboard, and reading a diff takes it elsewhere — to the search, a
+    /// thread's card, the file filter. With nothing marked the key is left
+    /// to whatever else would take it.
+    fn copy_marked(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let text = self.diff.read(cx).selected_text(cx);
+        // Nothing marked: the key goes on to whatever has the keyboard, which
+        // is what would have copied it had the diff held no mark either.
+        if text.is_empty() {
+            cx.propagate();
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
 
     /// Ask before reverting: it writes into the agent's worktree, so the
@@ -2594,6 +2614,17 @@ impl Render for ReviewTab {
         div()
             .size_full()
             .track_focus(&self.focus)
+            .key_context(REVIEW_CONTEXT)
+            // What is marked in the diff, copied from anywhere on the tab:
+            // the diff's own cmd-c is heard only while it holds the keyboard,
+            // and reading a diff takes it to the search, a card, the filter.
+            .on_action(cx.listener(|this, _: &CopyMarked, window, cx| {
+                if this.page == Page::Compare {
+                    this.copy_marked(window, cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
             .on_action(cx.listener(|this, _: &crate::SearchTerminal, window, cx| {
                 // The find bar of the page on screen.
                 if this.page == Page::Conversation {
@@ -3197,6 +3228,9 @@ impl ReviewTab {
                 // starts says nothing; that lines are left out between, does.
                 let mut diff = Diff::new(&self.diff)
                     .hunk_separator(DiffHunkSeparator::LineInfo)
+                    // Code here is read, marked and copied, so it asks for
+                    // the cursor of text rather than of a thing to press.
+                    .text_cursor(gpui::CursorStyle::IBeam)
                     .on_line_hover(move |line, _, cx| {
                         if let Some(line) = line {
                             let line = line.clone();
@@ -7743,6 +7777,50 @@ mod tests {
             can.whole.into_iter().collect::<Vec<_>>(),
             ["lib.rs"],
             "a file renamed is not offered whole"
+        );
+    }
+
+    /// What a drag marks in the diff is copied with the copy key from
+    /// anywhere on the comparison, not only while the diff holds the keyboard.
+    #[gpui::test]
+    fn marked_code_is_copied_from_anywhere_on_the_comparison(cx: &mut gpui::TestAppContext) {
+        use crate::review::repo::tests::write;
+
+        let (fixture, cx) = super::super::tests::fixture(cx);
+        write(&fixture.repos.clone, "lib.rs", "one\nTWO\nthree\n");
+        let review = super::super::tests::open(&fixture, "a", cx);
+        let mcp = cx.update(|_, cx| fixture.reviews.read(cx).shared.mcp.clone());
+        let holder = Rc::new(std::cell::RefCell::new(None));
+        let keep = holder.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let tab = cx.new(|cx| ReviewTab::new(review, mcp, window, cx));
+            *keep.borrow_mut() = Some(tab.clone());
+            gpui_component::Root::new(tab, window, cx)
+        });
+        let tab = holder.borrow_mut().take().unwrap();
+        cx.run_until_parked();
+        let path = tab.read_with(cx, |tab, cx| tab.diff.read(cx).files()[0].path().clone());
+        cx.update(|_, cx| {
+            tab.update(cx, |tab, cx| {
+                tab.diff.update(cx, |diff, cx| {
+                    diff.set_selected_lines(
+                        Some(DiffLineRange::new(path, DiffSide::Modified, 2, 2)),
+                        cx,
+                    )
+                })
+            })
+        });
+        // The keyboard on the tab itself, as it is after a click on a thread
+        // card or in the file filter: the copy key still copies the marking.
+        let focus = tab.read_with(cx, |tab, _| tab.focus.clone());
+        cx.update(|window, cx| window.focus(&focus, cx));
+        cx.dispatch_action(CopyMarked);
+        cx.run_until_parked();
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(
+            copied.as_deref(),
+            Some("TWO\n"),
+            "the marked line, as the code has it"
         );
     }
 

@@ -84,6 +84,11 @@ struct OpenedTab {
     /// Opened or replaced since the user last had it on screen: its tab and
     /// its agent's row say so.
     unseen: bool,
+    /// For a view that can hold unsaved edits: the tab is marked while it
+    /// does, and closing it asks first.
+    edits: Option<extension::TabEdits>,
+    /// Redraws the tab when the view's edits come or go.
+    _watch: Option<gpui::Subscription>,
 }
 
 /// Sidebar/tab drag payloads. Each is its own type so gpui only offers a
@@ -354,6 +359,8 @@ pub struct Workspace {
     extensions: Vec<Box<dyn Extension>>,
     /// The tabs extensions give agents, in the order they were registered.
     extension_tab_kinds: Vec<AgentTabKind>,
+    /// What opens an agent's file in a tab, if an extension does.
+    file_opener: Option<extension::FileOpener>,
     /// The views of extension tabs opened so far, by agent and tab kind.
     /// Kept until the agent is removed.
     extension_views: HashMap<(AgentId, SharedString), crate::extension::TabView>,
@@ -463,6 +470,7 @@ impl Workspace {
             history_task: None,
             extensions: Vec::new(),
             extension_tab_kinds: Vec::new(),
+            file_opener: None,
             extension_views: HashMap::new(),
             opened_tabs: HashMap::new(),
             activities: HashMap::new(),
@@ -504,6 +512,9 @@ impl Workspace {
             }
         }
         self.extension_tab_kinds.extend(extension.agent_tab_kinds());
+        if let Some(opener) = extension.file_opener() {
+            self.file_opener = Some(opener);
+        }
         self.extensions.push(Box::new(extension));
     }
 
@@ -679,12 +690,42 @@ impl Workspace {
             .push(OpenedTab {
                 id: id.clone(),
                 title,
+                _watch: Self::watch_edits(view.edits.as_ref(), cx),
+                edits: view.edits,
                 view: view.view,
                 focus: view.focus,
                 unseen: true,
             });
         self.reveal_opened_tab(agent, &id, window, cx);
         Some(id)
+    }
+
+    /// See [`crate::extension::Host::open_file`].
+    pub(crate) fn open_file(
+        &mut self,
+        agent: &AgentId,
+        path: String,
+        done: extension::OpenDone,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let opened = match (self.file_opener.clone(), self.agent(agent, cx)) {
+            (None, _) => Err("files cannot be opened: harmonium was built without file_view"),
+            (_, None) => Err("the agent is gone"),
+            (Some(opener), Some(info)) => Ok((opener, info)),
+        };
+        match opened {
+            // After this update: the opener reaches back through the Host.
+            Ok((opener, info)) => {
+                window.defer(cx, move |window, cx| opener(&info, path, done, window, cx))
+            }
+            Err(error) => cx.defer(move |cx| done(Err(error.into()), cx)),
+        }
+    }
+
+    /// See [`crate::extension::Host::opens_files`].
+    pub(crate) fn opens_files(&self) -> bool {
+        self.file_opener.is_some()
     }
 
     /// See [`crate::extension::Host::replace_tab`].
@@ -705,6 +746,8 @@ impl Workspace {
             return false;
         };
         opened.title = title;
+        opened._watch = Self::watch_edits(view.edits.as_ref(), cx);
+        opened.edits = view.edits;
         opened.view = view.view;
         opened.focus = view.focus;
         opened.unseen = true;
@@ -755,6 +798,83 @@ impl Workspace {
             .get(agent)?
             .iter()
             .find(|opened| opened.id == tab)
+    }
+
+    /// Redraw whenever `edits` come or go, so the tab's mark follows them.
+    /// Not on every change: the view changes with every key typed into it.
+    fn watch_edits(
+        edits: Option<&extension::TabEdits>,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Subscription> {
+        let edits = edits?.clone();
+        let workspace = cx.entity().downgrade();
+        let shown = std::cell::Cell::new(edits.unsaved(cx));
+        let watched = edits.clone();
+        Some(edits.observe(
+            move |cx| {
+                let unsaved = watched.unsaved(cx);
+                if shown.replace(unsaved) != unsaved {
+                    workspace.update(cx, |_, cx| cx.notify()).ok();
+                }
+            },
+            cx,
+        ))
+    }
+
+    /// The tab's ×: closed at once, unless its view has unsaved edits,
+    /// which the user is asked to save first.
+    fn ask_close_opened_tab(
+        &mut self,
+        agent: &AgentId,
+        tab: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let opened = self
+            .opened_tabs
+            .get(agent)
+            .and_then(|tabs| tabs.iter().find(|opened| opened.id == tab));
+        let Some((title, edits)) = opened.and_then(|opened| {
+            let edits = opened.edits.clone().filter(|edits| edits.unsaved(cx))?;
+            Some((opened.title.clone(), edits))
+        }) else {
+            return self.close_opened_tab(agent, tab, cx);
+        };
+        let (agent, tab) = (agent.clone(), tab.to_string());
+        dialogs::confirm_or(
+            format!("Save your changes to {title}?"),
+            Some("They are lost if you close it without saving.".into()),
+            "Save",
+            "Don't save",
+            move |this: &mut Self, answer, window, cx| {
+                if answer.alternative {
+                    this.close_opened_tab(&agent, &tab, cx);
+                } else if answer.confirmed {
+                    let workspace = cx.entity().downgrade();
+                    let (agent, tab) = (agent.clone(), tab.clone());
+                    // Closed once saved; left open, saying why, if not.
+                    edits.save(
+                        // Deferred: a save may answer at once, from inside
+                        // this update.
+                        Box::new(move |saved, cx| {
+                            if saved {
+                                cx.defer(move |cx| {
+                                    workspace
+                                        .update(cx, |this, cx| {
+                                            this.close_opened_tab(&agent, &tab, cx)
+                                        })
+                                        .ok();
+                                });
+                            }
+                        }),
+                        window,
+                        cx,
+                    );
+                }
+            },
+            window,
+            cx,
+        );
     }
 
     fn close_opened_tab(&mut self, agent: &AgentId, tab: &str, cx: &mut Context<Self>) {
@@ -5133,6 +5253,7 @@ mod tests {
                     crate::extension::TabView {
                         view: cx.new(|_| Focused(focus.clone())).into(),
                         focus: Some(focus),
+                        edits: None,
                     }
                 }),
             }]
@@ -5466,7 +5587,11 @@ mod tests {
         let opened = cx.update(|window, cx| {
             workspace.update(cx, |this, cx| {
                 let view = cx.new(|_| Blank).into();
-                let view = extension::TabView { view, focus: None };
+                let view = extension::TabView {
+                    view,
+                    focus: None,
+                    edits: None,
+                };
                 this.open_tab(&a1, "f.png".into(), view, window, cx)
             })
         });
@@ -5823,6 +5948,7 @@ mod tests {
             let view = extension::TabView {
                 view: view.into(),
                 focus,
+                edits: None,
             };
             host.open_tab(&a1, "notes.md".into(), view, window, cx)
         })
@@ -5846,6 +5972,127 @@ mod tests {
             cx.update(|window, _| filter.is_focused(window)),
             "the keyboard was taken out of the filter"
         );
+    }
+
+    /// A view with edits of its own: `text` against what was `saved`.
+    struct Draft {
+        text: &'static str,
+        saved: &'static str,
+        /// Saving fails, as when the file changed meanwhile.
+        fails: bool,
+    }
+
+    impl Render for Draft {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    impl extension::Unsaved for Draft {
+        fn unsaved(&self, _: &App) -> bool {
+            self.text != self.saved
+        }
+        fn save(&mut self, done: extension::SaveDone, _: &mut Window, cx: &mut Context<Self>) {
+            if !self.fails {
+                self.saved = self.text;
+            }
+            cx.notify();
+            done(!self.fails, cx);
+        }
+    }
+
+    /// A tab whose view has unsaved edits is marked, and its × asks: Don't
+    /// save closes it as it is, Save closes it once saved, and only then;
+    /// without edits it closes at once.
+    #[gpui::test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "debug selectors are only recorded in debug builds"
+    )]
+    fn closing_a_tab_with_unsaved_edits_asks_to_save_them(cx: &mut gpui::TestAppContext) {
+        let (workspace, cx) = test_window(cx);
+        workspace.update(cx, |this, _| {
+            let mut project = ProjectRecord::new(PathBuf::from("/repo"));
+            project.agents.push(agent("a1", None));
+            this.state.projects.push(project);
+            this.unspawned_terminals = Some(Vec::new());
+        });
+        let a1: AgentId = "a1".into();
+        cx.update(|window, cx| workspace.update(cx, |this, cx| this.select_agent(&a1, window, cx)));
+        let host = extension::Host::new(workspace.downgrade());
+        let open = |fails: bool, cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                let draft = cx.new(|_| Draft {
+                    text: "a",
+                    saved: "a",
+                    fails,
+                });
+                let view = extension::TabView {
+                    edits: Some(extension::TabEdits::of(&draft)),
+                    view: draft.clone().into(),
+                    focus: None,
+                };
+                let tab = host.open_tab(&a1, "plan.md".into(), view, window, cx);
+                (draft, tab.expect("a tab"))
+            })
+        };
+        let title = |tab: &str, cx: &mut gpui::VisualTestContext| {
+            workspace.read_with(cx, |this, cx| {
+                let tabs = this.opened_tabs.get("a1");
+                let opened = tabs.and_then(|tabs| tabs.iter().find(|opened| opened.id == tab));
+                opened.map(|opened| Workspace::opened_tab_title(opened, cx))
+            })
+        };
+        let click = |what: String, cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            let what: &'static str = Box::leak(what.into_boxed_str());
+            let at = cx
+                .debug_bounds(what)
+                .unwrap_or_else(|| panic!("{what} is not drawn"));
+            cx.simulate_click(at.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
+        };
+        let edit = |draft: &Entity<Draft>, cx: &mut gpui::VisualTestContext| {
+            draft.update(cx, |draft, cx| {
+                draft.text = "b";
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+
+        let (draft, tab) = open(false, cx);
+        assert_eq!(title(&tab, cx).as_deref(), Some("plan.md"));
+        edit(&draft, cx);
+        assert_eq!(title(&tab, cx).as_deref(), Some("\u{25cf} plan.md"));
+        click(format!("close:{tab}"), cx);
+        assert!(title(&tab, cx).is_some(), "closed without asking");
+        click("dialog-cancel".into(), cx);
+        assert!(title(&tab, cx).is_some(), "closed on Cancel");
+        click(format!("close:{tab}"), cx);
+        click("dialog-alternative".into(), cx);
+        assert_eq!(title(&tab, cx), None, "left open on Don't save");
+        assert_eq!(
+            draft.read_with(cx, |draft, _| draft.saved),
+            "a",
+            "saved anyway"
+        );
+
+        let (draft, tab) = open(false, cx);
+        edit(&draft, cx);
+        click(format!("close:{tab}"), cx);
+        click("dialog-submit".into(), cx);
+        assert_eq!(draft.read_with(cx, |draft, _| draft.saved), "b");
+        assert_eq!(title(&tab, cx), None, "left open once saved");
+
+        let (draft, tab) = open(true, cx);
+        edit(&draft, cx);
+        click(format!("close:{tab}"), cx);
+        click("dialog-submit".into(), cx);
+        assert!(title(&tab, cx).is_some(), "closed though not saved");
+
+        let (_, tab) = open(false, cx);
+        click(format!("close:{tab}"), cx);
+        assert_eq!(title(&tab, cx), None, "asked with nothing to save");
     }
 
     #[gpui::test]

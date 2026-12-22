@@ -138,8 +138,18 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// A tab an extension opened: selected by a click, closed by its ×
-    /// without asking, since closing it loses nothing.
+    /// An opened tab's title, marked while its view has unsaved edits.
+    pub(super) fn opened_tab_title(opened: &OpenedTab, cx: &App) -> SharedString {
+        if (opened.edits.as_ref()).is_some_and(|edits| edits.unsaved(cx)) {
+            format!("\u{25cf} {}", opened.title).into()
+        } else {
+            opened.title.clone()
+        }
+    }
+
+    /// A tab an extension opened: selected by a click, closed by its ×,
+    /// which asks first only when its view has unsaved edits. Marked while
+    /// it has them.
     fn render_opened_tab(
         &self,
         agent_id: &AgentId,
@@ -153,9 +163,9 @@ impl Workspace {
             .id(SharedString::from(format!("close-{}", opened.id)))
             .text_color(theme::fg_dim())
             .hover(|s| s.text_color(theme::error()))
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
-                this.close_opened_tab(&close_agent, &close_tab, cx);
+                this.ask_close_opened_tab(&close_agent, &close_tab, window, cx);
             }))
             .debug_selector({
                 let selector = format!("close:{}", opened.id);
@@ -164,7 +174,7 @@ impl Workspace {
             .child("×");
         let selector = format!("tab:{}", opened.id);
         let label = TabLabel {
-            title: opened.title.clone(),
+            title: Self::opened_tab_title(opened, cx),
             badge: None,
             attention: opened.unseen,
         };

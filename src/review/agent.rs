@@ -201,6 +201,10 @@ impl AgentReview {
         }
     }
 
+    pub fn host(&self) -> &crate::extension::Host {
+        &self.shared.host
+    }
+
     fn info(&self, cx: &gpui::App) -> Option<AgentInfo> {
         self.shared.host.agent(&self.agent, cx)
     }

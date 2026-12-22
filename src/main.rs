@@ -23,6 +23,7 @@ mod fatal;
 mod file_view;
 mod fsutil;
 mod git;
+mod language;
 mod launch;
 mod log;
 #[cfg(feature = "math")]

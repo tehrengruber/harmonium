@@ -49,6 +49,8 @@ pub const NEW_TERMINAL_TAB: &str = app!("t");
 pub const SEARCH_TERMINAL: &str = app!("f");
 /// Find in what is shown, where nothing else takes the key: a review's diff.
 pub const FIND: &str = secondary!("f");
+/// Save the file being edited.
+pub const SAVE: &str = secondary!("s");
 /// Into the sidebar's project filter.
 pub const FOCUS_FILTER: &str = app!("p");
 

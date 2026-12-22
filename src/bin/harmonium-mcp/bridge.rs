@@ -6,6 +6,7 @@
 //! connection lives in a background task that keeps trying, and tool calls
 //! made while it is down fail with an error the agent can read.
 
+use crate::files;
 use crate::protocol::{AppMessage, ChannelMessage, ClientMessage, Welcome};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -25,6 +26,9 @@ const MAX_BACKOFF: Duration = Duration::from_secs(5);
 /// connection that is not up yet, so one made right after startup does not
 /// fail on the first connect still running.
 pub const CONNECT_GRACE: Duration = Duration::from_secs(2);
+
+/// How often the files the app has open are looked at for changes.
+const WATCH_EVERY: Duration = Duration::from_secs(1);
 
 type Reply = Result<Value, String>;
 
@@ -67,8 +71,12 @@ impl Bridge {
                 welcome: watch::channel(None).0,
             }),
         };
-        let hello = serde_json::to_string(&ClientMessage::Hello { agent, token })
-            .expect("hello serializes");
+        let hello = serde_json::to_string(&ClientMessage::Hello {
+            agent,
+            token,
+            files: true,
+        })
+        .expect("hello serializes");
         tokio::spawn(bridge.clone().run(hello, inbox_tx));
         (bridge, inbox_rx)
     }
@@ -189,6 +197,12 @@ impl Bridge {
         }
 
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let answers = tx.clone();
+        let changes = tx.clone();
+        // The files the app has open, for this connection: it names them
+        // again on the next.
+        let watched = Arc::new(Mutex::new(files::Watched::default()));
+        let looked_at = watched.clone();
         *self.inner.writer.lock().unwrap() = Some(tx);
         self.inner.connected.send_replace(true);
 
@@ -239,13 +253,51 @@ impl Bridge {
                     Ok(AppMessage::Message(message)) => {
                         let _ = inbox.send(message);
                     }
+                    Ok(AppMessage::Watch { paths }) => {
+                        looked_at.lock().unwrap().set(paths);
+                    }
+                    Ok(AppMessage::FileRequest { id, op }) => {
+                        // Off this loop: a file on a slow disk must not hold
+                        // up the answers to tool calls.
+                        let answers = answers.clone();
+                        tokio::spawn(async move {
+                            let outcome = tokio::task::spawn_blocking(move || files::serve(op))
+                                .await
+                                .unwrap_or_else(|error| crate::protocol::FileOutcome::Failed {
+                                    error: format!("harmonium-mcp failed: {error}"),
+                                });
+                            let response = ClientMessage::FileResponse { id, outcome };
+                            if let Ok(line) = serde_json::to_string(&response) {
+                                let _ = answers.send(line);
+                            }
+                        });
+                    }
                     Err(e) => eprintln!("harmonium-mcp: ignoring unreadable line from app: {e}"),
+                }
+            }
+        };
+        let watching = async {
+            let mut every = tokio::time::interval(WATCH_EVERY);
+            loop {
+                every.tick().await;
+                let watched = watched.clone();
+                let changed =
+                    tokio::task::spawn_blocking(move || watched.lock().unwrap().changed())
+                        .await
+                        .unwrap_or_default();
+                for path in changed {
+                    let line = serde_json::to_string(&ClientMessage::FileChanged { path })
+                        .expect("serializes");
+                    if changes.send(line).is_err() {
+                        return;
+                    }
                 }
             }
         };
         tokio::select! {
             _ = writing => {}
             _ = reading => {}
+            _ = watching => {}
         }
 
         self.inner.connected.send_replace(false);

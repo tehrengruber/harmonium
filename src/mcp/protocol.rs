@@ -23,6 +23,9 @@
 //! {"type":"hello","agent":"<agent id>","token":"<token>"}
 //! ```
 //!
+//! `harmonium-mcp` adds `"files":true` to its hello: it reads and writes
+//! files for the app, as described under [Files](#files).
+//!
 //! Once claude is listening for channel events, the client says so — again
 //! on every later connection, right after the hello. (Claude gives no signal
 //! for that moment; the client sends `ready` a fixed settle time after
@@ -87,6 +90,36 @@
 //! {"type":"message","msg_id":"m-17","from":"<agent id>","from_name":"fix-login","text":"…","reply_to":"m-12"}
 //! ```
 //!
+//! # Files
+//!
+//! The app never opens a path an agent names (see [`FileArg`]). When the
+//! user edits a file an agent showed, the app asks a connection that said
+//! `"files":true` to read or write it, inside the agent's sandbox, with an
+//! `id` unique on that connection; the client answers each exactly once:
+//!
+//! ```json
+//! {"type":"file_request","id":1,"op":"read","path":"/work/plan.md"}
+//! {"type":"file_request","id":2,"op":"write","path":"/work/plan.md","content":"<base64>","expect":"<base64>"}
+//! {"type":"file_response","id":1,"outcome":"read","file":{"path":"/work/plan.md","content":"<base64>"}}
+//! {"type":"file_response","id":2,"outcome":"changed","file":{…}}
+//! {"type":"file_response","id":2,"outcome":"written"}
+//! {"type":"file_response","id":2,"outcome":"failed","error":"…"}
+//! ```
+//!
+//! It also names the files open for the user, all of them each time they
+//! change and on every new connection; the client tells it when one of
+//! them changes on disk, by whatever means:
+//!
+//! ```json
+//! {"type":"watch","paths":["/work/plan.md"]}
+//! {"type":"file_changed","path":"/work/plan.md"}
+//! ```
+//!
+//! A write replaces the file only if it still holds `expect`, or with
+//! `expect` left out, only if there is none; otherwise it answers `changed`
+//! with the file as it is (none, if it is gone), so that nobody's edits are
+//! overwritten unseen. What comes back is as untrusted as any [`FileArg`].
+//!
 //! # Timing
 //!
 //! `harmonium-mcp` gives up on a response after [`REQUEST_TIMEOUT`], or
@@ -119,7 +152,13 @@ pub const USER_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMessage {
     /// First line on every connection.
-    Hello { agent: String, token: String },
+    Hello {
+        agent: String,
+        token: String,
+        /// Answers [`AppMessage::FileRequest`]s.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        files: bool,
+    },
     /// Messages may be pushed now: claude has finished the MCP handshake.
     Ready {
         /// Each message sent will be answered with a
@@ -142,6 +181,54 @@ pub enum ClientMessage {
         /// Its arguments, an object; absent when there are none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         params: Option<Value>,
+    },
+    /// A file [watched](AppMessage::Watch) changed on disk, or came or went.
+    FileChanged { path: String },
+    /// The answer to the [`AppMessage::FileRequest`] of the same `id`.
+    FileResponse {
+        id: u64,
+        #[serde(flatten)]
+        outcome: FileOutcome,
+    },
+}
+
+/// What a client did with a [`FileOp`].
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum FileOutcome {
+    /// A read's answer.
+    Read { file: FileArg },
+    /// A write's answer: the file holds the content now.
+    Written,
+    /// A write's answer: the file did not hold what was expected and was
+    /// left alone. What it holds now; `None` when there is no file.
+    Changed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file: Option<FileArg>,
+    },
+    /// Why it could not be done, for the user.
+    Failed { error: String },
+}
+
+/// What the app asks a client to do with a file, in the agent's sandbox.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum FileOp {
+    /// The file as it is now.
+    Read {
+        /// Absolute, as a [`FileArg`] gave it.
+        path: String,
+    },
+    /// Replace the file with `content`, if it holds `expect`.
+    Write {
+        /// Absolute, as a [`FileArg`] gave it.
+        path: String,
+        /// The new bytes, base64 as in a [`FileArg`].
+        content: String,
+        /// What the file must hold for it to be replaced, base64; `None`:
+        /// there must be no file.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expect: Option<String>,
     },
 }
 
@@ -214,6 +301,16 @@ pub enum AppMessage {
     },
     /// A message for this agent.
     Message(ChannelMessage),
+    /// Read or write a file, for a client whose hello said `files`; to be
+    /// answered with a [`ClientMessage::FileResponse`] of the same `id`.
+    FileRequest {
+        id: u64,
+        #[serde(flatten)]
+        op: FileOp,
+    },
+    /// The files to say [`ClientMessage::FileChanged`] for, from now on:
+    /// all of them, replacing those named before.
+    Watch { paths: Vec<String> },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -256,11 +353,16 @@ mod tests {
         let hello = ClientMessage::Hello {
             agent: "a1".into(),
             token: "t".into(),
+            files: false,
         };
         assert_eq!(
             wire(&hello),
             json!({"type": "hello", "agent": "a1", "token": "t"})
         );
+        let files: ClientMessage =
+            serde_json::from_str(r#"{"type":"hello","agent":"a1","token":"t","files":true}"#)
+                .unwrap();
+        assert!(matches!(files, ClientMessage::Hello { files: true, .. }));
         let ready = ClientMessage::Ready { confirms: false };
         assert_eq!(wire(&ready), json!({"type": "ready"}));
         let parsed: ClientMessage = serde_json::from_str(r#"{"type":"ready"}"#).unwrap();
@@ -298,6 +400,77 @@ mod tests {
         let parsed: ClientMessage =
             serde_json::from_str(r#"{"type":"request","id":2,"method":"list_projects"}"#).unwrap();
         assert_eq!(parsed, bare);
+    }
+
+    #[test]
+    fn file_lines_have_the_documented_shape() {
+        let write = AppMessage::FileRequest {
+            id: 2,
+            op: FileOp::Write {
+                path: "/w/a.md".into(),
+                content: "bmV3".into(),
+                expect: Some("b2xk".into()),
+            },
+        };
+        let line = json!({"type": "file_request", "id": 2, "op": "write",
+            "path": "/w/a.md", "content": "bmV3", "expect": "b2xk"});
+        assert_eq!(wire(&write), line);
+        assert_eq!(serde_json::from_value::<AppMessage>(line).unwrap(), write);
+        let read = AppMessage::FileRequest {
+            id: 1,
+            op: FileOp::Read {
+                path: "/w/a.md".into(),
+            },
+        };
+        assert_eq!(
+            wire(&read),
+            json!({"type": "file_request", "id": 1, "op": "read", "path": "/w/a.md"})
+        );
+        let file = FileArg {
+            path: "/w/a.md".into(),
+            content: "eA==".into(),
+        };
+        for (outcome, line) in [
+            (
+                FileOutcome::Read { file: file.clone() },
+                json!({"type": "file_response", "id": 1, "outcome": "read",
+                    "file": {"path": "/w/a.md", "content": "eA=="}}),
+            ),
+            (
+                FileOutcome::Written,
+                json!({"type": "file_response", "id": 1, "outcome": "written"}),
+            ),
+            (
+                FileOutcome::Changed { file: None },
+                json!({"type": "file_response", "id": 1, "outcome": "changed"}),
+            ),
+            (
+                FileOutcome::Failed { error: "no".into() },
+                json!({"type": "file_response", "id": 1, "outcome": "failed", "error": "no"}),
+            ),
+        ] {
+            let response = ClientMessage::FileResponse { id: 1, outcome };
+            assert_eq!(wire(&response), line);
+            assert_eq!(
+                serde_json::from_value::<ClientMessage>(line).unwrap(),
+                response
+            );
+        }
+    }
+
+    #[test]
+    fn watch_lines_have_the_documented_shape() {
+        let watch = AppMessage::Watch {
+            paths: vec!["/w/a.md".into()],
+        };
+        assert_eq!(wire(&watch), json!({"type": "watch", "paths": ["/w/a.md"]}));
+        let changed = ClientMessage::FileChanged {
+            path: "/w/a.md".into(),
+        };
+        assert_eq!(
+            wire(&changed),
+            json!({"type": "file_changed", "path": "/w/a.md"})
+        );
     }
 
     #[test]

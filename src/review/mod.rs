@@ -186,6 +186,7 @@ impl Extension for ReviewExtension {
                 TabView {
                     focus: Some(view.read(cx).focus.clone()),
                     view: view.into(),
+                    edits: None,
                 }
             }),
         }]

@@ -70,10 +70,16 @@ pub fn first_line(text: &str, max_chars: usize) -> String {
 /// The byte ranges of `text` where `query` is, not overlapping. Without
 /// `match_case` both are compared in lower case, which can change a
 /// character's length: each range is of the characters in `text` itself.
+///
+/// A match with no width has no range of `text` to give back, and is left out.
+/// That is what an empty `query` asks for — every byte matches zero characters
+/// of it — and a find bar is empty as often as not, while the user deletes what
+/// they typed.
 pub fn occurrences(text: &str, query: &str, match_case: bool) -> Vec<std::ops::Range<usize>> {
     if match_case {
         return text
             .match_indices(query)
+            .filter(|(_, hit)| !hit.is_empty())
             .map(|(at, hit)| at..at + hit.len())
             .collect();
     }
@@ -90,6 +96,7 @@ pub fn occurrences(text: &str, query: &str, match_case: bool) -> Vec<std::ops::R
     }
     lower
         .match_indices(&query)
+        .filter(|(_, hit)| !hit.is_empty())
         .map(|(at, hit)| from[at].0..from[at + hit.len() - 1].1)
         .collect()
 }

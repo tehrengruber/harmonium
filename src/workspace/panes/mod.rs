@@ -17,10 +17,11 @@
 //! row — the same [`ReorderList`](crate::reorder::ReorderList) the settings'
 //! lists of presets and environments use, laid out along a row instead of
 //! down a column. The pane held follows the pointer and the column it left
-//! stays as a gap; a step into the column beside it takes that column's place,
-//! the others closing up behind it. Letting go on the row keeps the order
-//! shown, letting go anywhere else puts the row back. A pane takes its width
-//! with it; the tabs stay in their rows and the keyboard with its pane.
+//! framed as lifted, out of the row; a step into the column beside it takes
+//! that column's place, the others closing up behind it, and the place the
+//! pane left stays as a gap. Letting go on the row keeps the order shown;
+//! letting go anywhere else, or escape, puts the row back. A pane takes its
+//! width with it; the tabs stay in their rows and the keyboard with its pane.
 //!
 //! While a pane is held the row's order belongs to that list and not to the
 //! agent record, which nothing changes mid-drag: [`Workspace::settle_pane_list`]
@@ -414,13 +415,18 @@ impl Workspace {
         self.move_tab(agent, &tab, Place::Split { pane, right }, window, cx);
     }
 
-    /// Give up on the tab being dragged: it stays where it was.
-    pub(super) fn cancel_tab_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !matches!(self.drag_target, Some(DragTarget::Tab { .. })) {
+    /// Give up on what is being dragged — a tab, or a whole pane: it stays
+    /// where it was. The two cannot be in flight together, so one key settles
+    /// whichever the pointer is holding.
+    pub(super) fn cancel_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(DragTarget::Tab { .. }) = &self.drag_target {
+            self.drag_target = None;
+            self.dragged_tab_size = None;
+        } else if self.pane_list.held() {
+            self.pane_list.cancel();
+        } else {
             return false;
         }
-        self.drag_target = None;
-        self.dragged_tab_size = None;
         cx.stop_active_drag(window);
         cx.notify();
         true

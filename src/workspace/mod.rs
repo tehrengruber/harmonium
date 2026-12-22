@@ -3258,7 +3258,7 @@ impl Render for Workspace {
             // Before whatever has the keyboard: a terminal would take the
             // escape that gives up on a dragged tab.
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" && this.cancel_tab_drag(window, cx) {
+                if event.keystroke.key == "escape" && this.cancel_drag(window, cx) {
                     cx.stop_propagation();
                 }
             }))
@@ -5480,11 +5480,11 @@ mod tests {
     }
 
     /// A pane dragged by its grip, the way the settings' lists are: held over
-    /// the column beside it, it lifts out of the row and the row reorders as
-    /// shown, the record waiting for the drag to end. Letting go on the row
-    /// keeps that order; letting go off it puts the row back. The claim is a
-    /// step into the neighbouring column, so a wide pane moves as easily to
-    /// the right as to the left.
+    /// the column beside it, it lifts out of the row, framed, and the row
+    /// reorders as shown, the record waiting for the drag to end. Letting go on
+    /// the row keeps that order; letting go off it, or escape, puts the row
+    /// back. The claim is a step into the neighbouring column, so a wide pane
+    /// moves as easily to the right as to the left.
     #[gpui::test]
     #[cfg_attr(
         not(debug_assertions),
@@ -5514,6 +5514,7 @@ mod tests {
         let x = |cx: &mut gpui::VisualTestContext, what: &'static str| {
             drawn(cx, what).expect(what).origin.x
         };
+        let first = drawn(cx, "pane-content-0").expect("the first pane");
         let second = drawn(cx, "pane-content-1").expect("the second pane");
         let record = |cx: &mut gpui::VisualTestContext| {
             workspace.read_with(cx, |this, _| {
@@ -5564,6 +5565,23 @@ mod tests {
             x(cx, "tab:t1") > second.left(),
             "the held pane is not the one floating"
         );
+        // The place it left is a gap of the size it had — the row does not
+        // close up under it, as it does not in the settings' lists.
+        let gap = drawn(cx, "reorder-gap:1").expect("the gap the held pane left");
+        assert!(
+            (f32::from(gap.size.width) - f32::from(first.size.width)).abs() < 2.,
+            "the gap is not the pane's width: {gap:?} against {first:?}"
+        );
+        assert!(
+            (f32::from(gap.origin.x) - f32::from(second.origin.x)).abs() < 2.,
+            "the gap is not where the pane is drawn: {gap:?} against {second:?}"
+        );
+        // The copy at the pointer is framed as lifted: without it the held
+        // column is the size of the gap under it and shows nothing at all.
+        assert!(
+            drawn(cx, "pane-lifted:1").is_some(),
+            "the held column is not framed as lifted"
+        );
 
         // Let go on the row: what was shown is the layout now, list and record
         // in step again.
@@ -5589,6 +5607,19 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(shown(cx), [0, 1], "the row did not go back");
         assert_eq!(record(cx), right, "a drag off the row changed the layout");
+
+        // And given up on with escape, as a dragged tab in the same row is:
+        // the row goes back and the drag is over.
+        let grip = drawn(cx, "pane-grip:0").expect("the moved pane's grip");
+        cx.simulate_mouse_down(grip.center(), gpui::MouseButton::Left, modifiers);
+        held(cx, grip.center() + gpui::point(px(4.), px(0.)));
+        held(cx, over);
+        assert_eq!(shown(cx), [1, 0]);
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!cx.update(|_, cx| cx.has_active_drag()), "still dragging");
+        assert_eq!(shown(cx), [0, 1], "escape did not give the drag up");
+        assert_eq!(record(cx), right, "escape changed the layout");
     }
 
     /// `a1` with the shells t1 and t2 and the Notes tab, its view split as

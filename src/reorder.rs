@@ -190,6 +190,17 @@ impl<K: Copy + Eq + Hash + 'static> ReorderList<K> {
         self.lifted.is_some()
     }
 
+    /// Give up on the held item: the order goes back to what it was and the
+    /// list is idle again. A drag that ends off the list settles itself; this
+    /// is the way a view cancels one on purpose — the caller stops the drag,
+    /// so the drop never reaches the list.
+    pub fn cancel(&mut self) {
+        if let Some(lifted) = self.lifted.take() {
+            self.order = lifted.before;
+            self.autoscroll = None;
+        }
+    }
+
     /// Scroll `scroll` when an item is held at its edge.
     pub fn scrolling_in(mut self, scroll: ScrollHandle) -> Self {
         self.scroll = Some(scroll);
@@ -208,9 +219,7 @@ impl<K: Copy + Eq + Hash + 'static> ReorderList<K> {
     /// nothing hears of that, so the view calls this as it renders.
     pub fn settle(&mut self, cx: &App) {
         if !cx.has_active_drag() {
-            if let Some(lifted) = self.lifted.take() {
-                self.order = lifted.before;
-            }
+            self.cancel();
         }
     }
 
@@ -305,9 +314,8 @@ impl<K: Copy + Eq + Hash + 'static> ReorderList<K> {
     /// lifted, the gap it left. The slot is measured, for the size of that
     /// gap, and is a place a held item swaps with once the pointer is far
     /// enough into it: half a card down a column, a step into it along a row.
-    /// `fit` gives the slot its room
-    /// in the caller's layout: a row of panes its share of the width, a column
-    /// of cards nothing.
+    /// `fit` gives the slot its room in the caller's layout: a row of panes its
+    /// share of the width, a column of cards nothing.
     pub fn slot<V: 'static>(
         &self,
         position: usize,
@@ -351,6 +359,7 @@ impl<K: Copy + Eq + Hash + 'static> ReorderList<K> {
                 .gap(slot, lifted.size)
                 .rounded(theme::CORNER_RADIUS)
                 .bg(theme::selected_bg())
+                .debug_selector(move || format!("reorder-gap:{position}"))
                 .into_any_element(),
             None => slot.child(item()).into_any_element(),
         }
@@ -358,8 +367,10 @@ impl<K: Copy + Eq + Hash + 'static> ReorderList<K> {
 
     /// The item held at the pointer, over everything else, if one is held.
     /// Drawn by the same code as when it lies in its slot, so it keeps its
-    /// fields, its terminal, all of it. A caller adds what this returns after
-    /// its slots.
+    /// fields, its terminal, all of it — and, holding no frame of its own, it
+    /// looks exactly like the item in the list unless `item` draws it as
+    /// lifted: the settings' cards frame theirs with the accent and a shadow.
+    /// A caller adds what this returns after its slots.
     pub fn floating(&self, mut item: impl FnMut(usize) -> AnyElement) -> Option<AnyElement> {
         let lifted = self.lifted.as_ref()?;
         let position = (self.order.iter()).position(|key| *key == lifted.key)?;

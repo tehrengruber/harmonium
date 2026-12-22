@@ -387,7 +387,7 @@ impl Workspace {
                             .min_w_0()
                             .h_full()
                     },
-                    || self.render_pane(agent, view, panes, cx),
+                    || self.render_pane(agent, view, panes, false, cx),
                 )
             })
             .collect();
@@ -403,19 +403,26 @@ impl Workspace {
         let row = self.pane_list.handling(row, cx, |this| &mut this.pane_list);
         row.child(self.pane_row(&agent.id, slots, cx))
             .children(
-                self.pane_list
-                    .floating(|position| self.render_pane(agent, &views[position], panes, cx)),
+                self.pane_list.floating(|position| {
+                    self.render_pane(agent, &views[position], panes, true, cx)
+                }),
             )
             .into_any_element()
     }
 
     /// One of `agent`'s panes: its row of tabs over the tab it shows, with the
     /// grip that takes the whole pane elsewhere — of the `panes` there are.
+    /// Drawn twice while a pane is held: the gap in its place, and this column
+    /// at the pointer. Only the copy at the pointer is `lifted`, and it is
+    /// framed for it — the accent and a shadow, as the settings' cards are —
+    /// because otherwise it is the size of the gap under it, and looks like
+    /// nothing was picked up at all.
     fn render_pane(
         &self,
         agent: &AgentRecord,
         pane: &PaneView,
         panes: usize,
+        lifted: bool,
         cx: &Context<Self>,
     ) -> gpui::AnyElement {
         let index = pane.index;
@@ -459,6 +466,12 @@ impl Workspace {
             )
             .child(div().h_px().bg(theme::border()))
             .child(self.drop_target(content, &agent.id, index, cx))
+            .when(lifted, |pane| {
+                pane.border_2()
+                    .border_color(theme::accent())
+                    .shadow_lg()
+                    .debug_selector(move || format!("pane-lifted:{index}"))
+            })
             .into_any_element()
     }
 

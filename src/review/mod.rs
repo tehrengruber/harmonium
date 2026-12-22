@@ -307,6 +307,47 @@ mod tests {
         })
     }
 
+    /// A revert asked for while nothing is compared is answered where it is
+    /// asked, and not kept: kept, it would fire at whatever the next capture
+    /// happened to show, long after the click that confirmed it.
+    #[gpui::test]
+    fn a_revert_asked_with_nothing_compared_is_not_kept(cx: &mut TestAppContext) {
+        use crate::review::revert::What;
+
+        let (fixture, cx) = fixture(cx);
+        write(&fixture.repos.clone, "lib.rs", "one\nTWO\nthree\n");
+        let held = || std::fs::read_to_string(fixture.repos.clone.join("lib.rs")).unwrap();
+        let review = review(&fixture, "a", cx);
+        cx.update(|_, cx| {
+            review.update(cx, |review, cx| {
+                review.revert(
+                    What::File {
+                        path: "lib.rs".into(),
+                    },
+                    cx,
+                )
+            })
+        });
+        review.read_with(cx, |review, _| {
+            assert_eq!(
+                review.error.as_deref(),
+                Some(agent::NOTHING_COMPARED),
+                "refused as it was asked"
+            );
+            assert!(review.reverted().is_none());
+        });
+        assert_eq!(held(), "one\nTWO\nthree\n", "nothing written");
+
+        // The tab opened and compared, settled: the refused revert is not in
+        // the queue to be carried out now.
+        cx.update(|_, cx| review.update(cx, |review, cx| review.activate(cx)));
+        cx.run_until_parked();
+        review.read_with(cx, |review, _| {
+            assert!(review.shown.is_some(), "a comparison to revert against")
+        });
+        assert_eq!(held(), "one\nTWO\nthree\n", "still nothing written");
+    }
+
     #[gpui::test]
     fn opening_the_tab_starts_the_review_and_shows_the_change(cx: &mut TestAppContext) {
         let (fixture, cx) = fixture(cx);

@@ -104,6 +104,10 @@ pub struct AgentReview {
     reverted: Option<Effect>,
 }
 
+/// What the review says when a revert is asked for with nothing compared:
+/// both the tab's own answer and the job's, so the words do not drift apart.
+pub(super) const NOTHING_COMPARED: &str = "Nothing is compared, so the revert was not done.";
+
 /// Where a comment sent at once is, as far as anything is known: whether
 /// it reached the agent and was answered, and what the agent is doing.
 /// Nothing is guessed about when an answer comes.
@@ -432,8 +436,11 @@ impl AgentReview {
                 })
             } else if let Some(job) = self.pending.revert.take() {
                 let Some(shown) = self.shown.clone() else {
-                    // Nothing compared yet: the revert is still to be asked for.
-                    self.pending.revert = Some(job);
+                    // Dropped, not kept: a revert asked for while nothing was
+                    // compared would otherwise fire at whatever the next
+                    // capture happened to show, minutes after the click that
+                    // confirmed it.
+                    self.error = Some(NOTHING_COMPARED.to_string());
                     return;
                 };
                 self.pending.show = false;
@@ -754,9 +761,7 @@ impl AgentReview {
     /// It goes through the same queue as a capture, so a revert never
     /// crosses a state being taken of the code.
     pub fn revert(&mut self, what: What, cx: &mut Context<Self>) {
-        self.pending.revert = Some(revert::Job::Do(what));
-        self.notice = None;
-        self.kick(cx);
+        self.queue_revert(revert::Job::Do(what), cx);
     }
 
     /// Put back what the last revert took away, where nothing has been
@@ -766,7 +771,20 @@ impl AgentReview {
         let Some(effect) = self.reverted.clone() else {
             return;
         };
-        self.pending.revert = Some(revert::Job::Undo(Box::new(effect)));
+        self.queue_revert(revert::Job::Undo(Box::new(effect)), cx);
+    }
+
+    /// Ask for a revert `job`, and say no to it here rather than queue it,
+    /// while there is no comparison for it to take its states and its
+    /// numbered changes from: a job kept is a job that fires at whatever the
+    /// next capture shows, long after the click that confirmed it.
+    fn queue_revert(&mut self, job: revert::Job, cx: &mut Context<Self>) {
+        if self.shown.is_none() {
+            self.error = Some(NOTHING_COMPARED.to_string());
+            cx.notify();
+            return;
+        }
+        self.pending.revert = Some(job);
         self.notice = None;
         self.kick(cx);
     }

@@ -80,6 +80,10 @@ pub struct ReviewTab {
     /// The line last under the pointer: about where the user is reading,
     /// returned to when new code is shown.
     reading: Option<DiffLinePosition>,
+    /// The lines last marked by dragging numbers: pressing a + clears the
+    /// mark before its own click lands, so what the button hands over can
+    /// be just the line it stands on. This says what was really marked.
+    marked: Option<DiffLineRange>,
     split: bool,
     /// Which of the tab's pages is shown.
     page: Page,
@@ -467,6 +471,15 @@ impl ReviewTab {
         subscriptions.push(cx.subscribe(&diff, |this, _, event: &DiffEvent, cx| {
             match event {
                 DiffEvent::FileCollapsed(_) => cx.notify(),
+                // The mark the user drew, kept past the press of a +.
+                DiffEvent::SelectionStarted(_) => {}
+                DiffEvent::SelectionChanged(Some(range)) => {
+                    this.marked = Some(range.clone());
+                }
+                DiffEvent::SelectionChanged(None) => {}
+                DiffEvent::SelectionEnded(range) => {
+                    this.marked = Some(range.clone());
+                }
                 // A file left collapsed was not unfolded with the rest.
                 DiffEvent::FileExpanded(path) => {
                     if this.unfold(Some(path), cx) {
@@ -549,6 +562,7 @@ impl ReviewTab {
             patch: None,
             go_to: None,
             reading: None,
+            marked: None,
             split: false,
             page: Page::Compare,
             conversation_scroll: ScrollHandle::default(),
@@ -768,6 +782,9 @@ impl ReviewTab {
             .cloned()
             .collect();
         self.diff.update(cx, |diff, cx| diff.set_files(files, cx));
+        // The mark a + press may still be asked about was of the files
+        // shown before this feed; after it, nothing is owed.
+        self.marked = None;
         self.unfold(None, cx);
         self.find(false, cx);
         let paths: Vec<SharedString> = self.in_file.keys().cloned().collect();
@@ -1934,11 +1951,23 @@ impl ReviewTab {
 
     /// Start a comment on the lines picked in the diff.
     fn on_lines(&mut self, range: &DiffLineRange, window: &mut Window, cx: &mut Context<Self>) {
+        // Pressing the + takes the mark away before the press lands: the
+        // window clears the diff's selection on the mouse-down, the button
+        // draws again with none, and hands over just the line it stands on.
+        // Either the live mark or the one the tab kept from the drag says
+        // what the user marked: when it holds the line pressed, the comment
+        // is on all of it, not on the one.
+        let kept = self.marked.take();
+        let mark = self.diff.read(cx).selected_lines().or(kept);
+        let range = match &mark {
+            Some(mark) if holds(mark, range) => mark.clone(),
+            _ => range.clone(),
+        };
         let Some(shown) = self.review.read(cx).shown.clone() else {
             return;
         };
         let files = self.diff.read(cx).files().to_vec();
-        let Some((target, place)) = target_of(range, &files, &shown) else {
+        let Some((target, place)) = target_of(&range, &files, &shown) else {
             return;
         };
         self.start(Writing::New { target, place }, "", None, window, cx);
@@ -4907,6 +4936,10 @@ fn editor_of(drawn: &Rc<Drawn>, parts: &EditorParts, trailing: Option<AnyElement
             .child(div().text_sm().child(question))
             .child(
                 button(id("confirm"))
+                    .debug_selector({
+                        let id = id("confirm");
+                        move || id.to_string()
+                    })
                     .text_color(theme::error())
                     .child(action)
                     .on_click(move |_, window, cx| {
@@ -4922,6 +4955,10 @@ fn editor_of(drawn: &Rc<Drawn>, parts: &EditorParts, trailing: Option<AnyElement
             )
             .child(
                 button(id("keep"))
+                    .debug_selector({
+                        let id = id("keep");
+                        move || id.to_string()
+                    })
                     .child("Keep writing")
                     .on_click(move |_, _, cx| {
                         keep.update(cx, |this, cx| this.keep_writing(which, cx))
@@ -4931,6 +4968,10 @@ fn editor_of(drawn: &Rc<Drawn>, parts: &EditorParts, trailing: Option<AnyElement
     } else {
         buttons = buttons.child(
             button(id("comment"))
+                .debug_selector({
+                    let id = id("comment");
+                    move || id.to_string()
+                })
                 .child(if editing { "Save" } else { "Add to review" })
                 .on_click(move |_, _, cx| {
                     comment
@@ -4950,6 +4991,10 @@ fn editor_of(drawn: &Rc<Drawn>, parts: &EditorParts, trailing: Option<AnyElement
         buttons = buttons
             .child(match drawn.cannot_ask {
                 None => button(id("ask"))
+                    .debug_selector({
+                        let id = id("ask");
+                        move || id.to_string()
+                    })
                     .child(comment_now())
                     .on_click(move |_, _, cx| {
                         ask.update(cx, |this, cx| this.save(which, true, cx)).ok();
@@ -4959,6 +5004,10 @@ fn editor_of(drawn: &Rc<Drawn>, parts: &EditorParts, trailing: Option<AnyElement
             .when(which == Which::Opened, |buttons| {
                 buttons.child(
                     button(id("cancel"))
+                        .debug_selector({
+                            let id = id("cancel");
+                            move || id.to_string()
+                        })
                         .child("Cancel")
                         .on_click(move |_, _, cx| {
                             cancel.update(cx, |this, cx| this.cancel(which, cx)).ok();
@@ -4971,6 +5020,10 @@ fn editor_of(drawn: &Rc<Drawn>, parts: &EditorParts, trailing: Option<AnyElement
             .when(parts.suggestible, |buttons| {
                 buttons.child(
                     button(id("suggest"))
+                        .debug_selector({
+                            let id = id("suggest");
+                            move || id.to_string()
+                        })
                         .child(if parts.suggestion.is_some() {
                             "No suggestion"
                         } else {
@@ -5955,6 +6008,21 @@ pub fn target_of(
     ))
 }
 
+/// Whether `mark`, a single-sided range of more than one line, holds every
+/// line of `picked`: the + pressed says the file, the mark the lines.
+fn holds(mark: &DiffLineRange, picked: &DiffLineRange) -> bool {
+    if mark.path() != picked.path()
+        || mark.side() != mark.end_side()
+        || mark.side() != picked.side()
+    {
+        return false;
+    }
+    let (first, last) = (mark.start().min(mark.end()), mark.start().max(mark.end()));
+    first != last
+        && (first..=last).contains(&picked.start())
+        && (first..=last).contains(&picked.end())
+}
+
 /// The new lines and the lines taken out of a pick across the sides of
 /// `file`, in patch order between its ends, either of which may come first.
 fn picked_across(range: &DiffLineRange, file: &DiffFile) -> (Vec<usize>, Vec<usize>) {
@@ -6475,6 +6543,33 @@ mod tests {
             "on the whole change"
         );
         assert!(shown_here(&Place::File("gone.rs".into()), &file, true));
+    }
+
+    #[test]
+    fn the_live_mark_beats_a_single_line_press() {
+        let mark = DiffLineRange::new("a.rs", DiffSide::Modified, 2, 3);
+        assert!(holds(
+            &mark,
+            &DiffLineRange::new("a.rs", DiffSide::Modified, 3, 3)
+        ));
+        assert!(holds(
+            &mark,
+            &DiffLineRange::new("a.rs", DiffSide::Modified, 2, 2)
+        ));
+        assert!(
+            !holds(&mark, &DiffLineRange::new("a.rs", DiffSide::Modified, 4, 4)),
+            "a press past the mark comments the line pressed"
+        );
+        assert!(
+            !holds(&mark, &DiffLineRange::new("b.rs", DiffSide::Modified, 2, 2)),
+            "another file"
+        );
+        assert!(
+            !holds(&mark, &DiffLineRange::new("a.rs", DiffSide::Original, 2, 2)),
+            "the other side's line 2 is another line"
+        );
+        let one = DiffLineRange::new("a.rs", DiffSide::Modified, 2, 2);
+        assert!(!holds(&one, &one), "a one-line mark holds nothing to add");
     }
 
     #[test]
@@ -7824,8 +7919,365 @@ mod tests {
         );
     }
 
-    /// A change reverted from its marker: asked about first, then written
-    /// into the agent's worktree, then put back by the undo the bar offers.
+    /// Mark two lines, press +, write what they are: the comment reaches
+    /// the thread whole, as it was written.
+    #[gpui::test]
+    fn a_comment_written_on_marked_lines_reaches_the_thread(cx: &mut gpui::TestAppContext) {
+        use crate::review::repo::tests::write;
+
+        let (fixture, cx) = super::super::tests::fixture(cx);
+        write(&fixture.repos.clone, "lib.rs", "one\nTWO\nthree\n");
+        let review = super::super::tests::open(&fixture, "a", cx);
+        let mcp = cx.update(|_, cx| fixture.reviews.read(cx).shared.mcp.clone());
+        let holder = Rc::new(std::cell::RefCell::new(None));
+        let keep = holder.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let tab = cx.new(|cx| ReviewTab::new(review, mcp, window, cx));
+            *keep.borrow_mut() = Some(tab.clone());
+            gpui_component::Root::new(tab, window, cx)
+        });
+        let tab = holder.borrow_mut().take().unwrap();
+        cx.run_until_parked();
+        let path = tab.read_with(cx, |tab, cx| tab.diff.read(cx).files()[0].path().clone());
+        // What a drag over two lines and a press of + gives the tab.
+        let range = DiffLineRange::new(path, DiffSide::Modified, 2, 3);
+        cx.update(|window, cx| tab.update(cx, |tab, cx| tab.on_lines(&range, window, cx)));
+        cx.run_until_parked();
+        let input = tab.read_with(cx, |tab, _| {
+            tab.editor.as_ref().expect("the editor opens").input.clone()
+        });
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| input.set_value("Why caps?", window, cx))
+        });
+        let at = cx
+            .debug_bounds("editor-comment")
+            .expect("Add to review")
+            .center();
+        cx.simulate_click(at, gpui::Modifiers::none());
+        cx.run_until_parked();
+        let drafts = tab.read_with(cx, |tab, cx| {
+            tab.review
+                .read(cx)
+                .review
+                .as_ref()
+                .unwrap()
+                .drafts()
+                .map(|(_, _, m)| m.body.clone())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(drafts, ["Why caps?"], "the comment as it was written");
+    }
+
+    /// The two marked lines are a change: one taken out, one put in, so
+    /// the pick crosses the sides. The comment holds, and says what it is
+    /// on, when sent.
+    #[gpui::test]
+    fn a_comment_on_a_pick_across_the_sides_holds(cx: &mut gpui::TestAppContext) {
+        use crate::mcp::protocol::AppMessage;
+        use crate::review::repo::tests::write;
+
+        let (fixture, cx) = super::super::tests::fixture(cx);
+        write(&fixture.repos.clone, "lib.rs", "one\nTWO\nthree\n");
+        let review = super::super::tests::open(&fixture, "a", cx);
+        let agent = fixture.server.connect(1, "a", "t-a", cx);
+        let mcp = cx.update(|_, cx| fixture.reviews.read(cx).shared.mcp.clone());
+        let holder = Rc::new(std::cell::RefCell::new(None));
+        let keep = holder.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let tab = cx.new(|cx| ReviewTab::new(review, mcp, window, cx));
+            *keep.borrow_mut() = Some(tab.clone());
+            gpui_component::Root::new(tab, window, cx)
+        });
+        let tab = holder.borrow_mut().take().unwrap();
+        cx.run_until_parked();
+        let path = tab.read_with(cx, |tab, cx| tab.diff.read(cx).files()[0].path().clone());
+        // The gesture over "-two" and "+TWO": from the old line to the new.
+        let range =
+            DiffLineRange::new(path, DiffSide::Original, 2, 2).with_end_side(DiffSide::Modified);
+        let opened = tab.read_with(cx, |tab, _| tab.editor.is_some());
+        assert!(!opened, "no editor before the press");
+        cx.update(|window, cx| tab.update(cx, |tab, cx| tab.on_lines(&range, window, cx)));
+        cx.run_until_parked();
+        let input = tab.read_with(cx, |tab, _| {
+            tab.editor.as_ref().expect("the editor opens").input.clone()
+        });
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| input.set_value("Why caps?", window, cx))
+        });
+        let at = cx.debug_bounds("editor-ask").expect("Comment now").center();
+        cx.simulate_click(at, gpui::Modifiers::none());
+        cx.run_until_parked();
+        let Ok(AppMessage::Message(message)) = agent.try_recv() else {
+            panic!("no comment delivered");
+        };
+        assert!(message.text.contains("Why caps?"), "{}", message.text);
+    }
+
+    /// The same, sent at once: what the agent is given holds the lines it
+    /// is on and the words written about them.
+    #[gpui::test]
+    fn a_comment_sent_at_once_from_the_editor_reaches_the_agent(cx: &mut gpui::TestAppContext) {
+        use crate::mcp::protocol::AppMessage;
+        use crate::review::repo::tests::write;
+
+        let (fixture, cx) = super::super::tests::fixture(cx);
+        write(&fixture.repos.clone, "lib.rs", "one\nTWO\nthree\n");
+        let review = super::super::tests::open(&fixture, "a", cx);
+        let agent = fixture.server.connect(1, "a", "t-a", cx);
+        let mcp = cx.update(|_, cx| fixture.reviews.read(cx).shared.mcp.clone());
+        let holder = Rc::new(std::cell::RefCell::new(None));
+        let keep = holder.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let tab = cx.new(|cx| ReviewTab::new(review, mcp, window, cx));
+            *keep.borrow_mut() = Some(tab.clone());
+            gpui_component::Root::new(tab, window, cx)
+        });
+        let tab = holder.borrow_mut().take().unwrap();
+        cx.run_until_parked();
+        let path = tab.read_with(cx, |tab, cx| tab.diff.read(cx).files()[0].path().clone());
+        let range = DiffLineRange::new(path, DiffSide::Modified, 2, 3);
+        cx.update(|window, cx| tab.update(cx, |tab, cx| tab.on_lines(&range, window, cx)));
+        cx.run_until_parked();
+        let input = tab.read_with(cx, |tab, _| {
+            tab.editor.as_ref().expect("the editor opens").input.clone()
+        });
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| input.set_value("Why caps?", window, cx))
+        });
+        let at = cx.debug_bounds("editor-ask").expect("Comment now").center();
+        cx.simulate_click(at, gpui::Modifiers::none());
+        cx.run_until_parked();
+        let Ok(AppMessage::Message(message)) = agent.try_recv() else {
+            panic!("no comment delivered");
+        };
+        assert!(
+            message.text.contains("```rust\nTWO\nthree\n```") && message.text.contains("Why caps?"),
+            "{}",
+            message.text
+        );
+    }
+
+    /// The whole gesture on the code: drag two line numbers in the gutter,
+    /// press the + it shows, write, and send at once. Every step is the
+    /// real one — mouse and keys — and the agent is given both the lines
+    /// and the words.
+    #[gpui::test]
+    fn marking_lines_in_the_gutter_and_pressing_plus_comments_them(cx: &mut gpui::TestAppContext) {
+        use crate::mcp::protocol::AppMessage;
+        use crate::review::repo::tests::write;
+        use gpui::{Modifiers, MouseButton};
+
+        let (fixture, cx) = super::super::tests::fixture(cx);
+        write(&fixture.repos.clone, "lib.rs", "one\nTWO\nthree\n");
+        let review = super::super::tests::open(&fixture, "a", cx);
+        let agent = fixture.server.connect(1, "a", "t-a", cx);
+        let mcp = cx.update(|_, cx| fixture.reviews.read(cx).shared.mcp.clone());
+        let holder = Rc::new(std::cell::RefCell::new(None));
+        let keep = holder.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let tab = cx.new(|cx| ReviewTab::new(review, mcp, window, cx));
+            *keep.borrow_mut() = Some(tab.clone());
+            gpui_component::Root::new(tab, window, cx)
+        });
+        let tab = holder.borrow_mut().take().unwrap();
+        cx.run_until_parked();
+
+        // The revert marker stands on the row of the change's first line,
+        // Modified line 2: the row of line 3 is one down.
+        let marker = cx.debug_bounds("revert-lib.rs-0-button").expect("a marker");
+        let y2 = marker.center().y;
+        let y3 = y2 + cx.update(|window, _| window.line_height());
+
+        // Find the column of line numbers by pressing along the row.
+        let mut number = None;
+        for x in (4..600).step_by(6) {
+            let at = gpui::point(gpui::px(x as f32), y2);
+            cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+            cx.run_until_parked();
+            let seen = tab.read_with(cx, |tab, cx| tab.diff.read(cx).selected_lines());
+            if seen.is_some() {
+                number = Some(gpui::px(x as f32));
+                break;
+            }
+        }
+        let x = number.expect("a press on a line number selects that line");
+        // Drag to the number below: two lines marked.
+        let down = gpui::point(x, y2);
+        let up = gpui::point(x, y3);
+        cx.simulate_mouse_down(down, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(up, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(up, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            tab.read_with(cx, |tab, cx| tab.diff.read(cx).selected_lines())
+                .map(|r| (r.side(), r.start(), r.end())),
+            Some((DiffSide::Modified, 2, 3)),
+            "the drag over two line numbers marks both lines"
+        );
+
+        // The + stands by the mark's end: find it by pressing along the row
+        // until the editor opens. A press on the code disturbs the mark, so
+        // the real test is the second press, over a mark freshly drawn.
+        let mut plus = None;
+        'find: for dx in (40..240).step_by(6) {
+            let at = gpui::point(x + gpui::px(dx as f32), y3);
+            cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+            cx.run_until_parked();
+            if tab.read_with(cx, |tab, _| tab.editor.is_some()) {
+                plus = Some(at);
+                let at = cx.debug_bounds("editor-cancel").expect("Cancel").center();
+                cx.simulate_click(at, Modifiers::none());
+                cx.run_until_parked();
+                break 'find;
+            }
+        }
+        let plus = plus.expect("a press at the mark's end opens the editor");
+        // Mark again, and press that +: what opens must be on both lines.
+        cx.simulate_mouse_down(down, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(up, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(up, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        cx.simulate_mouse_down(plus, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(plus, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        let target = tab.read_with(cx, |tab, _| {
+            match tab.editor.as_ref().map(|e| e.what.clone()) {
+                Some(Writing::New { target, .. }) => Some(target),
+                _ => None,
+            }
+        });
+        assert!(
+            matches!(
+                target,
+                Some(Target::Lines {
+                    start: 2,
+                    end: 3,
+                    ..
+                })
+            ),
+            "the + over a mark of two lines comments on both: {target:?}"
+        );
+        // Write, and send at once.
+        cx.simulate_input("Why caps?");
+        cx.run_until_parked();
+        let at = cx.debug_bounds("editor-ask").expect("Comment now").center();
+        cx.simulate_click(at, gpui::Modifiers::none());
+        cx.run_until_parked();
+        let Ok(AppMessage::Message(message)) = agent.try_recv() else {
+            panic!("no comment delivered");
+        };
+        assert!(
+            message.text.contains("Why caps?"),
+            "the words: {}",
+            message.text
+        );
+        assert!(
+            message.text.contains("TWO\nthree"),
+            "the marked lines are passed with it: {}",
+            message.text
+        );
+    }
+
+    /// Marking a line, pressing +, and writing: the field the tab opens
+    /// takes the keyboard, and what is typed is what is kept.
+    #[gpui::test]
+    fn typing_in_the_comment_field_opened_on_a_line_reaches_it(cx: &mut gpui::TestAppContext) {
+        use crate::review::repo::tests::write;
+        use gpui::{Focusable as _, Modifiers, MouseButton};
+
+        let (fixture, cx) = super::super::tests::fixture(cx);
+        write(&fixture.repos.clone, "lib.rs", "one\nTWO\nthree\n");
+        let review = super::super::tests::open(&fixture, "a", cx);
+        let mcp = cx.update(|_, cx| fixture.reviews.read(cx).shared.mcp.clone());
+        let holder = Rc::new(std::cell::RefCell::new(None));
+        let keep = holder.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let tab = cx.new(|cx| ReviewTab::new(review, mcp, window, cx));
+            *keep.borrow_mut() = Some(tab.clone());
+            gpui_component::Root::new(tab, window, cx)
+        });
+        let tab = holder.borrow_mut().take().unwrap();
+        cx.run_until_parked();
+        // Mark two lines by dragging their numbers, as the user does: the
+        // diff holds the keyboard after it.
+        let path = tab.read_with(cx, |tab, cx| tab.diff.read(cx).files()[0].path().clone());
+        let range = DiffLineRange::new(path.clone(), DiffSide::Modified, 2, 3);
+        cx.run_until_parked();
+        let at = cx
+            .debug_bounds("revert-lib.rs-0-button")
+            .expect("a marker")
+            .center();
+        let down = gpui::point(at.x, at.y);
+        let up = gpui::point(at.x, at.y + cx.update(|window, _| window.line_height()));
+        cx.simulate_mouse_down(down, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(up, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(up, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        // Then the + at the end of the mark, pressed where it is drawn.
+        let rows = cx.update(|window, _| window.line_height());
+        let y3 = at.y + rows;
+        let mut opened = false;
+        for dx in (0..160).step_by(4) {
+            let p = gpui::point(at.x + gpui::px(dx as f32) + gpui::px(20.), y3);
+            cx.simulate_mouse_down(p, MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_up(p, MouseButton::Left, Modifiers::none());
+            cx.run_until_parked();
+            if tab.read_with(cx, |tab, _| tab.editor.is_some()) {
+                opened = true;
+                break;
+            }
+            cx.update(|_, cx| {
+                tab.update(cx, |tab, cx| {
+                    tab.drop_editor(Which::Opened);
+                    tab.diff.update(cx, |diff, cx| {
+                        diff.set_selected_lines(Some(range.clone()), cx)
+                    });
+                })
+            });
+            cx.run_until_parked();
+        }
+        assert!(
+            opened,
+            "a press on the + at the end of the mark opens the field"
+        );
+        let input = tab.read_with(cx, |tab, _| {
+            tab.editor.as_ref().expect("the editor opens").input.clone()
+        });
+        let focused = cx.update(|window, cx| {
+            window
+                .focused(cx)
+                .is_some_and(|f| f == input.read(cx).focus_handle(cx))
+        });
+        assert!(focused, "the field holds the keyboard when it opens");
+        cx.simulate_input("Why caps?");
+        cx.run_until_parked();
+        let value = input.read_with(cx, |input, _| input.value().to_string());
+        assert_eq!(value, "Why caps?", "the field takes what is typed");
+        // Add it to the review, as the buttons say.
+        let at = cx
+            .debug_bounds("editor-comment")
+            .expect("Add to review")
+            .center();
+        cx.simulate_click(at, gpui::Modifiers::none());
+        let drafts = tab.read_with(cx, |tab, cx| {
+            tab.review
+                .read(cx)
+                .review
+                .as_ref()
+                .unwrap()
+                .drafts()
+                .map(|(_, _, m)| m.body.clone())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            drafts,
+            ["Why caps?"],
+            "the field written with the keyboard keeps its text"
+        );
+    }
+
     #[gpui::test]
     fn a_change_is_reverted_after_the_ask_and_undone_after(cx: &mut gpui::TestAppContext) {
         use crate::mcp::protocol::AppMessage;

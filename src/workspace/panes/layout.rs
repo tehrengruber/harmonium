@@ -137,6 +137,29 @@ impl Panes {
         })
     }
 
+    /// These panes with pane `pane` moved to `to`, the others closing up
+    /// behind it — the order a dragged pane previews and drops into, the same
+    /// one the sidebar gives its rows. Its width goes with it; the tabs and
+    /// the keyboard stay where they were in the pane.
+    ///
+    /// `None` when it changes nothing: a pane or a place they do not have,
+    /// or the pane already there.
+    pub(in crate::workspace) fn moved_pane(&self, pane: usize, to: usize) -> Option<Self> {
+        if pane >= self.panes.len() || to >= self.panes.len() || pane == to {
+            return None;
+        }
+        let (mut panes, mut shares) = (self.panes.clone(), self.shares.clone());
+        let moved = panes.remove(pane);
+        let share = shares.remove(pane);
+        panes.insert(to, moved);
+        shares.insert(to, share);
+        Some(Self {
+            panes,
+            shares,
+            ..self.clone()
+        })
+    }
+
     /// These panes with the divider after pane `divider` dragged to
     /// `pointer`, measured from the left of the row they are drawn in,
     /// `row` wide, with dividers `gap` wide. Neither pane beside it gets
@@ -397,6 +420,40 @@ mod tests {
             .unwrap();
         let back = shell.moved("t2", Place::Pane { pane: 2 }).unwrap();
         assert_eq!(back.shares(), [0.5, 1.]);
+    }
+
+    #[test]
+    fn a_pane_moved_elsewhere_takes_its_tabs_and_its_width() {
+        let mut records = saved(&[&["a", "t1"], &["t2"], &["t3", "o1"]]);
+        records[0].share = 2.;
+        let split = Panes::new(
+            &records,
+            "a",
+            &ids(&["t1", "t2", "t3"]),
+            &ids(&["o1", "o2"]),
+        );
+        let moved = split.moved_pane(0, 1).unwrap();
+        assert_eq!(
+            moved.tabs(),
+            [ids(&["t2"]), ids(&["a", "t1", "o2"]), ids(&["t3", "o1"])]
+        );
+        assert_eq!(moved.shares(), [1., 2., 1.], "the width went with it");
+        // The tab order follows the panes, as always.
+        assert_eq!(
+            moved.tab_order(&ids(&["t1", "t2", "t3"]), &[]),
+            ids(&["t2", "t1", "t3"])
+        );
+        assert_eq!(moved.moved_pane(1, 0).unwrap(), split);
+        assert!(split.moved_pane(0, 0).is_none(), "already there");
+        assert!(split.moved_pane(3, 0).is_none(), "no such pane");
+        assert!(split.moved_pane(0, 3).is_none(), "no such place");
+        // Three columns over one place, the others closing up behind it.
+        let far = split.moved_pane(0, 2).unwrap();
+        assert_eq!(
+            far.tabs(),
+            [ids(&["t2"]), ids(&["t3", "o1"]), ids(&["a", "t1", "o2"])]
+        );
+        assert_eq!(far.shares(), [1., 1., 2.]);
     }
 
     #[test]

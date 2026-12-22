@@ -39,7 +39,8 @@ sidebar.
   prune` or `git gc` in a sandbox that can't see them leaves them alone.
 
 Each agent has its terminal plus any number of shell tabs (draggable, and
-split side by side from a tab's right-click menu) in its workdir. Sessions
+split side by side from a tab's right-click menu; the columns are reordered
+by dragging the grip at a pane's head) in its workdir. Sessions
 restart lazily when selected, resuming the previous one.
 
 Worktrees and `state.json` live in `~/.local/share/harmonium` (macOS:

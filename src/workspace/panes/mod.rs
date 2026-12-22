@@ -13,6 +13,12 @@
 //! its tabs goes away, except while a tab is being dragged, so that it can
 //! be brought back.
 //!
+//! Panes are put in order by dragging the grip at the head of a pane's tab
+//! row, the same handle the settings' lists use: the columns move aside as
+//! the pointer passes another's middle, and letting go keeps what is shown.
+//! A pane takes its width with it; the tabs stay in their rows and the
+//! keyboard with its pane.
+//!
 //! A dragged tab is followed by three kinds of handlers, each on what it is
 //! about: a tab in a row (passing it), the row itself (entering it where no
 //! tab is, or leaving it), a pane's content (its edges and middle). The
@@ -137,6 +143,10 @@ fn zone(bounds: Bounds<Pixels>, position: Point<Pixels>) -> Option<Zone> {
 /// One of an agent's panes, as it is to be drawn.
 pub(super) struct PaneView {
     pub index: usize,
+    /// Which pane of the layout this is: the same `index` unless a pane is
+    /// being dragged, where the columns are drawn in the order the drag
+    /// would leave them.
+    pub pane: usize,
     /// Its tabs as drawn, a tab dragged over its row among them.
     pub tabs: Vec<String>,
     /// Its tabs when nothing is dragged.
@@ -161,25 +171,39 @@ impl Workspace {
     /// `agent`'s panes as they are to be drawn now.
     pub(super) fn pane_views(&self, agent: &AgentRecord, cx: &App) -> Vec<PaneView> {
         let panes = self.panes(agent, cx);
+        // A dragged pane is drawn in the place it would drop into, its tabs
+        // and its width with it; the other columns close up behind it.
+        let order: Vec<usize> = match &self.drag_target {
+            Some(DragTarget::Pane {
+                agent: dragged,
+                from,
+                to,
+            }) if *dragged == agent.id => Self::preview_order(panes.len(), Some(*from), Some(*to)),
+            _ => (0..panes.len()).collect(),
+        };
+        let moved = (order.iter().map(|&pane| panes.tabs()[pane].clone())).collect::<Vec<_>>();
+        let shares: Vec<f32> = (order.iter()).map(|&pane| panes.shares()[pane]).collect();
         let shown = match &self.drag_target {
             Some(DragTarget::Tab {
                 agent: dragged,
                 tab,
                 place,
             }) if *dragged == agent.id => panes.preview(tab, *place),
-            _ => panes.tabs().to_vec(),
+            _ => moved.clone(),
         };
         let split = panes.len() > 1;
         let focused = self.active_tab(&agent.id, cx);
         (shown
             .into_iter()
-            .zip(panes.tabs())
-            .zip(panes.shares())
+            .zip(&moved)
+            .zip(&order)
+            .zip(&shares)
             .enumerate())
-        .map(|(index, ((tabs, base), share))| {
+        .map(|(index, (((tabs, base), &pane), share))| {
             let showing = self.pane_tab(&agent.id, base);
             PaneView {
                 index,
+                pane,
                 marked: split.then(|| showing.as_ref() == Some(&focused)),
                 tabs,
                 base: base.clone(),
@@ -341,9 +365,42 @@ impl Workspace {
         self.move_tab(agent, &tab, Place::Split { pane, right }, window, cx);
     }
 
-    /// Give up on the tab being dragged: it stays where it was.
-    pub(super) fn cancel_tab_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !matches!(self.drag_target, Some(DragTarget::Tab { .. })) {
+    /// Move pane `pane` of `agent`'s to `to`, the others closing up behind
+    /// it, width and all: what letting go of a dragged pane keeps. The
+    /// keyboard stays with the tab it was in, wherever that pane comes out.
+    pub(super) fn move_pane(
+        &mut self,
+        agent: &AgentId,
+        pane: usize,
+        to: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.drag_target = None;
+        cx.notify();
+        let Some(record) = self.state.agent(agent) else {
+            return;
+        };
+        let panes = self.panes(record, cx);
+        let ordered = self.tab_order(record, cx);
+        let Some(moved) = panes.moved_pane(pane, to) else {
+            return;
+        };
+        let Some(record) = self.state.agent_mut(agent) else {
+            return;
+        };
+        record.tab_order = moved.tab_order(&ordered, &record.tab_order);
+        record.panes = moved.saved();
+        self.persist(cx);
+        cx.notify();
+    }
+
+    /// Give up on what is being dragged — a tab, or a whole pane: it stays
+    /// where it was.
+    pub(super) fn cancel_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !matches!(
+            self.drag_target,
+            Some(DragTarget::Tab { .. } | DragTarget::Pane { .. })
+        ) {
             return false;
         }
         self.drag_target = None;

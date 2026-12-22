@@ -11,11 +11,13 @@ use gpui_component::Sizable as _;
 impl Workspace {
     /// The tab row of `agent`'s pane `view`: its tabs as drawn, the one it
     /// shows selected, and a "+" for another shell there. A tab's context
-    /// menu splits it off into a pane of its own.
+    /// menu splits it off into a pane of its own. The grip at its head, of
+    /// the `panes` there is more than one, moves the whole pane.
     fn render_tabs(
         &self,
         agent: &AgentRecord,
         view: &PaneView,
+        panes: usize,
         cx: &Context<Self>,
     ) -> gpui::AnyElement {
         let (pane, tabs, shown) = (view.index, &view.tabs, view.showing.as_deref());
@@ -99,6 +101,36 @@ impl Workspace {
         let selected = shown
             .and_then(|shown| ids.iter().position(|id| id == shown))
             .unwrap_or(usize::MAX);
+        // The grip the settings' lists reorder with, at the head of the row:
+        // dragged, it moves this whole pane across the ones it is held over.
+        // Only a split view has an order to change.
+        let prefix = if panes > 1 {
+            let (agent, pane) = (agent.id.clone(), view.pane);
+            div()
+                .id(("pane-grip", pane))
+                .px_1()
+                .flex_none()
+                .self_stretch()
+                .flex()
+                .items_center()
+                .rounded(theme::CORNER_RADIUS)
+                .text_color(theme::fg_dim())
+                .cursor_grab()
+                .hover(|s| s.bg(theme::selected_bg()).text_color(theme::fg()))
+                .tooltip(|window, cx| {
+                    gpui_component::tooltip::Tooltip::new("Drag to reorder").build(window, cx)
+                })
+                .debug_selector(move || format!("pane-grip:{pane}"))
+                .child(crate::reorder::GRIP)
+                .on_drag(PaneDrag { agent, pane }, |_, _, _, cx| {
+                    cx.new(|_| DragGhost)
+                })
+                .into_any_element()
+        } else {
+            // Nothing to grab where one pane fills the view: no order to
+            // change.
+            div().into_any_element()
+        };
         let (workspace, menu_agent, menu_ids) =
             (cx.entity().downgrade(), agent.id.clone(), ids.clone());
         TabBar::new(("agent-tabs", pane))
@@ -106,6 +138,7 @@ impl Workspace {
             .small()
             // Off the sidebar's edge, as the terminal under it is.
             .pl_2()
+            .prefix(prefix)
             .max_width(theme::rem_size(cx) * 8.75)
             // The overflow menu also makes the bar draw `last_empty_space`,
             // which is where "+" goes: right after the last tab.
@@ -351,8 +384,9 @@ impl Workspace {
     /// `agent`'s panes side by side, each its row of tabs over the tab it
     /// shows, with a tab being dragged drawn where it would land.
     fn render_panes(&self, agent: &AgentRecord, cx: &Context<Self>) -> gpui::AnyElement {
-        let panes = (self.pane_views(agent, cx).iter())
-            .map(|pane| (self.render_pane(agent, pane, cx), pane.share))
+        let views = self.pane_views(agent, cx);
+        let panes = (views.iter())
+            .map(|pane| (self.render_pane(agent, pane, views.len(), cx), pane.share))
             .collect();
         div()
             .id("panes")
@@ -366,26 +400,74 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// One of `agent`'s panes: its row of tabs over the tab it shows.
+    /// One of `agent`'s panes: its row of tabs over the tab it shows, and a
+    /// column a dragged pane can be dropped onto — of the `panes` there are.
     fn render_pane(
         &self,
         agent: &AgentRecord,
         pane: &PaneView,
+        panes: usize,
         cx: &Context<Self>,
     ) -> gpui::AnyElement {
         let index = pane.index;
-        let bar = self.render_tabs(agent, pane, cx);
+        let bar = self.render_tabs(agent, pane, panes, cx);
         let content = match &pane.showing {
             Some(tab) => self.render_tab_content(agent, tab, cx),
             None => div().into_any_element(),
         };
         let (owner, touched) = (agent.id.clone(), pane.showing.clone());
+        // Where this column is in the layout, and what a drag held over it
+        // would put there.
+        let (place, pane_agent) = (pane.pane, agent.id.clone());
         div()
             .id(("pane", index))
             .size_full()
             .min_w_0()
             .flex()
             .flex_col()
+            // A pane the pointer of a dragged pane is over: it takes the
+            // dragged one's place once the pointer is past this one's middle,
+            // as a dragged row of the sidebar and a dragged tab do. Every
+            // column hears every move of the drag, so this one checks the
+            // pointer is along its own width — the axis a row of panes is put
+            // in order on.
+            .on_drag_move(
+                cx.listener(move |this, event: &gpui::DragMoveEvent<PaneDrag>, _, cx| {
+                    let drag = event.drag(cx);
+                    if drag.agent != pane_agent {
+                        return;
+                    }
+                    let position = event.event.position;
+                    if position.x < event.bounds.left() || position.x >= event.bounds.right() {
+                        return;
+                    }
+                    // Over its own column the preview is left alone: taking the
+                    // place it is drawn in would flip the columns back.
+                    if place == drag.pane {
+                        return;
+                    }
+                    let pending = match &this.drag_target {
+                        Some(DragTarget::Pane { from, to, .. }) => Some((*from, *to)),
+                        _ => None,
+                    };
+                    let shown_before = Self::shown_before(panes, pending, place, drag.pane);
+                    let middle = event.bounds.origin.x + event.bounds.size.width / 2.;
+                    if !Self::past_middle(shown_before, middle, position.x) {
+                        return;
+                    }
+                    this.set_drag_target(
+                        DragTarget::Pane {
+                            agent: drag.agent.clone(),
+                            from: drag.pane,
+                            to: place,
+                        },
+                        cx,
+                    );
+                }),
+            )
+            .on_drop(cx.listener(|this, _: &PaneDrag, window, cx| {
+                this.apply_drag_target(window, cx);
+            }))
             // A press anywhere in a pane puts the keyboard there. Before
             // what is pressed reacts, so that a field pressed in it keeps
             // the keyboard it takes.

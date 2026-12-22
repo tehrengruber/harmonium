@@ -28,7 +28,9 @@ use gpui::{
 
 use crate::theme;
 
-const GRIP: &str = "⠿";
+/// What a list item is dragged by: the same handle every reorderable list in
+/// the app shows.
+pub(crate) const GRIP: &str = "⠿";
 
 /// How near an edge of the scrolling area a held item starts scrolling it.
 const SCROLL_ZONE: f32 = 48.;

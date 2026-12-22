@@ -85,7 +85,8 @@ impl Line {
 /// lower-cased text which character of `text` it came from: `İ` lower-cases
 /// to two code points, so the two strings do not line up by offset. (The app
 /// does the same in `src/text.rs`, which this process cannot link: it is std
-/// and hayro only.)
+/// and hayro only.) A match with no width, which is what an empty query asks
+/// for at every byte, has no range to give back and is left out.
 fn occurrences(text: &str, query: &str) -> Vec<Range<usize>> {
     let mut lower = String::with_capacity(text.len());
     let mut from: Vec<(usize, usize)> = Vec::with_capacity(text.len());
@@ -94,18 +95,11 @@ fn occurrences(text: &str, query: &str) -> Vec<Range<usize>> {
         from.resize(lower.len(), (at, at + c.len_utf8()));
     }
     let query = query.to_lowercase();
-    if query.is_empty() || from.is_empty() {
-        return Vec::new();
-    }
-    let mut found = Vec::new();
-    let mut at = 0;
-    while let Some(hit) = lower[at..].find(&query) {
-        let (start, _) = from[at + hit];
-        let (_, end) = from[at + hit + query.len() - 1];
-        found.push(start..end);
-        at += hit + query.len();
-    }
-    found
+    lower
+        .match_indices(&query)
+        .filter(|(_, hit)| !hit.is_empty())
+        .map(|(at, hit)| from[at].0..from[at + hit.len() - 1].1)
+        .collect()
 }
 
 /// Reads `page`'s text, with the settings it is rendered with.
@@ -145,6 +139,8 @@ pub fn search(
         return (Vec::new(), false);
     };
     if query.is_empty() {
+        // Nothing was asked for, so there is nothing to read out: every page of
+        // the document would be parsed to report no matches.
         return (Vec::new(), false);
     }
     // Fonts are read once for the whole pass and dropped with it: what is kept

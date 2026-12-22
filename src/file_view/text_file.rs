@@ -68,8 +68,12 @@ pub struct TextFileView {
     /// Held while the tab is shown, for Page Up and Page Down.
     focus: FocusHandle,
     _edits: Option<Subscription>,
-    /// Finding text in the preview, from a bar over it while it is open.
+    /// The bar over this tab, while a search is open.
     find: Option<FindBar>,
+    /// What that search found, in both panes.
+    matches: Matches,
+    /// Mirrors the editor's own search into the preview.
+    _search: Option<Subscription>,
     /// Where the preview was scrolled to before its text last changed, and
     /// how many blocks it had: the preview starts over at the top whenever
     /// the number changes, and is put back here before it is drawn.
@@ -83,10 +87,22 @@ pub struct TextFileView {
 
 struct FindBar {
     input: Entity<InputState>,
-    /// Where the query is in the rendered text.
-    found: Vec<Range<usize>>,
-    current: usize,
     _input: Subscription,
+}
+
+/// Where a search of this tab's text stands: every match, and the one the tab
+/// is on. Both panes read it, and it is written by whichever was asked — this
+/// view's bar, or the editor's own panel, which takes the search key whenever
+/// the editor has the keyboard.
+#[derive(Default)]
+struct Matches {
+    /// Each match, in order: where it shows in the preview's rendered text, or
+    /// `None` for one the preview does not draw — text in markup, while the tab
+    /// edits — which keeps its place in the count so the two panes are never on
+    /// different matches.
+    found: Vec<Option<Range<usize>>>,
+    /// The match the tab is on, into `found`.
+    current: usize,
 }
 
 /// What the header says beside the path.
@@ -166,6 +182,8 @@ impl TextFileView {
             focus: cx.focus_handle(),
             _edits: None,
             find: None,
+            matches: Matches::default(),
+            _search: None,
             keep_scroll: Rc::default(),
             asking: None,
             // Closed with the agent waiting: it goes ahead, as it would
@@ -310,14 +328,13 @@ impl TextFileView {
         self.find_in_tab(window, cx);
     }
 
-    /// Put a find bar in front of the user, on whatever this tab shows them:
-    /// harmonium's own over the Markdown preview, the editor's over the text
-    /// it is editing.
+    /// Put a find bar over both panes of a Markdown tab: while it edits, the
+    /// editor's buffer holds the matches and shows them in its own pane, and
+    /// the preview is given the same ones where it draws them.
     fn find_in_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editing {
-            // The editor searches its own buffer, with its own bar: a second
-            // one here would only disagree with it about the text, which may
-            // have edits the preview has not taken.
+        if !self.markdown {
+            // A code tab has one text and one bar already: the editor's, which
+            // knows its buffer, its folds and its selections.
             let editor = self.editor(window, cx);
             let focus = editor.focus_handle(cx);
             window.focus(&focus, cx);
@@ -329,75 +346,149 @@ impl TextFileView {
             window.focus(&focus, cx);
             return;
         }
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in the preview"));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in the document"));
         let subscription =
             cx.subscribe_in(
                 &input,
                 window,
                 |this, _, event: &InputEvent, _, cx| match event {
                     InputEvent::Change => this.search(true, cx),
-                    InputEvent::PressEnter { shift, .. } => this.step(!*shift, cx),
+                    InputEvent::PressEnter { shift, .. } => this.step(!shift, cx),
                     _ => {}
                 },
             );
         window.focus(&input.focus_handle(cx), cx);
         self.find = Some(FindBar {
             input,
-            found: Vec::new(),
-            current: 0,
             _input: subscription,
         });
         cx.notify();
+        if self.editing {
+            // The editor may still be searching what was asked of it before:
+            // say where that stands, rather than showing an empty list.
+            self.search(true, cx);
+        }
     }
 
     fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.find = None;
+        self.matches = Matches::default();
         self.state
             .update(cx, |state, cx| state.clear_range_highlights(cx));
+        // The editor's highlights are ours to clear as well: it has no bar of
+        // its own showing here to close.
+        if let Some(editor) = &self.editor {
+            editor.update(cx, |editor, cx| editor.close_search(cx));
+        }
         window.focus(&self.focus, cx);
         cx.notify();
     }
 
-    /// Find the query in the preview again, and go to the match nearest to
-    /// the one gone to before when `go`.
+    /// Find the query again, and go to the match nearest to the one gone to
+    /// before when `go`.
     fn search(&mut self, go: bool, cx: &mut Context<Self>) {
-        let Some(find) = &mut self.find else {
+        let Some(query) = self.find_and_query(cx) else {
             return;
         };
-        let query = find.input.read(cx).value();
+        if self.editing {
+            let Some(editor) = self.editor.clone() else {
+                return;
+            };
+            // The buffer the user edits is what the matches are of: the editor
+            // finds them and highlights its own pane, and the preview is given
+            // the same list.
+            editor.update(cx, |editor, cx| editor.set_search_query(query, true, cx));
+            self.align(go, cx);
+            return;
+        }
         let rendered = self.state.read(cx).rendered_text();
-        let mut found = crate::text::occurrences(rendered.as_str(), &query, false);
-        found.truncate(MOST_FOUND);
-        find.current = find.current.min(found.len().saturating_sub(1));
-        find.found = found;
+        let found: Vec<_> = crate::text::occurrences(rendered.as_str(), &query, false)
+            .into_iter()
+            .take(MOST_FOUND)
+            .map(Some)
+            .collect();
+        self.matches.current = self.matches.current.min(found.len().saturating_sub(1));
+        self.matches.found = found;
         self.mark(go, cx);
     }
 
-    fn step(&mut self, forward: bool, cx: &mut Context<Self>) {
-        let Some(find) = &mut self.find else {
+    /// Where the editor's search stands, put in the preview: the same matches,
+    /// in the same order, on the same one. Nothing is asked again, so the two
+    /// panes cannot drift apart as the text changes.
+    fn align(&mut self, go: bool, cx: &mut Context<Self>) {
+        let mapped = match &self.editor {
+            Some(editor) => {
+                let (matched, current) = {
+                    let read = editor.read(cx);
+                    let matcher = &read.search_session().matcher;
+                    (matcher.matched_ranges().to_vec(), matcher.current())
+                };
+                let rendered = self.state.read(cx).rendered_text();
+                let found = matched
+                    .into_iter()
+                    .take(MOST_FOUND)
+                    .map(|range| rendered.range_for_source(range))
+                    .collect::<Vec<_>>();
+                Some((found, current))
+            }
+            None => None,
+        };
+        let Some((found, current)) = mapped else {
             return;
         };
-        let count = find.found.len();
+        self.matches.current = current
+            .unwrap_or(self.matches.current)
+            .min(found.len().saturating_sub(1));
+        self.matches.found = found;
+        self.mark(go, cx);
+    }
+
+    /// On to the next match, or back to the previous one.
+    fn step(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if self.editing {
+            // The matches are the editor's: it moves on and scrolls its own
+            // pane, and the preview is put on the same match.
+            if let Some(editor) = self.editor.clone() {
+                editor.update(cx, |editor, cx| {
+                    if forward {
+                        editor.next_search_match(cx)
+                    } else {
+                        editor.previous_search_match(cx)
+                    }
+                });
+            }
+            self.align(true, cx);
+            return;
+        }
+        let count = self.matches.found.len();
         if count == 0 {
             return;
         }
-        find.current = if forward {
-            (find.current + 1) % count
+        self.matches.current = if forward {
+            (self.matches.current + 1) % count
         } else {
-            (find.current + count - 1) % count
+            (self.matches.current + count - 1) % count
         };
         self.mark(true, cx);
     }
 
-    /// Highlight what was found, the current match more strongly, and
-    /// scroll to that one when `go`.
+    /// Highlight what was found in the preview, the current match more
+    /// strongly, and scroll to that one when `go`.
     fn mark(&mut self, go: bool, cx: &mut Context<Self>) {
-        let Some(find) = &self.find else {
-            return;
-        };
-        let highlights: Vec<_> = (find.found.iter().enumerate())
+        let matches = &self.matches;
+        let current = matches.found.get(matches.current).cloned().flatten();
+        let drawn: Vec<_> = matches.found.iter().flatten().cloned().collect();
+        // Which of what is drawn the current match is: a match with no box in
+        // the preview is counted out of that list, not skipped in it.
+        let rank = matches.found[..matches.current.min(drawn.len())]
+            .iter()
+            .filter(|range| range.is_some())
+            .count();
+        let highlights: Vec<_> = drawn
+            .iter()
+            .enumerate()
             .map(|(at, range)| {
-                let color = if at == find.current {
+                let color = if at == rank {
                     theme::accent().alpha(0.45)
                 } else {
                     theme::warn().alpha(0.3)
@@ -405,7 +496,6 @@ impl TextFileView {
                 RangeHighlight::new(range.clone(), color)
             })
             .collect();
-        let current = find.found.get(find.current).cloned();
         self.state.update(cx, |state, cx| {
             let _ = state.set_range_highlights(highlights, cx);
             if let Some(current) = current.filter(|_| go) {
@@ -418,10 +508,10 @@ impl TextFileView {
     fn find_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let find = self.find.as_ref()?;
         let typed = !find.input.read(cx).value().is_empty();
-        let count = match find.found.len() {
+        let count = match self.matches.found.len() {
             0 if typed => "No matches".to_string(),
             0 => String::new(),
-            n => format!("{} of {n}", find.current + 1),
+            n => format!("{} of {n}", self.matches.current + 1),
         };
         let step = |id: &'static str, glyph: &'static str, forward: bool| {
             ui::button(id)
@@ -450,7 +540,7 @@ impl TextFileView {
                 .child(
                     div()
                         .min_w_20()
-                        .text_color(if typed && find.found.is_empty() {
+                        .text_color(if typed && self.matches.found.is_empty() {
                             theme::error()
                         } else {
                             theme::fg_dim()
@@ -510,8 +600,41 @@ impl TextFileView {
                 }
             },
         ));
+        // Whatever the editor's search does, the preview shows the same: it is
+        // the buffer that is matched, and it has the keyboard more often than
+        // this view's bar does.
+        self._search = Some(cx.observe(&editor, |this, _, cx| {
+            if this.searching_in_editor(cx) {
+                this.align(false, cx);
+            } else if this.find.is_none() && !this.matches.found.is_empty() {
+                // The editor's panel was closed, or its query emptied: what the
+                // preview was showing goes with it.
+                this.matches = Matches::default();
+                this.state
+                    .update(cx, |state, cx| state.clear_range_highlights(cx));
+                cx.notify();
+            }
+        }));
         self.editor = Some(editor.clone());
         editor
+    }
+
+    /// Whether the editor is searching, by its own panel or by this view's bar:
+    /// a query, and one of the two showing it.
+    fn searching_in_editor(&self, cx: &mut Context<Self>) -> bool {
+        let Some(editor) = &self.editor else {
+            return false;
+        };
+        let read = editor.read(cx);
+        let session = read.search_session();
+        (!session.query.is_empty() && session.open) || self.find_and_query(cx).is_some()
+    }
+
+    /// What this view's own bar holds, as a query to search for, if it is open.
+    fn find_and_query(&self, cx: &mut Context<Self>) -> Option<String> {
+        let find = &self.find;
+        find.as_ref()
+            .map(|find| find.input.read(cx).value().to_string())
     }
 
     fn busy(&self) -> bool {
@@ -1261,14 +1384,106 @@ mod tests {
             view.read_with(cx, |view, _| {
                 view.find
                     .as_ref()
-                    .map(|find| (find.found.clone(), find.current))
+                    .map(|_| (view.matches.found.clone(), view.matches.current))
             })
         };
-        assert_eq!(found(cx), Some((vec![0..5, 6..11], 0)));
+        assert_eq!(found(cx), Some((vec![Some(0..5), Some(6..11)], 0)));
         cx.simulate_keystrokes("enter");
         assert_eq!(found(cx).map(|(_, current)| current), Some(1));
         cx.simulate_keystrokes("escape");
         assert_eq!(found(cx), None);
+    }
+
+    /// In the Edit split, one bar searches both panes: the editor's buffer
+    /// holds the matches, the preview shows the same ones where it draws them,
+    /// and stepping moves both together.
+    #[gpui::test]
+    fn the_split_searches_both_panes_at_once(cx: &mut gpui::TestAppContext) {
+        let text = "# Alpha\n\nalpha **beta** alpha\n";
+        let disk = Disk::new(text);
+        let (view, cx) = open(text, &disk, cx);
+        // Edit, which puts the editor beside the preview.
+        click(cx, "markdown-edit");
+        cx.update(|window, cx| window.focus(&view.read(cx).focus_handle(cx), cx));
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-f"
+        } else {
+            "ctrl-f"
+        });
+        cx.simulate_input("alpha");
+        cx.run_until_parked();
+
+        let (found, current, in_editor) = view.read_with(cx, |view, cx| {
+            let editor = view.editor.as_ref().expect("editing");
+            (
+                view.matches.found.clone(),
+                view.matches.current,
+                editor.read(cx).search_session().matcher.len(),
+            )
+        });
+        // "Alpha" in the heading, where it is drawn, and "alpha" twice in the
+        // paragraph: the same three the editor found.
+        assert_eq!(found.len(), 3, "{found:?}");
+        assert_eq!(in_editor, 3, "the editor was not asked to search");
+        assert_eq!(current, 0);
+        let drawn = found.iter().filter(|range| range.is_some()).count();
+        assert_eq!(drawn, 3, "every one of them is body text: {found:?}");
+
+        // Stepping goes to the next match in both panes at once.
+        cx.simulate_keystrokes("enter");
+        let (current, in_editor) = view.read_with(cx, |view, cx| {
+            view.find.as_ref().expect("the bar is open");
+            (
+                view.matches.current,
+                view.editor
+                    .as_ref()
+                    .expect("editing")
+                    .read(cx)
+                    .search_session()
+                    .matcher
+                    .current(),
+            )
+        });
+        assert_eq!(current, 1, "the preview did not follow");
+        assert_eq!(in_editor, Some(1), "the editor is on another match");
+    }
+
+    /// With the keyboard in the editor, the search key is the editor's and
+    /// opens its own panel: the preview shows the same matches without a second
+    /// bar, since it is the buffer that is searched.
+    #[gpui::test]
+    fn the_editors_own_search_shows_in_the_preview(cx: &mut gpui::TestAppContext) {
+        let text = "# Alpha\n\nalpha beta alpha\n";
+        let disk = Disk::new(text);
+        let (view, cx) = open(text, &disk, cx);
+        click(cx, "markdown-edit");
+        let editor = view.read_with(cx, |view, _| view.editor.clone().expect("editing"));
+        cx.update(|window, cx| window.focus(&editor.read(cx).focus_handle(cx), cx));
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-f"
+        } else {
+            "ctrl-f"
+        });
+        cx.simulate_input("alpha");
+        cx.run_until_parked();
+
+        view.read_with(cx, |view, cx| {
+            let session = editor.read(cx).search_session();
+            assert_eq!(session.query, "alpha", "the editor was not searched");
+            assert_eq!(view.matches.found.len(), session.matcher.len());
+            assert_eq!(session.matcher.len(), 3, "{:?}", view.matches.found);
+            assert!(view.find.is_none(), "a second bar opened over the tab");
+        });
+
+        // Closing the editor's search leaves nothing highlighted in the preview.
+        cx.update(|window, cx| {
+            editor.update(cx, |editor, cx| editor.close_search(cx));
+            window.focus(&view.read(cx).focus_handle(cx), cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(view.matches.found.is_empty(), "{:?}", view.matches.found);
+        });
     }
 
     /// The app's search chord is bound to the same keys as this view's own

@@ -106,7 +106,6 @@ impl Workspace {
                 group,
             } => self.move_agent(project_index, &from, to.as_ref(), group, cx),
             DragTarget::Group { project, from, to } => self.move_group(project, from, to, cx),
-            DragTarget::Pane { agent, from, to } => self.move_pane(&agent, from, to, cx),
             DragTarget::Tab {
                 agent,
                 tab,

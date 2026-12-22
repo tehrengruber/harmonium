@@ -137,24 +137,29 @@ impl Panes {
         })
     }
 
-    /// These panes with pane `pane` moved to `to`, the others closing up
-    /// behind it — the order a dragged pane previews and drops into, the same
-    /// one the sidebar gives its rows. Its width goes with it; the tabs and
-    /// the keyboard stay where they were in the pane.
+    /// These panes with the columns in `order`: the pane drawn at `i` is
+    /// `order[i]` of these, each as wide as the one it took the place of. A
+    /// reorder list hands back exactly that, once the drag it was previewing
+    /// ends on the list.
     ///
-    /// `None` when it changes nothing: a pane or a place they do not have,
-    /// or the pane already there.
-    pub(in crate::workspace) fn moved_pane(&self, pane: usize, to: usize) -> Option<Self> {
-        if pane >= self.panes.len() || to >= self.panes.len() || pane == to {
+    /// `None` unless `order` names every pane exactly once.
+    pub(in crate::workspace) fn ordered(&self, order: &[usize]) -> Option<Self> {
+        let mut seen = vec![false; self.panes.len()];
+        for &pane in order {
+            if seen.get(pane).copied() != Some(false) {
+                return None;
+            }
+            seen[pane] = true;
+        }
+        if seen.contains(&false) {
             return None;
         }
-        let (mut panes, mut shares) = (self.panes.clone(), self.shares.clone());
-        let moved = panes.remove(pane);
-        let share = shares.remove(pane);
-        panes.insert(to, moved);
-        shares.insert(to, share);
+        let tabs = (order.iter())
+            .map(|&pane| self.panes[pane].clone())
+            .collect();
+        let shares = (order.iter()).map(|&pane| self.shares[pane]).collect();
         Some(Self {
-            panes,
+            panes: tabs,
             shares,
             ..self.clone()
         })
@@ -432,7 +437,8 @@ mod tests {
             &ids(&["t1", "t2", "t3"]),
             &ids(&["o1", "o2"]),
         );
-        let moved = split.moved_pane(0, 1).unwrap();
+        // The order a drag of the first pane into the second's place ends in.
+        let moved = split.ordered(&[1, 0, 2]).unwrap();
         assert_eq!(
             moved.tabs(),
             [ids(&["t2"]), ids(&["a", "t1", "o2"]), ids(&["t3", "o1"])]
@@ -443,17 +449,13 @@ mod tests {
             moved.tab_order(&ids(&["t1", "t2", "t3"]), &[]),
             ids(&["t2", "t1", "t3"])
         );
-        assert_eq!(moved.moved_pane(1, 0).unwrap(), split);
-        assert!(split.moved_pane(0, 0).is_none(), "already there");
-        assert!(split.moved_pane(3, 0).is_none(), "no such pane");
-        assert!(split.moved_pane(0, 3).is_none(), "no such place");
-        // Three columns over one place, the others closing up behind it.
-        let far = split.moved_pane(0, 2).unwrap();
-        assert_eq!(
-            far.tabs(),
-            [ids(&["t2"]), ids(&["t3", "o1"]), ids(&["a", "t1", "o2"])]
-        );
-        assert_eq!(far.shares(), [1., 1., 2.]);
+        assert_eq!(moved.ordered(&[1, 0, 2]).unwrap(), split);
+        // Any order the list reaches by swapping neighbours works too.
+        assert_eq!(split.ordered(&[0, 1, 2]).unwrap(), split);
+        assert_eq!(split.ordered(&[1, 2, 0]).unwrap().shares(), [1., 1., 2.]);
+        assert!(split.ordered(&[0, 1]).is_none(), "a pane left out");
+        assert!(split.ordered(&[0, 1, 1]).is_none(), "a pane twice");
+        assert!(split.ordered(&[0, 1, 2, 0]).is_none(), "a pane too many");
     }
 
     #[test]

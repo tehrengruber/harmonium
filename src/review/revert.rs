@@ -125,9 +125,13 @@ pub fn revert(
 
 /// Put back what an [`Effect`] took away, where what it wrote still stands:
 /// code written since the revert is not to be covered over by an undo.
+///
+/// Compared as [`same`] does, and not as `Was` compares: a whole file's mode
+/// comes from git as a mode constant (`0o100644`) and from the worktree as the
+/// file's permissions (`0o644`), which are the same file written two ways.
 pub fn undo(workdir: &Path, effect: &Effect) -> Result<()> {
     let path = effect.what.path();
-    if read(workdir, path)? != effect.now {
+    if !same(&read(workdir, path)?, &effect.now) {
         bail!("{path} has been written to since the revert: nothing is put back");
     }
     put(&inside(workdir, path)?, &effect.was)
@@ -697,6 +701,60 @@ mod tests {
         assert_eq!(f.text("lib.rs"), "one\ntwo\n");
         undo(f.workdir(), &effect).unwrap();
         assert_eq!(f.text("lib.rs"), "one\nTWO\n");
+    }
+
+    /// The mode the base has is a git mode constant and the mode the worktree
+    /// has is the file's permissions, so an undo that compared the two as
+    /// numbers found every whole file written to since it was reverted.
+    #[test]
+    fn an_undone_revert_of_a_whole_file_comes_back_as_the_agent_had_it() {
+        let (f, from, to, _) = compares(("one\ntwo\n", "one\nTWO\nthree\n"));
+        let effect = f
+            .revert(
+                &from,
+                &to,
+                What::File {
+                    path: "lib.rs".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(f.text("lib.rs"), "one\ntwo\n");
+        undo(f.workdir(), &effect).unwrap();
+        assert_eq!(f.text("lib.rs"), "one\nTWO\nthree\n");
+    }
+
+    #[test]
+    fn an_undone_revert_brings_back_a_file_the_revert_took_away() {
+        let mut f = Fixture::new();
+        f.write("keep.rs", "one\n");
+        commit_all(f.workdir(), "the base");
+        let from = f.base();
+        f.write("added.rs", "new\n");
+        let to = f.capture();
+        std::fs::set_permissions(
+            f.workdir().join("added.rs"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        let effect = f
+            .revert(
+                &from,
+                &to,
+                What::File {
+                    path: "added.rs".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(f.held("added.rs"), Was::Absent);
+        undo(f.workdir(), &effect).unwrap();
+        assert_eq!(f.text("added.rs"), "new\n");
+        // `mode` reads the execute bits, the only ones a repository keeps,
+        // and 0o700 has the owner's.
+        assert_eq!(f.mode("added.rs"), 0o100, "its execute bit came back");
+        // And an undo of something already overwritten says so.
+        std::fs::write(f.workdir().join("added.rs"), "written since\n").unwrap();
+        let error = format!("{:#}", undo(f.workdir(), &effect).unwrap_err());
+        assert!(error.contains("written to since"), "{error}");
     }
 
     #[test]

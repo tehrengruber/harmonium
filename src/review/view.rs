@@ -7939,5 +7939,17 @@ mod tests {
         cx.simulate_click(at, gpui::Modifiers::none());
         cx.run_until_parked();
         assert_eq!(held(), "one\ntwo\nthree\n", "the file as the base has it");
+
+        // The undo of a whole file compares a git mode against the file's own
+        // permissions, which are the same thing written two ways: it refused
+        // every time.
+        let at = cx.debug_bounds("revert-undo").expect("the undo").center();
+        cx.simulate_click(at, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            held(),
+            "one\nTWO\nthree\nextra\n",
+            "the undo of a whole file puts it back"
+        );
     }
 }

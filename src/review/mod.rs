@@ -9,6 +9,7 @@ mod diff;
 mod file_tree;
 mod message;
 mod repo;
+mod revert;
 mod state;
 mod store;
 mod tools;

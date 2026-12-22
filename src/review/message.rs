@@ -16,6 +16,7 @@ use git2::{DiffOptions, Patch, Repository};
 
 use super::anchor::{anchor, Anchor, Outdated};
 use super::diff;
+use super::revert::Effect;
 use super::state::{self, State};
 use super::store::{
     By, Message, Removed, Review, SentReview, Side, Target, Thread, ThreadId, Verdict,
@@ -542,6 +543,26 @@ pub fn compose_ask(
         suggestion,
         from_name,
     ))
+}
+
+/// What the user did to the agent's own files, as the agent reads it: a
+/// revert of part of what the review compares, or the undo of one. The
+/// code under it changed and nothing else would say so.
+pub fn render_revert(effect: &Effect, undone: bool, from_name: &str) -> String {
+    let mut out = String::new();
+    let path = effect.what.path();
+    if undone {
+        let _ = writeln!(out, "# The user undid a revert of {path}\n");
+        let _ = writeln!(
+            out,
+            "{from_name} put back what they had reverted there. It holds again what you wrote              before that; nothing else has changed."
+        );
+        return out;
+    }
+    let _ = writeln!(out, "# The user reverted part of your code\n");
+    let _ = writeln!(out, "{from_name} reverted {}.", effect.description());
+    out += "That is the code as the base of the comparison they are reviewing             had it, written into your working tree: the file no longer holds what             you last wrote there. Read it again before editing it, and leave the             change reverted unless the user asks for it back.\n";
+    out
 }
 
 pub fn render_ask(

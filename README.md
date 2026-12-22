@@ -152,7 +152,11 @@ request, the default branch is the base. A branch's merge icon compares
 from the latest commit it shares with the agent's branch instead of its
 tip; it is on by default for the PR base and the default branch. Select
 lines to comment, optionally with a suggested change; `ctrl-enter` adds a
-comment to the review, `ctrl-shift-enter` sends it now. `ctrl-f` (or
+comment to the review, `ctrl-shift-enter` sends it now. `↺` beside a
+change, or **Revert** in a file's title, puts the base's code back in the
+agent's worktree after asking, and offers **Undo**; the agent is told
+either way. A rename is not offered, nor a path one side kept no copy of.
+`ctrl-f` (or
 **Find**) searches the whole diff, **Find** in a file's title just that
 file. **Open** in a file's title opens the agent's file in a tab to edit:
 code highlighted, Markdown beside a live preview (`ctrl-f` finds in it);

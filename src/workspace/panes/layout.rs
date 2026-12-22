@@ -137,6 +137,34 @@ impl Panes {
         })
     }
 
+    /// These panes with the columns in `order`: the pane drawn at `i` is
+    /// `order[i]` of these, each as wide as the one it took the place of. A
+    /// reorder list hands back exactly that, once the drag it was previewing
+    /// ends on the list.
+    ///
+    /// `None` unless `order` names every pane exactly once.
+    pub(in crate::workspace) fn ordered(&self, order: &[usize]) -> Option<Self> {
+        let mut seen = vec![false; self.panes.len()];
+        for &pane in order {
+            if seen.get(pane).copied() != Some(false) {
+                return None;
+            }
+            seen[pane] = true;
+        }
+        if seen.contains(&false) {
+            return None;
+        }
+        let tabs = (order.iter())
+            .map(|&pane| self.panes[pane].clone())
+            .collect();
+        let shares = (order.iter()).map(|&pane| self.shares[pane]).collect();
+        Some(Self {
+            panes: tabs,
+            shares,
+            ..self.clone()
+        })
+    }
+
     /// These panes with the divider after pane `divider` dragged to
     /// `pointer`, measured from the left of the row they are drawn in,
     /// `row` wide, with dividers `gap` wide. Neither pane beside it gets
@@ -397,6 +425,37 @@ mod tests {
             .unwrap();
         let back = shell.moved("t2", Place::Pane { pane: 2 }).unwrap();
         assert_eq!(back.shares(), [0.5, 1.]);
+    }
+
+    #[test]
+    fn a_pane_moved_elsewhere_takes_its_tabs_and_its_width() {
+        let mut records = saved(&[&["a", "t1"], &["t2"], &["t3", "o1"]]);
+        records[0].share = 2.;
+        let split = Panes::new(
+            &records,
+            "a",
+            &ids(&["t1", "t2", "t3"]),
+            &ids(&["o1", "o2"]),
+        );
+        // The order a drag of the first pane into the second's place ends in.
+        let moved = split.ordered(&[1, 0, 2]).unwrap();
+        assert_eq!(
+            moved.tabs(),
+            [ids(&["t2"]), ids(&["a", "t1", "o2"]), ids(&["t3", "o1"])]
+        );
+        assert_eq!(moved.shares(), [1., 2., 1.], "the width went with it");
+        // The tab order follows the panes, as always.
+        assert_eq!(
+            moved.tab_order(&ids(&["t1", "t2", "t3"]), &[]),
+            ids(&["t2", "t1", "t3"])
+        );
+        assert_eq!(moved.ordered(&[1, 0, 2]).unwrap(), split);
+        // Any order the list reaches by swapping neighbours works too.
+        assert_eq!(split.ordered(&[0, 1, 2]).unwrap(), split);
+        assert_eq!(split.ordered(&[1, 2, 0]).unwrap().shares(), [1., 1., 2.]);
+        assert!(split.ordered(&[0, 1]).is_none(), "a pane left out");
+        assert!(split.ordered(&[0, 1, 1]).is_none(), "a pane twice");
+        assert!(split.ordered(&[0, 1, 2, 0]).is_none(), "a pane too many");
     }
 
     #[test]

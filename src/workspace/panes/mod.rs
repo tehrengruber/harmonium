@@ -13,6 +13,21 @@
 //! its tabs goes away, except while a tab is being dragged, so that it can
 //! be brought back.
 //!
+//! Panes are put in order by dragging the grip at the head of a pane's tab
+//! row — the same [`ReorderList`](crate::reorder::ReorderList) the settings'
+//! lists of presets and environments use, laid out along a row instead of
+//! down a column. The pane held follows the pointer and the column it left
+//! framed as lifted, out of the row; a step into the column beside it takes
+//! that column's place, the others closing up behind it, and the place the
+//! pane left stays as a gap. Letting go on the row keeps the order shown;
+//! letting go anywhere else, or escape, puts the row back. A pane takes its
+//! width with it; the tabs stay in their rows and the keyboard with its pane.
+//!
+//! While a pane is held the row's order belongs to that list and not to the
+//! agent record, which nothing changes mid-drag: [`Workspace::settle_pane_list`]
+//! runs as the view draws, and once a drag has ended on the row it writes what
+//! the list showed into the record.
+//!
 //! A dragged tab is followed by three kinds of handlers, each on what it is
 //! about: a tab in a row (passing it), the row itself (entering it where no
 //! tab is, or leaving it), a pane's content (its edges and middle). The
@@ -136,6 +151,8 @@ fn zone(bounds: Bounds<Pixels>, position: Point<Pixels>) -> Option<Zone> {
 
 /// One of an agent's panes, as it is to be drawn.
 pub(super) struct PaneView {
+    /// Its place in the row: a place in the reorder list, which while a pane
+    /// is held is not its place in the agent record.
     pub index: usize,
     /// Its tabs as drawn, a tab dragged over its row among them.
     pub tabs: Vec<String>,
@@ -161,33 +178,90 @@ impl Workspace {
     /// `agent`'s panes as they are to be drawn now.
     pub(super) fn pane_views(&self, agent: &AgentRecord, cx: &App) -> Vec<PaneView> {
         let panes = self.panes(agent, cx);
+        let order = self.drawn_panes(&panes);
+        let base: Vec<Vec<String>> = (order.iter())
+            .map(|&pane| panes.tabs()[pane].clone())
+            .collect();
+        let shares: Vec<f32> = (order.iter()).map(|&pane| panes.shares()[pane]).collect();
         let shown = match &self.drag_target {
             Some(DragTarget::Tab {
                 agent: dragged,
                 tab,
                 place,
             }) if *dragged == agent.id => panes.preview(tab, *place),
-            _ => panes.tabs().to_vec(),
+            _ => base.clone(),
         };
         let split = panes.len() > 1;
         let focused = self.active_tab(&agent.id, cx);
-        (shown
-            .into_iter()
-            .zip(panes.tabs())
-            .zip(panes.shares())
-            .enumerate())
-        .map(|(index, ((tabs, base), share))| {
-            let showing = self.pane_tab(&agent.id, base);
-            PaneView {
-                index,
-                marked: split.then(|| showing.as_ref() == Some(&focused)),
-                tabs,
-                base: base.clone(),
-                showing,
-                share: *share,
-            }
-        })
-        .collect()
+        (shown.into_iter().zip(&base).zip(&shares).enumerate())
+            .map(|(index, ((tabs, base), share))| {
+                let showing = self.pane_tab(&agent.id, base);
+                PaneView {
+                    index,
+                    marked: split.then(|| showing.as_ref() == Some(&focused)),
+                    tabs,
+                    base: base.clone(),
+                    showing,
+                    share: *share,
+                }
+            })
+            .collect()
+    }
+
+    /// Which pane of the layout is drawn at each place in the row: the order
+    /// the reorder list holds, which [`Self::settle_pane_list`] keeps in step
+    /// with the record — so it differs from the layout's only while a pane is
+    /// held. Clamped rather than trusted, since a pane can have gone with the
+    /// tab that was alone in it.
+    fn drawn_panes(&self, panes: &Panes) -> Vec<usize> {
+        let last = panes.len() - 1;
+        (0..panes.len())
+            .map(|at| {
+                self.pane_list
+                    .order
+                    .get(at)
+                    .copied()
+                    .unwrap_or(at)
+                    .min(last)
+            })
+            .collect()
+    }
+
+    /// Take up what a pane drag left, and keep the row's list in step with the
+    /// layout. While a pane is held the list's order is what the row shows and
+    /// nothing moves; a drag ended on the row leaves the order it showed, and
+    /// one ended elsewhere the list has put back. Run as the view draws: a
+    /// drag ends between two frames, and the record is the one thing to keep.
+    pub(super) fn settle_pane_list(&mut self, cx: &mut Context<Self>) {
+        self.pane_list.settle(cx);
+        if self.pane_list.held() {
+            return;
+        }
+        let Some(agent) = self.selected.clone() else {
+            self.pane_list.order.clear();
+            return;
+        };
+        let Some(record) = self.state.agent(&agent) else {
+            return;
+        };
+        let panes = self.panes(record, cx);
+        let order = (0..panes.len()).collect::<Vec<_>>();
+        if self.pane_list.order == order {
+            return;
+        }
+        let tabs = self.tab_order(record, cx);
+        let Some(placed) = panes.ordered(&self.pane_list.order) else {
+            self.pane_list.order = order;
+            return;
+        };
+        let Some(record) = self.state.agent_mut(&agent) else {
+            return;
+        };
+        record.tab_order = placed.tab_order(&tabs, &record.tab_order);
+        record.panes = placed.saved();
+        self.pane_list.order = order;
+        self.persist(cx);
+        cx.notify();
     }
 
     /// The tab `agent` has the keyboard in: of the tabs it has now, the one
@@ -341,13 +415,18 @@ impl Workspace {
         self.move_tab(agent, &tab, Place::Split { pane, right }, window, cx);
     }
 
-    /// Give up on the tab being dragged: it stays where it was.
-    pub(super) fn cancel_tab_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !matches!(self.drag_target, Some(DragTarget::Tab { .. })) {
+    /// Give up on what is being dragged — a tab, or a whole pane: it stays
+    /// where it was. The two cannot be in flight together, so one key settles
+    /// whichever the pointer is holding.
+    pub(super) fn cancel_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(DragTarget::Tab { .. }) = &self.drag_target {
+            self.drag_target = None;
+            self.dragged_tab_size = None;
+        } else if self.pane_list.held() {
+            self.pane_list.cancel();
+        } else {
             return false;
         }
-        self.drag_target = None;
-        self.dragged_tab_size = None;
         cx.stop_active_drag(window);
         cx.notify();
         true
@@ -384,25 +463,19 @@ impl Workspace {
         }
     }
 
-    /// The panes `panes` of `agent`'s side by side, each as wide as its
-    /// share, with a divider between each two that resizes them.
+    /// The panes `slots` of `agent`'s side by side, each already sized to its
+    /// share by the reorder list, with a divider between each two that
+    /// resizes them.
     pub(super) fn pane_row(
         &self,
         agent: &AgentId,
-        panes: Vec<(AnyElement, f32)>,
+        slots: Vec<AnyElement>,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let count = panes.len();
+        let count = slots.len();
         let mut row = div().id("pane-row").size_full().flex().flex_row();
-        for (index, (pane, share)) in panes.into_iter().enumerate() {
-            row = row.child(
-                div()
-                    .flex_basis(px(0.))
-                    .flex_grow(share)
-                    .min_w_0()
-                    .h_full()
-                    .child(pane),
-            );
+        for (index, slot) in slots.into_iter().enumerate() {
+            row = row.child(slot);
             if index + 1 < count {
                 row = row.child(self.divider(agent, index));
             }

@@ -32,6 +32,7 @@ use crate::launch::{self, Spawn};
 use crate::log;
 use crate::paging::{PageDown, PageUp};
 use crate::planner;
+use crate::reorder::{Axis, ReorderList};
 use crate::state;
 use crate::state::{
     AgentGroup, AgentId, AgentRecord, AppState, PendingAgentMove, ProjectRecord, SaveError,
@@ -319,6 +320,12 @@ pub struct Workspace {
     dragged_tab_size: Option<gpui::Size<Pixels>>,
     /// The divider between panes being dragged, by the pane before it.
     resizing_panes: Option<usize>,
+    /// An agent's panes, put in order by dragging a grip: the same list the
+    /// settings' presets and environments are, running along a row instead of
+    /// down a column. Its order is what the row shows, and
+    /// [`Workspace::settle_pane_list`] takes it back into the agent record when
+    /// a drag ends on the row.
+    pane_list: ReorderList<usize>,
     /// The sidebar row the pointer is over, if any. Kept in view state
     /// rather than left to gpui's `group_hover`, because these rows *reflow*
     /// on hover — the name or the rule gives up the width the actions take —
@@ -449,6 +456,7 @@ impl Workspace {
             drag_target: None,
             dragged_tab_size: None,
             resizing_panes: None,
+            pane_list: ReorderList::new("pane-list", Vec::new()).along(Axis::Horizontal),
             hovered_row: None,
             sidebar_scroll: ScrollHandle::new(),
             filter,
@@ -3226,6 +3234,9 @@ impl Render for Workspace {
             self.finish_resize(cx);
         }
         self.ready_shown_tabs(window, cx);
+        // A pane drag ends between two frames, and what the row showed is the
+        // layout then: take it up before anything is drawn from it.
+        self.settle_pane_list(cx);
 
         // Scale rem-based sizes (text_sm/text_xs etc.) with the base font
         // size; at the default size this yields the standard 16px rem.
@@ -3247,7 +3258,7 @@ impl Render for Workspace {
             // Before whatever has the keyboard: a terminal would take the
             // escape that gives up on a dragged tab.
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" && this.cancel_tab_drag(window, cx) {
+                if event.keystroke.key == "escape" && this.cancel_drag(window, cx) {
                     cx.stop_propagation();
                 }
             }))
@@ -5366,6 +5377,249 @@ mod tests {
         let tabs: Vec<Vec<String>> = panes(cx).into_iter().map(|pane| pane.tabs).collect();
         assert_eq!(tabs, [vec!["a1", "t2"], vec!["t1"]]);
         assert!(drawn(cx, "tab:t1").unwrap().origin.x > drawn(cx, "tab:t2").unwrap().right());
+    }
+
+    /// Committing a pane move: the pane takes its tabs and its width with it,
+    /// the keyboard stays with the tab it was in, and the order the agent
+    /// record keeps follows the panes.
+    #[gpui::test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "debug selectors are only recorded in debug builds"
+    )]
+    fn a_moved_pane_keeps_its_tabs_its_width_and_its_keyboard(cx: &mut gpui::TestAppContext) {
+        let (workspace, cx) = one_agent(cx);
+        workspace.update(cx, |this, _| {
+            this.unspawned_terminals = Some(Vec::new());
+            this.state.agent_mut("a1").unwrap().terminals = ["t1", "t2"]
+                .map(|id| TerminalTabRecord {
+                    id: id.into(),
+                    name: id.into(),
+                    cwd: None,
+                })
+                .into();
+        });
+        let a1 = "a1".to_string();
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.select_agent(&a1, window, cx);
+                this.split_tab(&a1, "t2", true, window, cx);
+            })
+        });
+        cx.run_until_parked();
+        // The pane the session is in is twice as wide as t2's.
+        workspace.update(cx, |this, _| {
+            this.state.agent_mut("a1").unwrap().panes[0].share = 2.;
+        });
+        let drawn = |cx: &mut gpui::VisualTestContext, what: &'static str| cx.debug_bounds(what);
+        let x = |cx: &mut gpui::VisualTestContext, what: &'static str| {
+            drawn(cx, what).expect(what).origin.x
+        };
+        assert!(x(cx, "tab:t2") > x(cx, "tab:t1"));
+        let panes = |cx: &mut gpui::VisualTestContext| {
+            workspace.read_with(cx, |this, _| {
+                let record = this.state.agent("a1").unwrap();
+                let tabs: Vec<Vec<String>> =
+                    record.panes.iter().map(|pane| pane.tabs.clone()).collect();
+                let shares: Vec<f32> = record.panes.iter().map(|pane| pane.share).collect();
+                (tabs, shares)
+            })
+        };
+
+        // What a drag ending on the row leaves the list holding: the second
+        // pane drawn first.
+        let swap = |workspace: &Entity<Workspace>, cx: &mut gpui::VisualTestContext| {
+            workspace.update(cx, |this, cx| {
+                this.pane_list.order = vec![1, 0];
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        swap(&workspace, cx);
+        assert!(
+            x(cx, "tab:t2") < x(cx, "tab:t1"),
+            "the columns did not swap"
+        );
+        let (tabs, shares) = panes(cx);
+        assert_eq!(
+            tabs,
+            [
+                vec!["t2".to_string()],
+                vec!["a1".to_string(), "t1".to_string()]
+            ]
+        );
+        assert!(
+            (shares[1] - 2. * shares[0]).abs() < 0.01,
+            "the width did not go with the pane: {shares:?}"
+        );
+        assert!(
+            drawn(cx, "focused-pane:0").is_some(),
+            "the keyboard did not follow its pane"
+        );
+        let order = workspace.read_with(cx, |this, cx| {
+            this.tab_order(this.state.agent("a1").unwrap(), cx)
+        });
+        assert_eq!(order, ["t2", "t1"]);
+
+        // The same pane moved back the way it came.
+        swap(&workspace, cx);
+        cx.run_until_parked();
+        assert!(x(cx, "tab:t2") > x(cx, "tab:t1"));
+        let (tabs, shares) = panes(cx);
+        assert_eq!(
+            tabs,
+            [
+                vec!["a1".to_string(), "t1".to_string()],
+                vec!["t2".to_string()]
+            ]
+        );
+        assert!(
+            (shares[0] - 2. * shares[1]).abs() < 0.01,
+            "not back to the widths: {shares:?}"
+        );
+    }
+
+    /// A pane dragged by its grip, the way the settings' lists are: held over
+    /// the column beside it, it lifts out of the row, framed, and the row
+    /// reorders as shown, the record waiting for the drag to end. Letting go on
+    /// the row keeps that order; letting go off it, or escape, puts the row
+    /// back. The claim is a step into the neighbouring column, so a wide pane
+    /// moves as easily to the right as to the left.
+    #[gpui::test]
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "debug selectors are only recorded in debug builds"
+    )]
+    fn a_pane_is_reordered_by_its_grip(cx: &mut gpui::TestAppContext) {
+        let (workspace, cx) = one_agent(cx);
+        let a1 = "a1".to_string();
+        workspace.update(cx, |this, _| {
+            this.unspawned_terminals = Some(Vec::new());
+            this.state.agent_mut("a1").unwrap().terminals = ["t1", "t2"]
+                .map(|id| TerminalTabRecord {
+                    id: id.into(),
+                    name: id.into(),
+                    cwd: None,
+                })
+                .into();
+        });
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.select_agent(&a1, window, cx);
+                this.split_tab(&a1, "t2", true, window, cx);
+            })
+        });
+        cx.run_until_parked();
+        let drawn = |cx: &mut gpui::VisualTestContext, what: &'static str| cx.debug_bounds(what);
+        let x = |cx: &mut gpui::VisualTestContext, what: &'static str| {
+            drawn(cx, what).expect(what).origin.x
+        };
+        let first = drawn(cx, "pane-content-0").expect("the first pane");
+        let second = drawn(cx, "pane-content-1").expect("the second pane");
+        let record = |cx: &mut gpui::VisualTestContext| {
+            workspace.read_with(cx, |this, _| {
+                (this.state.agent("a1").unwrap().panes.iter())
+                    .map(|pane| pane.tabs.clone())
+                    .collect::<Vec<_>>()
+            })
+        };
+        // What the reorder list holds, which is what the row draws.
+        let shown = |cx: &mut gpui::VisualTestContext| {
+            workspace.read_with(cx, |this, _| this.pane_list.order.clone())
+        };
+        let left = [
+            vec!["a1".to_string(), "t1".to_string()],
+            vec!["t2".to_string()],
+        ];
+        let right = [
+            vec!["t2".to_string()],
+            vec!["a1".to_string(), "t1".to_string()],
+        ];
+        assert_eq!(record(cx), left);
+        assert_eq!(shown(cx), [0, 1], "an idle row is the layout's own");
+        assert!(
+            drawn(cx, "pane-grip:0").is_some() && drawn(cx, "pane-grip:1").is_some(),
+            "a split view has a grip per pane"
+        );
+
+        let modifiers = gpui::Modifiers::default();
+        let held = |cx: &mut gpui::VisualTestContext, at: gpui::Point<Pixels>| {
+            cx.simulate_mouse_move(at, gpui::MouseButton::Left, modifiers);
+            cx.run_until_parked();
+        };
+        // A pane's grip is at its row's head, so moving right means crossing
+        // into the next column: a step into it is enough, not half of it.
+        let grip = drawn(cx, "pane-grip:0").expect("the first pane's grip");
+        let over = gpui::point(second.left() + px(45.), second.center().y);
+        cx.simulate_mouse_down(grip.center(), gpui::MouseButton::Left, modifiers);
+        held(cx, grip.center() + gpui::point(px(4.), px(0.)));
+        assert_eq!(shown(cx), [0, 1], "the drag claimed a place unasked");
+        held(cx, gpui::point(second.left() + px(20.), second.center().y));
+        assert_eq!(shown(cx), [0, 1], "claimed from too little of a step");
+        held(cx, over);
+        assert_eq!(shown(cx), [1, 0], "the row did not reorder as shown");
+        assert_eq!(record(cx), left, "the record moved mid-drag");
+        // Held, the pane is out of the row and at the pointer: its tab is
+        // drawn no longer where the gap now is.
+        assert!(
+            x(cx, "tab:t1") > second.left(),
+            "the held pane is not the one floating"
+        );
+        // The place it left is a gap of the size it had — the row does not
+        // close up under it, as it does not in the settings' lists.
+        let gap = drawn(cx, "reorder-gap:1").expect("the gap the held pane left");
+        assert!(
+            (f32::from(gap.size.width) - f32::from(first.size.width)).abs() < 2.,
+            "the gap is not the pane's width: {gap:?} against {first:?}"
+        );
+        assert!(
+            (f32::from(gap.origin.x) - f32::from(second.origin.x)).abs() < 2.,
+            "the gap is not where the pane is drawn: {gap:?} against {second:?}"
+        );
+        // The copy at the pointer is framed as lifted: without it the held
+        // column is the size of the gap under it and shows nothing at all.
+        assert!(
+            drawn(cx, "pane-lifted:1").is_some(),
+            "the held column is not framed as lifted"
+        );
+
+        // Let go on the row: what was shown is the layout now, list and record
+        // in step again.
+        cx.simulate_mouse_up(over, gpui::MouseButton::Left, modifiers);
+        cx.run_until_parked();
+        assert_eq!(record(cx), right, "the drop did not keep what was shown");
+        assert_eq!(shown(cx), [0, 1]);
+        assert!(x(cx, "tab:t2") < x(cx, "tab:t1"), "the tabs did not move");
+
+        // And let go off the row: the list puts the order back, and the
+        // layout never heard of the drag.
+        let grip = drawn(cx, "pane-grip:0").expect("the moved pane's grip");
+        let first = drawn(cx, "pane-content-0").expect("the first pane");
+        let over = gpui::point(first.right() + px(45.), first.center().y);
+        cx.simulate_mouse_down(grip.center(), gpui::MouseButton::Left, modifiers);
+        held(cx, grip.center() + gpui::point(px(4.), px(0.)));
+        held(cx, over);
+        assert_eq!(shown(cx), [1, 0]);
+        // Off the row: over the sidebar, where no drop of this list lands.
+        let off = gpui::point(px(4.), first.center().y);
+        held(cx, off);
+        cx.simulate_mouse_up(off, gpui::MouseButton::Left, modifiers);
+        cx.run_until_parked();
+        assert_eq!(shown(cx), [0, 1], "the row did not go back");
+        assert_eq!(record(cx), right, "a drag off the row changed the layout");
+
+        // And given up on with escape, as a dragged tab in the same row is:
+        // the row goes back and the drag is over.
+        let grip = drawn(cx, "pane-grip:0").expect("the moved pane's grip");
+        cx.simulate_mouse_down(grip.center(), gpui::MouseButton::Left, modifiers);
+        held(cx, grip.center() + gpui::point(px(4.), px(0.)));
+        held(cx, over);
+        assert_eq!(shown(cx), [1, 0]);
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!cx.update(|_, cx| cx.has_active_drag()), "still dragging");
+        assert_eq!(shown(cx), [0, 1], "escape did not give the drag up");
+        assert_eq!(record(cx), right, "escape changed the layout");
     }
 
     /// `a1` with the shells t1 and t2 and the Notes tab, its view split as

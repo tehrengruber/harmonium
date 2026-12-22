@@ -11,11 +11,13 @@ use gpui_component::Sizable as _;
 impl Workspace {
     /// The tab row of `agent`'s pane `view`: its tabs as drawn, the one it
     /// shows selected, and a "+" for another shell there. A tab's context
-    /// menu splits it off into a pane of its own.
+    /// menu splits it off into a pane of its own. The grip at its head, of
+    /// the `panes` there is more than one, moves the whole pane.
     fn render_tabs(
         &self,
         agent: &AgentRecord,
         view: &PaneView,
+        panes: usize,
         cx: &Context<Self>,
     ) -> gpui::AnyElement {
         let (pane, tabs, shown) = (view.index, &view.tabs, view.showing.as_deref());
@@ -99,6 +101,19 @@ impl Workspace {
         let selected = shown
             .and_then(|shown| ids.iter().position(|id| id == shown))
             .unwrap_or(usize::MAX);
+        // The grip the settings' lists reorder with, at the head of the row:
+        // held, it lifts this pane whole, and a step into the column beside it
+        // takes its place. Only a split view has an order to change.
+        let prefix = if panes > 1 {
+            self.pane_list
+                .grip(pane, cx, |this| &mut this.pane_list)
+                .debug_selector(move || format!("pane-grip:{pane}"))
+                .into_any_element()
+        } else {
+            // Nothing to grab where one pane fills the view: no order to
+            // change.
+            div().into_any_element()
+        };
         let (workspace, menu_agent, menu_ids) =
             (cx.entity().downgrade(), agent.id.clone(), ids.clone());
         TabBar::new(("agent-tabs", pane))
@@ -106,6 +121,7 @@ impl Workspace {
             .small()
             // Off the sidebar's edge, as the terminal under it is.
             .pl_2()
+            .prefix(prefix)
             .max_width(theme::rem_size(cx) * 8.75)
             // The overflow menu also makes the bar draw `last_empty_space`,
             // which is where "+" goes: right after the last tab.
@@ -349,32 +365,68 @@ impl Workspace {
     }
 
     /// `agent`'s panes side by side, each its row of tabs over the tab it
-    /// shows, with a tab being dragged drawn where it would land.
+    /// shows, in the order the reorder list holds: with a pane held, that one
+    /// at the pointer and a gap where it was, and with a tab being dragged
+    /// that tab drawn where it would land.
     fn render_panes(&self, agent: &AgentRecord, cx: &Context<Self>) -> gpui::AnyElement {
-        let panes = (self.pane_views(agent, cx).iter())
-            .map(|pane| (self.render_pane(agent, pane, cx), pane.share))
+        let views = self.pane_views(agent, cx);
+        let panes = views.len();
+        let slots = (0..panes)
+            .map(|position| {
+                let view = &views[position];
+                // The slot is the row's flex item, so it is the slot that takes
+                // the pane's share of the width — and, while the pane is held,
+                // the gap it leaves keeps the width the pane had.
+                self.pane_list.slot(
+                    position,
+                    cx,
+                    |this| &mut this.pane_list,
+                    |slot| {
+                        slot.flex_basis(px(0.))
+                            .flex_grow(view.share)
+                            .min_w_0()
+                            .h_full()
+                    },
+                    || self.render_pane(agent, view, panes, false, cx),
+                )
+            })
             .collect();
-        div()
+        let row = div()
             .id("panes")
+            .relative()
             .flex()
             .flex_1()
             .min_h_0()
             .on_drop(cx.listener(|this, _: &TabDrag, window, cx| {
                 this.apply_drag_target(window, cx);
-            }))
-            .child(self.pane_row(&agent.id, panes, cx))
+            }));
+        let row = self.pane_list.handling(row, cx, |this| &mut this.pane_list);
+        row.child(self.pane_row(&agent.id, slots, cx))
+            .children(
+                self.pane_list.floating(|position| {
+                    self.render_pane(agent, &views[position], panes, true, cx)
+                }),
+            )
             .into_any_element()
     }
 
-    /// One of `agent`'s panes: its row of tabs over the tab it shows.
+    /// One of `agent`'s panes: its row of tabs over the tab it shows, with the
+    /// grip that takes the whole pane elsewhere — of the `panes` there are.
+    /// Drawn twice while a pane is held: the gap in its place, and this column
+    /// at the pointer. Only the copy at the pointer is `lifted`, and it is
+    /// framed for it — the accent and a shadow, as the settings' cards are —
+    /// because otherwise it is the size of the gap under it, and looks like
+    /// nothing was picked up at all.
     fn render_pane(
         &self,
         agent: &AgentRecord,
         pane: &PaneView,
+        panes: usize,
+        lifted: bool,
         cx: &Context<Self>,
     ) -> gpui::AnyElement {
         let index = pane.index;
-        let bar = self.render_tabs(agent, pane, cx);
+        let bar = self.render_tabs(agent, pane, panes, cx);
         let content = match &pane.showing {
             Some(tab) => self.render_tab_content(agent, tab, cx),
             None => div().into_any_element(),
@@ -414,6 +466,12 @@ impl Workspace {
             )
             .child(div().h_px().bg(theme::border()))
             .child(self.drop_target(content, &agent.id, index, cx))
+            .when(lifted, |pane| {
+                pane.border_2()
+                    .border_color(theme::accent())
+                    .shadow_lg()
+                    .debug_selector(move || format!("pane-lifted:{index}"))
+            })
             .into_any_element()
     }
 

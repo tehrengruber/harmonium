@@ -214,6 +214,13 @@ pub struct Terminal {
     /// Scrollback size the selection was last aligned against, so output
     /// arriving between two frames can be compensated for.
     selection_history: usize,
+    /// Which screen buffer [`Self::selection`] and
+    /// [`Self::selection_history`] belong to: the alternate screen the
+    /// program draws on is a separate grid with no scrollback at all, so its
+    /// history size says nothing about how far the primary screen's lines
+    /// have moved, and its lines are not on screen while the program is away
+    /// from it.
+    selection_alt_screen: bool,
     /// Last cell reported to a mouse-tracking program, so motion is only
     /// reported when the pointer actually changes cell.
     last_mouse_cell: Option<(usize, usize)>,
@@ -328,6 +335,7 @@ impl Terminal {
                 pending_selection: None,
                 selection: None,
                 selection_history: 0,
+                selection_alt_screen: false,
                 last_mouse_cell: None,
                 mouse_pressed: false,
                 autoscroll: None,
@@ -773,6 +781,7 @@ impl Terminal {
             end_side: Side::Right,
         });
         self.selection_history = term.history_size();
+        self.selection_alt_screen = term.mode().contains(TermMode::ALT_SCREEN);
         term.selection = self.selection.as_ref().map(|state| state.build());
         term.scroll_to_point(*found.start());
         drop(term);
@@ -789,6 +798,15 @@ impl Terminal {
         side: Side,
         cx: &mut Context<Self>,
     ) {
+        // The grid the point came from is the one the program is showing, and
+        // its history is what later output is measured against.
+        let (history, alt_screen) = {
+            let term = self.term.lock();
+            (
+                term.history_size(),
+                term.mode().contains(TermMode::ALT_SCREEN),
+            )
+        };
         if kind == SelectionType::Simple {
             self.selection = None;
             self.pending_selection = Some((point, side));
@@ -802,7 +820,8 @@ impl Terminal {
             });
             self.pending_selection = None;
         }
-        self.selection_history = self.term.lock().history_size();
+        self.selection_history = history;
+        self.selection_alt_screen = alt_screen;
         self.selecting = true;
         cx.notify();
     }
@@ -834,22 +853,47 @@ impl Terminal {
 
     /// Re-install the selection into the parser's term ahead of a render or
     /// a copy, compensating for output that scrolled into the scrollback
-    /// since the last sync. The parser may drop or rotate the copy it holds
-    /// at any time — ours is authoritative and overwrites it here.
+    /// since the last sync — but only while the program is still showing the
+    /// screen the selection was made on, since the other screen's scrollback
+    /// tells us nothing about where these lines went. The parser may drop or
+    /// rotate the copy it holds at any time — ours is authoritative and
+    /// overwrites it here.
     pub fn sync_selection(&mut self) {
         let term = self.term.clone();
         let mut term = term.lock();
+        let alt_screen = term.mode().contains(TermMode::ALT_SCREEN);
         let history = term.history_size();
-        if let Some(state) = self.selection.as_mut() {
-            let delta = history as i32 - self.selection_history as i32;
-            if delta != 0 {
-                state.shift(delta);
+        match self.selection.as_mut() {
+            // The program has switched screens since the selection was made,
+            // so these lines are not on the grid being read. Neither draw
+            // them nor copy them, and above all do not "compensate" for the
+            // scrollback: the other screen's history size is not a measure of
+            // how far these lines moved, so the shift would push the
+            // selection off it and into unrelated text.
+            //
+            // A selection of the shell's screen waits out the program's
+            // excursion: the primary grid keeps its lines and its scrollback
+            // across the swap, so it is still the right text when the program
+            // leaves. A selection of the program's own screen dies with it,
+            // because the alternate grid is wiped on entry — nothing there
+            // can still be on screen next time.
+            Some(_) if alt_screen != self.selection_alt_screen => {
+                term.selection = None;
+                if self.selection_alt_screen {
+                    self.selection = None;
+                    self.pending_selection = None;
+                }
             }
-            term.selection = Some(state.build());
-        } else {
-            term.selection = None;
+            Some(state) => {
+                let delta = history as i32 - self.selection_history as i32;
+                if delta != 0 {
+                    state.shift(delta);
+                }
+                term.selection = Some(state.build());
+                self.selection_history = history;
+            }
+            None => term.selection = None,
         }
-        self.selection_history = history;
     }
 
     /// Drop the selection, e.g. because the user typed or pasted.
@@ -1687,6 +1731,295 @@ pub(crate) mod tests {
             press("shift-pagedown", cx);
         }
         assert_eq!(at(cx), 0, "at the bottom again");
+    }
+
+    /// A terminal whose output the test scripts itself: `cat` hands back
+    /// whatever is written to it, so escape sequences reach the parser the
+    /// same way a full-screen program's would. The kernel's echo is switched
+    /// off first, or every byte would be printed twice, and its output is
+    /// line-buffered, so a write that does not end in a newline would never
+    /// arrive.
+    fn scripted(cx: &mut gpui::TestAppContext, id: &str) -> Entity<Terminal> {
+        cx.update(|cx| {
+            Terminal::create(
+                id.to_string(),
+                "/bin/sh".to_string(),
+                vec!["-c".to_string(), "stty -echo; exec cat".to_string()],
+                Vec::new(),
+                std::env::temp_dir(),
+                false,
+                cx,
+            )
+        })
+        .expect("spawning cat")
+    }
+
+    /// Write to the PTY and wait for the parser to have drawn it, then for the
+    /// screen to go quiet: the round trip is asynchronous, so without this the
+    /// next read still sees the old screen, or a screen that is on its way to
+    /// being neither.
+    fn feed_until(
+        terminal: &Entity<Terminal>,
+        cx: &mut gpui::TestAppContext,
+        text: &str,
+        needle: &str,
+    ) {
+        cx.update(|cx| terminal.read(cx).write(text.as_bytes().to_vec()));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let drawn = cx.update(|cx| terminal.read(cx).screen_text());
+            if drawn.contains(needle) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{needle} never appeared on screen:\n{drawn}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        wait_until_quiet(terminal, cx);
+    }
+
+    /// Wait for three identical reads of the screen in a row, so an assertion
+    /// about how far the scrollback has grown measures a finished batch of
+    /// output rather than one still arriving.
+    fn wait_until_quiet(terminal: &Entity<Terminal>, cx: &mut gpui::TestAppContext) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut previous = String::new();
+        let mut steady = 0;
+        while steady < 3 {
+            let screen = cx.update(|cx| terminal.read(cx).screen_text());
+            steady = if screen == previous { steady + 1 } else { 0 };
+            previous = screen;
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the screen kept changing:\n{previous}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// Absolute grid line of the row whose text contains `needle` — the
+    /// coordinate a pointer position is turned into before the element calls
+    /// [`Terminal::begin_selection`].
+    fn line_of(terminal: &Entity<Terminal>, cx: &mut gpui::TestAppContext, needle: &str) -> Line {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let found = cx.update(|cx| {
+                let t = terminal.read(cx);
+                let term = t.term.lock();
+                let grid = term.grid();
+                let history = term.history_size() as i32;
+                (0..grid.total_lines()).find_map(|i| {
+                    let line = Line(i as i32 - history);
+                    let text: String = grid[line]
+                        .into_iter()
+                        .map(|cell| if cell.c == '\0' { ' ' } else { cell.c })
+                        .collect();
+                    text.contains(needle).then_some(line)
+                })
+            });
+            if let Some(line) = found {
+                return line;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{needle} never appeared in the grid"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// Drag a selection across the line holding `needle`, as a shift-drag
+    /// over it does, and report what a copy would put on the clipboard.
+    fn select_line(terminal: &Entity<Terminal>, cx: &mut gpui::TestAppContext, needle: &str) {
+        let line = line_of(terminal, cx, needle);
+        let last = Column(needle.chars().count().saturating_sub(1));
+        cx.update(|cx| {
+            terminal.update(cx, |t, cx| {
+                t.begin_selection(
+                    SelectionType::Simple,
+                    GridPoint::new(line, Column(0)),
+                    Side::Left,
+                    cx,
+                )
+            })
+        });
+        cx.update(|cx| {
+            terminal.update(cx, |t, cx| {
+                t.drag_selection(GridPoint::new(line, last), Side::Right, cx)
+            })
+        });
+        cx.update(|cx| terminal.update(cx, |t, _| t.end_selection()));
+    }
+
+    fn copy(terminal: &Entity<Terminal>, cx: &mut gpui::TestAppContext) -> Option<String> {
+        cx.update(|cx| terminal.update(cx, |t, _| t.selection_text()))
+    }
+
+    /// The lines the selection is remembered on, to see a screen switch move
+    /// them or leave them alone.
+    fn selected_lines(
+        terminal: &Entity<Terminal>,
+        cx: &mut gpui::TestAppContext,
+    ) -> Option<(i32, i32)> {
+        cx.update(|cx| {
+            terminal
+                .read(cx)
+                .selection
+                .map(|state| (state.start.line.0, state.end.line.0))
+        })
+    }
+
+    /// Fill the scrollback with numbered lines, ending with `count` of them.
+    fn print_shell_lines(terminal: &Entity<Terminal>, cx: &mut gpui::TestAppContext, count: usize) {
+        let mut script = String::new();
+        for i in 1..=count {
+            script.push_str(&format!("shell line {i}\n"));
+        }
+        feed_until(terminal, cx, &script, &format!("shell line {count}"));
+    }
+
+    /// The reported bug: select something the shell printed, run a
+    /// full-screen program (`vim`, `less`, the agent TUI — all of them draw on
+    /// the alternate screen), and the copy stops working.
+    ///
+    /// `history_size()`, which the selection is realigned by, is a property of
+    /// the grid the program is showing, and the alternate grid is built with
+    /// no scrollback at all. So switching screens read as the whole history
+    /// scrolling away at once, and the selection was shifted by it — off the
+    /// text it was made on, and painted over the program's own rows instead.
+    #[gpui::test]
+    fn a_shell_selection_survives_a_full_screen_program(cx: &mut gpui::TestAppContext) {
+        let _ptys = RealPtys::allow(&cx.executor());
+        let terminal = scripted(cx, "alt-screen-selection");
+        print_shell_lines(&terminal, cx, 60);
+
+        select_line(&terminal, cx, "shell line 60");
+        let before = selected_lines(&terminal, cx);
+        assert_eq!(
+            copy(&terminal, cx).as_deref(),
+            Some("shell line 60"),
+            "a plain selection in the shell does not copy"
+        );
+
+        // The program takes over the screen. Nothing of ours is on it, so
+        // nothing is drawn on it and nothing is copied from it — and the
+        // selection is not moved, which is the regression: an earlier version
+        // shifted it by the shell's whole scrollback here.
+        feed_until(
+            &terminal,
+            cx,
+            "\x1b[?1049h\x1b[H\x1b[2Jvim on screen\n",
+            "vim on screen",
+        );
+        assert_eq!(
+            copy(&terminal, cx),
+            None,
+            "copying a selection that is not on screen returned the program's text"
+        );
+        assert_eq!(
+            selected_lines(&terminal, cx),
+            before,
+            "switching to the alternate screen moved the shell's selection"
+        );
+
+        // The program leaves: the shell's screen, and the selection on it,
+        // come back exactly where they were.
+        feed_until(&terminal, cx, "\x1b[?1049l\n", "shell line 60");
+        assert_eq!(
+            copy(&terminal, cx).as_deref(),
+            Some("shell line 60"),
+            "copying after the program exited gave the wrong text"
+        );
+    }
+
+    /// The other half of the same mix-up: a selection made on the program's
+    /// screen. It copies while the program is up, and goes away with it,
+    /// rather than reappearing far up the shell's scrollback.
+    #[gpui::test]
+    fn a_selection_on_the_alternate_screen_leaves_with_it(cx: &mut gpui::TestAppContext) {
+        let _ptys = RealPtys::allow(&cx.executor());
+        let terminal = scripted(cx, "alt-screen-only");
+        print_shell_lines(&terminal, cx, 60);
+        feed_until(
+            &terminal,
+            cx,
+            "\x1b[?1049h\x1b[H\x1b[2Jvim on screen\n",
+            "vim on screen",
+        );
+
+        select_line(&terminal, cx, "vim on screen");
+        assert_eq!(
+            copy(&terminal, cx).as_deref(),
+            Some("vim on screen"),
+            "a selection on the alternate screen does not copy"
+        );
+
+        feed_until(&terminal, cx, "\x1b[?1049l\n", "shell line 60");
+        // The copy is what re-reads the grid, so it is what notices the
+        // program's screen is gone; check the text first, then what is left.
+        assert_eq!(
+            copy(&terminal, cx),
+            None,
+            "a selection of the program's screen was left behind on the shell's"
+        );
+        assert_eq!(
+            selected_lines(&terminal, cx),
+            None,
+            "nothing was selected, but a copy was still possible"
+        );
+    }
+
+    /// How far the scrollback reaches above the screen right now — what the
+    /// selection is realigned against.
+    fn history_size(terminal: &Entity<Terminal>, cx: &mut gpui::TestAppContext) -> usize {
+        cx.update(|cx| terminal.read(cx).term.lock().history_size())
+    }
+
+    /// What the screen check must not break: while the program stays on the
+    /// shell's screen, output that scrolls the selected line up into the
+    /// scrollback keeps the selection on its text.
+    #[gpui::test]
+    fn a_selection_follows_its_text_into_the_scrollback(cx: &mut gpui::TestAppContext) {
+        let _ptys = RealPtys::allow(&cx.executor());
+        let terminal = scripted(cx, "scrolling-selection");
+        print_shell_lines(&terminal, cx, 60);
+
+        select_line(&terminal, cx, "shell line 60");
+        assert_eq!(
+            copy(&terminal, cx).as_deref(),
+            Some("shell line 60"),
+            "the selection did not start on the line it was dragged across"
+        );
+        let selected = selected_lines(&terminal, cx).expect("a selection");
+        let before = history_size(&terminal, cx);
+
+        // More output: the selected text moves up into the scrollback by
+        // exactly as far as the scrollback grows, and the selection has to
+        // move with it. Measured rather than assumed, because what one line of
+        // output costs the grid depends on the PTY's own settings.
+        let mut script = String::new();
+        for i in 1..=10 {
+            script.push_str(&format!("later line {i}\n"));
+        }
+        feed_until(&terminal, cx, &script, "later line 10");
+        let scrolled = history_size(&terminal, cx) - before;
+        assert!(
+            scrolled > 0,
+            "the output did not scroll anything into the scrollback"
+        );
+        assert_eq!(
+            copy(&terminal, cx).as_deref(),
+            Some("shell line 60"),
+            "the selection lost its text as output scrolled"
+        );
+        // The copy is what realigns it, so the lines only moved just now.
+        assert_eq!(
+            selected_lines(&terminal, cx),
+            Some((selected.0 - scrolled as i32, selected.1 - scrolled as i32)),
+            "the selection did not follow its text into the scrollback"
+        );
     }
 
     #[test]

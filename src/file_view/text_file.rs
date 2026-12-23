@@ -355,13 +355,15 @@ impl TextFileView {
                     _ => {}
                 },
             );
-        window.focus(&input.focus_handle(cx), cx);
-        // Whichever pane the user was working in is the one they mean.
-        let pane = if self.editing {
-            Pane::Source
-        } else {
-            Pane::Preview
+        // Whichever pane has the keyboard when the bar is asked for is the one
+        // the user means, so ask before the bar takes the keyboard away. The
+        // editor is the only pane that can answer: a click in the preview
+        // leaves the keyboard on the tab, which searches as the preview.
+        let pane = match &self.editor {
+            Some(editor) if editor.focus_handle(cx).is_focused(window) => Pane::Source,
+            _ => Pane::Preview,
         };
+        window.focus(&input.focus_handle(cx), cx);
         self.find = Some(FindBar {
             input,
             pane,
@@ -641,7 +643,15 @@ impl TextFileView {
             let editor = EditorState::new(window, cx)
                 .language(language)
                 .soft_wrap(markdown)
-                .line_number(!markdown);
+                .line_number(!markdown)
+                // The editor's built-in search panel is for a code tab, which
+                // has no bar of its own. A Markdown tab has one: the panel
+                // takes the same chord, and re-focuses its own field whenever
+                // the tab's bar writes the query, so one word typed ended one
+                // letter in each. Off, the chord reaches the tab's `Find`, and
+                // the tab searches the buffer through `set_search_query`, which
+                // highlights without the panel.
+                .searchable(!markdown);
             if markdown {
                 editor.folding(false).indent_guides(false)
             } else {
@@ -1434,7 +1444,8 @@ mod tests {
         let disk = Disk::new(text);
         let (view, cx) = open(text, &disk, cx);
         click(cx, "markdown-edit");
-        cx.update(|window, cx| window.focus(&view.read(cx).focus_handle(cx), cx));
+        // Turning Edit on puts the keyboard in the editor, and that is the pane
+        // the bar opens aimed at.
         cx.simulate_keystrokes(if cfg!(target_os = "macos") {
             "cmd-f"
         } else {
@@ -1451,8 +1462,18 @@ mod tests {
                 })
             })
         };
-        // Editing, so the bar opens aimed at the text the user types in.
+        // Editing, with the keyboard in the editor, so the bar opens aimed at
+        // the text the user types in.
         assert_eq!(bar(cx).map(|(pane, _, _)| pane), Some(Pane::Source));
+        view.read_with(cx, |view, cx| {
+            let session = view
+                .editor
+                .as_ref()
+                .expect("editing")
+                .read(cx)
+                .search_session();
+            assert!(!session.open, "the editor drew its own search panel");
+        });
 
         // Markup: two matches in the text, which the preview does not draw.
         cx.simulate_input("**");
@@ -1507,6 +1528,64 @@ mod tests {
         // The buffer's offsets, with "# " before the heading's word.
         assert_eq!(found.len(), 3);
         assert!(found[0].start > 0, "{found:?}");
+    }
+
+    /// One chord, one bar. The editable pane is a code editor, and a code
+    /// editor brings a search panel of its own: it answers the chord, and
+    /// re-focuses its own field whenever the query changes under it, so a word
+    /// typed into the tab's bar ended with its first letter in the bar and the
+    /// rest in the editor. The tab's bar is the only one, and it opens aimed at
+    /// the pane that had the keyboard when it was asked for.
+    #[gpui::test]
+    fn the_tab_owns_the_search_of_an_editing_markdown_file(cx: &mut gpui::TestAppContext) {
+        let text = "# Alpha\n\nalpha beta\n";
+        let disk = Disk::new(text);
+        let (view, cx) = open(text, &disk, cx);
+        let pane = |cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |view, _| view.find.as_ref().map(|find| find.pane))
+        };
+        let panel = |cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |view, cx| {
+                view.editor
+                    .as_ref()
+                    .expect("editing")
+                    .read(cx)
+                    .search_session()
+                    .open
+            })
+        };
+
+        // Turning Edit on puts the keyboard in the editor, so the bar opens on
+        // the editor's text, and the editor draws no panel to fight for keys.
+        click(cx, "markdown-edit");
+        cx.simulate_keystrokes(crate::platform::keys::FIND);
+        cx.run_until_parked();
+        assert_eq!(pane(cx), Some(Pane::Source), "the bar did not open");
+        assert!(!panel(cx), "the editor drew its own search panel");
+
+        // A whole word stays where it was typed.
+        cx.simulate_input("alpha");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.find
+                    .as_ref()
+                    .expect("the bar")
+                    .input
+                    .read(cx)
+                    .value()
+                    .to_string(),
+                "alpha",
+                "the bar lost the query mid-word"
+            );
+        });
+
+        // Closing leaves the keyboard on the tab, which is where a click in the
+        // preview leaves it: the next search is aimed at the preview.
+        click(cx, "find-close");
+        cx.simulate_keystrokes(crate::platform::keys::FIND);
+        cx.run_until_parked();
+        assert_eq!(pane(cx), Some(Pane::Preview));
     }
 
     /// Typing `text` into the open find bar, replacing what it held.

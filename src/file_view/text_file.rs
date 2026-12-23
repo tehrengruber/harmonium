@@ -339,10 +339,14 @@ impl TextFileView {
             window.dispatch_action(Box::new(gpui_component::input::Search), cx);
             return;
         }
-        if self.find.is_some() {
+        if let Some(find) = &self.find {
             // Asking again is how the search follows the user: it moves to the
             // pane the keyboard is in, and the keyboard comes back to the bar.
-            if let Some(pane) = self.pane_under_keyboard(window, cx) {
+            // The bar itself holding the keyboard is the exception: the user is
+            // typing the query, and the chord that called the bar back must not
+            // move the search out from under them.
+            if !find.input.focus_handle(cx).is_focused(window) {
+                let pane = self.pane_under_keyboard(window, cx);
                 self.aim(pane, true, cx);
             }
             let focus = self.find.as_ref().expect("the bar").input.focus_handle(cx);
@@ -360,12 +364,7 @@ impl TextFileView {
                     _ => {}
                 },
             );
-        // The pane the keyboard is in, which only this chord and a click in a
-        // pane move it to: the bar keeps whatever aim it had while the user is
-        // typing in it.
-        let pane = self
-            .pane_under_keyboard(window, cx)
-            .unwrap_or(Pane::Preview);
+        let pane = self.pane_under_keyboard(window, cx);
         window.focus(&input.focus_handle(cx), cx);
         self.find = Some(FindBar {
             input,
@@ -378,30 +377,24 @@ impl TextFileView {
         self.search(true, cx);
     }
 
-    /// The pane to aim a search asked for now at, or `None` to leave it aimed
-    /// where it is. The bar itself holding the keyboard is the case that
-    /// matters: the user is typing the query, and the chord that called the bar
-    /// back must not move the search out from under them.
-    fn pane_under_keyboard(&self, window: &mut Window, cx: &App) -> Option<Pane> {
-        if matches!(&self.find, Some(find) if find.input.focus_handle(cx).is_focused(window)) {
-            return None;
-        }
+    /// The pane the keyboard is in, which is where a search asked for now is
+    /// aimed. A click only moves the keyboard; the chord moves the search.
+    fn pane_under_keyboard(&self, window: &mut Window, cx: &App) -> Pane {
         match &self.editor {
-            Some(editor) if editor.focus_handle(cx).is_focused(window) => Some(Pane::Source),
+            Some(editor) if editor.focus_handle(cx).is_focused(window) => Pane::Source,
             // Nothing else in the tab holds the keyboard, so wherever it is
             // but the text means the preview, whose clicks land on the tab.
-            _ => Some(Pane::Preview),
+            _ => Pane::Preview,
         }
     }
 
     /// Aim the open search at the other pane, which is what its button is for:
     /// a deliberate "search over there", so it goes on to the nearest match.
     fn switch_pane(&mut self, cx: &mut Context<Self>) {
-        let to = match self.find.as_ref() {
-            Some(find) => find.pane,
-            None => Pane::Preview,
+        let Some(find) = self.find.as_ref() else {
+            return;
         };
-        let other = match to {
+        let other = match find.pane {
             Pane::Source => Pane::Preview,
             Pane::Preview => Pane::Source,
         };
@@ -1655,12 +1648,38 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(pane(cx), Some(Pane::Source), "the bar re-aimed itself");
 
-        // Closing and asking again in the preview aims there, keyboard or not.
+        // Closing hands the keyboard back to the tab, so asking again aims at
+        // the preview.
         click(cx, "find-close");
-        click(cx, "pane-preview");
         cx.simulate_keystrokes(crate::platform::keys::FIND);
         cx.run_until_parked();
         assert_eq!(pane(cx), Some(Pane::Preview));
+
+        // Turning Edit off takes the text away, and with it the search: the
+        // bar is left on the preview and the editor keeps no highlights.
+        click(cx, "pane-source");
+        cx.simulate_keystrokes(crate::platform::keys::FIND);
+        cx.run_until_parked();
+        assert_eq!(pane(cx), Some(Pane::Source));
+        click(cx, "markdown-edit");
+        assert_eq!(pane(cx), Some(Pane::Preview), "the bar stayed on the text");
+        view.read_with(cx, |view, cx| {
+            let session = view
+                .editor
+                .as_ref()
+                .expect("made")
+                .read(cx)
+                .search_session();
+            assert!(!session.is_active(), "the hidden text held the highlights");
+        });
+
+        // Turning it on again brings the keyboard, and the search, to the text.
+        click(cx, "markdown-edit");
+        assert_eq!(
+            pane(cx),
+            Some(Pane::Source),
+            "the bar did not follow the text"
+        );
     }
 
     /// Typing `text` into the open find bar, replacing what it held.

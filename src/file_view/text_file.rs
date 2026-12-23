@@ -1,6 +1,7 @@
 //! The tab a text file is shown and edited in. Markdown is rendered the way
 //! messages are, scrolled, and selectable, a selection copied as its
-//! source; the user can edit it beside a live preview. Any other text is
+//! source, with the blocks [`crate::fold`] knows folded to a bar the user
+//! opens; the user can edit it beside a live preview. Any other text is
 //! edited at once, highlighted as its language. Either is saved through the
 //! agent's sandbox (see the module docs of [`super`]).
 
@@ -21,6 +22,7 @@ use gpui_component::text::{MarkdownExtensions, RangeHighlight, TextView, TextVie
 
 use super::{text_file, Files, TextFile, MAX_TEXT_BYTES};
 use crate::extension::{SaveDone, Searchable, Unsaved};
+use crate::fold::Folds;
 use crate::mcp::protocol::{FileArg, FileOp, FileOutcome};
 use crate::{paging, theme, thread, ui};
 
@@ -58,6 +60,11 @@ pub struct TextFileView {
     /// The parse, kept with the tab: a view that parses as it draws parses
     /// again whenever the tab comes back into view.
     state: Entity<TextViewState>,
+    /// Which blocks of the shown text fold, and which of them the user has
+    /// opened or closed. Read while the text is parsed, so it is told of a new
+    /// text before that parse is asked for. Kept with the tab: a fold stays as
+    /// it was left across a hidden tab and a reload of unchanged text.
+    folds: Folds,
     /// Made the first time the user edits.
     editor: Option<Entity<EditorState>>,
     editing: bool,
@@ -164,6 +171,8 @@ impl TextFileView {
         cx: &mut Context<Self>,
     ) -> Self {
         let rendered = if markdown { file.text.as_str() } else { "" };
+        let folds = Folds::default();
+        folds.set_text(rendered);
         let state = cx.new(|cx| TextViewState::markdown(rendered, cx));
         let text = SharedString::from(file.text);
         Self {
@@ -182,6 +191,7 @@ impl TextFileView {
             _edits: None,
             find: None,
             keep_scroll: Rc::default(),
+            folds,
             asking: None,
             // Closed with the agent waiting: it goes ahead, as it would
             // with nobody there to ask.
@@ -310,6 +320,8 @@ impl TextFileView {
 
     fn set_text(&mut self, text: SharedString, cx: &mut Context<Self>) {
         if self.markdown {
+            // Before the view is told: its parse asks which folds are open.
+            self.folds.set_text(&text);
             let list = self.state.read(cx).list_state().clone();
             self.keep_scroll
                 .set(Some((list.logical_scroll_top(), list.item_count())));
@@ -1018,10 +1030,13 @@ impl Render for TextFileView {
                 .child(Editor::new(&editor).size_full().text_sm())
         });
         let preview = self.markdown.then(|| {
-            // A file's HTML is shown as the text it is written as. Set
-            // before `inert` adds its plugins to the extensions.
-            let view = TextView::new(&self.state)
-                .markdown_extensions(MarkdownExtensions::default().raw_html(false));
+            // A file's HTML is shown as the text it is written as, with the
+            // two kinds of collapsible block folded to a bar (see
+            // [`crate::fold`]). Set before `inert` adds its plugins.
+            let extensions = self
+                .folds
+                .apply(MarkdownExtensions::default().raw_html(false));
+            let view = TextView::new(&self.state).markdown_extensions(extensions);
             let preview = thread::inert(view, &self.text).scrollable(true);
             // Laid out with the preview, which may have started over at the
             // top: put back where it was before it is drawn. Ahead of the
@@ -1089,6 +1104,31 @@ mod tests {
     fn b64(text: &str) -> String {
         base64::engine::general_purpose::STANDARD.encode(text)
     }
+
+    /// The two kinds of fold, as the ask that brought them in writes them.
+    const SAMPLE: &str = r#"Intro.
+
+<details>
+<summary>Variant B</summary>
+
+```python
+def b():
+    return "details"
+```
+
+- a bullet inside details
+
+</details>
+
+> [!note]- Variant A
+>
+> ```python
+> def a():
+>     return "callout"
+> ```
+
+Tail.
+"#;
 
     fn file(text: &str) -> TextFile {
         TextFile {
@@ -1566,6 +1606,75 @@ mod tests {
         assert!(found[0].start > 0, "{found:?}");
     }
 
+    /// A fold stands where its marker was as a bar naming what is behind it,
+    /// and takes that body back when the bar is clicked. The blocks folded away
+    /// keep their place in the document, and no room.
+    #[gpui::test]
+    fn a_fold_shows_a_bar_and_hides_its_body(cx: &mut gpui::TestAppContext) {
+        let text = "before\n\n<details>\n<summary>Variants</summary>\n\n```python\nx = 1\n```\n\n</details>\n\nafter\n";
+        let disk = Disk::new(text);
+        let (view, cx) = open(text, &disk, cx);
+        let list = view.read_with(cx, |view, cx| view.state.read(cx).list_state().clone());
+        let height = |ix: usize, cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            list.bounds_for_item(ix)
+                .map(|bounds| bounds.size.height)
+                .unwrap_or_else(|| panic!("block {ix} is not a row"))
+        };
+        // The rows are: "before", the bar that took the `<details>` tag and its
+        // summary, the hidden code block, the hidden `</details>`, and "after".
+        assert!(
+            cx.debug_bounds("fold:Variants").is_some(),
+            "the fold's bar is not drawn"
+        );
+        let gap = gpui::px(0.75 * cx.update(|window, _| window.rem_size().as_f32()));
+        assert_eq!(height(2, cx), gap, "a folded block leaves a gap");
+        assert_eq!(height(3, cx), gap, "the closing tag leaves a gap");
+        let closed = list
+            .bounds_for_item(4)
+            .unwrap_or_else(|| panic!("the last block is not a row"))
+            .origin
+            .y;
+
+        click(cx, "fold:Variants");
+
+        assert!(height(2, cx) > gpui::px(0.), "the body stayed folded");
+        assert_eq!(height(3, cx), gap, "the tag showed itself");
+        let opened = list
+            .bounds_for_item(4)
+            .unwrap_or_else(|| panic!("the last block is not a row"))
+            .origin
+            .y;
+        assert!(
+            opened > closed,
+            "the last block moved from {closed} to {opened}: the fold did not open"
+        );
+        // The text is the file's still: nothing was rewritten to fold it.
+        view.read_with(cx, |view, _| assert_eq!(view.text.as_ref(), text));
+    }
+
+    /// What is folded away is still searched: a hidden block keeps the Markdown
+    /// it hides in the text the preview looks over.
+    #[gpui::test]
+    fn a_search_reaches_behind_a_closed_fold(cx: &mut gpui::TestAppContext) {
+        let text =
+            "before\n\n<details>\n<summary>Variants</summary>\n\na hidden phrase\n\n</details>\n";
+        let disk = Disk::new(text);
+        let (view, cx) = open(text, &disk, cx);
+        cx.update(|window, cx| window.focus(&view.read(cx).focus_handle(cx), cx));
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-f"
+        } else {
+            "ctrl-f"
+        });
+        cx.simulate_input("hidden phrase");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            let found = &view.find.as_ref().expect("the bar").found;
+            assert_eq!(found.len(), 1, "what is folded away was not found");
+        });
+    }
+
     /// One chord, one bar. The editable pane is a code editor, and a code
     /// editor brings a search panel of its own: it answers the chord, and
     /// re-focuses its own field whenever the query changes under it, so a word
@@ -1695,6 +1804,104 @@ mod tests {
         });
         cx.simulate_input(text);
         cx.run_until_parked();
+    }
+
+    /// A closed callout is its bar and nothing else: its body sits inside the
+    /// quote the bar stands for, so opening it grows that one row and closing
+    /// it leaves no room behind. An HTML block, whose body is a run of
+    /// top-level blocks, leaves a gap each.
+    #[gpui::test]
+    fn a_closed_callout_leaves_no_room(cx: &mut gpui::TestAppContext) {
+        let text = "> [!note]- Variant A\n>\n> ```python\n> def a():\n>     pass\n> ```\n\nafter\n";
+        let disk = Disk::new(text);
+        let (view, cx) = open(text, &disk, cx);
+        let list = view.read_with(cx, |view, cx| view.state.read(cx).list_state().clone());
+        let row = |ix: usize, cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            list.bounds_for_item(ix)
+                .unwrap_or_else(|| panic!("block {ix} is not a row"))
+        };
+        assert_eq!(
+            list.item_count(),
+            2,
+            "the callout is one row, the tail the next"
+        );
+        let closed = row(0, cx).size.height;
+        click(cx, "fold:Variant A");
+        assert_eq!(list.item_count(), 2, "opening added no rows");
+        assert!(row(0, cx).size.height > closed, "the body did not appear");
+        click(cx, "fold:Variant A");
+        assert_eq!(
+            row(0, cx).size.height,
+            closed,
+            "the fold did not close again"
+        );
+    }
+
+    /// What a fold hides is the file's own words still: they are in the text
+    /// the preview was handed, an edit inside a closed fold reaches them, and
+    /// a select-all copies the file as it is written.
+    #[gpui::test]
+    fn what_a_fold_hides_is_still_in_the_view(cx: &mut gpui::TestAppContext) {
+        let disk = Disk::new(SAMPLE);
+        let (view, cx) = open(SAMPLE, &disk, cx);
+        let shown = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            view.read_with(cx, |view, cx| {
+                view.state.read(cx).rendered_text().as_str().to_string()
+            })
+        };
+        assert!(
+            shown(cx).contains("def b():"),
+            "the fold's code was not there to be found"
+        );
+        assert!(
+            shown(cx).contains("> def a():"),
+            "a callout's code was not there either, quoted as the file writes it"
+        );
+        let edited = SAMPLE.replace("def b():", "def edited():");
+        view.update(cx, |view, cx| view.set_text(edited.clone().into(), cx));
+        assert!(
+            shown(cx).contains("def edited():"),
+            "an edit inside a closed fold did not reach the preview"
+        );
+        let all = view.update(cx, |view, cx| {
+            view.state.update(cx, |state, cx| {
+                state.select_all(cx);
+                state.selected_text()
+            })
+        });
+        assert_eq!(all, edited, "copying all gave something but the file");
+    }
+
+    /// A fold the user opened stays open across an edit elsewhere in the file:
+    /// its state is keyed on what its bar says, not on where it sits.
+    #[gpui::test]
+    fn a_fold_stays_open_across_an_edit_elsewhere(cx: &mut gpui::TestAppContext) {
+        let disk = Disk::new(SAMPLE);
+        let (view, cx) = open(SAMPLE, &disk, cx);
+        let list = view.read_with(cx, |view, cx| view.state.read(cx).list_state().clone());
+        let height = |ix: usize, cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            list.bounds_for_item(ix)
+                .map(|bounds| bounds.size.height)
+                .unwrap_or_else(|| panic!("block {ix} is not a row"))
+        };
+        let gap = gpui::px(0.75 * cx.update(|window, _| window.rem_size().as_f32()));
+        // Closed: the code block and the list the HTML fold hides are gaps.
+        assert_eq!(height(2, cx), gap);
+        assert_eq!(height(3, cx), gap);
+        click(cx, "fold:Variant B");
+        assert!(height(2, cx) > gap, "the bar did not open the fold");
+        view.update(cx, |view, cx| {
+            view.set_text(format!("A line above.\n\n{SAMPLE}").into(), cx)
+        });
+        // The added line is the new first block, so the fold sits one lower.
+        assert!(
+            height(3, cx) > gap,
+            "an edit above closed a fold the user opened"
+        );
+        assert_eq!(height(5, cx), gap, "the closing tag showed itself");
     }
 
     /// The app's search chord is bound to the same keys as this view's own

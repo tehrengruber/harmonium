@@ -114,6 +114,8 @@ struct DragAutoscroll {
 /// Button code for "no button", used by motion reports and by the legacy
 /// encoding's release event.
 pub const NO_BUTTON: u8 = 3;
+/// Button code of the left button, the one a drag marks text with.
+const LEFT_BUTTON: u8 = 0;
 
 /// A mouse event destined for a program that tracks the mouse. `button` uses
 /// the X11 numbering (0 left, 1 middle, 2 right, [`NO_BUTTON`] none); `row`
@@ -214,6 +216,13 @@ pub struct Terminal {
     /// Scrollback size the selection was last aligned against, so output
     /// arriving between two frames can be compensated for.
     selection_history: usize,
+    /// Which screen buffer [`Self::selection`] and
+    /// [`Self::selection_history`] belong to: the alternate screen the
+    /// program draws on is a separate grid with no scrollback at all, so its
+    /// history size says nothing about how far the primary screen's lines
+    /// have moved, and its lines are not on screen while the program is away
+    /// from it.
+    selection_alt_screen: bool,
     /// Last cell reported to a mouse-tracking program, so motion is only
     /// reported when the pointer actually changes cell.
     last_mouse_cell: Option<(usize, usize)>,
@@ -221,6 +230,21 @@ pub struct Terminal {
     /// Its release has to be forwarded too, wherever the pointer ends up —
     /// but a release whose press we never sent must not leak through.
     mouse_pressed: bool,
+    /// The ends of a drag that was handed over to a program owning the mouse,
+    /// as viewport cells: `(anchor, tip)`.
+    program_drag: Option<((usize, usize), (usize, usize))>,
+    /// What such a drag went over, read off the grid when the button came up.
+    ///
+    /// A program that asks for the mouse — `set mouse=a` in vim, its own
+    /// default on a machine like this one — selects its own text, and a vim
+    /// with no route to the system clipboard (`-xterm_clipboard`, and no `Ms`
+    /// capability to send OSC 52 with) leaves the user holding a marked region
+    /// that no copy chord can see. The terminal knows which cells the drag
+    /// crossed, so it reads them itself: the program's mark becomes copyable as
+    /// though the terminal had made it. It is never drawn, since the program
+    /// highlights those cells its own way, and any keystroke drops it, so it
+    /// cannot go stale behind a redraw.
+    program_selection: Option<String>,
     /// Set while a selection drag is held past the top/bottom edge; the task
     /// repeats the scroll because a pointer held still emits no more events.
     autoscroll: Option<DragAutoscroll>,
@@ -328,8 +352,11 @@ impl Terminal {
                 pending_selection: None,
                 selection: None,
                 selection_history: 0,
+                selection_alt_screen: false,
                 last_mouse_cell: None,
                 mouse_pressed: false,
+                program_drag: None,
+                program_selection: None,
                 autoscroll: None,
                 autoscroll_task: None,
                 scroll_remainder: 0.,
@@ -667,6 +694,10 @@ impl Terminal {
     /// Shift with Page Up or Down pages through the scrollback instead, as
     /// in most terminals, the program's or not. On the alternate screen
     /// there is none, and the program gets the key.
+    ///
+    /// A bare Ctrl-C is the copy chord while something is marked, and the
+    /// program's interrupt at every other moment — see the comment where it
+    /// is decided.
     pub fn try_keystroke(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) -> bool {
         let mode = *self.term.lock().mode();
         let mods = &keystroke.modifiers;
@@ -679,6 +710,33 @@ impl Terminal {
             };
             if let Some(page) = page {
                 self.term.lock().scroll_display(page);
+                cx.notify();
+                return true;
+            }
+        }
+        // Ctrl-C names the program's interrupt and the user's copy at once, and
+        // a terminal cannot serve both. What is marked decides, as it does in
+        // Windows Terminal: with a selection on screen, Ctrl-C copies it; with
+        // none, the program gets its SIGINT.
+        //
+        // The copy drops the mark, so a second Ctrl-C is the interrupt without
+        // first having to click to clear the selection — the trap every
+        // terminal that copies this way has to answer for. And the selection
+        // has to be *on* the screen being shown to copy at all: a mark left on
+        // the shell's grid while a full-screen program covers it reads as
+        // nothing selected here, and the program keeps its interrupt. So does
+        // a mark that output has carried up out of view: Ctrl-C pressed to
+        // stop a stream is not a copy of a line the user can no longer see.
+        // Ahead of the exited check below, because a mark in a tab whose
+        // program has gone is only ever a copy.
+        if keystroke.key == "c"
+            && mods.control
+            && !(mods.shift || mods.alt || mods.platform)
+            && self.marked_in_view()
+        {
+            if let Some(text) = self.selection_text() {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                self.clear_selection();
                 cx.notify();
                 return true;
             }
@@ -773,6 +831,7 @@ impl Terminal {
             end_side: Side::Right,
         });
         self.selection_history = term.history_size();
+        self.selection_alt_screen = term.mode().contains(TermMode::ALT_SCREEN);
         term.selection = self.selection.as_ref().map(|state| state.build());
         term.scroll_to_point(*found.start());
         drop(term);
@@ -789,6 +848,15 @@ impl Terminal {
         side: Side,
         cx: &mut Context<Self>,
     ) {
+        // The grid the point came from is the one the program is showing, and
+        // its history is what later output is measured against.
+        let (history, alt_screen) = {
+            let term = self.term.lock();
+            (
+                term.history_size(),
+                term.mode().contains(TermMode::ALT_SCREEN),
+            )
+        };
         if kind == SelectionType::Simple {
             self.selection = None;
             self.pending_selection = Some((point, side));
@@ -802,7 +870,11 @@ impl Terminal {
             });
             self.pending_selection = None;
         }
-        self.selection_history = self.term.lock().history_size();
+        // Whatever the program had marked is superseded by a mark of ours.
+        self.program_selection = None;
+        self.program_drag = None;
+        self.selection_history = history;
+        self.selection_alt_screen = alt_screen;
         self.selecting = true;
         cx.notify();
     }
@@ -834,29 +906,87 @@ impl Terminal {
 
     /// Re-install the selection into the parser's term ahead of a render or
     /// a copy, compensating for output that scrolled into the scrollback
-    /// since the last sync. The parser may drop or rotate the copy it holds
-    /// at any time — ours is authoritative and overwrites it here.
+    /// since the last sync — but only while the program is still showing the
+    /// screen the selection was made on, since the other screen's scrollback
+    /// tells us nothing about where these lines went. The parser may drop or
+    /// rotate the copy it holds at any time — ours is authoritative and
+    /// overwrites it here.
     pub fn sync_selection(&mut self) {
         let term = self.term.clone();
         let mut term = term.lock();
+        let alt_screen = term.mode().contains(TermMode::ALT_SCREEN);
         let history = term.history_size();
-        if let Some(state) = self.selection.as_mut() {
-            let delta = history as i32 - self.selection_history as i32;
-            if delta != 0 {
-                state.shift(delta);
+        match self.selection.as_mut() {
+            // The program has switched screens since the selection was made,
+            // so these lines are not on the grid being read. Neither draw
+            // them nor copy them, and above all do not "compensate" for the
+            // scrollback: the other screen's history size is not a measure of
+            // how far these lines moved, so the shift would push the
+            // selection off it and into unrelated text.
+            //
+            // A selection of the shell's screen waits out the program's
+            // excursion: the primary grid keeps its lines and its scrollback
+            // across the swap, so it is still the right text when the program
+            // leaves. A selection of the program's own screen dies with it,
+            // because the alternate grid is wiped on entry — nothing there
+            // can still be on screen next time.
+            Some(_) if alt_screen != self.selection_alt_screen => {
+                term.selection = None;
+                if self.selection_alt_screen {
+                    self.selection = None;
+                    self.pending_selection = None;
+                }
             }
-            term.selection = Some(state.build());
-        } else {
-            term.selection = None;
+            Some(state) => {
+                let delta = history as i32 - self.selection_history as i32;
+                if delta != 0 {
+                    state.shift(delta);
+                }
+                term.selection = Some(state.build());
+                self.selection_history = history;
+            }
+            None => term.selection = None,
         }
-        self.selection_history = history;
     }
 
     /// Drop the selection, e.g. because the user typed or pasted.
     fn clear_selection(&mut self) {
         self.selection = None;
         self.pending_selection = None;
+        self.program_selection = None;
         self.term.lock().selection = None;
+    }
+
+    /// The text a drag handed to the program went over, between the cells it
+    /// started and ended on. Read through the parser's own `Selection`, so what
+    /// it copies is what the same drag over a terminal-owned screen would:
+    /// trailing blanks off each row, the tip's own cell included.
+    fn dragged_text(&self, anchor: (usize, usize), tip: (usize, usize)) -> Option<String> {
+        let mut term = self.term.lock();
+        let offset = term.grid().display_offset() as i32;
+        let last_column = term.columns().saturating_sub(1);
+        let point = |cell: (usize, usize)| {
+            GridPoint::new(
+                Line(cell.0 as i32 - offset),
+                Column(cell.1.min(last_column)),
+            )
+        };
+        // The earlier end takes its cell's left side and the later its right,
+        // whichever way the drag went: the parser orders the two points but
+        // keeps their sides, and a drag up or leftwards would lose both end
+        // cells.
+        let (first, last) = (point(anchor.min(tip)), point(anchor.max(tip)));
+        let mut selection = Selection::new(SelectionType::Simple, first, Side::Left);
+        selection.update(last, Side::Right);
+        term.selection = Some(selection);
+        let text = term
+            .selection_to_string()
+            .filter(|text| !text.trim().is_empty());
+        // Hand the parser's copy straight back: `sync_selection` decides what
+        // stands there, and a drag the program kept is not a selection of ours
+        // to draw.
+        term.selection = None;
+        text
     }
 
     /// Whether the running program asked to receive mouse events. Callers
@@ -893,6 +1023,34 @@ impl Terminal {
         self.last_mouse_cell = Some((report.row, report.column));
         if !report.motion {
             self.mouse_pressed = report.pressed;
+        }
+
+        // Keep the ends of a drag the program is making its own selection with,
+        // and read the cells under them when the button comes up: see
+        // [`Terminal::program_selection`].
+        // Only the left button marks text; the others extend, paste or open
+        // menus in the program, and their drags are not a mark to copy.
+        let cell = (report.row, report.column);
+        if report.button == LEFT_BUTTON {
+            match (report.motion, report.pressed) {
+                (false, true) => self.program_drag = Some((cell, cell)),
+                (true, _) => {
+                    if let Some((_, tip)) = self.program_drag.as_mut() {
+                        *tip = cell;
+                    }
+                }
+                (false, false) => {
+                    // The release's own cell is the tip: a program that asked
+                    // for presses and releases only (1000) sees no motion.
+                    let drag = self.program_drag.take().map(|(anchor, _)| (anchor, cell));
+                    // A press and a release in the same cell is a click, which
+                    // the program took as movement, not a mark: it clears
+                    // whatever the last drag left.
+                    self.program_selection = drag
+                        .filter(|(anchor, tip)| anchor != tip)
+                        .and_then(|(anchor, tip)| self.dragged_text(anchor, tip));
+                }
+            }
         }
 
         let mut code = report.button;
@@ -982,12 +1140,36 @@ impl Terminal {
         true
     }
 
+    /// Whether a mark is in view for a bare Ctrl-C to copy: a selection of ours
+    /// with a row on the screen as it is scrolled now, or, with none, a drag
+    /// the program was given, which was made on the screen in view.
+    fn marked_in_view(&mut self) -> bool {
+        self.sync_selection();
+        let term = self.term.lock();
+        match term.selection.as_ref().and_then(|s| s.to_range(&*term)) {
+            Some(range) => {
+                let top = -(term.grid().display_offset() as i32);
+                let bottom = top + term.screen_lines() as i32 - 1;
+                range.start.line.0 <= bottom && range.end.line.0 >= top
+            }
+            None => self.program_selection.is_some(),
+        }
+    }
+
     pub fn selection_text(&mut self) -> Option<String> {
         self.sync_selection();
-        self.term
+        let ours = self
+            .term
             .lock()
             .selection_to_string()
-            .filter(|s| !s.is_empty())
+            .filter(|text| !text.is_empty());
+        if ours.is_some() {
+            return ours;
+        }
+        // Nothing of ours is marked, so the only mark there can be is a drag the
+        // program was given — which is what a copy has to fall back on while it
+        // owns the mouse.
+        self.program_selection.clone()
     }
 
     pub fn shutdown(&self) {
@@ -1687,6 +1869,628 @@ pub(crate) mod tests {
             press("shift-pagedown", cx);
         }
         assert_eq!(at(cx), 0, "at the bottom again");
+    }
+
+    /// A terminal whose output the test scripts itself: `cat` hands back
+    /// whatever is written to it, so escape sequences reach the parser the
+    /// same way a full-screen program's would. The kernel's echo is switched
+    /// off first, or every byte would be printed twice, and its output is
+    /// line-buffered, so a write that does not end in a newline would never
+    /// arrive.
+    fn scripted(cx: &mut gpui::TestAppContext, id: &str) -> Entity<Terminal> {
+        cx.update(|cx| {
+            Terminal::create(
+                id.to_string(),
+                "/bin/sh".to_string(),
+                vec!["-c".to_string(), "stty -echo; exec cat".to_string()],
+                Vec::new(),
+                std::env::temp_dir(),
+                false,
+                cx,
+            )
+        })
+        .expect("spawning the scripted program")
+    }
+
+    /// Write to the PTY and wait for the parser to have drawn it, then for the
+    /// screen to go quiet: the round trip is asynchronous, so without this the
+    /// next read still sees the old screen, or a screen that is on its way to
+    /// being neither.
+    fn feed_until(
+        terminal: &Entity<Terminal>,
+        cx: &mut gpui::TestAppContext,
+        text: &str,
+        needle: &str,
+    ) {
+        cx.update(|cx| terminal.read(cx).write(text.as_bytes().to_vec()));
+        wait_for_on_screen(terminal, cx, needle);
+    }
+
+    /// Wait for `needle` to be drawn, for anything that put it there was not
+    /// written by this helper.
+    fn wait_for_on_screen(
+        terminal: &Entity<Terminal>,
+        cx: &mut gpui::TestAppContext,
+        needle: &str,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let drawn = cx.update(|cx| terminal.read(cx).screen_text());
+            if drawn.contains(needle) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{needle} never appeared on screen:\n{drawn}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        wait_until_quiet(terminal, cx);
+    }
+
+    /// Wait for three identical reads of the screen in a row, so an assertion
+    /// about how far the scrollback has grown measures a finished batch of
+    /// output rather than one still arriving.
+    fn wait_until_quiet(terminal: &Entity<Terminal>, cx: &mut gpui::TestAppContext) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut previous = String::new();
+        let mut steady = 0;
+        while steady < 3 {
+            let screen = cx.update(|cx| terminal.read(cx).screen_text());
+            steady = if screen == previous { steady + 1 } else { 0 };
+            previous = screen;
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the screen kept changing:\n{previous}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// Absolute grid line of the row whose text contains `needle` — the
+    /// coordinate a pointer position is turned into before the element calls
+    /// [`Terminal::begin_selection`].
+    fn line_of(terminal: &Entity<Terminal>, cx: &mut gpui::TestAppContext, needle: &str) -> Line {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let found = cx.update(|cx| {
+                let t = terminal.read(cx);
+                let term = t.term.lock();
+                let grid = term.grid();
+                let history = term.history_size() as i32;
+                (0..grid.total_lines()).find_map(|i| {
+                    let line = Line(i as i32 - history);
+                    let text: String = grid[line]
+                        .into_iter()
+                        .map(|cell| if cell.c == '\0' { ' ' } else { cell.c })
+                        .collect();
+                    text.contains(needle).then_some(line)
+                })
+            });
+            if let Some(line) = found {
+                return line;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{needle} never appeared in the grid"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// Drag a selection across the line holding `needle`, as a shift-drag
+    /// over it does.
+    fn select_line(terminal: &Entity<Terminal>, cx: &mut gpui::TestAppContext, needle: &str) {
+        let line = line_of(terminal, cx, needle);
+        let last = Column(needle.chars().count().saturating_sub(1));
+        cx.update(|cx| {
+            terminal.update(cx, |t, cx| {
+                t.begin_selection(
+                    SelectionType::Simple,
+                    GridPoint::new(line, Column(0)),
+                    Side::Left,
+                    cx,
+                )
+            })
+        });
+        cx.update(|cx| {
+            terminal.update(cx, |t, cx| {
+                t.drag_selection(GridPoint::new(line, last), Side::Right, cx)
+            })
+        });
+        cx.update(|cx| terminal.update(cx, |t, _| t.end_selection()));
+    }
+
+    fn copy(terminal: &Entity<Terminal>, cx: &mut gpui::TestAppContext) -> Option<String> {
+        cx.update(|cx| terminal.update(cx, |t, _| t.selection_text()))
+    }
+
+    /// The lines the selection is remembered on, to see a screen switch move
+    /// them or leave them alone.
+    fn selected_lines(
+        terminal: &Entity<Terminal>,
+        cx: &mut gpui::TestAppContext,
+    ) -> Option<(i32, i32)> {
+        cx.update(|cx| {
+            terminal
+                .read(cx)
+                .selection
+                .map(|state| (state.start.line.0, state.end.line.0))
+        })
+    }
+
+    /// Fill the scrollback with numbered lines, ending with `count` of them.
+    fn print_shell_lines(terminal: &Entity<Terminal>, cx: &mut gpui::TestAppContext, count: usize) {
+        let mut script = String::new();
+        for i in 1..=count {
+            script.push_str(&format!("shell line {i}\n"));
+        }
+        feed_until(terminal, cx, &script, &format!("shell line {count}"));
+    }
+
+    /// The reported bug: select something the shell printed, run a
+    /// full-screen program (`vim`, `less`, the agent TUI — all of them draw on
+    /// the alternate screen), and the copy stops working.
+    ///
+    /// `history_size()`, which the selection is realigned by, is a property of
+    /// the grid the program is showing, and the alternate grid is built with
+    /// no scrollback at all. So switching screens read as the whole history
+    /// scrolling away at once, and the selection was shifted by it — off the
+    /// text it was made on, and painted over the program's own rows instead.
+    #[gpui::test]
+    fn a_shell_selection_survives_a_full_screen_program(cx: &mut gpui::TestAppContext) {
+        let _ptys = RealPtys::allow(&cx.executor());
+        let terminal = scripted(cx, "alt-screen-selection");
+        print_shell_lines(&terminal, cx, 60);
+
+        select_line(&terminal, cx, "shell line 60");
+        let before = selected_lines(&terminal, cx);
+        assert_eq!(
+            copy(&terminal, cx).as_deref(),
+            Some("shell line 60"),
+            "a plain selection in the shell does not copy"
+        );
+
+        // The program takes over the screen. Nothing of ours is on it, so
+        // nothing is drawn on it and nothing is copied from it — and the
+        // selection is not moved, which is the regression: an earlier version
+        // shifted it by the shell's whole scrollback here.
+        feed_until(
+            &terminal,
+            cx,
+            "\x1b[?1049h\x1b[H\x1b[2Jvim on screen\n",
+            "vim on screen",
+        );
+        assert_eq!(
+            copy(&terminal, cx),
+            None,
+            "copying a selection that is not on screen returned the program's text"
+        );
+        assert_eq!(
+            selected_lines(&terminal, cx),
+            before,
+            "switching to the alternate screen moved the shell's selection"
+        );
+
+        // The program leaves: the shell's screen, and the selection on it,
+        // come back exactly where they were.
+        feed_until(&terminal, cx, "\x1b[?1049l\n", "shell line 60");
+        assert_eq!(
+            copy(&terminal, cx).as_deref(),
+            Some("shell line 60"),
+            "copying after the program exited gave the wrong text"
+        );
+    }
+
+    /// The other half of the same mix-up: a selection made on the program's
+    /// screen. It copies while the program is up, and goes away with it,
+    /// rather than reappearing far up the shell's scrollback.
+    #[gpui::test]
+    fn a_selection_on_the_alternate_screen_leaves_with_it(cx: &mut gpui::TestAppContext) {
+        let _ptys = RealPtys::allow(&cx.executor());
+        let terminal = scripted(cx, "alt-screen-only");
+        print_shell_lines(&terminal, cx, 60);
+        feed_until(
+            &terminal,
+            cx,
+            "\x1b[?1049h\x1b[H\x1b[2Jvim on screen\n",
+            "vim on screen",
+        );
+
+        select_line(&terminal, cx, "vim on screen");
+        assert_eq!(
+            copy(&terminal, cx).as_deref(),
+            Some("vim on screen"),
+            "a selection on the alternate screen does not copy"
+        );
+
+        feed_until(&terminal, cx, "\x1b[?1049l\n", "shell line 60");
+        // The copy is what re-reads the grid, so it is what notices the
+        // program's screen is gone; check the text first, then what is left.
+        assert_eq!(
+            copy(&terminal, cx),
+            None,
+            "a selection of the program's screen was left behind on the shell's"
+        );
+        assert_eq!(
+            selected_lines(&terminal, cx),
+            None,
+            "nothing was selected, but a copy was still possible"
+        );
+    }
+
+    /// How far the scrollback reaches above the screen right now — what the
+    /// selection is realigned against.
+    fn history_size(terminal: &Entity<Terminal>, cx: &mut gpui::TestAppContext) -> usize {
+        cx.update(|cx| terminal.read(cx).term.lock().history_size())
+    }
+
+    /// What the screen check must not break: while the program stays on the
+    /// shell's screen, output that scrolls the selected line up into the
+    /// scrollback keeps the selection on its text.
+    #[gpui::test]
+    fn a_selection_follows_its_text_into_the_scrollback(cx: &mut gpui::TestAppContext) {
+        let _ptys = RealPtys::allow(&cx.executor());
+        let terminal = scripted(cx, "scrolling-selection");
+        print_shell_lines(&terminal, cx, 60);
+
+        select_line(&terminal, cx, "shell line 60");
+        assert_eq!(
+            copy(&terminal, cx).as_deref(),
+            Some("shell line 60"),
+            "the selection did not start on the line it was dragged across"
+        );
+        let selected = selected_lines(&terminal, cx).expect("a selection");
+        let before = history_size(&terminal, cx);
+
+        // More output: the selected text moves up into the scrollback by
+        // exactly as far as the scrollback grows, and the selection has to
+        // move with it. Measured rather than assumed, because what one line of
+        // output costs the grid depends on the PTY's own settings.
+        let mut script = String::new();
+        for i in 1..=10 {
+            script.push_str(&format!("later line {i}\n"));
+        }
+        feed_until(&terminal, cx, &script, "later line 10");
+        let scrolled = history_size(&terminal, cx) - before;
+        assert!(
+            scrolled > 0,
+            "the output did not scroll anything into the scrollback"
+        );
+        assert_eq!(
+            copy(&terminal, cx).as_deref(),
+            Some("shell line 60"),
+            "the selection lost its text as output scrolled"
+        );
+        // The copy is what realigns it, so the lines only moved just now.
+        assert_eq!(
+            selected_lines(&terminal, cx),
+            Some((selected.0 - scrolled as i32, selected.1 - scrolled as i32)),
+            "the selection did not follow its text into the scrollback"
+        );
+    }
+
+    /// The keystroke handling's own entry point: what `TerminalView` calls for
+    /// every key the terminal has the keyboard for.
+    fn press(
+        terminal: &Entity<Terminal>,
+        cx: &mut gpui::TestAppContext,
+        key: &'static str,
+    ) -> bool {
+        let key = Keystroke::parse(key).expect("a keystroke");
+        cx.update(|cx| terminal.update(cx, |t, cx| t.try_keystroke(&key, cx)))
+    }
+
+    fn clipboard(cx: &mut gpui::TestAppContext) -> Option<String> {
+        cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
+    }
+
+    /// A shell that runs the commands a test feeds it and reports every Ctrl-C
+    /// it is actually sent. The line discipline turns a written 0x03 into a
+    /// SIGINT, so a marker on screen is the only honest way to tell a keystroke
+    /// the terminal kept for a copy from one it handed to the program — the
+    /// byte itself comes back as nothing, and the program carries on.
+    fn interrupt_reporter(cx: &mut gpui::TestAppContext, id: &str) -> Entity<Terminal> {
+        cx.update(|cx| {
+            Terminal::create(
+                id.to_string(),
+                "/bin/sh".to_string(),
+                vec![
+                    "-c".to_string(),
+                    "stty -echo; i=0; trap 'i=$((i+1)); echo INTERRUPTED-$i' INT; \
+                     while read -r line; do eval \"$line\"; done"
+                        .to_string(),
+                ],
+                Vec::new(),
+                std::env::temp_dir(),
+                false,
+                cx,
+            )
+        })
+        .expect("spawning the reporter shell")
+    }
+
+    /// Run a shell command in the tab and wait for the output it is expected to
+    /// produce.
+    fn run(
+        terminal: &Entity<Terminal>,
+        cx: &mut gpui::TestAppContext,
+        command: &str,
+        needle: &str,
+    ) {
+        feed_until(terminal, cx, &format!("{command}\n"), needle);
+    }
+
+    /// The Ctrl-Cs the program has taken so far, counted by their own markers
+    /// rather than by lines that may scroll away.
+    fn interrupts(terminal: &Entity<Terminal>, cx: &mut gpui::TestAppContext) -> usize {
+        cx.update(|cx| {
+            let screen = terminal.read(cx).screen_text();
+            (1..=9)
+                .filter(|n| screen.contains(&format!("INTERRUPTED-{n}")))
+                .count()
+        })
+    }
+
+    fn wait_for_interrupts(
+        terminal: &Entity<Terminal>,
+        cx: &mut gpui::TestAppContext,
+        want: usize,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while interrupts(terminal, cx) < want {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the program never took Ctrl-C number {want}; it has taken {}",
+                interrupts(terminal, cx)
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// Ctrl-C names the program's interrupt and the user's copy at once, and a
+    /// terminal settles it by what is marked, as Windows Terminal does. Always handing it to the program instead is what
+    /// made a copy silently fail: the clipboard kept holding whatever was
+    /// already in it, so the paste in another tab came back with text from some
+    /// earlier copy and nothing said so — and the mark went with the keystroke,
+    /// so the copy could not even be retried.
+    #[gpui::test]
+    fn a_marked_ctrl_c_copies_and_the_next_one_interrupts(cx: &mut gpui::TestAppContext) {
+        let _ptys = RealPtys::allow(&cx.executor());
+        let terminal = interrupt_reporter(cx, "ctrl-c-copy");
+        run(
+            &terminal,
+            cx,
+            "seq 1 30 | while read i; do echo \"shell line $i\"; done",
+            "shell line 30",
+        );
+
+        // Nothing marked: the program gets its interrupt, and the clipboard is
+        // left as it was.
+        assert!(press(&terminal, cx, "ctrl-c"), "ctrl-c was swallowed");
+        wait_for_interrupts(&terminal, cx, 1);
+        assert_eq!(clipboard(cx), None, "ctrl-c copied with nothing marked");
+
+        select_line(&terminal, cx, "shell line 20");
+        assert!(
+            press(&terminal, cx, "ctrl-c"),
+            "ctrl-c with a mark was not taken as a copy"
+        );
+        assert_eq!(
+            clipboard(cx).as_deref(),
+            Some("shell line 20"),
+            "a marked ctrl-c did not reach the clipboard"
+        );
+        // The copy drops the mark, so the next ctrl-c is the interrupt — and
+        // this one never reached the program, which is the whole point: it is
+        // still running to say so.
+        assert_eq!(selected_lines(&terminal, cx), None);
+        wait_until_quiet(&terminal, cx);
+        assert_eq!(
+            interrupts(&terminal, cx),
+            1,
+            "the copy interrupted the program it was meant to leave alone"
+        );
+
+        assert!(
+            press(&terminal, cx, "ctrl-c"),
+            "ctrl-c with nothing marked was swallowed"
+        );
+        wait_for_interrupts(&terminal, cx, 2);
+        assert_eq!(
+            clipboard(cx).as_deref(),
+            Some("shell line 20"),
+            "the interrupt copied something as well"
+        );
+    }
+
+    /// A mark the user cannot see is not something Ctrl-C may take for a copy:
+    /// with a full-screen program over the shell's screen, those lines are
+    /// other text, so the key stays the program's interrupt.
+    #[gpui::test]
+    fn ctrl_c_interrupts_while_a_program_covers_the_mark(cx: &mut gpui::TestAppContext) {
+        let _ptys = RealPtys::allow(&cx.executor());
+        let terminal = interrupt_reporter(cx, "ctrl-c-covered");
+        run(
+            &terminal,
+            cx,
+            "seq 1 60 | while read i; do echo \"shell line $i\"; done",
+            "shell line 60",
+        );
+        select_line(&terminal, cx, "shell line 60");
+        run(
+            &terminal,
+            cx,
+            "printf '\\033[?1049h\\033[H\\033[2Jvim on screen\\n'",
+            "vim on screen",
+        );
+
+        assert!(
+            press(&terminal, cx, "ctrl-c"),
+            "ctrl-c was swallowed by a mark that is covered"
+        );
+        assert_eq!(
+            clipboard(cx),
+            None,
+            "ctrl-c copied a mark that is not on the screen being shown"
+        );
+        wait_for_interrupts(&terminal, cx, 1);
+    }
+
+    /// Nor is a mark output has carried up out of view: Ctrl-C pressed to stop
+    /// a stream of output is an interrupt, whatever was marked further up.
+    #[gpui::test]
+    fn ctrl_c_interrupts_once_the_mark_scrolls_out_of_view(cx: &mut gpui::TestAppContext) {
+        let _ptys = RealPtys::allow(&cx.executor());
+        let terminal = interrupt_reporter(cx, "ctrl-c-scrolled");
+        run(
+            &terminal,
+            cx,
+            "seq 1 5 | while read i; do echo \"shell line $i\"; done",
+            "shell line 5",
+        );
+        select_line(&terminal, cx, "shell line 5");
+        run(
+            &terminal,
+            cx,
+            "seq 1 80 | while read i; do echo \"more line $i\"; done",
+            "more line 80",
+        );
+        assert!(
+            selected_lines(&terminal, cx).is_some(),
+            "the mark did not follow its line"
+        );
+
+        assert!(
+            press(&terminal, cx, "ctrl-c"),
+            "ctrl-c was swallowed by a mark out of view"
+        );
+        assert_eq!(clipboard(cx), None, "ctrl-c copied a mark out of view");
+        wait_for_interrupts(&terminal, cx, 1);
+    }
+
+    /// The mark a user actually makes inside a program that has taken the mouse
+    /// — `set mouse=a` in vim, which is its default here — belongs to the
+    /// program, and a vim with no route to the system clipboard cannot put it
+    /// there either (`-xterm_clipboard`, no `Ms` to send OSC 52 with). So the
+    /// drag is forwarded and the terminal reads the cells it crossed: the mark
+    /// copies, which is what makes it look like it "just works" elsewhere.
+    #[gpui::test]
+    fn a_drag_the_program_takes_is_still_copyable(cx: &mut gpui::TestAppContext) {
+        let _ptys = RealPtys::allow(&cx.executor());
+        let terminal = scripted(cx, "program-drag");
+        print_shell_lines(&terminal, cx, 60);
+        // The program's own screen, with the mouse it asks for: click, drag and
+        // SGR coordinates, as `set mouse=a` sets up.
+        feed_until(
+            &terminal,
+            cx,
+            "\x1b[?1049h\x1b[?1000;1002;1006h\x1b[H\x1b[2Jvim says hello\n",
+            "vim says hello",
+        );
+
+        // The report trio the element sends when the program owns the mouse.
+        let drag =
+            |button: u8, pressed: bool, motion: bool, row: usize, column: usize| MouseReport {
+                button,
+                pressed,
+                motion,
+                row,
+                column,
+                ctrl: false,
+                alt: false,
+            };
+        cx.update(|cx| {
+            terminal.update(cx, |t, _| {
+                t.report_mouse(drag(0, true, false, 0, 0));
+                t.report_mouse(drag(0, true, true, 0, 5));
+                t.report_mouse(drag(0, true, true, 0, 13));
+                t.report_mouse(drag(0, false, false, 0, 13));
+            })
+        });
+        assert_eq!(
+            copy(&terminal, cx).as_deref(),
+            Some("vim says hello"),
+            "a drag handed to the program left nothing to copy"
+        );
+        // And nothing was drawn as if the terminal had made the selection: the
+        // program highlights those cells its own way.
+        cx.update(|cx| terminal.update(cx, |t, _| t.sync_selection()));
+        assert!(
+            !cx.update(|cx| terminal.read(cx).term.lock().selection.is_some()),
+            "the mirrored drag was also drawn as a terminal selection"
+        );
+
+        // A click is movement to the program, not a mark: it clears what the
+        // last drag left, so a copy afterwards gives nothing rather than
+        // yesterday's region.
+        cx.update(|cx| {
+            terminal.update(cx, |t, _| {
+                t.report_mouse(drag(0, true, false, 1, 2));
+                t.report_mouse(drag(0, false, false, 1, 2));
+            })
+        });
+        assert_eq!(
+            copy(&terminal, cx),
+            None,
+            "a click copied the region an earlier drag had marked"
+        );
+
+        // A drag leftwards marks the same cells, both ends included.
+        cx.update(|cx| {
+            terminal.update(cx, |t, _| {
+                t.report_mouse(drag(0, true, false, 0, 13));
+                t.report_mouse(drag(0, true, true, 0, 0));
+                t.report_mouse(drag(0, false, false, 0, 0));
+            })
+        });
+        assert_eq!(
+            copy(&terminal, cx).as_deref(),
+            Some("vim says hello"),
+            "a backwards drag lost its end cells"
+        );
+
+        // A program that takes presses and releases but no motion still
+        // marks from the press to the release.
+        cx.update(|cx| {
+            terminal.update(cx, |t, _| {
+                t.report_mouse(drag(0, true, false, 0, 4));
+                t.report_mouse(drag(0, false, false, 0, 7));
+            })
+        });
+        assert_eq!(copy(&terminal, cx).as_deref(), Some("says"));
+
+        // Other buttons extend, paste or open menus in the program: their
+        // drags are no mark of the user's, and leave the last one standing.
+        cx.update(|cx| {
+            terminal.update(cx, |t, _| {
+                t.report_mouse(drag(2, true, false, 0, 0));
+                t.report_mouse(drag(2, true, true, 0, 2));
+                t.report_mouse(drag(2, false, false, 0, 2));
+            })
+        });
+        assert_eq!(copy(&terminal, cx).as_deref(), Some("says"));
+
+        // Typing drops it too: it cannot survive behind a redraw.
+        cx.update(|cx| {
+            terminal.update(cx, |t, _| {
+                t.report_mouse(drag(0, true, false, 0, 0));
+                t.report_mouse(drag(0, true, true, 0, 13));
+                t.report_mouse(drag(0, false, false, 0, 13));
+            })
+        });
+        assert_eq!(copy(&terminal, cx).as_deref(), Some("vim says hello"));
+        // A key the terminal encodes from its name alone: a parsed Keystroke
+        // carries no `key_char`, which only the real platform fills in.
+        assert!(
+            press(&terminal, cx, "enter"),
+            "the key did not reach the program"
+        );
+        assert_eq!(
+            copy(&terminal, cx),
+            None,
+            "the mirrored mark survived a keystroke"
+        );
     }
 
     #[test]

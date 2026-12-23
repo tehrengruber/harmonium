@@ -74,7 +74,7 @@ struct Region {
     title: SharedString,
     /// What the fold's state is remembered under: the kind and the bar's line,
     /// so an edit anywhere else in the file leaves a fold as the user left it.
-    /// Two folds that open with the same words are one fold.
+    /// Folds that open with the same words are told apart by their order.
     key: SharedString,
     kind: Kind,
     /// Whether the bar offers a control at all: a callout whose marker carries
@@ -233,7 +233,17 @@ impl Folds {
             return;
         }
         *held = SharedString::from(text);
-        *self.0.regions.lock().expect("the folds lock") = Regions(Arc::new(regions(text)));
+        let found = regions(text);
+        let mut held = self.0.regions.lock().expect("the folds lock");
+        // The library parses an appended text only from its last block on,
+        // so the blocks before keep whatever the folds said of them. Typing
+        // the `</details>` that closes a fold makes one out of blocks parsed
+        // as plain text, and only a whole parse draws its bar: the revision
+        // asks for one whenever the folds are not the ones parsed with.
+        if held.0.as_slice() != found.as_slice() {
+            self.0.revision.fetch_add(1, Ordering::Relaxed);
+        }
+        *held = Regions(Arc::new(found));
     }
 
     /// The folds of the text last given to [`Folds::set_text`].
@@ -400,74 +410,121 @@ impl MarkdownPlugin for FoldBody {
     }
 }
 
-/// The foldable blocks of `text`, read line by line.
+/// At most this many folds are read from one text; past them the text is shown
+/// as written. Every block of a parse asks the folds which of them it belongs
+/// to, so their number multiplies the cost of every parse, and a file can be
+/// made of nothing but markers.
+const MAX_FOLDS: usize = 512;
+
+/// The foldable blocks of `text`, read line by line in one pass, in the order
+/// they start.
+///
+/// Fenced code is skipped: a marker or a closing tag inside a fence is code
+/// somebody wrote down, not a fold, the same line-wise look
+/// [`crate::thread::has_labelled_fence`] takes.
 fn regions(text: &str) -> Vec<Region> {
-    let lines = line_ends(text);
+    let lines = lines(text);
     let mut found = Vec::new();
-    let mut ix = 0;
-    while ix < lines.len() {
-        // The scan does not stop at a fold's end, so a fold inside one is
-        // found too, and belongs to both.
-        if let Some(region) = callout(text, &lines, ix).or_else(|| details(text, &lines, ix)) {
-            found.push(region);
+    // The `<details>` tags not closed yet, innermost last. A `</details>`
+    // closes the last of them; a tag that cannot fold still counts for
+    // that, as `None`.
+    let mut unclosed: Vec<Option<Opener>> = Vec::new();
+    let mut fence: Option<(char, usize)> = None;
+    for ix in 0..lines.len() {
+        let said = line(text, &lines, ix);
+        if let Some((mark, run, info)) = fence_line(said) {
+            match fence {
+                None => fence = Some((mark, run)),
+                Some((m, n)) if m == mark && run >= n && info.is_empty() => fence = None,
+                Some(_) => {}
+            }
+            continue;
         }
-        ix += 1;
+        if fence.is_some() {
+            continue;
+        }
+        if let Some(region) = callout(text, &lines, ix) {
+            found.push(region);
+            continue;
+        }
+        let said = said.trim_end();
+        if said.starts_with("<details") && said.ends_with('>') {
+            unclosed.push(opener(text, &lines, ix));
+        } else if said == "</details>" {
+            if let Some(Some(opener)) = unclosed.pop() {
+                found.extend(opener.closed_at(text, &lines, ix));
+            }
+        }
+    }
+    // A `<details>` is found at its close, so after the folds inside it.
+    found.sort_by_key(|region| region.line);
+    found.truncate(MAX_FOLDS);
+    // Folds whose bars say the same words are told apart by their order, so
+    // opening one does not open every other `Details`.
+    let mut seen: HashMap<SharedString, usize> = HashMap::new();
+    for region in &mut found {
+        let count = seen.entry(region.key.clone()).or_default();
+        if *count > 0 {
+            region.key = format!("{} #{count}", region.key).into();
+        }
+        *count += 1;
     }
     found
 }
 
-/// The end of each line's text, without its line feed.
-fn line_ends(text: &str) -> Vec<usize> {
-    let mut ends = Vec::new();
+/// A fence line: its mark, how many of them, and what follows the run.
+fn fence_line(said: &str) -> Option<(char, usize, &str)> {
+    let said = said.trim_start();
+    let mark = said.chars().next().filter(|c| *c == '`' || *c == '~')?;
+    let run = said.chars().take_while(|c| *c == mark).count();
+    (run >= 3).then(|| (mark, run, said[run..].trim()))
+}
+
+/// Each line's text, without its line feed or a carriage return before it.
+fn lines(text: &str) -> Vec<Range<usize>> {
+    let mut lines = Vec::new();
     let mut start = 0;
-    for (at, byte) in text.char_indices() {
-        if byte == '\n' {
-            ends.push(at);
-            start = at + 1;
-        }
+    for (at, _) in text.match_indices('\n') {
+        let end = if text[..at].ends_with('\r') {
+            at - 1
+        } else {
+            at
+        };
+        lines.push(start..end);
+        start = at + 1;
     }
     if start < text.len() {
-        ends.push(text.len());
+        lines.push(start..text.len());
     }
-    ends
+    lines
 }
 
-/// The byte a line begins at, given the ends: the line before it plus one.
-fn line_start(lines: &[usize], ix: usize) -> usize {
-    if ix == 0 {
-        0
-    } else {
-        lines[ix - 1] + 1
-    }
-}
-
-/// The text of line `ix`, without its line feed.
-fn line<'a>(text: &'a str, lines: &[usize], ix: usize) -> &'a str {
-    &text[line_start(lines, ix)..lines[ix]]
+/// The text of line `ix`.
+fn line<'a>(text: &'a str, lines: &[Range<usize>], ix: usize) -> &'a str {
+    &text[lines[ix].clone()]
 }
 
 /// A foldable callout starting at line `ix`, if the line is one.
 ///
 /// The marker is the first line of a quote at the left margin, opening with
-/// `[!type]` and carrying `-` for a fold closed by default, `+` for one open by
-/// default, or nothing for a callout that cannot fold. The text after it names
-/// the fold.
+/// `[!type]` right after its `>` and carrying `-` for a fold closed by default,
+/// `+` for one open by default, or nothing for a callout that cannot fold. The
+/// text after it names the fold.
 ///
 /// A marker whose line is not the whole of its paragraph is left alone: the bar
 /// replaces a block, and the block here would be the marker line and the text
 /// under it, so the text would go with the line.
-fn callout(text: &str, lines: &[usize], ix: usize) -> Option<Region> {
+fn callout(text: &str, lines: &[Range<usize>], ix: usize) -> Option<Region> {
     let written = line(text, lines, ix).trim_end();
-    if !written.starts_with('>') {
-        return None;
-    }
+    let quoted = written.strip_prefix('>')?;
     // Only the line that opens a quote is a marker: `[!note]` further down a
     // quote is text somebody quoted, not a callout of its own.
     if ix > 0 && line(text, lines, ix - 1).trim_end().starts_with('>') {
         return None;
     }
-    let marker = written.find("[!")?;
-    let body = written[marker..].strip_prefix("[!")?;
+    let at = quoted.trim_start();
+    let marker = written.len() - at.len();
+    let body = at.strip_prefix("[!")?;
     let (name, after) = body.split_once(']')?;
     if name.is_empty()
         || !name
@@ -496,11 +553,10 @@ fn callout(text: &str, lines: &[usize], ix: usize) -> Option<Region> {
         }
     }
     let title = if title.is_empty() {
+        // `name` is not empty, checked above.
         let mut named = name.chars();
-        match named.next() {
-            Some(first) => first.to_uppercase().collect::<String>() + named.as_str(),
-            None => "Note".to_string(),
-        }
+        let first = named.next().expect("a callout type");
+        first.to_uppercase().collect::<String>() + named.as_str()
     } else {
         title.to_string()
     };
@@ -510,14 +566,24 @@ fn callout(text: &str, lines: &[usize], ix: usize) -> Option<Region> {
         kind: Kind::Callout,
         foldable: sign.is_some(),
         open_by_default: sign != Some('-'),
-        line: line_start(lines, ix),
-        bar: line_start(lines, ix) + marker,
-        end: lines[last],
+        line: lines[ix].start,
+        bar: lines[ix].start + marker,
+        end: lines[last].end,
         close: None,
     })
 }
 
-/// A foldable HTML block starting at line `ix`, if the line opens one.
+/// A `<details>` tag that opens a fold, waiting for its `</details>`.
+struct Opener {
+    /// The tag's line.
+    ix: usize,
+    /// The tag as written.
+    tag: String,
+    title: Option<String>,
+    open: bool,
+}
+
+/// The fold that a `<details>` tag on line `ix` opens, if it can open one.
 ///
 /// `<details>` on a line of its own at the left margin and below a blank line,
 /// optionally naming its title with a `<summary>` line under it, and opening
@@ -532,7 +598,7 @@ fn callout(text: &str, lines: &[usize], ix: usize) -> Option<Region> {
 /// shows. The marker and the closing tag each need a blank line between them
 /// and what is inside, for the same reason: a bar replaces a block, and the
 /// block would be the tag together with its neighbour.
-fn details(text: &str, lines: &[usize], ix: usize) -> Option<Region> {
+fn opener(text: &str, lines: &[Range<usize>], ix: usize) -> Option<Opener> {
     // At the left margin, on a line of its own, after a blank line.
     let opened = line(text, lines, ix).trim_end();
     if !opened.starts_with("<details") {
@@ -542,7 +608,6 @@ fn details(text: &str, lines: &[usize], ix: usize) -> Option<Region> {
         return None;
     }
     let tag_end = opened.find('>')?;
-    let tag = &opened[..=tag_end];
     // Only `open` is read. A tag carrying any other attribute is left as it is
     // written, since harmonium cannot say what it asks for.
     let attributes: Vec<&str> = opened["<details".len()..tag_end]
@@ -567,41 +632,37 @@ fn details(text: &str, lines: &[usize], ix: usize) -> Option<Region> {
     if marker + 1 >= lines.len() || !line(text, lines, marker + 1).trim().is_empty() {
         return None;
     }
-    let mut depth = 1usize;
-    let mut next = marker + 1;
-    let close = loop {
-        next += 1;
-        if next >= lines.len() {
+    Some(Opener {
+        ix,
+        tag: opened[..=tag_end].to_string(),
+        title,
+        open: attributes.contains(&"open"),
+    })
+}
+
+impl Opener {
+    /// The fold this tag opens, closed by the `</details>` on line `close`.
+    fn closed_at(self, text: &str, lines: &[Range<usize>], close: usize) -> Option<Region> {
+        // The closing tag needs a blank line above it too.
+        if !line(text, lines, close - 1).trim().is_empty() {
             return None;
         }
-        let said = line(text, lines, next).trim_end();
-        if said.starts_with("<details") && said.ends_with('>') {
-            depth += 1;
-        } else if said == "</details>" {
-            depth -= 1;
-            if depth == 0 {
-                break next;
-            }
-        }
-    };
-    // And where it ends: the closing tag needs a blank line above it too.
-    if !line(text, lines, close - 1).trim().is_empty() {
-        return None;
+        let named = self.title.unwrap_or_else(|| "Details".to_string());
+        Some(Region {
+            // The tag alone says nothing: two `<details>` blocks in one file
+            // are mostly written just alike, and what tells them apart is the
+            // title.
+            key: format!("details {} {named}", self.tag).into(),
+            title: named.into(),
+            kind: Kind::Details,
+            foldable: true,
+            open_by_default: self.open,
+            line: lines[self.ix].start,
+            bar: lines[self.ix].start,
+            end: lines[close].end,
+            close: Some(lines[close].start),
+        })
     }
-    let named = title.clone().unwrap_or_else(|| "Details".to_string());
-    Some(Region {
-        // The tag alone says nothing: two `<details>` blocks in one file are
-        // mostly written just alike, and what tells them apart is the title.
-        key: format!("details {tag} {named}").into(),
-        title: named.into(),
-        kind: Kind::Details,
-        foldable: true,
-        open_by_default: attributes.contains(&"open"),
-        line: line_start(lines, ix),
-        bar: line_start(lines, ix),
-        end: lines[close],
-        close: Some(line_start(lines, close)),
-    })
 }
 
 /// The title `<summary>…</summary>` says, if `said` is nothing but that tag.
@@ -772,7 +833,7 @@ Tail.
     }
 
     /// The state of a fold is its kind and its title: an edit elsewhere leaves
-    /// it, and the same words twice in one file are one fold.
+    /// it, and the same words twice in one file are two folds, by their order.
     #[test]
     fn a_folds_state_is_keyed_on_what_its_bar_says() {
         let folds = Folds::default();
@@ -804,6 +865,86 @@ Tail.
         assert_ne!(pair.0[0].key, pair.0[1].key);
         folds.toggle(&pair.0[0]);
         assert!(folds.open(&pair.0[0]) && !folds.open(&pair.0[1]));
+        // Nor are two with no summary, which say the same `Details`.
+        let alike = "<details>\n\nsaid\n\n</details>\n\n<details>\n\nsaid\n\n</details>\n";
+        let folds = Folds::default();
+        folds.set_text(alike);
+        let pair = folds.regions();
+        assert_eq!(pair.0.len(), 2);
+        folds.toggle(&pair.0[1]);
+        assert!(!folds.open(&pair.0[0]) && folds.open(&pair.0[1]));
+    }
+
+    /// A marker is `[!type]` right after the quote's `>`: further along the
+    /// line it is quoted text, and a quote inside a quote is not a callout.
+    #[test]
+    fn a_marker_opens_its_line() {
+        assert_eq!(found("> see [!note]- here\n").len(), 0);
+        assert_eq!(found("> > [!note]- nested\n").len(), 0);
+        let text = ">   [!note]- Spaced\n>\n> body\n";
+        assert_eq!(found(text)[0].bar, text.find("[!").unwrap());
+    }
+
+    /// What a fence holds is code: a tag or a marker in it is not a fold, and
+    /// a closing tag in it does not close one outside.
+    #[test]
+    fn a_fence_hides_its_markers() {
+        let fenced = "```\n\n<details>\n\nsaid\n\n</details>\n```\n";
+        assert_eq!(found(fenced).len(), 0);
+        let quoted = "~~~\n> [!note]- x\n>\n> y\n~~~\n";
+        assert_eq!(found(quoted).len(), 0);
+        let around = "<details>\n\n```html\n\n<details>\n\n</details>\n```\n\n</details>\n";
+        let found = found(around);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].end, around.trim_end().len());
+    }
+
+    /// A file written with CRLF ends its folds where Markdown does, before the
+    /// line's carriage return.
+    #[test]
+    fn crlf_lines_end_before_the_carriage_return() {
+        let text = "> [!note]- Title\r\n>\r\n> body\r\n\r\nafter\r\n";
+        let found = found(text);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].end, text.find("body").unwrap() + "body".len());
+        let html = "<details>\r\n\r\nbody\r\n\r\n</details>\r\n";
+        assert_eq!(regions(html)[0].end, html.len() - 2);
+    }
+
+    /// A text of nothing but unclosed tags, or of nothing but markers, is
+    /// read in one pass, and gives at most [`MAX_FOLDS`] folds.
+    #[test]
+    fn a_hostile_text_is_read_in_one_pass() {
+        let tags = "<details>\n\n".repeat(90_000);
+        let started = std::time::Instant::now();
+        assert_eq!(found(&tags).len(), 0);
+        let markers = "> [!a]-\n\n".repeat(90_000);
+        assert_eq!(found(&markers).len(), MAX_FOLDS);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Typing the `</details>` that closes a fold makes a fold out of blocks
+    /// already parsed as text. The library parses an appended text from its
+    /// last block on, so the revision has to ask for a whole parse.
+    #[test]
+    fn a_fold_closed_by_an_edit_moves_the_revision() {
+        let folds = Folds::default();
+        let open = "<details>\n<summary>S</summary>\n\nbody\n\n";
+        folds.set_text(open);
+        let before = folds.revision();
+        folds.set_text(&format!("{open}x"));
+        assert_eq!(folds.revision(), before, "an edit that makes no fold");
+        folds.set_text(&format!("{open}</details>\n"));
+        assert_ne!(folds.revision(), before);
+        let closed = format!("{open}</details>\n");
+        assert_eq!(
+            shape(&parse(&closed, &folds)),
+            [("bar", ""), ("hidden", ""), ("hidden", "")]
+        );
     }
 
     /// What [`Folds::toggle`] does to the text has to reach the parse, so the

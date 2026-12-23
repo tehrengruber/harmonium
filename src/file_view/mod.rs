@@ -688,8 +688,10 @@ fn tools() -> Vec<Tool> {
              selectable and copied as its source, without images, raw HTML shown as \
              written except that two blocks fold to a bar the user clicks to open: an \
              HTML <details> with its <summary>, and an Obsidian callout whose marker \
-             carries a sign (`> [!note]- Title` collapsed, `+` open). Use them for what \
-             the user should not have to scroll past. \
+             carries a sign (`> [!note]- Title` collapsed, `+` open), each tag and marker \
+             at the left margin with a blank line between it and the body (a bare `>` \
+             line under a callout's marker). Use them for what the user should not \
+             have to scroll past. \
              Anything else is refused, and the answer says why.",
             MAX_FILE_BYTES / 1024 / 1024,
             pdf::MAX_PAGES,

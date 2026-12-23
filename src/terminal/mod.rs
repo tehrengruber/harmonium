@@ -228,6 +228,21 @@ pub struct Terminal {
     /// Its release has to be forwarded too, wherever the pointer ends up —
     /// but a release whose press we never sent must not leak through.
     mouse_pressed: bool,
+    /// The ends of a drag that was handed over to a program owning the mouse,
+    /// as viewport cells: `(anchor, tip)`.
+    program_drag: Option<((usize, usize), (usize, usize))>,
+    /// What such a drag went over, read off the grid when the button came up.
+    ///
+    /// A program that asks for the mouse — `set mouse=a` in vim, its own
+    /// default on a machine like this one — selects its own text, and a vim
+    /// with no route to the system clipboard (`-xterm_clipboard`, and no `Ms`
+    /// capability to send OSC 52 with) leaves the user holding a marked region
+    /// that no copy chord can see. The terminal knows which cells the drag
+    /// crossed, so it reads them itself: the program's mark becomes copyable as
+    /// though the terminal had made it. It is never drawn, since the program
+    /// highlights those cells its own way, and any keystroke drops it, so it
+    /// cannot go stale behind a redraw.
+    program_selection: Option<String>,
     /// Set while a selection drag is held past the top/bottom edge; the task
     /// repeats the scroll because a pointer held still emits no more events.
     autoscroll: Option<DragAutoscroll>,
@@ -338,6 +353,8 @@ impl Terminal {
                 selection_alt_screen: false,
                 last_mouse_cell: None,
                 mouse_pressed: false,
+                program_drag: None,
+                program_selection: None,
                 autoscroll: None,
                 autoscroll_task: None,
                 scroll_remainder: 0.,
@@ -845,6 +862,9 @@ impl Terminal {
             });
             self.pending_selection = None;
         }
+        // Whatever the program had marked is superseded by a mark of ours.
+        self.program_selection = None;
+        self.program_drag = None;
         self.selection_history = history;
         self.selection_alt_screen = alt_screen;
         self.selecting = true;
@@ -925,7 +945,35 @@ impl Terminal {
     fn clear_selection(&mut self) {
         self.selection = None;
         self.pending_selection = None;
+        self.program_selection = None;
         self.term.lock().selection = None;
+    }
+
+    /// The text a drag handed to the program went over, between the cells it
+    /// started and ended on. Read through the parser's own `Selection`, so what
+    /// it copies is what the same drag over a terminal-owned screen would:
+    /// trailing blanks off each row, the tip's own cell included.
+    fn dragged_text(&self, anchor: (usize, usize), tip: (usize, usize)) -> Option<String> {
+        let mut term = self.term.lock();
+        let offset = term.grid().display_offset() as i32;
+        let last_column = term.columns().saturating_sub(1);
+        let point = |cell: (usize, usize)| {
+            GridPoint::new(
+                Line(cell.0 as i32 - offset),
+                Column(cell.1.min(last_column)),
+            )
+        };
+        let mut selection = Selection::new(SelectionType::Simple, point(anchor), Side::Left);
+        selection.update(point(tip), Side::Right);
+        term.selection = Some(selection);
+        let text = term
+            .selection_to_string()
+            .filter(|text| !text.trim().is_empty());
+        // Hand the parser's copy straight back: `sync_selection` decides what
+        // stands there, and a drag the program kept is not a selection of ours
+        // to draw.
+        term.selection = None;
+        text
     }
 
     /// Whether the running program asked to receive mouse events. Callers
@@ -962,6 +1010,30 @@ impl Terminal {
         self.last_mouse_cell = Some((report.row, report.column));
         if !report.motion {
             self.mouse_pressed = report.pressed;
+        }
+
+        // Keep the ends of a drag the program is making its own selection with,
+        // and read the cells under them when the button comes up: see
+        // [`Terminal::program_selection`].
+        let cell = (report.row, report.column);
+        match (report.motion, report.pressed) {
+            (false, true) => self.program_drag = Some((cell, cell)),
+            (true, true) => {
+                if let Some((_, tip)) = self.program_drag.as_mut() {
+                    *tip = cell;
+                }
+            }
+            (false, false) => {
+                let drag = self.program_drag.take();
+                // A press and a release in the same cell is a click, which the
+                // program took as movement, not a mark: it clears whatever the
+                // last drag left.
+                self.program_selection = drag
+                    .filter(|(anchor, tip)| anchor != tip)
+                    .and_then(|(anchor, tip)| self.dragged_text(anchor, tip));
+            }
+            // A motion report with no button held says nothing about a drag.
+            (true, false) => {}
         }
 
         let mut code = report.button;
@@ -1053,10 +1125,18 @@ impl Terminal {
 
     pub fn selection_text(&mut self) -> Option<String> {
         self.sync_selection();
-        self.term
+        let ours = self
+            .term
             .lock()
             .selection_to_string()
-            .filter(|s| !s.is_empty())
+            .filter(|text| !text.is_empty());
+        if ours.is_some() {
+            return ours;
+        }
+        // Nothing of ours is marked, so the only mark there can be is a drag the
+        // program was given — which is what a copy has to fall back on while it
+        // owns the mouse.
+        self.program_selection.clone()
     }
 
     pub fn shutdown(&self) {
@@ -2243,6 +2323,95 @@ pub(crate) mod tests {
         );
         wait_for_interrupts(&terminal, cx, 1);
     }
+    /// The mark a user actually makes inside a program that has taken the mouse
+    /// — `set mouse=a` in vim, which is its default here — belongs to the
+    /// program, and a vim with no route to the system clipboard cannot put it
+    /// there either (`-xterm_clipboard`, no `Ms` to send OSC 52 with). So the
+    /// drag is forwarded and the terminal reads the cells it crossed: the mark
+    /// copies, which is what makes it look like it "just works" elsewhere.
+    #[gpui::test]
+    fn a_drag_the_program_takes_is_still_copyable(cx: &mut gpui::TestAppContext) {
+        let _ptys = RealPtys::allow(&cx.executor());
+        let terminal = scripted(cx, "program-drag");
+        print_shell_lines(&terminal, cx, 60);
+        // The program's own screen, with the mouse it asks for: click, drag and
+        // SGR coordinates, as `set mouse=a` sets up.
+        feed_until(
+            &terminal,
+            cx,
+            "\x1b[?1049h\x1b[?1000;1002;1006h\x1b[H\x1b[2Jvim says hello\n",
+            "vim says hello",
+        );
+
+        // The report trio the element sends when the program owns the mouse.
+        let drag =
+            |button: u8, pressed: bool, motion: bool, row: usize, column: usize| MouseReport {
+                button,
+                pressed,
+                motion,
+                row,
+                column,
+                ctrl: false,
+                alt: false,
+            };
+        cx.update(|cx| {
+            terminal.update(cx, |t, _| {
+                t.report_mouse(drag(0, true, false, 0, 0));
+                t.report_mouse(drag(0, true, true, 0, 5));
+                t.report_mouse(drag(0, true, true, 0, 13));
+                t.report_mouse(drag(0, false, false, 0, 13));
+            })
+        });
+        assert_eq!(
+            copy(&terminal, cx).as_deref(),
+            Some("vim says hello"),
+            "a drag handed to the program left nothing to copy"
+        );
+        // And nothing was drawn as if the terminal had made the selection: the
+        // program highlights those cells its own way.
+        cx.update(|cx| terminal.update(cx, |t, _| t.sync_selection()));
+        assert!(
+            !cx.update(|cx| terminal.read(cx).term.lock().selection.is_some()),
+            "the mirrored drag was also drawn as a terminal selection"
+        );
+
+        // A click is movement to the program, not a mark: it clears what the
+        // last drag left, so a copy afterwards gives nothing rather than
+        // yesterday's region.
+        cx.update(|cx| {
+            terminal.update(cx, |t, _| {
+                t.report_mouse(drag(0, true, false, 1, 2));
+                t.report_mouse(drag(0, false, false, 1, 2));
+            })
+        });
+        assert_eq!(
+            copy(&terminal, cx),
+            None,
+            "a click copied the region an earlier drag had marked"
+        );
+
+        // Typing drops it too: it cannot survive behind a redraw.
+        cx.update(|cx| {
+            terminal.update(cx, |t, _| {
+                t.report_mouse(drag(0, true, false, 0, 0));
+                t.report_mouse(drag(0, true, true, 0, 13));
+                t.report_mouse(drag(0, false, false, 0, 13));
+            })
+        });
+        assert_eq!(copy(&terminal, cx).as_deref(), Some("vim says hello"));
+        // A key the terminal encodes from its name alone: a parsed Keystroke
+        // carries no `key_char`, which only the real platform fills in.
+        assert!(
+            press(&terminal, cx, "enter"),
+            "the key did not reach the program"
+        );
+        assert_eq!(
+            copy(&terminal, cx),
+            None,
+            "the mirrored mark survived a keystroke"
+        );
+    }
+
     #[test]
     fn search_queries_are_literal() {
         // A search box is not a regex console: metacharacters match themselves.

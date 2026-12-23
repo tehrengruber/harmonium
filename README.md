@@ -198,7 +198,7 @@ On macOS, `cmd` replaces `ctrl-shift` and `ctrl`.
 | Key | |
 | --- | --- |
 | `ctrl-shift-c` / `ctrl-shift-v` | copy / paste in a terminal |
-| `ctrl-c` | in a terminal, copy what is marked; with nothing marked, the program's interrupt |
+| `ctrl-c` | in a terminal, copy what is marked — the terminal's own selection, or the cells a drag crossed inside a program that took the mouse; with nothing marked, the program's interrupt |
 | `ctrl-shift-n` | new task in the current project |
 | `ctrl-shift-t` | new shell tab |
 | `ctrl-shift-f` | search the terminal's scrollback, or the review diff or conversation |

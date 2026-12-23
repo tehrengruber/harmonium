@@ -675,6 +675,10 @@ impl Terminal {
     /// Shift with Page Up or Down pages through the scrollback instead, as
     /// in most terminals, the program's or not. On the alternate screen
     /// there is none, and the program gets the key.
+    ///
+    /// A bare Ctrl-C is the copy chord while something is marked, and the
+    /// program's interrupt at every other moment — see the comment where it
+    /// is decided.
     pub fn try_keystroke(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) -> bool {
         let mode = *self.term.lock().mode();
         let mods = &keystroke.modifiers;
@@ -687,6 +691,27 @@ impl Terminal {
             };
             if let Some(page) = page {
                 self.term.lock().scroll_display(page);
+                cx.notify();
+                return true;
+            }
+        }
+        // Ctrl-C names the program's interrupt and the user's copy at once, and
+        // a terminal cannot serve both. What is marked decides, as it does in
+        // gnome-terminal, Konsole and Windows Terminal: with a selection on
+        // screen, Ctrl-C copies it; with none, the program gets its SIGINT.
+        //
+        // The copy drops the mark, so a second Ctrl-C is the interrupt without
+        // first having to click to clear the selection — the trap every
+        // terminal that copies this way has to answer for. And the selection
+        // has to be *on* the screen being shown to copy at all: a mark left on
+        // the shell's grid while a full-screen program covers it reads as
+        // nothing selected here, and the program keeps its interrupt. Ahead of
+        // the exited check below, because a mark in a tab whose program has
+        // gone is only ever a copy.
+        if keystroke.key == "c" && mods.control && !(mods.shift || mods.alt || mods.platform) {
+            if let Some(text) = self.selection_text() {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                self.clear_selection();
                 cx.notify();
                 return true;
             }
@@ -1740,18 +1765,28 @@ pub(crate) mod tests {
     /// line-buffered, so a write that does not end in a newline would never
     /// arrive.
     fn scripted(cx: &mut gpui::TestAppContext, id: &str) -> Entity<Terminal> {
+        scripted_running(cx, id, "stty -echo; exec cat")
+    }
+
+    /// The same, running another command — `cat -v` to see what the program
+    /// was actually handed, control characters and all.
+    fn scripted_running(
+        cx: &mut gpui::TestAppContext,
+        id: &str,
+        command: &str,
+    ) -> Entity<Terminal> {
         cx.update(|cx| {
             Terminal::create(
                 id.to_string(),
                 "/bin/sh".to_string(),
-                vec!["-c".to_string(), "stty -echo; exec cat".to_string()],
+                vec!["-c".to_string(), command.to_string()],
                 Vec::new(),
                 std::env::temp_dir(),
                 false,
                 cx,
             )
         })
-        .expect("spawning cat")
+        .expect("spawning the scripted program")
     }
 
     /// Write to the PTY and wait for the parser to have drawn it, then for the
@@ -1765,6 +1800,16 @@ pub(crate) mod tests {
         needle: &str,
     ) {
         cx.update(|cx| terminal.read(cx).write(text.as_bytes().to_vec()));
+        wait_for_on_screen(terminal, cx, needle);
+    }
+
+    /// Wait for `needle` to be drawn, for anything that put it there was not
+    /// written by this helper.
+    fn wait_for_on_screen(
+        terminal: &Entity<Terminal>,
+        cx: &mut gpui::TestAppContext,
+        needle: &str,
+    ) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             let drawn = cx.update(|cx| terminal.read(cx).screen_text());
@@ -2022,6 +2067,182 @@ pub(crate) mod tests {
         );
     }
 
+    /// The keystroke handling's own entry point: what `TerminalView` calls for
+    /// every key the terminal has the keyboard for.
+    fn press(
+        terminal: &Entity<Terminal>,
+        cx: &mut gpui::TestAppContext,
+        key: &'static str,
+    ) -> bool {
+        let key = Keystroke::parse(key).expect("a keystroke");
+        cx.update(|cx| terminal.update(cx, |t, cx| t.try_keystroke(&key, cx)))
+    }
+
+    fn clipboard(cx: &mut gpui::TestAppContext) -> Option<String> {
+        cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
+    }
+
+    /// The same, with `cat -v`: control characters come back drawn as `^C`, so
+    /// a test can see whether the program was handed a keystroke or the
+    /// terminal kept it for itself. (Worth knowing that the PTY here leaves the
+    /// byte to the program rather than raising the signal, which is why the
+    /// A shell that reports every Ctrl-C it is actually sent, and survives
+    /// them: the line discipline turns a Ctrl-C written to the PTY into a
+    /// SIGINT, so the counter on screen is the only honest way to tell a
+    /// keystroke the terminal kept from one it handed to the program. Output is
+    /// A shell that runs the commands a test feeds it and reports every Ctrl-C
+    /// it is actually sent. The line discipline turns a written 0x03 into a
+    /// SIGINT, so a marker on screen is the only honest way to tell a keystroke
+    /// the terminal kept for a copy from one it handed to the program — the
+    /// byte itself comes back as nothing, and the program carries on.
+    fn interrupt_reporter(cx: &mut gpui::TestAppContext, id: &str) -> Entity<Terminal> {
+        cx.update(|cx| {
+            Terminal::create(
+                id.to_string(),
+                "/bin/sh".to_string(),
+                vec![
+                    "-c".to_string(),
+                    "stty -echo; i=0; trap 'i=$((i+1)); echo INTERRUPTED-$i' INT; \
+                     while read -r line; do eval \"$line\"; done"
+                        .to_string(),
+                ],
+                Vec::new(),
+                std::env::temp_dir(),
+                false,
+                cx,
+            )
+        })
+        .expect("spawning the reporter shell")
+    }
+
+    /// Run a shell command in the tab and wait for the output it is expected to
+    /// produce.
+    fn run(
+        terminal: &Entity<Terminal>,
+        cx: &mut gpui::TestAppContext,
+        command: &str,
+        needle: &str,
+    ) {
+        feed_until(terminal, cx, &format!("{command}\n"), needle);
+    }
+
+    /// The Ctrl-Cs the program has taken so far, counted by their own markers
+    /// rather than by lines that may scroll away.
+    fn interrupts(terminal: &Entity<Terminal>, cx: &mut gpui::TestAppContext) -> usize {
+        cx.update(|cx| {
+            let screen = terminal.read(cx).screen_text();
+            (1..=9)
+                .filter(|n| screen.contains(&format!("INTERRUPTED-{n}")))
+                .count()
+        })
+    }
+
+    fn wait_for_interrupts(
+        terminal: &Entity<Terminal>,
+        cx: &mut gpui::TestAppContext,
+        want: usize,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while interrupts(terminal, cx) < want {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the program never took Ctrl-C number {want}; it has taken {}",
+                interrupts(terminal, cx)
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// Ctrl-C names the program's interrupt and the user's copy at once, and a
+    /// terminal settles it by what is marked, as gnome-terminal, Konsole and
+    /// Windows Terminal do. Always handing it to the program instead is what
+    /// made a copy silently fail: the clipboard kept holding whatever was
+    /// already in it, so the paste in another tab came back with text from some
+    /// earlier copy and nothing said so — and the mark went with the keystroke,
+    /// so the copy could not even be retried.
+    #[gpui::test]
+    fn a_marked_ctrl_c_copies_and_the_next_one_interrupts(cx: &mut gpui::TestAppContext) {
+        let _ptys = RealPtys::allow(&cx.executor());
+        let terminal = interrupt_reporter(cx, "ctrl-c-copy");
+        run(
+            &terminal,
+            cx,
+            "seq 1 30 | while read i; do echo \"shell line $i\"; done",
+            "shell line 30",
+        );
+
+        // Nothing marked: the program gets its interrupt, and the clipboard is
+        // left as it was.
+        assert!(press(&terminal, cx, "ctrl-c"), "ctrl-c was swallowed");
+        wait_for_interrupts(&terminal, cx, 1);
+        assert_eq!(clipboard(cx), None, "ctrl-c copied with nothing marked");
+
+        select_line(&terminal, cx, "shell line 20");
+        assert!(
+            press(&terminal, cx, "ctrl-c"),
+            "ctrl-c with a mark was not taken as a copy"
+        );
+        assert_eq!(
+            clipboard(cx).as_deref(),
+            Some("shell line 20"),
+            "a marked ctrl-c did not reach the clipboard"
+        );
+        // The copy drops the mark, so the next ctrl-c is the interrupt — and
+        // this one never reached the program, which is the whole point: it is
+        // still running to say so.
+        assert_eq!(selected_lines(&terminal, cx), None);
+        wait_until_quiet(&terminal, cx);
+        assert_eq!(
+            interrupts(&terminal, cx),
+            1,
+            "the copy interrupted the program it was meant to leave alone"
+        );
+
+        assert!(
+            press(&terminal, cx, "ctrl-c"),
+            "ctrl-c with nothing marked was swallowed"
+        );
+        wait_for_interrupts(&terminal, cx, 2);
+        assert_eq!(
+            clipboard(cx).as_deref(),
+            Some("shell line 20"),
+            "the interrupt copied something as well"
+        );
+    }
+
+    /// A mark the user cannot see is not something Ctrl-C may take for a copy:
+    /// with a full-screen program over the shell's screen, those lines are
+    /// other text, so the key stays the program's interrupt. The copy chord
+    /// that means only copying still has the mark's text to give.
+    #[gpui::test]
+    fn ctrl_c_interrupts_while_a_program_covers_the_mark(cx: &mut gpui::TestAppContext) {
+        let _ptys = RealPtys::allow(&cx.executor());
+        let terminal = interrupt_reporter(cx, "ctrl-c-covered");
+        run(
+            &terminal,
+            cx,
+            "seq 1 60 | while read i; do echo \"shell line $i\"; done",
+            "shell line 60",
+        );
+        select_line(&terminal, cx, "shell line 60");
+        run(
+            &terminal,
+            cx,
+            "printf '\\033[?1049h\\033[H\\033[2Jvim on screen\\n'",
+            "vim on screen",
+        );
+
+        assert!(
+            press(&terminal, cx, "ctrl-c"),
+            "ctrl-c was swallowed by a mark that is off screen"
+        );
+        assert_eq!(
+            clipboard(cx),
+            None,
+            "ctrl-c copied a mark that is not on the screen being shown"
+        );
+        wait_for_interrupts(&terminal, cx, 1);
+    }
     #[test]
     fn search_queries_are_literal() {
         // A search box is not a regex console: metacharacters match themselves.

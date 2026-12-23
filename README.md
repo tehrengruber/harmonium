@@ -97,8 +97,8 @@ header, or `ctrl-shift-f` from anywhere, which searches what is on screen — a
 terminal's scrollback, a review's diff, a file's words. Markdown's preview and
 a PDF's pages highlight every match and step through them (`enter`,
 `shift-enter`); a code editor searches its own buffer. An editing Markdown tab
-has one bar for its two panes: it searches the one you were typing in, and
-the bar's **in the text** button picks the other.
+has one bar for its two panes: it searches the one you click in, and the
+bar's **in the text** button picks the other.
 
 Messages and review threads render Markdown, including LaTeX math (`$…$`,
 `$$…$$`), typeset in a separate, resource-limited `harmonium-math` process.

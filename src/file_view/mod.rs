@@ -42,6 +42,16 @@
 //! What is shown is the bytes that were checked; later changes to the file
 //! reach the tab only when the agent shows it again or the user reloads it.
 //!
+//! # Searching what is shown
+//!
+//! Every tab with text has a find bar, and the app's search shortcut reaches
+//! whichever one is on screen ([`crate::workspace`]): a terminal's
+//! scrollback, a review's diff, or a file's words. Text and Markdown search
+//! in the app, which has their text already; a PDF cannot, because nothing
+//! that parses a document runs here, so its text is read out and matched in
+//! the renderer, and only the box of each match crosses back
+//! ([`pdf`] and [`pdf_protocol`]). An image has nothing to search.
+//!
 //! # Opening and editing files
 //!
 //! The user can open any of an agent's files ([`Host::open_file`], from the
@@ -81,7 +91,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::extension::{
-    AgentInfo, Extension, FileOpener, Host, OpenDone, TabEdits, TabView, WorkspaceEvent,
+    AgentInfo, Extension, FileOpener, Host, OpenDone, Searchable, TabEdits, TabSearch, TabView,
+    WorkspaceEvent,
 };
 use crate::mcp::protocol::{FileArg, FileOp, FileOutcome, Tool, MAX_FILE_BYTES};
 use crate::mcp::{self, Call, FileDone, Mcp};
@@ -120,6 +131,7 @@ const MAX_SIDE: u32 = 8192;
 
 pub fn install(host: &Host, mcp: &Mcp, cx: &mut App) {
     text_file::init(cx);
+    pdf::init(cx);
     let owned = Rc::new(RefCell::new(HashSet::new()));
     let texts = Rc::new(RefCell::new(HashMap::new()));
     let (forgets, forgets_texts) = (owned.clone(), texts.clone());
@@ -570,7 +582,7 @@ impl FileTools {
             (Content::Pdf(document), _) => {
                 let pages = document.pages();
                 let view = cx.new(|cx| PdfView::new(path, document, window, cx));
-                ("pdf", Extent::Pdf { pages }, focused(view, cx))
+                ("pdf", Extent::Pdf { pages }, searchable(view, cx))
             }
             (Content::Markdown(text) | Content::Code(text), _) => {
                 let lines = text.text.lines().count();
@@ -637,15 +649,26 @@ fn focused<V: Render + Focusable>(view: Entity<V>, cx: &App) -> TabView {
         focus: Some(view.focus_handle(cx)),
         view: view.into(),
         edits: None,
+        search: None,
     }
 }
 
-/// [`focused`], for a view the user edits: its tab is marked while it has
+/// [`focused`], for a view whose text the user can search: the app's search
+/// shortcut reaches its find bar while the tab is on screen.
+fn searchable<V: Render + Focusable + Searchable>(view: Entity<V>, cx: &App) -> TabView {
+    let search = TabSearch::of(&view);
+    TabView {
+        search: Some(search),
+        ..focused(view, cx)
+    }
+}
+
+/// [`searchable`], for a view the user edits: its tab is marked while it has
 /// unsaved edits, and closing it asks first.
 fn editable(view: Entity<TextFileView>, cx: &App) -> TabView {
     TabView {
         edits: Some(TabEdits::of(&view)),
-        ..focused(view, cx)
+        ..searchable(view, cx)
     }
 }
 

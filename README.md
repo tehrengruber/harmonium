@@ -64,7 +64,7 @@ and these tools:
 | --- | --- |
 | `list_agents`, `list_projects`, `send_message`, `spawn_agent` | message other agents and ask for new ones; a message an agent may not send yet, and every spawn, waits for you to allow it in the **Messages** tab |
 | `close_after_merge` | an agent closes itself once git shows its branch merged into another agent's checkout (and no PR is open) |
-| `show_file` | opens an image (PNG, JPEG, GIF, WebP, BMP), a PDF or Markdown in a tab beside the agent; Markdown is selectable, for drafts the user is to answer, and editable beside a live preview (Edit, Save or cmd/ctrl-S, Reload; a ● before the name marks unsaved edits, and closing asks to save them) |
+| `show_file` | opens an image (PNG, JPEG, GIF, WebP, BMP), a PDF or Markdown in a tab beside the agent; Markdown is selectable, for drafts the user is to answer, and editable beside a live preview (Edit, Save or cmd/ctrl-S, Reload; a ● before the name marks unsaved edits, and closing asks to save them); a PDF, Markdown or text tab searches with `ctrl-f` |
 | `get_review`, `review_*`, `reply_to_thread`, `resolve_thread` | read your review of its changes and answer in its threads |
 
 **Messaging** in the task form and the agent dialog lets an agent message
@@ -92,13 +92,23 @@ tab: **Save mine first**, **Let it edit** or **Stop it**. opencode has no such
 hooks, and a shell command writing the file asks nothing either: the watch
 catches both. With harmonium unreachable, the edit goes ahead.
 
+Every tab with text can be searched: `ctrl-f` in it, or **Find** in its
+header, or `ctrl-shift-f` from anywhere, which searches what is on screen — a
+terminal's scrollback, a review's diff, a file's words. Markdown's preview and
+a PDF's pages highlight every match and step through them (`enter`,
+`shift-enter`); a code editor searches its own buffer. An editing Markdown tab
+has one bar for its two panes, aimed at the pane your keyboard is in: `ctrl-f`
+moves it, and the bar's **in the text** button picks the other.
+
 Messages and review threads render Markdown, including LaTeX math (`$…$`,
 `$$…$$`), typeset in a separate, resource-limited `harmonium-math` process.
 
 Safety: `show_file` contents are read inside the agent's sandbox and sent as
 bytes, checked by content, which must match the file name; harmonium never
 opens a path an agent names. PDFs are rendered in a separate, resource-limited
-`harmonium-pdf` process per tab. Opening a file from the review, saving an
+`harmonium-pdf` process per tab, which also reads out and searches their text:
+no string from a PDF reaches the app, only the box of each match. Opening a
+file from the review, saving an
 edited one and watching it go through the agent's `harmonium-mcp` too; a
 save only replaces the content the edit started from, so a file changed
 meanwhile is not overwritten without asking.
@@ -148,7 +158,8 @@ comment to the review, `ctrl-shift-enter` sends it now. `ctrl-f` (or
 **Find**) searches the whole diff, **Find** in a file's title just that
 file. **Open** in a file's title opens the agent's file in a tab to edit:
 code highlighted, Markdown beside a live preview (`ctrl-f` finds in it);
-images and PDFs in their viewers, anything else not text is refused with
+images and PDFs in their viewers, a PDF searchable with `ctrl-f` too, anything
+else not text is refused with
 why. Send the review as *approve*, *request changes* or *comment*.
 Threads, past reviews and outdated comments are listed under Conversation,
 whose field (`ctrl-f`) finds text in its messages, unfolding a thread to
@@ -217,7 +228,7 @@ On macOS, `cmd` replaces `ctrl-shift` and `ctrl`.
 | `ctrl-shift-c` / `ctrl-shift-v` | copy / paste in a terminal |
 | `ctrl-shift-n` | new task in the current project |
 | `ctrl-shift-t` | new shell tab |
-| `ctrl-shift-f` | search the terminal's scrollback, or the review diff or conversation |
+| `ctrl-shift-f` | search what is on screen: a terminal's scrollback, a review's diff or conversation, a file's text |
 | `ctrl-shift-p` | sidebar filter |
 | `pageup` / `pagedown` | page through the tab on screen (a terminal's program gets them) |
 | `shift-pageup` / `shift-pagedown` | page through a terminal's scrollback |

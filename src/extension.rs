@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::{
-    div, AnyView, App, Div, Entity, FocusHandle, InteractiveElement as _, IntoElement,
+    div, AnyView, App, Context, Div, Entity, FocusHandle, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, Styled as _, Subscription, WeakEntity, Window,
 };
 use gpui_component::tab::Tab;
@@ -230,6 +230,9 @@ pub struct TabView {
     /// For a view that can hold edits not saved yet: its tab is marked
     /// while it does, and closing it asks first.
     pub edits: Option<TabEdits>,
+    /// For a view with text to search: what the app's search shortcut does
+    /// while the tab is on screen, which its own shortcut does in any case.
+    pub search: Option<TabSearch>,
 }
 
 impl<V: Render> From<Entity<V>> for TabView {
@@ -238,7 +241,35 @@ impl<V: Render> From<Entity<V>> for TabView {
             view: view.into(),
             focus: None,
             edits: None,
+            search: None,
         }
+    }
+}
+
+/// A tab's view whose text the user can search: [`TabSearch::find`] opens its
+/// find bar, which is what the tab's own shortcut does.
+pub trait Searchable: Render {
+    fn find(&mut self, window: &mut Window, cx: &mut Context<Self>);
+}
+
+/// A [`Searchable`] view, as harmonium holds it beside the tab.
+#[derive(Clone)]
+pub struct TabSearch(FindFn);
+
+impl TabSearch {
+    pub fn of<V: Searchable>(view: &Entity<V>) -> Self {
+        let asking = view.downgrade();
+        Self(Rc::new(move |window, cx| {
+            if let Some(view) = asking.upgrade() {
+                view.update(cx, |view, cx| view.find(window, cx));
+            }
+        }))
+    }
+
+    /// Ask the view to put its find bar in front of the user. Nothing for a
+    /// view that is gone.
+    pub fn find(&self, window: &mut Window, cx: &mut App) {
+        (self.0)(window, cx)
     }
 }
 
@@ -260,6 +291,7 @@ pub type FileOpener = Rc<dyn Fn(&AgentInfo, String, OpenDone, &mut Window, &mut 
 pub type OpenDone = Box<dyn FnOnce(Result<(), String>, &mut App)>;
 
 type SaveFn = Rc<dyn Fn(SaveDone, &mut Window, &mut App)>;
+type FindFn = Rc<dyn Fn(&mut Window, &mut App)>;
 type ObserveFn = Rc<dyn Fn(Box<dyn Fn(&mut App)>, &mut App) -> Subscription>;
 
 /// An [`Unsaved`] view, as harmonium holds it beside the tab.

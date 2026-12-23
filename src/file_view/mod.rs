@@ -26,11 +26,14 @@
 //! - **Markdown is parsed in the app**, as every message an agent sends
 //!   already is: by the same renderer, kept as inert ([`crate::thread::markdown`]:
 //!   no image loaded, only web and mail links clickable), raw HTML shown as
-//!   its text, and bounded by [`MAX_TEXT_BYTES`]. Unlike pixels it can be
-//!   selected and copied: an agent can put a secret the user then pastes
-//!   somewhere, which it can do in a message just the same. It is shown for
-//!   that: a draft the user takes from. A new kind of file needs an argument
-//!   like these.
+//!   its text, and bounded by [`MAX_TEXT_BYTES`]. The one markup the viewer
+//!   reads is the two ways of folding a block ([`crate::fold`]: an HTML
+//!   `<details>` and a `> [!type]-` callout), which are asked for by name and
+//!   are otherwise text like any other tag; nothing else about them runs, loads
+//!   or links. Unlike pixels it can be selected and copied: an agent can put a
+//!   secret the user then pastes somewhere, which it can do in a message just
+//!   the same. It is shown for that: a draft the user takes from. A new kind of
+//!   file needs an argument like these.
 //! - **Bounded**: an image's size and dimensions are capped before it is
 //!   decoded. A PDF's renderer runs under limits on its memory and CPU time,
 //!   and the pixels it sends back are capped a page.
@@ -683,7 +686,10 @@ fn tools() -> Vec<Tool> {
              at most {MAX_SIDE} pixels a side, PDFs at most {} pages, not \
              password-protected, Markdown UTF-8 and at most {} KiB. Markdown is rendered, \
              selectable and copied as its source, without images, raw HTML shown as \
-             written: use it for drafts the user is to read, choose from or correct. \
+             written except that two blocks fold to a bar the user clicks to open: an \
+             HTML <details> with its <summary>, and an Obsidian callout whose marker \
+             carries a sign (`> [!note]- Title` collapsed, `+` open). Use them for what \
+             the user should not have to scroll past. \
              Anything else is refused, and the answer says why.",
             MAX_FILE_BYTES / 1024 / 1024,
             pdf::MAX_PAGES,

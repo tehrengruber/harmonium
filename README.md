@@ -64,7 +64,7 @@ and these tools:
 | --- | --- |
 | `list_agents`, `list_projects`, `send_message`, `spawn_agent` | message other agents and ask for new ones; a message an agent may not send yet, and every spawn, waits for you to allow it in the **Messages** tab |
 | `close_after_merge` | an agent closes itself once git shows its branch merged into another agent's checkout (and no PR is open) |
-| `show_file` | opens an image (PNG, JPEG, GIF, WebP, BMP), a PDF or Markdown in a tab beside the agent; Markdown is selectable, for drafts the user is to answer, and editable beside a live preview (Edit, Save or cmd/ctrl-S, Reload; a ● before the name marks unsaved edits, and closing asks to save them); a PDF, Markdown or text tab searches with `ctrl-f` |
+| `show_file` | opens an image (PNG, JPEG, GIF, WebP, BMP), a PDF or Markdown in a tab beside the agent; Markdown is selectable, for drafts the user is to answer, and editable beside a live preview (Edit, Save or cmd/ctrl-S, Reload; a ● before the name marks unsaved edits, and closing asks to save them); a `<details>` block and an Obsidian callout (`> [!note]- Title`) fold to a bar naming what is behind it, which opens on a click (`-` closed by default, `+` open); a PDF, Markdown or text tab searches with `ctrl-f` |
 | `get_review`, `review_*`, `reply_to_thread`, `resolve_thread` | read your review of its changes and answer in its threads |
 
 **Messaging** in the task form and the agent dialog lets an agent message

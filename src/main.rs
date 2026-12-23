@@ -21,6 +21,8 @@ mod extension;
 mod fatal;
 #[cfg(feature = "file-view")]
 mod file_view;
+#[cfg(feature = "file-view")]
+mod fold;
 mod fsutil;
 mod git;
 mod language;

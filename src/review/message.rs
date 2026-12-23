@@ -16,6 +16,7 @@ use git2::{DiffOptions, Patch, Repository};
 
 use super::anchor::{anchor, Anchor, Outdated};
 use super::diff;
+use super::revert::Effect;
 use super::state::{self, State};
 use super::store::{
     By, Message, Removed, Review, SentReview, Side, Target, Thread, ThreadId, Verdict,
@@ -544,6 +545,29 @@ pub fn compose_ask(
     ))
 }
 
+/// What the user did to the agent's own files, as the agent reads it: a
+/// revert of part of what the review compares, or the undo of one. The
+/// code under it changed and nothing else would say so.
+pub fn render_revert(effect: &Effect, undone: bool, from_name: &str) -> String {
+    let path = effect.what.path();
+    if undone {
+        return format!(
+            "# The user undid a revert of {path}\n\n\
+             {from_name} put back what they had reverted there. It holds again \
+             what you wrote before that; nothing else has changed.\n"
+        );
+    }
+    format!(
+        "# The user reverted part of your code\n\n\
+         {from_name} reverted {}.\n\n\
+         That is the code as the base of the comparison they are reviewing had \
+         it, written into your working tree: the file no longer holds what you \
+         last wrote there. Read it again before editing it, and leave the change \
+         reverted unless the user asks for it back.\n",
+        effect.description()
+    )
+}
+
 pub fn render_ask(
     id: ThreadId,
     target: &Target,
@@ -754,6 +778,30 @@ mod tests {
     use crate::review::repo::tests::{commit_all, write, Repos};
     use crate::review::state::{capture, states_dir, CommitInfo, StateId};
     use crate::review::store::{BaseChoice, ResolvedBase, ReviewId, View};
+
+    /// The revert message is prose the agent reads, not a table: a line
+    /// continued into the middle of a sentence, indentation and all, is the
+    /// mistake to not make.
+    #[test]
+    fn the_revert_message_is_written_in_single_spaces() {
+        use crate::review::revert::{Effect, Was, What};
+
+        let effect = Effect {
+            what: What::Change {
+                path: "lib.rs".into(),
+                change: 0,
+            },
+            was: Was::Absent,
+            now: Was::Absent,
+            lines: Some((2, 2)),
+        };
+        for undone in [false, true] {
+            let said = render_revert(&effect, undone, "A Reviewer");
+            assert!(!said.contains("  "), "double space in:\n{said}");
+            assert!(!said.contains(" \n"), "space before a break in:\n{said}");
+            assert!(said.contains("lib.rs"), "named by path in:\n{said}");
+        }
+    }
 
     fn state(id: u32, uncommitted: bool) -> State {
         State {

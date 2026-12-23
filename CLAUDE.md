@@ -84,6 +84,27 @@ file**, and keep to them:
 - **Size and dimensions are capped** before decoding — per frame only, so
   animated images remain a memory risk (see the module docs).
 
+## Reverting from the review view: the app writes into an agent's worktree
+
+`src/review/revert.rs` is the one place harmonium changes an agent's files on
+the user's say-so, so keep to how it works:
+
+- **What is written back comes from a state harmonium already captured**
+  (`state::entry`, `diff::content`), never from a git command in the worktree:
+  no checkout, no `git apply`, no fetch. A path whose content a state did not
+  keep is refused, like a rename, whose two ends are one change over two paths.
+- **A change is found in the file as it stands**, by its own lines plus up to
+  `CONTEXT` lines around them, not by the line numbers the comparison gives:
+  the agent writes while the user reads. Nothing that appears twice, or not at
+  all, is touched — the ask says to revert the whole file instead.
+- **Reverts are asked about first**, in the bar over the diff, and the agent is
+  told afterwards over MCP: it cannot see the file change under it and will
+  otherwise re-apply what was taken. An undo puts back only what the revert
+  took, and refuses once something else has written to the file.
+- The work runs in `AgentReview`'s job queue, so a revert never crosses a
+  capture, and every one is followed by a fresh capture: the code shown and the
+  code on disk agree again before the view is drawn.
+
 ## The repository is public: keep personal data out of it
 
 Everything committed (files, commit messages, author lines, screenshots)

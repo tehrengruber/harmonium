@@ -5,16 +5,17 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, point, px, rems, size, AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Div,
-    Entity, FocusHandle, Focusable as _, FontWeight, InteractiveElement as _, IntoElement,
-    KeyDownEvent, MouseDownEvent, ParentElement as _, Pixels, Render, ScrollHandle, SharedString,
-    Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window,
+    div, point, px, rems, size, AnyElement, App, AppContext as _, Bounds, ClickEvent,
+    ClipboardItem, Context, Div, Entity, FocusHandle, Focusable as _, FontWeight,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseDownEvent, ParentElement as _, Pixels,
+    Render, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
+    Subscription, WeakEntity, Window,
 };
 use gpui_component::button::Button;
 use gpui_component::diff::{
     Diff, DiffAnnotation, DiffChangeIndicator, DiffEvent, DiffFile, DiffFileStatus,
-    DiffHunkSeparator, DiffLinePosition, DiffLineRange, DiffMode, DiffSide, DiffSpanHighlight,
-    DiffState,
+    DiffGutterMarker, DiffHunkSeparator, DiffLinePosition, DiffLineRange, DiffMode, DiffSide,
+    DiffSpanHighlight, DiffState,
 };
 use gpui_component::input::{
     Editor as CodeEditor, EditorState, InputEvent, InputState, TextareaState,
@@ -34,9 +35,11 @@ use std::ops::Not as _;
 
 use super::agent::{AgentReview, Asked, Shown};
 use super::anchor::{Anchor, Outdated};
+use super::diff::FileChange;
 use super::file_tree;
 use super::message::{compared_from, suggestion_hunk, utc};
 use super::repo::Base;
+use super::revert::{self, What};
 use super::store::{
     Asking, By, Message, Point, Removed, Review, ReviewId, Side, Target, Thread, ThreadId, Verdict,
     View,
@@ -48,12 +51,15 @@ use crate::text::occurrences;
 use crate::ui::button;
 use crate::{theme, thread, ui};
 
-gpui::actions!(review, [FindInDiff, FindInConversation]);
+gpui::actions!(review, [FindInDiff, FindInConversation, CopyMarked]);
 
 /// The comparison page, where [`FindInDiff`] is bound.
 pub const COMPARE_CONTEXT: &str = "ReviewCompare";
 /// The Conversation page, where [`FindInConversation`] is bound.
 pub const CONVERSATION_CONTEXT: &str = "ReviewConversation";
+/// The tab as a whole, wherever its keyboard is: what the copy key of a
+/// marked piece of the diff is heard on.
+pub const REVIEW_CONTEXT: &str = "ReviewTab";
 
 /// Lines a fold's arrows unfold at a time.
 const UNFOLD: usize = 10;
@@ -161,6 +167,10 @@ pub struct ReviewTab {
     /// Why a file could not be opened in a tab, by path, until it is
     /// opened again.
     open_errors: HashMap<SharedString, String>,
+    /// The revert the bar over the diff is asking to be sure of: what it
+    /// writes, and the words naming it. It is asked because it changes the
+    /// agent's files, not just the review.
+    reverting: Option<(What, String)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -563,6 +573,7 @@ impl ReviewTab {
             thread_folds: HashMap::new(),
             message_folds: HashSet::new(),
             open_errors: HashMap::new(),
+            reverting: None,
             in_conversation: ConversationFind {
                 input: in_conversation,
                 match_case: false,
@@ -614,6 +625,9 @@ impl ReviewTab {
                 Vec::new()
             }
         };
+        // A change is numbered in the comparison it was seen in: a different
+        // one asks the question again, of what is shown now.
+        self.reverting = None;
         files.extend(
             patch
                 .1
@@ -1170,6 +1184,132 @@ impl ReviewTab {
         self.go_to = Some(path.clone());
         self.review
             .update(cx, |review, cx| review.add_file(path.to_string(), cx));
+    }
+
+    /// What is marked in the diff, onto the clipboard, from anywhere on the
+    /// comparison: the diff's own cmd-c is heard only while it holds the
+    /// keyboard, and reading a diff takes it elsewhere — to the search, a
+    /// thread's card, the file filter. With nothing marked the key is left
+    /// to whatever else would take it.
+    fn copy_marked(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let text = self.diff.read(cx).selected_text(cx);
+        // Nothing marked: the key goes on to whatever has the keyboard, which
+        // is what would have copied it had the diff held no mark either.
+        if text.is_empty() {
+            cx.propagate();
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+    }
+
+    /// Ask before reverting: it writes into the agent's worktree, so the
+    /// question is asked once and its answer carried out in front of the
+    /// diff. Another marker, or a file's Revert, moves the question there.
+    fn ask_revert(&mut self, what: What, words: String, cx: &mut Context<Self>) {
+        self.reverting = Some((what, words));
+        cx.notify();
+    }
+
+    /// Carry out the revert the bar over the diff holds, if it still holds
+    /// one. The job is the review's: it writes the file, takes the code in
+    /// again, and tells the agent.
+    fn do_revert(&mut self, cx: &mut Context<Self>) {
+        let Some((what, _)) = self.reverting.take() else {
+            return;
+        };
+        self.review.update(cx, |review, cx| review.revert(what, cx));
+        cx.notify();
+    }
+
+    /// Leave the question alone, with nothing written.
+    fn stop_revert(&mut self, cx: &mut Context<Self>) {
+        self.reverting = None;
+        cx.notify();
+    }
+
+    /// Put back what the last revert took away, where nothing has been
+    /// written to the file since. It asks nothing: it is the answer to a
+    /// question asked a moment ago.
+    fn undo_revert(&mut self, cx: &mut Context<Self>) {
+        self.review.update(cx, |review, cx| review.undo_revert(cx));
+        cx.notify();
+    }
+
+    /// Over the diff: the revert waiting for an answer, and the offer to
+    /// undo the one last done. Both say what they write to the agent's
+    /// files, and that the agent is told of it, since it cannot see the
+    /// file change under it.
+    fn revert_bar(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let review = self.review.read(cx);
+        let blocked = review.cannot_revert(cx);
+        let row = |note: Div, buttons: Vec<AnyElement>| {
+            Some(
+                note.flex()
+                    .items_center()
+                    .gap_2()
+                    .children(buttons)
+                    .into_any_element(),
+            )
+        };
+        if let Some((_, words)) = self.reverting.as_ref() {
+            let (doing, stopping) = (cx.entity().clone(), cx.entity().clone());
+            // Worth saying: the agent is writing there, so the file it has
+            // open, and what it does next, may not be what it expects.
+            let working = review
+                .working(cx)
+                .then_some(" The agent is working on it now.");
+            // Comments are written against the code as it stands; a comparison
+            // of two captured states is not, and a revert of one writes back
+            // what was taken at some earlier point.
+            let past = review
+                .review
+                .as_ref()
+                .is_some_and(|review| !review.commenting())
+                .then_some(
+                    " This is one captured state back to another, not the code as it stands.",
+                );
+            let text = format!(
+                "Revert {words}? It writes the file.{}{} The agent is told.",
+                working.unwrap_or_default(),
+                past.unwrap_or_default(),
+            );
+            let buttons = vec![
+                match blocked {
+                    None => button("revert-now")
+                        .debug_selector(|| "revert-now".into())
+                        .child("Revert")
+                        .text_color(theme::error())
+                        .on_click(move |_, _, cx| {
+                            doing.update(cx, |this, cx| this.do_revert(cx));
+                        })
+                        .into_any_element(),
+                    Some(why) => {
+                        unavailable(button("revert-now").child("Revert"), why).into_any_element()
+                    }
+                },
+                button("revert-cancel")
+                    .debug_selector(|| "revert-cancel".into())
+                    .child("Cancel")
+                    .on_click(move |_, _, cx| {
+                        stopping.update(cx, |this, cx| this.stop_revert(cx));
+                    })
+                    .into_any_element(),
+            ];
+            return row(ui::note("revert-ask", theme::warn(), text), buttons);
+        }
+        let effect = review.reverted()?;
+        let words = effect.description();
+        let undoing = cx.entity().clone();
+        row(
+            ui::note("reverted", theme::ok(), format!("Reverted {words}.")),
+            vec![button("revert-undo")
+                .debug_selector(|| "revert-undo".into())
+                .child("Undo")
+                .on_click(move |_, _, cx| {
+                    undoing.update(cx, |this, cx| this.undo_revert(cx));
+                })
+                .into_any_element()],
+        )
     }
 
     /// Whether the thread drawn as `card` is folded to its headline: as it
@@ -2299,10 +2439,11 @@ fn unavailable(button: Stateful<Div>, why: &'static str) -> Stateful<Div> {
 /// replace the first.
 fn icon_button(
     id: SharedString,
-    what: &'static str,
+    what: impl Into<SharedString> + 'static,
     tint: gpui::Hsla,
     hover_tint: gpui::Hsla,
 ) -> Stateful<Div> {
+    let what = what.into();
     div()
         .id(id)
         .size_4()
@@ -2314,7 +2455,24 @@ fn icon_button(
         .rounded(theme::CORNER_RADIUS)
         .text_color(tint)
         .hover(move |s| s.bg(theme::selected_bg()).text_color(hover_tint))
-        .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(what).build(window, cx))
+        .tooltip(move |window, cx| {
+            let what = what.clone();
+            gpui_component::tooltip::Tooltip::new(what).build(window, cx)
+        })
+}
+
+/// The square a revert marker is drawn in: an [`icon_button`] whose tooltip
+/// is a phrase, which the lane beside a line has room for and nothing else.
+fn marker_button(id: SharedString, words: String) -> Stateful<Div> {
+    let seen = id.clone();
+    icon_button(
+        id,
+        format!("Revert {words}"),
+        theme::fg_dim(),
+        theme::accent(),
+    )
+    .debug_selector(move || seen.to_string())
+    .child(div().text_xs().child("↺"))
 }
 
 /// An [`icon_button`] showing the svg at `path`, dim until hovered, then
@@ -2456,6 +2614,17 @@ impl Render for ReviewTab {
         div()
             .size_full()
             .track_focus(&self.focus)
+            .key_context(REVIEW_CONTEXT)
+            // What is marked in the diff, copied from anywhere on the tab:
+            // the diff's own cmd-c is heard only while it holds the keyboard,
+            // and reading a diff takes it to the search, a card, the filter.
+            .on_action(cx.listener(|this, _: &CopyMarked, window, cx| {
+                if this.page == Page::Compare {
+                    this.copy_marked(window, cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
             .on_action(cx.listener(|this, _: &crate::SearchTerminal, window, cx| {
                 // The find bar of the page on screen.
                 if this.page == Page::Conversation {
@@ -2996,7 +3165,8 @@ impl ReviewTab {
         column = column
             .key_context(COMPARE_CONTEXT)
             .on_action(cx.listener(|this, _: &FindInDiff, window, cx| this.open_search(window, cx)))
-            .child(div().px_2().child(self.toolbar(&review, busy, cx)));
+            .child(div().px_2().child(self.toolbar(&review, busy, cx)))
+            .children(self.revert_bar(cx).map(|bar| div().px_2().child(bar)));
         column = column.children(
             self.note_rows(cx)
                 .into_iter()
@@ -3045,15 +3215,22 @@ impl ReviewTab {
                 .text_color(theme::fg_dim())
                 .child("No file in the diff matches the filter.")
                 .into_any_element(),
-            Some(_) => {
+            Some(shown) => {
                 let annotate = drawn.clone();
                 let on_file = tab.clone();
                 let on_lines = tab.clone();
                 let reading = tab.clone();
+                // What a revert could take back, and where: a marker beside
+                // each change, and the files that revert whole.
+                let can = revertible(&files, shown);
+                let revertible_whole = can.whole;
                 // A hunk holds much more than is shown, folded: where it
                 // starts says nothing; that lines are left out between, does.
                 let mut diff = Diff::new(&self.diff)
                     .hunk_separator(DiffHunkSeparator::LineInfo)
+                    // Code here is read, marked and copied, so it asks for
+                    // the cursor of text rather than of a thing to press.
+                    .text_cursor(gpui::CursorStyle::IBeam)
                     .on_line_hover(move |line, _, cx| {
                         if let Some(line) = line {
                             let line = line.clone();
@@ -3082,6 +3259,32 @@ impl ReviewTab {
                             .update(cx, |this, cx| this.on_lines(range, window, cx))
                             .ok();
                     });
+                }
+                // A marker in the lane beside the line each change reaches:
+                // what presses it is asked about above the diff, where the
+                // answer can be read with the file still in view.
+                if !can.markers.is_empty() {
+                    let asked = tab.clone();
+                    let targets = can.targets;
+                    diff = diff.gutter_markers(can.markers).render_gutter_marker(
+                        move |marker, _, _| {
+                            let Some((what, words)) = targets.get(&marker.id_string()) else {
+                                return div().into_any_element();
+                            };
+                            let (what, words, asked) = (what.clone(), words.clone(), asked.clone());
+
+                            let id = SharedString::from(format!("{}-button", marker.id_string()));
+                            marker_button(id, format!("Revert {words}"))
+                                .on_click(move |_, _, cx| {
+                                    asked
+                                        .update(cx, |this, cx| {
+                                            this.ask_revert(what.clone(), words.clone(), cx)
+                                        })
+                                        .ok();
+                                })
+                                .into_any_element()
+                        },
+                    );
                 }
                 let added = review.added_files.clone();
                 let whole = review.whole_files.clone();
@@ -3151,8 +3354,10 @@ impl ReviewTab {
                     });
                     // Part of the header line, not controls set on it.
                     let link = |what: SharedString| {
+                        let seen = format!("{what}-file-{path}");
                         div()
-                            .id(SharedString::from(format!("{what}-file-{path}")))
+                            .id(SharedString::from(seen.clone()))
+                            .debug_selector(move || seen.clone())
                             .px_1()
                             .text_xs()
                             .text_color(theme::fg_dim())
@@ -3310,6 +3515,22 @@ impl ReviewTab {
                                         window,
                                         cx,
                                     );
+                                }))
+                            },
+                        )
+                        .when(
+                            !searching && revertible_whole.contains(path.as_ref()),
+                            |row| {
+                                let tab = on_file.clone();
+                                let what = What::File {
+                                    path: path.to_string(),
+                                };
+                                row.child(link("Revert".into()).on_click(move |_, _, cx| {
+                                    let words = what.describe(None);
+                                    tab.update(cx, |this, cx| {
+                                        this.ask_revert(what.clone(), words, cx)
+                                    })
+                                    .ok();
                                 }))
                             },
                         )
@@ -4524,6 +4745,92 @@ impl IdString for DiffAnnotation {
             other => other.to_string().into(),
         }
     }
+}
+
+impl IdString for DiffGutterMarker {
+    fn id_string(&self) -> SharedString {
+        match self.id() {
+            gpui::ElementId::Name(name) => name.clone(),
+            other => other.to_string().into(),
+        }
+    }
+}
+
+/// What a revert can take back, as a comparison stands: the marker to draw
+/// on each of its changes and what pressing it reverts, and the files that
+/// revert whole.
+struct Revertible {
+    markers: Vec<DiffGutterMarker>,
+    /// By the id a marker is given: what it reverts, and the words naming
+    /// it in the confirm over the diff.
+    targets: HashMap<SharedString, (What, String)>,
+    /// The paths a revert of the whole file is offered for.
+    whole: HashSet<String>,
+}
+
+/// What `revert` could take back in `shown`, marked where the diff named
+/// `files` shows it. A rename has nothing to mark, and is not offered whole
+/// either: which of its two paths to write, and what becomes of the name it
+/// had, is not ours to guess. Nor is a path one side kept no copy of: the
+/// comparison does not know what was there.
+fn revertible(files: &[DiffFile], shown: &Shown) -> Revertible {
+    let mut out = Revertible {
+        markers: Vec::new(),
+        targets: HashMap::new(),
+        whole: HashSet::new(),
+    };
+    let renamed = |path: &str| {
+        shown
+            .diff
+            .files
+            .iter()
+            .any(|file| file.renamed_from.is_some() && names_of(file, path))
+    };
+    for file in &shown.diff.files {
+        if !renamed(&file.path) {
+            out.whole.insert(file.path.clone());
+        }
+    }
+    for (path, changes) in &shown.diff.changes {
+        // The name the diff shows this file by: a rename is skipped, but a
+        // file's own path may still be spelled another way by the view.
+        let Some(file) = files.iter().find(|file| names(file, path)) else {
+            continue;
+        };
+        if file.original_path().is_some_and(|was| was.as_ref() != path) {
+            continue;
+        }
+        let shown_path = file.path().clone();
+        for (number, change) in changes.iter().enumerate() {
+            // A change with lines of its own in the code is marked on the
+            // first of them; one that only took lines out, on the first of
+            // the base's it gives back.
+            let (side, line) = match change.to_lines.is_empty() {
+                false => (DiffSide::Modified, change.to_start),
+                true => (DiffSide::Original, change.from_start),
+            };
+            let what = What::Change {
+                path: path.clone(),
+                change: number,
+            };
+            let words = what.describe(Some(revert::lines_of(change)));
+            let id = SharedString::from(format!("revert-{path}-{number}"));
+            out.markers.push(
+                DiffGutterMarker::new(
+                    id.clone(),
+                    DiffLinePosition::new(shown_path.clone(), side, line),
+                )
+                .with_label(words.clone()),
+            );
+            out.targets.insert(id, (what, words));
+        }
+    }
+    out
+}
+
+/// Whether `path` is one of the two names a rename's diff entry goes by.
+fn names_of(file: &FileChange, path: &str) -> bool {
+    file.path == path || file.renamed_from.as_deref() == Some(path)
 }
 
 /// Where a thread anchored at `anchor` is in the code compared: its file
@@ -6559,6 +6866,8 @@ mod tests {
         // search key goes to this page's field, not the comparison's.
         let focus = tab.read_with(cx, |tab, _| tab.focus.clone());
         cx.update(|window, cx| window.focus(&focus, cx));
+        cx.update(|_, cx| tab.update(cx, |_, cx| cx.notify()));
+        cx.run_until_parked();
         cx.dispatch_action(crate::SearchTerminal);
         cx.run_until_parked();
         let focused = cx.update(|window, cx| {
@@ -7368,5 +7677,279 @@ mod tests {
         submit(Verdict::RequestChanges, true, cx);
         assert!(agent.try_recv().is_err(), "nothing to send");
         assert_eq!(tab.read_with(cx, |tab, _| tab.page), Page::Submit);
+    }
+
+    /// A comparison of two files, one of them a rename, with two changes in
+    /// the other: what a revert can take back, and where it is marked.
+    #[test]
+    fn a_marker_stands_beside_each_change_and_a_rename_has_none() {
+        use crate::review::diff::Change;
+
+        let mut shown = shown();
+        shown.diff.files = vec![
+            FileChange {
+                path: "new.rs".into(),
+                renamed_from: Some("old.rs".into()),
+                added: 1,
+                removed: 1,
+            },
+            FileChange {
+                path: "lib.rs".into(),
+                renamed_from: None,
+                added: 1,
+                removed: 0,
+            },
+        ];
+        let lines = |text: &str| vec![text.as_bytes().to_vec()];
+        shown.diff.changes = [
+            (
+                "lib.rs".to_string(),
+                vec![
+                    // Puts a line in, taking none out.
+                    Change {
+                        from_start: 0,
+                        to_start: 1,
+                        from_lines: Vec::new(),
+                        to_lines: lines("a\n"),
+                        before: Vec::new(),
+                        after: Vec::new(),
+                    },
+                    // Takes a line out, putting none in.
+                    Change {
+                        from_start: 3,
+                        to_start: 3,
+                        from_lines: lines("b\n"),
+                        to_lines: Vec::new(),
+                        before: Vec::new(),
+                        after: Vec::new(),
+                    },
+                ],
+            ),
+            (
+                "new.rs".to_string(),
+                vec![Change {
+                    from_start: 2,
+                    to_start: 2,
+                    from_lines: lines("two\n"),
+                    to_lines: lines("TWO\n"),
+                    before: Vec::new(),
+                    after: Vec::new(),
+                }],
+            ),
+        ]
+        .into_iter()
+        .collect();
+
+        let can = revertible(&files(), &shown);
+        let marked: Vec<(String, DiffSide, usize)> = can
+            .markers
+            .iter()
+            .map(|marker| {
+                (
+                    marker.id_string().to_string(),
+                    marker.position().side(),
+                    marker.position().line(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            marked,
+            [
+                ("revert-lib.rs-0".to_string(), DiffSide::Modified, 1),
+                ("revert-lib.rs-1".to_string(), DiffSide::Original, 3),
+            ],
+            "the rename is left unmarked, and the words name the lines"
+        );
+        let mut words: Vec<&str> = can
+            .targets
+            .values()
+            .map(|(_, words)| words.as_str())
+            .collect();
+        words.sort();
+        assert_eq!(
+            words,
+            [
+                "the change at lib.rs:1, back to the base",
+                "the change at lib.rs:3, back to the base"
+            ]
+        );
+        assert_eq!(
+            can.whole.into_iter().collect::<Vec<_>>(),
+            ["lib.rs"],
+            "a file renamed is not offered whole"
+        );
+    }
+
+    /// What a drag marks in the diff is copied with the copy key from
+    /// anywhere on the comparison, not only while the diff holds the keyboard.
+    #[gpui::test]
+    fn marked_code_is_copied_from_anywhere_on_the_comparison(cx: &mut gpui::TestAppContext) {
+        use crate::review::repo::tests::write;
+
+        let (fixture, cx) = super::super::tests::fixture(cx);
+        write(&fixture.repos.clone, "lib.rs", "one\nTWO\nthree\n");
+        let review = super::super::tests::open(&fixture, "a", cx);
+        let mcp = cx.update(|_, cx| fixture.reviews.read(cx).shared.mcp.clone());
+        let holder = Rc::new(std::cell::RefCell::new(None));
+        let keep = holder.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let tab = cx.new(|cx| ReviewTab::new(review, mcp, window, cx));
+            *keep.borrow_mut() = Some(tab.clone());
+            gpui_component::Root::new(tab, window, cx)
+        });
+        let tab = holder.borrow_mut().take().unwrap();
+        cx.run_until_parked();
+        let path = tab.read_with(cx, |tab, cx| tab.diff.read(cx).files()[0].path().clone());
+        cx.update(|_, cx| {
+            tab.update(cx, |tab, cx| {
+                tab.diff.update(cx, |diff, cx| {
+                    diff.set_selected_lines(
+                        Some(DiffLineRange::new(path, DiffSide::Modified, 2, 2)),
+                        cx,
+                    )
+                })
+            })
+        });
+        // The keyboard on the tab itself, as it is after a click on a thread
+        // card or in the file filter: the copy key still copies the marking.
+        let focus = tab.read_with(cx, |tab, _| tab.focus.clone());
+        cx.update(|window, cx| window.focus(&focus, cx));
+        cx.dispatch_action(CopyMarked);
+        cx.run_until_parked();
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(
+            copied.as_deref(),
+            Some("TWO\n"),
+            "the marked line, as the code has it"
+        );
+    }
+
+    /// A change reverted from its marker: asked about first, then written
+    /// into the agent's worktree, then put back by the undo the bar offers.
+    #[gpui::test]
+    fn a_change_is_reverted_after_the_ask_and_undone_after(cx: &mut gpui::TestAppContext) {
+        use crate::mcp::protocol::AppMessage;
+        use crate::review::repo::tests::write;
+
+        let (fixture, cx) = super::super::tests::fixture(cx);
+        write(&fixture.repos.clone, "lib.rs", "one\nTWO\nthree\n");
+        let review = super::super::tests::open(&fixture, "a", cx);
+        let agent = fixture.server.connect(1, "a", "t-a", cx);
+        let mcp = cx.update(|_, cx| fixture.reviews.read(cx).shared.mcp.clone());
+        let holder = Rc::new(std::cell::RefCell::new(None));
+        let keep = holder.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let tab = cx.new(|cx| ReviewTab::new(review, mcp, window, cx));
+            *keep.borrow_mut() = Some(tab.clone());
+            gpui_component::Root::new(tab, window, cx)
+        });
+        let tab = holder.borrow_mut().take().unwrap();
+        cx.run_until_parked();
+        let held = || std::fs::read_to_string(fixture.repos.clone.join("lib.rs")).unwrap();
+
+        let at = cx
+            .debug_bounds("revert-lib.rs-0-button")
+            .expect("a marker beside the change")
+            .center();
+        cx.simulate_click(at, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("revert-now").is_some(), "asked first");
+        assert_eq!(held(), "one\nTWO\nthree\n", "nothing written yet");
+        assert_eq!(
+            tab.read_with(cx, |tab, _| tab
+                .reverting
+                .as_ref()
+                .map(|(_, words)| words.clone())),
+            Some("the change at lib.rs:2, back to the base".to_string()),
+            "the ask names what it reaches"
+        );
+
+        let at = cx.debug_bounds("revert-now").expect("the ask").center();
+        cx.simulate_click(at, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(held(), "one\ntwo\nthree\n", "the base's line came back");
+        assert!(
+            cx.debug_bounds("revert-lib.rs-0-button").is_none(),
+            "the change is gone from the comparison, and its marker with it"
+        );
+        let Ok(AppMessage::Message(told)) = agent.try_recv() else {
+            panic!("the agent was not told its code was reverted");
+        };
+        assert!(
+            told.text.contains("reverted the change at lib.rs:2"),
+            "{}",
+            told.text
+        );
+        assert!(told.text.contains("Read it again"), "{}", told.text);
+
+        let at = cx.debug_bounds("revert-undo").expect("the undo").center();
+        cx.simulate_click(at, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            held(),
+            "one\nTWO\nthree\n",
+            "the undo put the agent's line back"
+        );
+        let Ok(AppMessage::Message(told)) = agent.try_recv() else {
+            panic!("the agent was not told of the undo");
+        };
+        assert!(told.text.contains("undid a revert"), "{}", told.text);
+        assert!(
+            cx.debug_bounds("revert-lib.rs-0-button").is_some(),
+            "and the change is there to revert again"
+        );
+    }
+
+    /// The whole file, reverted from its header: what the base has there,
+    /// the agent's changes to it gone.
+    #[gpui::test]
+    fn a_whole_file_is_reverted_from_its_header(cx: &mut gpui::TestAppContext) {
+        use crate::review::repo::tests::write;
+
+        let (fixture, cx) = super::super::tests::fixture(cx);
+        write(&fixture.repos.clone, "lib.rs", "one\nTWO\nthree\nextra\n");
+        let review = super::super::tests::open(&fixture, "a", cx);
+        let mcp = cx.update(|_, cx| fixture.reviews.read(cx).shared.mcp.clone());
+        let holder = Rc::new(std::cell::RefCell::new(None));
+        let keep = holder.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let tab = cx.new(|cx| ReviewTab::new(review, mcp, window, cx));
+            *keep.borrow_mut() = Some(tab.clone());
+            gpui_component::Root::new(tab, window, cx)
+        });
+        let tab = holder.borrow_mut().take().unwrap();
+        cx.run_until_parked();
+        let held = || std::fs::read_to_string(fixture.repos.clone.join("lib.rs")).unwrap();
+
+        let at = cx
+            .debug_bounds("Revert-file-lib.rs")
+            .expect("a Revert in the header")
+            .center();
+        cx.simulate_click(at, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            tab.read_with(cx, |tab, _| tab
+                .reverting
+                .as_ref()
+                .map(|(_, words)| words.clone())),
+            Some("all of lib.rs, back to the base".to_string()),
+            "the ask names the whole file"
+        );
+        let at = cx.debug_bounds("revert-now").expect("the ask").center();
+        cx.simulate_click(at, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(held(), "one\ntwo\nthree\n", "the file as the base has it");
+
+        // The undo of a whole file compares a git mode against the file's own
+        // permissions, which are the same thing written two ways: it refused
+        // every time.
+        let at = cx.debug_bounds("revert-undo").expect("the undo").center();
+        cx.simulate_click(at, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            held(),
+            "one\nTWO\nthree\nextra\n",
+            "the undo of a whole file puts it back"
+        );
     }
 }

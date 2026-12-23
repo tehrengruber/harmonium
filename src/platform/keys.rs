@@ -51,6 +51,9 @@ pub const SEARCH_TERMINAL: &str = app!("f");
 pub const FIND: &str = secondary!("f");
 /// Save the file being edited.
 pub const SAVE: &str = secondary!("s");
+/// Copy what is marked, where nothing else takes the key: a review's diff.
+/// The system's own copy chord, as the diff view binds it.
+pub const COPY: &str = secondary!("c");
 /// Into the sidebar's project filter.
 pub const FOCUS_FILTER: &str = app!("p");
 

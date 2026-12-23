@@ -15,6 +15,7 @@ use super::anchor::{anchor, Anchor, Outdated};
 use super::diff::{self, Diff};
 use super::message;
 use super::repo::{self, Base};
+use super::revert::{self, Effect, What};
 use super::state::{self, State, StateId};
 use super::store::{self, Asking, Point, Review, Target, ThreadId, Verdict, View};
 use super::tools::{self, Request, FROM};
@@ -98,7 +99,14 @@ pub struct AgentReview {
     waiting_calls: Vec<(Request, Reply)>,
     /// Threads with a comment sent at once on its way to the agent.
     asking: HashSet<ThreadId>,
+    /// What the last revert of the code took away, to put back while this
+    /// review is shown: nothing after an undo, or a job that went wrong.
+    reverted: Option<Effect>,
 }
+
+/// What the review says when a revert is asked for with nothing compared:
+/// both the tab's own answer and the job's, so the words do not drift apart.
+pub(super) const NOTHING_COMPARED: &str = "Nothing is compared, so the revert was not done.";
 
 /// Where a comment sent at once is, as far as anything is known: whether
 /// it reached the agent and was answered, and what the agent is doing.
@@ -153,6 +161,9 @@ struct Pending {
     refresh: bool,
     show: bool,
     captures: VecDeque<(Request, Reply)>,
+    /// A revert of the code, or the undo of one, waiting its turn: one job
+    /// at a time means it never crosses a capture.
+    revert: Option<revert::Job>,
 }
 
 /// A job's outcome, taken in on the UI thread.
@@ -170,6 +181,16 @@ enum Done {
         shown: Option<Shown>,
         reply: Reply,
         answer: Result<Value, String>,
+    },
+    /// The worktree changed by hand: what the revert took away, whether it
+    /// put it back rather than took it, the code as it is now, and who did
+    /// it — the agent is told, since it cannot see the file change itself.
+    Reverted {
+        effect: Effect,
+        undone: bool,
+        refreshed: store::Refreshed,
+        shown: Option<Shown>,
+        reviewer: String,
     },
 }
 
@@ -198,6 +219,7 @@ impl AgentReview {
             generation: 0,
             waiting_calls: Vec::new(),
             asking: HashSet::new(),
+            reverted: None,
         }
     }
 
@@ -412,6 +434,48 @@ impl AgentReview {
                         branches,
                     })
                 })
+            } else if let Some(job) = self.pending.revert.take() {
+                let Some(shown) = self.shown.clone() else {
+                    // Dropped, not kept: a revert asked for while nothing was
+                    // compared would otherwise fire at whatever the next
+                    // capture happened to show, minutes after the click that
+                    // confirmed it.
+                    self.error = Some(NOTHING_COMPARED.to_string());
+                    return;
+                };
+                self.pending.show = false;
+                let known = self
+                    .shared
+                    .reviewers
+                    .borrow()
+                    .get(&info.project_path)
+                    .cloned();
+                Box::new(move || {
+                    let reviewer = known.unwrap_or_else(|| repo::reviewer(&workdir));
+                    let repo = repo::open(&workdir)?;
+                    let states = state::states_dir(&repo, &agent);
+                    let load = |id: StateId| {
+                        state::load(&states, id)?
+                            .ok_or_else(|| anyhow::anyhow!("state {} is gone", id.0))
+                    };
+                    let (from, to) = (load(shown.from)?, load(shown.to)?);
+                    let (effect, undone) =
+                        job.apply(&repo, &states, &workdir, &from, &to, &shown.diff)?;
+                    // The code has changed: take it in again, so what is
+                    // shown and what is on disk agree, and the base of the
+                    // next comparison is what the agent starts from.
+                    let refreshed = store::capture(&review, &workdir, &agent)?;
+                    let mut after = review;
+                    after.apply(refreshed.clone());
+                    let shown = show(&after, &workdir, &agent)?;
+                    Ok(Done::Reverted {
+                        effect,
+                        undone,
+                        refreshed,
+                        shown,
+                        reviewer,
+                    })
+                })
             } else if self.pending.show {
                 self.pending.show = false;
                 Box::new(move || Ok(Done::Shown(show(&review, &workdir, &agent)?)))
@@ -469,6 +533,29 @@ impl AgentReview {
                         shown
                     }
                     Done::Shown(shown) => shown,
+                    Done::Reverted {
+                        effect,
+                        undone,
+                        refreshed,
+                        shown,
+                        reviewer,
+                    } => {
+                        self.take(refreshed);
+                        // What a revert took away can be put back; an undo
+                        // has used that up.
+                        self.reverted = (!undone).then(|| effect.clone());
+                        self.notice = Some(if undone {
+                            format!("Put back what was taken from {}.", effect.what.path())
+                        } else {
+                            format!("Reverted {}.", effect.description())
+                        });
+                        self.tell(
+                            &reviewer,
+                            message::render_revert(&effect, undone, &reviewer),
+                            cx,
+                        );
+                        shown
+                    }
                 };
                 if current {
                     self.shown = shown;
@@ -668,6 +755,100 @@ impl AgentReview {
             review.hide_file(&path);
             Ok(())
         });
+    }
+
+    /// Undo what the comparison shows of `what`, in the agent's worktree.
+    /// It goes through the same queue as a capture, so a revert never
+    /// crosses a state being taken of the code.
+    pub fn revert(&mut self, what: What, cx: &mut Context<Self>) {
+        self.queue_revert(revert::Job::Do(what), cx);
+    }
+
+    /// Put back what the last revert took away, where nothing has been
+    /// written to the file since. The offer is gone once it is taken up,
+    /// or once it cannot be. See [`Self::reverted`].
+    pub fn undo_revert(&mut self, cx: &mut Context<Self>) {
+        let Some(effect) = self.reverted.clone() else {
+            return;
+        };
+        self.queue_revert(revert::Job::Undo(Box::new(effect)), cx);
+    }
+
+    /// Ask for a revert `job`, and say no to it here rather than queue it,
+    /// while there is no comparison for it to take its states and its
+    /// numbered changes from: a job kept is a job that fires at whatever the
+    /// next capture shows, long after the click that confirmed it.
+    fn queue_revert(&mut self, job: revert::Job, cx: &mut Context<Self>) {
+        if self.shown.is_none() {
+            self.error = Some(NOTHING_COMPARED.to_string());
+            cx.notify();
+            return;
+        }
+        self.pending.revert = Some(job);
+        self.notice = None;
+        self.kick(cx);
+    }
+
+    /// What the last revert took away, to be put back, while that stands.
+    pub fn reverted(&self) -> Option<&Effect> {
+        self.reverted.as_ref()
+    }
+
+    /// Why nothing can be reverted now, if so: while a job is on its way,
+    /// and with nothing compared to revert against.
+    pub fn cannot_revert(&self, cx: &gpui::App) -> Option<&'static str> {
+        if self.busy || self.pending.revert.is_some() {
+            Some("the review is busy")
+        } else if self.shown.is_none() {
+            Some("nothing is compared yet")
+        } else if self.info(cx).is_none() {
+            Some("the agent is gone")
+        } else {
+            None
+        }
+    }
+
+    /// Whether the agent is working on its code now: a revert then lands
+    /// under a running session, which is worth saying before asking.
+    pub fn working(&self, cx: &gpui::App) -> bool {
+        matches!(
+            self.info(cx).and_then(|info| info.activity),
+            Some(Activity::Working)
+        )
+    }
+
+    /// Say `text` to the agent as `reviewer`, for what was done to its code
+    /// and cannot be seen otherwise. An agent that cannot hear it is not
+    /// started for it: the revert stands, and the error says what did not
+    /// reach it.
+    fn tell(&self, reviewer: &str, text: String, cx: &mut Context<Self>) {
+        let Some(info) = self.info(cx) else {
+            return;
+        };
+        let message = ChannelMessage {
+            msg_id: format!("revert-{}", uuid::Uuid::new_v4().simple()),
+            from: FROM.into(),
+            from_name: reviewer.into(),
+            text,
+            reply_to: None,
+            to_name: Some(info.name.clone()),
+        };
+        let this = cx.entity().downgrade();
+        self.shared.mcp.deliver(
+            &info,
+            message,
+            Box::new(move |delivered, cx| {
+                let Err(error) = delivered else { return };
+                this.update(cx, |this, cx| {
+                    this.error = Some(format!(
+                        "the change stands, but the agent was not told: {error}"
+                    ));
+                    cx.notify();
+                })
+                .ok();
+            }),
+            cx,
+        );
     }
 
     pub fn resolve(&mut self, id: ThreadId, cx: &mut Context<Self>) {

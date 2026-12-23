@@ -25,6 +25,37 @@ pub struct Diff {
     pub files: Vec<FileChange>,
     /// Paths that differ, or may, but whose content one side did not keep.
     pub not_comparable: Vec<NotComparable>,
+    /// The changes of each file, by path, for what undoes one of them: see
+    /// [`super::revert`]. A file whose text was not compared has none.
+    pub changes: BTreeMap<String, Vec<Change>>,
+}
+
+/// One change of a file: a run of lines taken out and put in, as the
+/// comparison shows them, with the unchanged lines around it. Reverting it
+/// puts [`Change::from_lines`] back in place of [`Change::to_lines`].
+///
+/// A line is bytes with the end it has in the file, which for the last line of
+/// a file with no newline at its end is none: read as UTF-8 and written back,
+/// a file in another encoding would not be the same file, and git's comparison
+/// makes no such demand of it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Change {
+    /// The number of the first line it takes out, as the base numbers them;
+    /// 0 when it takes none out.
+    pub from_start: usize,
+    /// The number of the line the change goes after, as the code numbers it:
+    /// where its lines came from and, when it puts none in, where the base's
+    /// go back.
+    pub to_start: usize,
+    /// The base's lines, each with its end; none when it only adds.
+    pub from_lines: Vec<Vec<u8>>,
+    /// The code's lines it takes the place of; none when it only removes.
+    pub to_lines: Vec<Vec<u8>>,
+    /// Up to [`CONTEXT`] unchanged lines before it and after it, as the code
+    /// has them: a file that has moved on since the comparison is found
+    /// again by what stands around the change.
+    pub before: Vec<Vec<u8>>,
+    pub after: Vec<Vec<u8>>,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
@@ -215,6 +246,9 @@ fn compare(
                     added: going.added + coming.added,
                     removed: going.removed + coming.removed,
                     renamed_from: None,
+                    // One kind of path became another: there is no change of
+                    // it to undo, only the whole path.
+                    changes: Vec::new(),
                 }
             }
             _ => section(
@@ -233,6 +267,9 @@ fn compare(
             continue;
         }
         result.patch += &change.text;
+        if !change.changes.is_empty() {
+            result.changes.insert(path.clone(), change.changes);
+        }
         result.files.push(FileChange {
             path,
             renamed_from: change.renamed_from,
@@ -318,6 +355,8 @@ pub(super) struct Section {
     pub added: usize,
     pub removed: usize,
     pub renamed_from: Option<String>,
+    /// The changes in it, in the order the patch shows them.
+    pub changes: Vec<Change>,
 }
 
 /// One file's part of the patch. With `only`, a range of the old side's
@@ -388,28 +427,125 @@ pub(super) fn section(
             }
         }
         bytes.extend_from_slice(hunk.header());
+        // The hunk's rows once: for the patch text and for its changes.
+        let mut rows = Vec::with_capacity(lines);
         for line_index in 0..lines {
             let line = patch.line_in_hunk(hunk_index, line_index)?;
-            match line.origin() {
+            rows.push((line.origin(), line.content().to_vec()));
+        }
+        for (origin, content) in &rows {
+            match origin {
                 origin @ (' ' | '+' | '-') => {
                     match origin {
                         '+' => section.added += 1,
                         '-' => section.removed += 1,
                         _ => {}
                     }
-                    bytes.push(origin as u8);
-                    bytes.extend_from_slice(line.content());
+                    bytes.push(*origin as u8);
+                    bytes.extend_from_slice(content);
                 }
                 // The end of a file without a newline: libgit2's content for
                 // it is git's own `\n\ No newline at end of file\n`.
-                '=' | '>' | '<' => bytes.extend_from_slice(line.content()),
+                '=' | '>' | '<' => bytes.extend_from_slice(content),
                 _ => {}
             }
         }
+        section
+            .changes
+            .extend(change_rows(hunk.old_start(), hunk.new_start(), &rows));
     }
     out += &String::from_utf8_lossy(&bytes);
     section.text = out;
     Ok(section)
+}
+
+/// The changes of one hunk, from its rows. `old_start` and `new_start` are
+/// the line its first row is on each side, as git's header gives them: 0 for
+/// a side the hunk has no lines of.
+fn change_rows(old_start: u32, new_start: u32, rows: &[(char, Vec<u8>)]) -> Vec<Change> {
+    let mut out = Vec::new();
+    // The line the next row of each side is, 1-based.
+    let (mut old, mut new) = (old_start as usize, new_start as usize);
+    let mut at = 0;
+    while at < rows.len() {
+        match rows[at].0 {
+            ' ' => {
+                old += 1;
+                new += 1;
+                at += 1;
+            }
+            '-' | '+' => {
+                let mut change = Change {
+                    from_start: old,
+                    to_start: new,
+                    before: above(rows, at),
+                    ..Default::default()
+                };
+                let began = at;
+                loop {
+                    match rows.get(at).map(|row| row.0) {
+                        Some('-') => {
+                            change.from_lines.push(rows[at].1.clone());
+                            old += 1;
+                            at += 1;
+                        }
+                        Some('+') => {
+                            change.to_lines.push(rows[at].1.clone());
+                            new += 1;
+                            at += 1;
+                        }
+                        // The end of a file with no newline of its own: the
+                        // marker is not a line, and the one before it is of
+                        // this change, so the change goes on past it.
+                        Some('=' | '>' | '<') if at > began => at += 1,
+                        _ => break,
+                    }
+                }
+                change.after = below(rows, at);
+                out.push(change);
+            }
+            // The `\ No newline at end of file` marker, and a side's
+            // separator in a split hunk: neither is a line of either side.
+            _ => at += 1,
+        }
+    }
+    out
+}
+
+/// The unchanged lines above the row at `at`, in order, and the ones below
+/// it: up to [`CONTEXT`] of each, stopping at any other change.
+fn above(rows: &[(char, Vec<u8>)], at: usize) -> Vec<Vec<u8>> {
+    let mut taken = Vec::new();
+    let mut seen = 0;
+    while taken.len() < CONTEXT as usize {
+        match rows[..at].iter().rev().nth(seen) {
+            // A marker stands beside the line before it, and is no line.
+            Some(('=' | '>' | '<', _)) => seen += 1,
+            Some((' ', content)) => {
+                taken.push(content.clone());
+                seen += 1;
+            }
+            _ => break,
+        }
+    }
+    taken.reverse();
+    taken
+}
+
+fn below(rows: &[(char, Vec<u8>)], at: usize) -> Vec<Vec<u8>> {
+    let mut taken = Vec::new();
+    let mut seen = at;
+    while taken.len() < CONTEXT as usize {
+        match rows.get(seen) {
+            Some(('=' | '>' | '<', _)) => seen += 1,
+            Some((' ', content)) => {
+                taken.push(content.clone());
+                seen += 1;
+            }
+            _ => break,
+        }
+    }
+    taken
 }
 
 #[cfg(test)]

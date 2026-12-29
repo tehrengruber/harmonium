@@ -286,9 +286,11 @@ pub fn render(
         None => "",
     };
     if !said.is_empty() {
-        out += "\nReply in every thread above with reply_to_thread(thread, text), and resolve \
-                one with resolve_thread(thread). review_threads shows every thread's messages. The user \
-                reads only the threads: do not repeat your answers in your session's output.\n";
+        out += "\nReply in every thread above with reply_to_thread(thread, text), and leave the \
+                thread open: resolving is the user's, as resolve_thread(thread) takes a thread \
+                out of their comparison and only they can put it back. review_threads shows \
+                every thread's messages. The user reads only the threads: do not repeat your \
+                answers in your session's output.\n";
     }
 
     // What the reviewer said of the review as a whole, then the threads on

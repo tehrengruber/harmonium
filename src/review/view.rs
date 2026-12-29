@@ -82,6 +82,8 @@ pub struct ReviewTab {
     conversation_scroll: ScrollHandle,
     past_scroll: ScrollHandle,
     submit_scroll: ScrollHandle,
+    /// The threads listed above the comparison, in their capped box.
+    panel_scroll: ScrollHandle,
     /// The thread last written in on another page: the Conversation page,
     /// drawn next, is held with its end at the bottom.
     written_in: Option<ThreadId>,
@@ -540,6 +542,7 @@ impl ReviewTab {
             conversation_scroll: ScrollHandle::default(),
             past_scroll: ScrollHandle::default(),
             submit_scroll: ScrollHandle::default(),
+            panel_scroll: ScrollHandle::default(),
             written_in: None,
             held: None,
             aim: None,
@@ -667,17 +670,8 @@ impl ReviewTab {
             }
         }
         for (_, anchor) in &shown.anchors {
-            let (side, path, start, end) = match anchor {
-                Anchor::Lines {
-                    side,
-                    path,
-                    start,
-                    end,
-                } => (*side, path, *start, *end),
-                Anchor::Outdated {
-                    near: Some(near), ..
-                } => (near.side, &near.path, near.line, near.line),
-                _ => continue,
+            let Some((side, path, start, end)) = anchor.lines() else {
+                continue;
             };
             let Some(file) = diff.files().iter().find(|file| names(file, path)) else {
                 continue;
@@ -917,13 +911,23 @@ impl ReviewTab {
     /// [`in_comparison`]. A filter hiding the file is cleared.
     fn go_to_thread(&mut self, thread: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
         let review = self.review.read(cx);
-        let anchor = review
+        let Some(target) = review
+            .review
+            .as_ref()
+            .and_then(|review| review.thread(thread))
+            .map(|thread| thread.target.clone())
+        else {
+            return;
+        };
+        let Some(anchor) = review
             .shown
             .iter()
             .flat_map(|shown| &shown.anchors)
-            .find(|(id, _)| *id == thread)
-            .map(|(_, anchor)| anchor);
-        let Some((path, line)) = in_comparison(&self.files, anchor) else {
+            .find_map(|(id, anchor)| (*id == thread).then_some(anchor))
+        else {
+            return;
+        };
+        let Some((path, line)) = in_comparison(&self.files, Some(anchor), &target) else {
             return;
         };
         self.page = Page::Compare;
@@ -1893,15 +1897,13 @@ impl ReviewTab {
         review: &Review,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        // Open threads on the paths `on` names; beside the diff, only those
-        // still on the code compared.
-        let detached = detached(self.review.read(cx).shown.as_ref());
-        let open = |on: &dyn Fn(&str) -> bool, beside_diff: bool| {
+        // Open threads on the paths `on` names: every one the diff holds, as
+        // all of them are shown on the Compare page.
+        let open = |on: &dyn Fn(&str) -> bool| {
             review
                 .threads
                 .iter()
                 .filter(|thread| !thread.resolved && thread.shown())
-                .filter(|thread| !beside_diff || !detached.contains(&thread.id))
                 .filter(|thread| thread.target.path().is_some_and(on))
                 .count()
         };
@@ -1918,7 +1920,7 @@ impl ReviewTab {
                 .files()
                 .iter()
                 .map(|file| {
-                    let threads = open(&|path| names(file, path), true);
+                    let threads = open(&|path| names(file, path));
                     (file.path().clone(), row(file, threads))
                 })
                 .collect(),
@@ -1926,7 +1928,7 @@ impl ReviewTab {
             Beside::Conversation => commented_paths(review)
                 .into_iter()
                 .map(|path| {
-                    let threads = open(&|on| on == path, false);
+                    let threads = open(&|on| on == path);
                     let row = match self.files.iter().find(|file| names(file, path)) {
                         Some(file) => row(file, threads),
                         None => FileRow {
@@ -2361,9 +2363,8 @@ struct Card {
     heading: String,
     /// What it is on, after the heading.
     location: String,
-    /// Its location goes to its place in the comparison: it is still on
-    /// the code compared, not outdated, so where it is is where it was
-    /// written.
+    /// Its location goes to its place in the comparison: it has one, its
+    /// own lines or, when they changed, the change that took them.
     goes_to: bool,
     /// The messages shown: where each is in the thread, and whether it is
     /// only there as context, dimmed.
@@ -2529,19 +2530,26 @@ impl ReviewTab {
         let all_files = &self.files;
         let filtered_out = |target: &Target| match target {
             Target::Lines { path, .. } | Target::File { path } => {
-                all_files.iter().any(|file| names(file, path))
-                    && !all_files
+                let on = |file: &DiffFile| names(file, path);
+                if all_files.iter().any(on) {
+                    !all_files
                         .iter()
-                        .any(|file| names(file, path) && passes(file, &filter))
+                        .any(|file| on(file) && passes(file, &filter))
+                } else {
+                    // A file the comparison does not have is listed above
+                    // it, where only its own name can match the filter.
+                    !filter.is_empty() && !path.to_lowercase().contains(&filter)
+                }
             }
             Target::Overall => false,
         };
         let diff_state = self.diff.read(cx);
         let has_line = |position: &DiffLinePosition| diff_state.has_line(position);
 
-        // The open threads still on the code, placed where they are; the
-        // rest are under Conversation. A collapsed file's are left out with
-        // its lines; its header counts them with the rest.
+        // Every open thread, where it is: on its lines, at its file, or in
+        // the panel above the diff. An outdated one goes beside the change
+        // that took its lines. A collapsed file's are left out with its
+        // lines; its header counts them with the rest.
         let mut panel: Vec<SharedString> = Vec::new();
         let mut cards: HashMap<SharedString, Card> = HashMap::new();
         let mut annotations = Vec::new();
@@ -2550,12 +2558,11 @@ impl ReviewTab {
                 let Some(thread) = review.thread(*id) else {
                     continue;
                 };
-                if thread.resolved || !thread.shown() || matches!(anchor, Anchor::Outdated { .. }) {
+                if thread.resolved || !thread.shown() {
                     continue;
                 }
-                let drafting = thread.messages.iter().any(|m| m.by == By::Draft);
                 let placed = place(anchor, &thread.target, &files, &has_line);
-                if !shown_here(&placed, &thread.target, !drafting) || filtered_out(&thread.target) {
+                if filtered_out(&thread.target) {
                     continue;
                 }
                 let in_file = match &placed {
@@ -2572,10 +2579,7 @@ impl ReviewTab {
                     live: true,
                     deletable: true,
                     unseen: thread.unseen(),
-                    outdated: match anchor {
-                        Anchor::Outdated { reason, change, .. } => Some((*reason, change.clone())),
-                        _ => None,
-                    },
+                    outdated: marked_outdated(anchor, &placed),
                     ..self.card(&card_id, thread, not_deleted(thread), None)
                 };
                 push(
@@ -2623,7 +2627,12 @@ impl ReviewTab {
                     live: true,
                     deletable: true,
                     unseen: thread.unseen(),
-                    goes_to: in_comparison(&self.files, anchors.get(&thread.id).copied()).is_some(),
+                    goes_to: in_comparison(
+                        &self.files,
+                        anchors.get(&thread.id).copied(),
+                        &thread.target,
+                    )
+                    .is_some(),
                     outdated: match anchors.get(&thread.id) {
                         Some(Anchor::Outdated { reason, change, .. }) => {
                             Some((*reason, change.clone()))
@@ -2999,18 +3008,32 @@ impl ReviewTab {
         );
 
         // Above the diff: threads on the change as a whole, and those with
-        // no place in it.
-        let tab = cx.entity().downgrade();
-        let mut top = div().flex().flex_col().gap_1().when(!commenting, |top| {
-            top.child(
-                div()
-                    .text_sm()
-                    .text_color(theme::fg_dim())
-                    .child("Comments are written comparing to Current."),
-            )
+        // no place in it, in the order their files are shown. Capped, and
+        // scrolled: a long list of them must not push the comparison the
+        // user came to read off the tab.
+        panel.sort_by_key(|id| match drawn.cards.get(id) {
+            Some(card) => panel_order(&card.target, &files),
+            // The editor, with no thread to place it: just under the
+            // threads on the change as a whole, so it is not scrolled past.
+            None => (0, 0, String::new(), u32::MAX),
         });
-        // Threads on the change as a whole, and those with no place left in
-        // the diff.
+        let tab = cx.entity().downgrade();
+        let mut top = div()
+            .id("not-in-diff")
+            .track_scroll(&self.panel_scroll)
+            .max_h(window.viewport_size().height * PANEL_HEIGHT)
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .when(!commenting, |top| {
+                top.child(
+                    div()
+                        .text_sm()
+                        .text_color(theme::fg_dim())
+                        .child("Comments are written comparing to Current."),
+                )
+            });
         if !panel.is_empty() {
             top = top.child(label("Not in the diff"));
         }
@@ -3864,17 +3887,6 @@ fn deleted_of(thread: &Thread) -> Vec<(usize, Message, bool)> {
         .collect()
 }
 
-/// The threads no longer on the code compared: shown under Conversation
-/// only.
-fn detached(shown: Option<&Shown>) -> HashSet<ThreadId> {
-    shown
-        .into_iter()
-        .flat_map(|shown| &shown.anchors)
-        .filter(|(_, anchor)| matches!(anchor, Anchor::Outdated { .. }))
-        .map(|(id, _)| *id)
-        .collect()
-}
-
 /// What review `id` shows of each thread it has messages in, and how many
 /// of those are its own: from its first message on, with the agent's
 /// answers, up to the next review's.
@@ -4473,19 +4485,42 @@ impl IdString for DiffAnnotation {
     }
 }
 
+/// The threads with nothing to sit on in the comparison are listed above it,
+/// in a box of at most this share of the window, so a long list of them
+/// leaves the comparison itself to be read.
+const PANEL_HEIGHT: f32 = 0.4;
+
+/// What a thread's card shows of a change that took the lines it was
+/// written on: the reason, and the change to show with it. Under its own
+/// line the code that stands there now is the diff above the card, so only
+/// the lines as they were commented on are quoted; under a file's header and
+/// above the comparison the card is all there is, so it carries the change
+/// too.
+fn marked_outdated(anchor: &Anchor, placed: &Place) -> Option<(Outdated, String)> {
+    let Anchor::Outdated { reason, change, .. } = anchor else {
+        return None;
+    };
+    let shown = match placed {
+        Place::Line(_) => String::new(),
+        _ => change.clone(),
+    };
+    Some((*reason, shown))
+}
+
 /// Where a thread anchored at `anchor` is in the code compared: its file
 /// there, and its first line when it is on lines. An outdated thread has
-/// none: the lines it was written on are not the ones there now.
+/// its line where the change that took the lines it was written on is; one
+/// with no trace of them is at its file, or above the comparison where that
+/// is not in it either.
 fn in_comparison(
     files: &[DiffFile],
     anchor: Option<&Anchor>,
+    target: &Target,
 ) -> Option<(SharedString, Option<DiffLinePosition>)> {
-    let (path, line) = match anchor? {
-        Anchor::Lines {
-            side, path, start, ..
-        } => (path, Some((*side, *start))),
-        Anchor::File { path } => (path, None),
-        Anchor::Overall | Anchor::Outdated { .. } => return None,
+    let (path, line) = match anchor?.lines() {
+        Some((side, path, start, _)) => (path, Some((side, start))),
+        // On the file it was written on, which may still be compared.
+        None => (target.path()?, None),
     };
     let file = files.iter().find(|file| names(file, path))?.path().clone();
     let line =
@@ -5510,12 +5545,23 @@ pub fn passes(file: &DiffFile, lower: &str) -> bool {
     .any(|path| path.to_lowercase().contains(lower))
 }
 
-/// Whether a comment placed at `place` is shown in this comparison. One
-/// sent about code the comparison does not have is left out: it is shown
-/// where its code is. A draft always is, because it waits on the user, and
-/// so is a comment on the whole change.
-pub fn shown_here(place: &Place, target: &Target, sent: bool) -> bool {
-    !sent || *place != Place::Panel || *target == Target::Overall
+/// Where a thread with nothing to sit on is listed above the diff: the
+/// threads on the change as a whole first, then the rest by their file as
+/// the comparison shows it, and by their first line.
+fn panel_order(target: &Target, files: &[DiffFile]) -> (u8, usize, String, u32) {
+    if *target == Target::Overall {
+        return (0, 0, String::new(), 0);
+    }
+    let path = target.path().unwrap_or_default().to_string();
+    let file = files
+        .iter()
+        .position(|file| names(file, &path))
+        .unwrap_or(files.len());
+    let line = match target {
+        Target::Lines { start, .. } => *start,
+        _ => 0,
+    };
+    (1, file, path, line)
 }
 
 /// Where a comment goes in the tab: under its line or file when the diff
@@ -6125,23 +6171,31 @@ mod tests {
     }
 
     #[test]
-    fn sent_comments_on_code_not_compared_are_left_out() {
-        let file = Target::File {
-            path: "gone.rs".into(),
+    fn a_thread_on_code_not_compared_is_listed_above_the_diff() {
+        let files = files();
+        let on = |path: &str| Target::File { path: path.into() };
+        let overall = Target::Overall;
+        let lib = Target::Lines {
+            state: StateId(2),
+            side: Side::New,
+            path: "lib.rs".into(),
+            start: 3,
+            end: 4,
+            removed: None,
         };
-        assert!(
-            !shown_here(&Place::Panel, &file, true),
-            "sent, nowhere to go"
+        // The threads on the change as a whole first, then the rest by their
+        // file as the comparison shows it, and by their first line: those on
+        // a file it does not have last of all.
+        let listed = |targets: &[&Target]| {
+            let mut ix: Vec<usize> = (0..targets.len()).collect();
+            ix.sort_by_key(|ix| panel_order(targets[*ix], &files));
+            ix
+        };
+        assert_eq!(
+            listed(&[&on("gone.rs"), &lib, &on("new.rs"), &overall, &on("lib.rs")]),
+            [3, 2, 4, 1, 0],
+            "overall, new.rs, all of lib.rs then its lines, a file not compared"
         );
-        assert!(
-            shown_here(&Place::Panel, &file, false),
-            "a draft waits on the user"
-        );
-        assert!(
-            shown_here(&Place::Panel, &Target::Overall, true),
-            "on the whole change"
-        );
-        assert!(shown_here(&Place::File("gone.rs".into()), &file, true));
     }
 
     #[test]
@@ -6874,7 +6928,8 @@ mod tests {
 
     /// A thread's location, clicked under Conversation, goes to its lines
     /// in the comparison, past a filter that hid them, resolved or not; an
-    /// outdated one's is not a link.
+    /// outdated one goes to the change that took its lines, and is drawn
+    /// beside it.
     #[gpui::test]
     fn a_thread_clicked_goes_to_its_lines(cx: &mut gpui::TestAppContext) {
         use crate::review::repo::tests::write;
@@ -6925,26 +6980,48 @@ mod tests {
         });
         let tab = holder.borrow_mut().take().unwrap();
         cx.run_until_parked();
-        // The diff draws no resolved thread: the open one on the next line
-        // shows where it is.
+        // The diff draws no resolved thread, and neither of the others has
+        // been scrolled to: the open one on the next line, and the outdated
+        // one beside the change that took its lines.
         let in_diff: &'static str = format!("thread-{}", next.0).leak();
         assert!(cx.debug_bounds(in_diff).is_none(), "far down the diff");
+        let at_change: &'static str = format!("thread-{}", outdated.0).leak();
+        assert!(cx.debug_bounds(at_change).is_none(), "far down the diff");
 
-        cx.update(|window, cx| {
-            tab.update(cx, |tab, cx| {
-                tab.compare_files
-                    .filter
-                    .update(cx, |input, cx| input.set_value("other", window, cx));
-                tab.filtered(Beside::Compare, cx);
-                tab.page = Page::Conversation;
-                cx.notify();
-            })
-        });
-        cx.run_until_parked();
+        // Under Conversation, with the diff filtered away from its file.
+        let to_conversation = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                tab.update(cx, |tab, cx| {
+                    tab.compare_files
+                        .filter
+                        .update(cx, |input, cx| input.set_value("other", window, cx));
+                    tab.filtered(Beside::Compare, cx);
+                    tab.page = Page::Conversation;
+                    cx.notify();
+                })
+            });
+            cx.run_until_parked();
+        };
+        to_conversation(cx);
         let link = |thread: ThreadId| -> &'static str {
             format!("{}-go", conversation_card(thread)).leak()
         };
-        assert!(cx.debug_bounds(link(outdated)).is_none(), "outdated");
+
+        // The outdated thread's location is a link too: it goes to where
+        // its lines were, which is where the change that took them is.
+        let at = cx.debug_bounds(link(outdated)).expect("a link").center();
+        cx.simulate_click(at, gpui::Modifiers::none());
+        cx.run_until_parked();
+        let (page, filter) =
+            tab.read_with(cx, |tab, cx| (tab.page, tab.compare_files.filter_text(cx)));
+        assert_eq!(page, Page::Compare);
+        assert_eq!(filter, "", "the filter hid the file");
+        assert!(
+            cx.debug_bounds(at_change).is_some(),
+            "drawn with its change"
+        );
+
+        to_conversation(cx);
         let at = cx.debug_bounds(link(resolved)).expect("a link").center();
         cx.simulate_click(at, gpui::Modifiers::none());
         cx.run_until_parked();
@@ -6954,6 +7031,80 @@ mod tests {
         assert_eq!(page, Page::Compare);
         assert_eq!(filter, "", "the filter hid the file");
         assert!(cx.debug_bounds(in_diff).is_some(), "scrolled to its lines");
+    }
+
+    /// A thread on code the comparison does not have is drawn above it, as
+    /// the label over them says: the discussion stays with the comparison
+    /// the user is reading, not only under Conversation.
+    #[gpui::test]
+    fn a_thread_about_code_not_compared_is_above_the_diff(cx: &mut gpui::TestAppContext) {
+        use crate::review::repo::tests::{commit_all, write};
+        use crate::review::store::{Point, Side, Target, View};
+
+        let (fixture, cx) = super::super::tests::fixture(cx);
+        // lib.rs is in HEAD, so comparing from HEAD holds only what came
+        // after it: the file written next.
+        write(&fixture.repos.clone, "lib.rs", "one\ntwo\n");
+        commit_all(&fixture.repos.clone, "lib");
+        let review = super::super::tests::open(&fixture, "a", cx);
+        cx.update(|_, cx| {
+            review.update(cx, |review, cx| {
+                review.set_view(
+                    View {
+                        from: Point::Ref("HEAD".into()),
+                        to: Point::Current,
+                    },
+                    cx,
+                )
+            })
+        });
+        write(&fixture.repos.clone, "other.rs", "other\n");
+        cx.update(|_, cx| review.update(cx, |review, cx| review.refresh(cx)));
+        cx.run_until_parked();
+        let (to, compared) = review.read_with(cx, |review, _| {
+            let shown = review.shown.as_ref().unwrap();
+            (
+                shown.to,
+                shown
+                    .diff
+                    .files
+                    .iter()
+                    .map(|file| file.path.clone())
+                    .collect::<Vec<_>>(),
+            )
+        });
+        assert_eq!(compared, ["other.rs"], "lib.rs is not in it");
+
+        cx.update(|_, cx| {
+            review.update(cx, |review, cx| {
+                let target = Target::Lines {
+                    state: to,
+                    side: Side::New,
+                    path: "lib.rs".into(),
+                    start: 1,
+                    end: 1,
+                    removed: None,
+                };
+                review.comment(target, "Shorten this.".into(), None, cx);
+            })
+        });
+        cx.run_until_parked();
+        let thread = review.read_with(cx, |review, _| {
+            review.review.as_ref().unwrap().threads[0].id
+        });
+
+        let mcp = cx.update(|_, cx| fixture.reviews.read(cx).shared.mcp.clone());
+        let holder = Rc::new(std::cell::RefCell::new(None));
+        let keep = holder.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let tab = cx.new(|cx| ReviewTab::new(review, mcp, window, cx));
+            *keep.borrow_mut() = Some(tab.clone());
+            gpui_component::Root::new(tab, window, cx)
+        });
+        let _tab = holder.borrow_mut().take().unwrap();
+        cx.run_until_parked();
+        let card: &'static str = format!("thread-{}", thread.0).leak();
+        assert!(cx.debug_bounds(card).is_some(), "above the diff");
     }
 
     /// A thread's reply is not shown while its last message, a draft, is

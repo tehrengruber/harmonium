@@ -132,17 +132,22 @@ tip; it is on by default for the PR base and the default branch. Select
 lines to comment, optionally with a suggested change; `ctrl-enter` adds a
 comment to the review, `ctrl-shift-enter` sends it now. `ctrl-f` (or
 **Find**) searches the whole diff, **Find** in a file's title just that
-file. Send the review as *approve*, *request changes* or *comment*.
+file. Send the review as *approve*, *request changes* or *comment*. Every open
+thread is on the comparison: an outdated one, whose lines the agent has since
+changed, beside the change that took them, marked *outdated* with the lines as
+they were commented on quoted above it; one on code the comparison does not
+have at all, above it under **Not in the diff**.
 Threads, past reviews and outdated comments are listed under Conversation,
 whose field (`ctrl-f`) finds text in its messages, unfolding a thread to
 show a match. Its file sidebar, filtered apart from the diff's, narrows the
 threads to a file; a file title's *N unresolved threads* opens it filtered
-to that file. A thread's location, unless outdated, goes back to its lines
-in the diff; after a reply in the diff, Conversation next opens with that
+to that file. A thread's location goes back to its lines in the diff, or,
+when they changed, to the change that took them; after a reply in the diff, Conversation next opens with that
 thread's end at the bottom. A thread's *N new* shows the agent's new
 messages from the oldest, with what came before above, and marks them seen.
 Threads and messages can be deleted; they stay in a folded **Deleted**
 section, hidden from the agent, until restored.
+>>>>>>> a3164c5 (fix(review): keep a thread the agent acted on in the comparison)
 
 ## Presets and environments
 

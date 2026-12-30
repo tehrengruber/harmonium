@@ -57,6 +57,26 @@ pub struct Near {
     pub line: u32,
 }
 
+impl Anchor {
+    /// The lines it is on in the comparison, as the diff numbers them. None
+    /// for a thread with nowhere in it: one on the whole comparison, or an
+    /// outdated one whose lines are gone without a trace.
+    pub fn lines(&self) -> Option<(Side, &str, u32, u32)> {
+        match self {
+            Anchor::Lines {
+                side,
+                path,
+                start,
+                end,
+            } => Some((*side, path, *start, *end)),
+            Anchor::Outdated {
+                near: Some(near), ..
+            } => Some((near.side, &near.path, near.line, near.line)),
+            _ => None,
+        }
+    }
+}
+
 /// Where the comment on `target` is in the comparison `from` → `to`.
 /// `written` is the state a comment on lines was written on; the rest do
 /// not need one.

@@ -32,8 +32,9 @@ pub fn instructions() -> String {
          there first. A lone comment, sent at once, is answered at once.\n\n\
          Threads are numbered and sit on lines, a file or the whole change. A review carries \
          only each thread's new messages; review_threads shows the open ones in full. Answer \
-         with reply_to_thread, and resolve_thread once settled. The user reads answers only in \
-         the threads: don't repeat them in your output.\n\n\
+         with reply_to_thread and leave the thread open: resolving is the user's, as \
+         resolve_thread takes a thread out of their comparison and only they can put it back. \
+         The user reads answers only in the threads: don't repeat them in your output.\n\n\
          Reviews name versions of your code as states, by id. review_states lists states and \
          reviews; review_file reads a file at a state; review_diff compares two states, or one \
          with your code now (stat first on large changes); get_review shows a review again."
@@ -137,7 +138,8 @@ pub fn tools() -> Vec<Tool> {
         ),
         tool(
             "resolve_thread",
-            "Resolve a thread whose point is settled. The user may reopen it.",
+            "Resolve a thread the user has said is closed. It leaves their comparison, and \
+             only they can reopen it.",
             json!({
                 "type": "object",
                 "properties": { "thread": id("Thread number.") },
